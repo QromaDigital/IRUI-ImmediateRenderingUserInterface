@@ -55,6 +55,7 @@ pub fn try_arrange_taffy_flat(
             idx,
             rect,
             customs,
+            None,
             |index, rect| {
                 rects[index] = rect;
                 order.push(index as u32);

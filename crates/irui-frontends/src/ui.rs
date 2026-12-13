@@ -2821,6 +2821,8 @@ struct AppInner {
     interner: Interner,
     text_cache: TextCache,
     layout_cache: LayoutCache,
+    #[cfg(feature = "taffy-layout")]
+    taffy: Option<irui_layout::taffy_layout::RetainedTaffy>,
     prev_rects: Vec<Rect>,
     prev_order: Vec<u32>,
     prev_contiguous: Vec<u8>,
@@ -2999,6 +3001,10 @@ impl AppInner {
     fn invalidate_layout(&mut self) {
         self.signal_column = SignalColumn::default();
         self.layout_cache.clear();
+        #[cfg(feature = "taffy-layout")]
+        {
+            self.taffy = None;
+        }
         self.prev_arena.reset();
         self.arena_holds_prev = false;
         self.prev_arena_epoch = self.prev_arena_epoch.wrapping_add(1).max(1);
@@ -4741,6 +4747,25 @@ fn arrange_with_floating_flat(
             arrange_builtin(d, idx, rect, allow_skip);
             return;
         }
+        #[cfg(feature = "taffy-layout")]
+        if !has_floating && d.scroll_offsets.is_empty() && d.customs.is_empty() {
+            irui_layout::taffy_layout::arrange_taffy_with(
+                &d.arena,
+                &d.styles,
+                &d.interner,
+                &mut d.text_cache,
+                &mut d.layout_cache,
+                idx,
+                rect,
+                None,
+                Some(&mut d.taffy),
+                |index, bounds| {
+                    d.cur_rects[index] = bounds;
+                    d.cur_order.push(index as u32);
+                },
+            );
+            return;
+        }
         // Scrolled subtrees still use the built-in layout for intrinsic content sizing.
         if d.scroll_offsets.is_empty()
             && irui_layout::try_arrange_taffy_flat(
@@ -4958,6 +4983,48 @@ mod tests {
         for bad in [0.0, -1.0, f32::NAN] {
             app.set_scale_factor(bad);
             assert_eq!((app.scale_factor(), app.renderer.w), (1.0, 100));
+        }
+    }
+
+    #[cfg(feature = "taffy-layout")]
+    #[test]
+    fn retained_taffy_matches_fresh_solves_across_edits() {
+        #[derive(Clone)]
+        struct Form(&'static str, bool, f32);
+        impl ImmediateApp for Form {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.column(Style::default().width(self.2), |ui| {
+                    ui.label(self.0);
+                    if self.1 {
+                        ui.button("Save");
+                    }
+                });
+                if !self.1 {
+                    ui.button("Save");
+                }
+            }
+        }
+        let make = || App::<Immediate<Form>>::new(Form("one", true, 90.0), Size::new(200.0, 160.0));
+        let (mut retained, mut fresh) = (make(), make());
+        for form in [
+            Form("one", true, 90.0),
+            Form("two", true, 90.0),
+            Form("several words that need to wrap", true, 90.0),
+            Form("short", true, 90.0),
+            Form("short", false, 90.0),
+            Form("short", false, 160.0),
+            Form("one", true, 90.0),
+        ] {
+            retained.model = form.clone();
+            fresh.model = form;
+            fresh.inner.taffy = None;
+            retained.frame(&FrameInput::default());
+            fresh.frame(&FrameInput::default());
+            assert!(retained.inner.taffy.is_some());
+            assert_eq!(retained.arena_snapshot(), fresh.arena_snapshot());
+            assert_eq!(retained.last_damage_rects(), fresh.last_damage_rects());
+            assert_eq!(retained.scene(), fresh.scene());
+            assert_eq!(retained.renderer.fb, fresh.renderer.fb);
         }
     }
 

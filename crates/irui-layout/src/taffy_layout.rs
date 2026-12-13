@@ -2,8 +2,89 @@
 //! TaffyTree mirroring the arena, solves once, writes absolute rects.
 
 use irui_core::core::*;
-use irui_core::tree::{measure_ex, LayoutCache, Node, WidgetRegistry};
+use irui_core::tree::{measure_ex, Kind, LayoutCache, Node, WidgetRegistry};
 use taffy::prelude::TraversePartialTree;
+use taffy::TaffyTree;
+
+const MAX_MEASUREMENTS: usize = 8;
+
+struct Slot {
+    index: usize,
+    id: taffy::NodeId,
+    first_child: Option<usize>,
+    next_sibling: Option<usize>,
+    style: StyleId,
+    kind: Kind,
+    text: InternId,
+}
+
+struct Context {
+    index: usize,
+    measurements: Vec<(Size, Size)>,
+}
+
+impl Context {
+    fn record_width(&mut self, available: Size, measured: Size) {
+        if self.measurements.len() < MAX_MEASUREMENTS
+            && !self
+                .measurements
+                .iter()
+                .any(|(prior, _)| prior.w.to_bits() == available.w.to_bits())
+        {
+            self.measurements.push((available, measured));
+        }
+    }
+
+    fn still_fits(&self, measure: &mut impl FnMut(usize, Size) -> Size) -> bool {
+        !self.measurements.is_empty()
+            && self.measurements.len() < MAX_MEASUREMENTS
+            && self.measurements.iter().all(|&(available, old)| {
+                let new = measure(self.index, available);
+                new.w.to_bits() == old.w.to_bits() && new.h.to_bits() == old.h.to_bits()
+            })
+    }
+}
+
+/// Solver state scoped to one app's style table, interner and text system.
+#[doc(hidden)]
+pub struct RetainedTaffy {
+    tree: TaffyTree<Context>,
+    slots: Vec<Slot>,
+    viewport: Size,
+}
+
+impl RetainedTaffy {
+    fn matches(&self, arena: &Arena<Node>, root: usize, viewport: Size) -> bool {
+        self.viewport == viewport
+            && self.slots.len() == arena.alive()
+            && self.slots.last().is_some_and(|slot| slot.index == root)
+            && self.slots.iter().all(|slot| {
+                let node = arena.get(slot.index);
+                node.first_child() == slot.first_child
+                    && node.next_sibling() == slot.next_sibling
+                    && node.style == slot.style
+                    && node.kind == slot.kind
+            })
+    }
+
+    fn refresh(&mut self, arena: &Arena<Node>, mut measure: impl FnMut(usize, Size) -> Size) {
+        for slot in &mut self.slots {
+            let node = arena.get(slot.index);
+            if node.text == slot.text {
+                continue;
+            }
+            slot.text = node.text;
+            let context = self
+                .tree
+                .get_node_context_mut(slot.id)
+                .expect("taffy context");
+            if !context.still_fits(&mut measure) {
+                context.measurements.clear();
+                self.tree.mark_dirty(slot.id).expect("taffy node");
+            }
+        }
+    }
+}
 
 fn to_taffy_style(style: &Style) -> taffy::Style {
     use taffy::prelude::*;
@@ -102,6 +183,7 @@ pub fn arrange_taffy(
         idx,
         rect,
         customs,
+        None,
         |index, rect| {
             let id = arena.get(index).id;
             rects.insert(id, rect);
@@ -111,7 +193,8 @@ pub fn arrange_taffy(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn arrange_taffy_with(
+#[doc(hidden)]
+pub fn arrange_taffy_with(
     arena: &Arena<Node>,
     styles: &StyleTable,
     interner: &Interner,
@@ -120,107 +203,152 @@ pub(crate) fn arrange_taffy_with(
     idx: usize,
     rect: Rect,
     customs: Option<&WidgetRegistry>,
+    retained: Option<&mut Option<RetainedTaffy>>,
     mut visit: impl FnMut(usize, Rect),
 ) {
-    use taffy::TaffyTree;
     fn build(
-        tree: &mut TaffyTree<usize>,
+        solver: &mut RetainedTaffy,
         arena: &Arena<Node>,
         styles: &StyleTable,
         idx: usize,
-        root: (usize, Size),
+        root: usize,
     ) -> taffy::NodeId {
         let node = arena.get(idx);
         let mut style = to_taffy_style(styles.get(node.style));
-        if idx == root.0 {
+        if idx == root {
             style.size = taffy::Size {
-                width: taffy::Dimension::length(root.1.w),
-                height: taffy::Dimension::length(root.1.h),
+                width: taffy::Dimension::length(solver.viewport.w),
+                height: taffy::Dimension::length(solver.viewport.h),
             };
         }
-        if node.first_child().is_none() {
-            tree.new_leaf_with_context(style, idx).expect("taffy leaf")
+        let context = Context {
+            index: idx,
+            measurements: Vec::new(),
+        };
+        let id = if node.first_child().is_none() {
+            solver
+                .tree
+                .new_leaf_with_context(style, context)
+                .expect("taffy leaf")
         } else {
             let mut ctids = Vec::with_capacity(node.child_count as usize);
             let mut cur = node.first_child();
             while let Some(c) = cur {
-                ctids.push(build(tree, arena, styles, c, root));
+                ctids.push(build(solver, arena, styles, c, root));
                 cur = arena.get(c).next_sibling();
             }
-            let tid = tree
+            let tid = solver
+                .tree
                 .new_with_children(style, &ctids)
                 .expect("taffy container");
-            tree.set_node_context(tid, Some(idx))
+            solver
+                .tree
+                .set_node_context(tid, Some(context))
                 .expect("taffy context");
             tid
-        }
+        };
+        solver.slots.push(Slot {
+            index: idx,
+            id,
+            first_child: node.first_child(),
+            next_sibling: node.next_sibling(),
+            style: node.style,
+            kind: node.kind,
+            text: node.text,
+        });
+        id
     }
     fn walk(
-        tree: &TaffyTree<usize>,
+        tree: &TaffyTree<Context>,
         tid: taffy::NodeId,
         parent: Point,
         visit: &mut impl FnMut(usize, Rect),
     ) {
         let l = tree.layout(tid).expect("taffy layout");
         let abs = Point::new(parent.x + l.location.x, parent.y + l.location.y);
-        if let Some(&ai) = tree.get_node_context(tid) {
-            visit(ai, Rect::new(abs.x, abs.y, l.size.width, l.size.height));
+        if let Some(context) = tree.get_node_context(tid) {
+            visit(
+                context.index,
+                Rect::new(abs.x, abs.y, l.size.width, l.size.height),
+            );
         }
         for child in tree.child_ids(tid) {
             walk(tree, child, abs, visit);
         }
     }
 
-    let mut tree = TaffyTree::<usize>::new();
-    tree.disable_rounding();
-    let root_tid = build(
-        &mut tree,
-        arena,
-        styles,
-        idx,
-        (idx, Size::new(rect.w, rect.h)),
-    );
-    let _ = tree.compute_layout_with_measure(
-        root_tid,
-        taffy::Size {
-            width: taffy::AvailableSpace::Definite(rect.w),
-            height: taffy::AvailableSpace::Definite(rect.h),
-        },
-        |input, _, ctx, _| {
-            let (known, avail) = (input.known_dimensions, input.available_space);
-            let dim = |a, k: Option<f32>, fb| match a {
-                taffy::AvailableSpace::Definite(v) => v,
-                _ => k.unwrap_or(fb),
-            };
-            let size = match ctx {
-                Some(&mut ai) => {
-                    let s = measure_ex(
-                        arena,
-                        styles,
-                        interner,
-                        text,
-                        cache,
-                        ai,
-                        Size::new(
+    let viewport = Size::new(rect.w, rect.h);
+    let mut measure = |index, available| {
+        measure_ex(
+            arena, styles, interner, text, cache, index, available, customs,
+        )
+    };
+    let mut temporary = None;
+    let retained = retained.filter(|_| customs.is_none_or(WidgetRegistry::is_empty));
+    let can_retain = retained.is_some();
+    let state = retained.unwrap_or(&mut temporary);
+    let solver = if let Some(solver) = state
+        .as_mut()
+        .filter(|solver| solver.matches(arena, idx, viewport))
+    {
+        solver.refresh(arena, &mut measure);
+        solver
+    } else {
+        let count = arena.get(idx).subtree_size as usize;
+        let mut solver = RetainedTaffy {
+            tree: TaffyTree::with_capacity(count),
+            slots: Vec::with_capacity(count),
+            viewport,
+        };
+        solver.tree.disable_rounding();
+        build(&mut solver, arena, styles, idx, idx);
+        state.insert(solver)
+    };
+    let root_tid = solver.slots.last().expect("taffy root").id;
+    solver
+        .tree
+        .compute_layout_with_measure(
+            root_tid,
+            taffy::Size {
+                width: taffy::AvailableSpace::Definite(rect.w),
+                height: taffy::AvailableSpace::Definite(rect.h),
+            },
+            |input, _, ctx, _| {
+                let (known, avail) = (input.known_dimensions, input.available_space);
+                let dim = |a, k: Option<f32>, fb| match a {
+                    taffy::AvailableSpace::Definite(v) => v,
+                    _ => k.unwrap_or(fb),
+                };
+                let size = match ctx {
+                    Some(context) => {
+                        let available = Size::new(
                             dim(avail.width, known.width, rect.w),
                             dim(avail.height, known.height, rect.h),
-                        ),
-                        customs,
-                    );
-                    taffy::Size {
-                        width: known.width.unwrap_or(s.w),
-                        height: known.height.unwrap_or(s.h),
+                        );
+                        let measured = measure(context.index, available);
+                        if can_retain && arena.get(context.index).kind == Kind::Label {
+                            context.record_width(available, measured);
+                        }
+                        taffy::Size {
+                            width: known.width.unwrap_or(measured.w),
+                            height: known.height.unwrap_or(measured.h),
+                        }
                     }
-                }
-                None => taffy::Size {
-                    width: known.width.unwrap_or(rect.w),
-                    height: known.height.unwrap_or(rect.h),
-                },
-            };
-            let mut out = taffy::tree::LayoutOutput::HIDDEN;
-            out.size = size;
-            out
-        },
+                    None => taffy::Size {
+                        width: known.width.unwrap_or(rect.w),
+                        height: known.height.unwrap_or(rect.h),
+                    },
+                };
+                let mut out = taffy::tree::LayoutOutput::HIDDEN;
+                out.size = size;
+                out
+            },
+        )
+        .expect("taffy layout");
+    walk(
+        &solver.tree,
+        root_tid,
+        Point::new(rect.x, rect.y),
+        &mut visit,
     );
-    walk(&tree, root_tid, Point::new(rect.x, rect.y), &mut visit);
 }

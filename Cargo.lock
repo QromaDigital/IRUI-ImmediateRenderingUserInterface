@@ -1449,6 +1449,7 @@ dependencies = [
  "irui-core",
  "ropey",
  "taffy",
+ "unicode-linebreak",
  "unicode-segmentation",
 ]
 

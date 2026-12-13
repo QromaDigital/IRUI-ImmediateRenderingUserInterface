@@ -6,12 +6,97 @@
 //!
 //! `FontSystem::new()` scans system fonts (up to ~1s) — create once, share.
 
-use cosmic_text::{Attrs, Buffer, CacheKey, FontSystem, Metrics, Shaping, SwashCache, Wrap};
+use cosmic_text::{
+    Attrs, AttrsList, Buffer, CacheKey, FontSystem, Metrics, ShapeLine, ShapeWord, Shaping,
+    SwashCache, Wrap,
+};
 use irui_core::core::{fnv1a, FastMap, GlyphImage, GlyphRef, OutlineCmd, Size, TextSystem};
 use std::sync::Mutex;
 
 const MAX_RASTER_KEYS: usize = 4096;
 const MAX_SHAPED_RUNS: usize = 2048;
+const MAX_WORDS: usize = 2048;
+const MAX_WORD_BYTES: usize = 64;
+
+struct AsciiWords {
+    attrs: AttrsList,
+    line: ShapeLine,
+    words: FastMap<String, ShapeWord>,
+}
+
+impl AsciiWords {
+    fn new(fs: &mut FontSystem, buffer: &mut Buffer) -> Self {
+        let attrs = Attrs::new();
+        buffer.set_text(" ", &attrs, Shaping::Advanced, None);
+        let line = buffer.line_shape(fs, 0).expect("single ASCII span").clone();
+        Self {
+            attrs: AttrsList::new(&attrs),
+            line,
+            words: FastMap::default(),
+        }
+    }
+
+    fn write_word(&mut self, fs: &mut FontSystem, token: &str, offset: usize, index: usize) {
+        let span = &mut self.line.spans[0];
+        let blank = token == " ";
+        let shaped = if let Some(shaped) = self.words.get(token) {
+            shaped
+        } else {
+            if self.words.len() >= MAX_WORDS {
+                self.words.clear();
+            }
+            let shaped = ShapeWord::new(
+                fs,
+                token,
+                &self.attrs,
+                0..token.len(),
+                span.level,
+                blank,
+                Shaping::Advanced,
+            );
+            self.words.entry(token.to_owned()).or_insert(shaped)
+        };
+        if index == span.words.len() {
+            span.words.push(shaped.clone());
+        } else {
+            span.words[index].blank = blank;
+            span.words[index].glyphs.clone_from(&shaped.glyphs);
+        }
+        for glyph in &mut span.words[index].glyphs {
+            glyph.start += offset;
+            glyph.end += offset;
+        }
+    }
+
+    fn shape(&mut self, fs: &mut FontSystem, text: &str) -> Option<&ShapeLine> {
+        let mut start = 0;
+        let mut count = 0;
+        for (end, _) in unicode_linebreak::linebreaks(text) {
+            if end < text.len()
+                && text.as_bytes()[end - 1].is_ascii_punctuation()
+                && text.as_bytes()[end].is_ascii_punctuation()
+            {
+                return None;
+            }
+            let word = text[start..end].trim_end_matches(' ');
+            if word.len() > MAX_WORD_BYTES {
+                return None;
+            }
+            if !word.is_empty() {
+                self.write_word(fs, word, start, count);
+                count += 1;
+                start += word.len();
+            }
+            while start < end {
+                self.write_word(fs, " ", start, count);
+                count += 1;
+                start += 1;
+            }
+        }
+        self.line.spans[0].words.truncate(count);
+        Some(&self.line)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ShapedGlyphSlot {
@@ -36,6 +121,7 @@ struct Inner {
     fs: FontSystem,
     cache: SwashCache,
     scratch_buf: Buffer,
+    ascii_words: Option<AsciiWords>,
     glyph_keys: FastMap<(char, u32), Option<(CacheKey, f32)>>,
     run_cache: FastMap<(u64, u32), (String, Vec<ShapedGlyphSlot>)>,
     scratch_alpha: Vec<u8>,
@@ -65,6 +151,7 @@ impl CosmicTextSystem {
                 fs,
                 cache: SwashCache::new(),
                 scratch_buf,
+                ascii_words: None,
                 glyph_keys: FastMap::default(),
                 run_cache: FastMap::default(),
                 scratch_alpha: Vec::new(),
@@ -109,6 +196,34 @@ impl CosmicTextSystem {
         self.inner.lock().expect("cosmic-text lock poisoned")
     }
 
+    fn ascii_line<'inner>(
+        inner: &'inner mut Inner,
+        text: &str,
+        px: f32,
+    ) -> Option<&'inner ShapeLine> {
+        if !(px > 0.0 && px * 1.25 <= 1_000_000.0)
+            || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        {
+            return None;
+        }
+        let Inner {
+            fs,
+            scratch_buf,
+            ascii_words,
+            ..
+        } = inner;
+        if text.as_bytes().contains(&b' ') {
+            if let Some(line) = ascii_words
+                .get_or_insert_with(|| AsciiWords::new(fs, scratch_buf))
+                .shape(fs, text)
+            {
+                return Some(line);
+            }
+        }
+        scratch_buf.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        scratch_buf.line_shape(fs, 0)
+    }
+
     fn measure_inner(&self, text: &str, font_size: f32, max_w: Option<f32>) -> Size {
         if text.is_empty() && max_w.is_none() {
             return Size::new(0.0, font_size * 1.25);
@@ -119,16 +234,8 @@ impl CosmicTextSystem {
         };
         let mut inner = self.lock();
         let line_height = font_size * 1.25;
-        if wrap == Wrap::None
-            && font_size > 0.0
-            && line_height <= 1_000_000.0
-            && text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
-        {
-            let Inner {
-                fs, scratch_buf, ..
-            } = &mut *inner;
-            scratch_buf.set_text(text, &Attrs::new(), Shaping::Advanced, None);
-            if let Some(line) = scratch_buf.line_shape(fs, 0) {
+        if wrap == Wrap::None {
+            if let Some(line) = Self::ascii_line(&mut inner, text, font_size) {
                 // shortcut: single unwrapped LTR line; bidirectional text needs visual ordering.
                 // Keep Cosmic Text's per-word and per-span addition order without positioning glyphs.
                 let width = line
@@ -180,10 +287,10 @@ impl CosmicTextSystem {
             .get(&run_key)
             .is_some_and(|(cached_text, _)| cached_text == text);
         if !hit {
-            Self::shape_into_scratch(inner, text, px, Wrap::None, 1_000_000.0);
             let mut slots = Vec::new();
-            for run in inner.scratch_buf.layout_runs() {
-                for g in run.glyphs {
+            let mut collect = |glyphs: &[cosmic_text::LayoutGlyph]| {
+                slots.reserve(glyphs.len());
+                for g in glyphs {
                     let phys = g.physical((0.0, 0.0), 1.0);
                     let key = phys.cache_key;
                     let key_u64 = hash_cache_key(&key);
@@ -198,6 +305,17 @@ impl CosmicTextSystem {
                         key_u64,
                         ch,
                     });
+                }
+            };
+            let hinting = inner.scratch_buf.hinting();
+            if let Some(line) = Self::ascii_line(inner, text, px) {
+                for run in line.layout(px, Some(1_000_000.0), Wrap::None, None, None, hinting) {
+                    collect(&run.glyphs);
+                }
+            } else {
+                Self::shape_into_scratch(inner, text, px, Wrap::None, 1_000_000.0);
+                for run in inner.scratch_buf.layout_runs() {
+                    collect(run.glyphs);
                 }
             }
             if inner.run_cache.len() >= MAX_SHAPED_RUNS {
@@ -603,6 +721,48 @@ mod tests {
                     Size::new(width, height),
                     "{text:?} at {font_size}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn reused_words_match_full_glyph_positions_and_keys() {
+        let system = CosmicTextSystem::new();
+        let mut inner = system.lock();
+        for px in [13.25, 18.0, 41.5] {
+            for text in [
+                "AVATAR office efficient",
+                "  office  AVATAR   ",
+                "a longer prefix office AVATAR",
+                "a ( b )  12.34  12:34 - next",
+                "!= |> -> foo-bar/baz ...",
+                "abc\t123",
+                "abc \u{627}\u{644} 123",
+                "123 \u{5d0}\u{5d1} (abc)",
+                "\u{301} office\nAVATAR",
+                &format!("{} office", "a".repeat(MAX_WORD_BYTES + 1)),
+            ] {
+                let key = CosmicTextSystem::ensure_shaped_run(&mut inner, text, px);
+                CosmicTextSystem::shape_into_scratch(&mut inner, text, px, Wrap::None, 1_000_000.0);
+                let mut expected = inner.scratch_buf.layout_runs().flat_map(|run| run.glyphs);
+                for slot in &inner.run_cache[&key].1 {
+                    let glyph = expected.next().expect(text);
+                    let physical = glyph.physical((0.0, 0.0), 1.0);
+                    assert_eq!(slot.key, physical.cache_key, "{text}");
+                    assert_eq!(
+                        (slot.x, slot.y),
+                        (physical.x as f32, physical.y as f32),
+                        "{text}"
+                    );
+                    assert_eq!(
+                        slot.ch,
+                        text.get(glyph.start..glyph.end)
+                            .and_then(|cluster| cluster.chars().next())
+                            .unwrap_or(' '),
+                        "{text}"
+                    );
+                }
+                assert!(expected.next().is_none(), "{text}");
             }
         }
     }

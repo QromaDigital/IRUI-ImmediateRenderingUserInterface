@@ -550,6 +550,48 @@ mod tests {
     }
 
     #[test]
+    fn invalid_patch_text_preserves_live_view_and_sequence() {
+        let mut view = LiveView::new();
+        let old = vec![snap(1, None, Kind::Label, "before", (0.0, 0.0, 10.0, 10.0))];
+        view.apply_wire(&diff(&[], &old, (100.0, 100.0)).with_seq(5).encode())
+            .unwrap();
+
+        let text = "café 世界 🙂";
+        let mut next = old.clone();
+        next[0].text = text.into();
+        let wire = diff(&old, &next, (100.0, 100.0)).with_seq(6).encode();
+        let mut invalid = wire.clone();
+        let offset = invalid
+            .windows(text.len())
+            .position(|bytes| bytes == text.as_bytes())
+            .unwrap();
+        invalid[offset + text.len() - 1] = 0xff;
+        assert!(matches!(
+            view.apply_wire(&invalid),
+            Err(LiveViewError::Decode(DecodeError::InvalidUtf8))
+        ));
+        assert_eq!(view.state(), &to_state(&old));
+        assert_eq!(view.expected_sequence(), Some(6));
+
+        assert_eq!(view.apply_wire(&wire).unwrap(), 1);
+        assert_eq!(view.state(), &to_state(&next));
+        assert_eq!(view.expected_sequence(), Some(7));
+    }
+
+    #[test]
+    fn invalid_client_event_text_is_rejected() {
+        let mut wire = encode_events(&[ClientEvent::Input {
+            id: 8,
+            value: "🙂".into(),
+        }]);
+        *wire.last_mut().unwrap() = 0xff;
+        assert!(matches!(
+            decode_events(&wire),
+            Err(DecodeError::InvalidUtf8)
+        ));
+    }
+
+    #[test]
     fn client_events_round_trip_and_rejection() {
         assert_eq!(
             (

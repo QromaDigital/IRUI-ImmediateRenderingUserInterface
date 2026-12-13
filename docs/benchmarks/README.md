@@ -40,6 +40,268 @@ immediately. The Xvfb PR job rotates base and candidate over both redraw workloa
 display. For the real-window Windows framework comparison, see the measured
 cadence and renderer differences below.
 
+### File inventory replay (2026-12-13)
+
+[bench_files](../../examples/bench_files.rs) builds an unvirtualized 1024 × 768
+bitmap UI from 83,901 sorted, registry-relative Rust source paths. Timings
+include the edit and next CPU frame, or the entire accessibility snapshot
+for `select`. Reading the file, building the initial UI, collecting repaint
+IDs and serializing proof data are outside the timer. Each run starts a new
+process. Build both revisions with the same example using
+`cargo build --locked --release --no-default-features --example bench_files`;
+run `target/release/examples/bench_files <paths.txt> <mode> [new-output-file]`.
+
+Windows Ryzen 5 2600, Rust 1.99.0 `x86_64-pc-windows-gnullvm`, fat LTO.
+Five trials alternate binary order and rotate the starting workload. Gains
+use the **original** median for `3edf813`, not the slower baseline rerun
+in the new pairs. The total is the median of the five per-trial sums.
+
+| Mode | Frozen baseline (ms) | Baseline rerun (ms) | Updated (ms) | Updated range (ms) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `rename` | 46.415 | 53.542 | 0.407 | 0.385–0.510 | 114.04× |
+| `slide` | 2,176.202 | 2,463.873 | 19.532 | 16.561–27.730 | 111.42× |
+| `invalidate` | 3,024.420 | 4,923.932 | 17.215 | 14.686–18.764 | 175.69× |
+| `select` | 17,222.990 | 24,144.850 | 69.577 | 58.190–111.003 | 247.54× |
+| One of each | 22,468.337 | 31,589.522 | 107.957 | 89.822–158.007 | 208.12× |
+
+The input SHA-256 was `4e573e02d9103871c84f695ae584cf44f421c9365830f3d834fd297ff97cdda0`;
+the example SHA-256 was `7e34ebc6ecbf276dff79ae22ac8d88a59d0b78ac28eb738e5866584f8b7f08a3`.
+An untimed, shared-process comparison linked both versions to give unkeyed
+nodes the same source addresses. All 191,395,654 bytes matched, including
+IDs, parents, statistics, damage, scenes, resolved text, accessibility and pixels.
+Standalone outputs also matched the frozen recordings after mapping only the
+address-dependent IDs one-to-one and checking parent links.
+
+These are stress-case medians, not a guarantee for every frame or backend.
+In three alternating control trials, median p50 for 2,000 moving labels fell
+from 1,516.1 to 182.5 µs. Changing one of 2,000 reactive rows rose from 127.3
+to 132.5 µs. See [frame updates](../../ARCHITECTURE.md#frame-updates-and-inspection)
+for the conditions that allow incremental layout.
+
+### Shaped editor replay (2026-12-13)
+
+[bench_text_view](../../examples/bench_text_view.rs) uses the checkout **after**
+the file inventory work above as its baseline, not stock `3edf813`. The driver,
+input bytes and first output recording were frozen before the editor changes.
+Windows, Ryzen 5 2600, Rust 1.99.0 `x86_64-pc-windows-gnullvm`, fat LTO, same
+installed fonts. Build each version with the same example:
+
+```sh
+cargo build --locked --release --no-default-features --features shaped-text,grapheme,rope --example bench_text_view
+```
+
+Run `<binary> <hello.txt> <Cargo.lock> proof.bin` from a **fresh directory**
+per process. Capture stdout; the program also creates `lines.json` and
+`rope.json` traces. Omit `proof.bin` for startup alone. SHA-256 inputs:
+
+- `sample/hello.txt` from cosmic-text `8195b1160ea3aaa7c0fd1b079158de808dc027fb`: `0dca2ba1ce4b5de21a1a6802099610dc0932b771dbf8056822e0551413631ea3`
+- IRUI `Cargo.lock`: `1109d24dcaffc69e2dfe6b2b787b6a14c541eb6fefd9e65104ab1b0417bde185`
+- Driver: `4c4b3011f955c1888132f8adbb5ff04a688712beee16ce464b3c2b5e0c2859da`
+
+Starting at the end of 14,230 UTF-8 bytes of translations joined with spaces,
+extend the selection left 24 times. Separately, at line 500, column 0 of the
+LF-normalized lockfile, type `a`, undo, paste the first 1,000 lines (25,159
+bytes), select and delete the paste, undo, redo, undo and undo the paste.
+Repeat the cycle 24 times per storage backend. Each measurement includes the
+input and next 640 x 240 CPU frame, not input construction or proof I/O.
+The last stdout column is elapsed nanoseconds. Order: new/old, old/new,
+new/old. Take nearest-rank p50/p95 per operation per run (sorted samples
+12 and 23 of 24), then the median of each percentile across the three runs.
+
+| Input to frame | Lines before p50/p95 | Lines after | Rope before p50/p95 | Rope after |
+| --- | ---: | ---: | ---: | ---: |
+| Long selection (ms) | 820.64 / 884.22 | 15.58 / 19.07 | 820.44 / 862.46 | 15.40 / 16.84 |
+| Type (µs) | 269.6 / 448.3 | 63.9 / 99.8 | 287.6 / 443.2 | 73.0 / 158.3 |
+| Paste (µs) | 601.7 / 900.9 | 358.2 / 714.1 | 584.5 / 713.7 | 312.3 / 434.3 |
+| Delete (µs) | 409.5 / 581.3 | 183.7 / 273.8 | 747.7 / 1017.0 | 183.0 / 267.8 |
+| Undo delete (µs) | 974.8 / 1166.2 | 711.4 / 777.0 | 957.8 / 1162.8 | 659.0 / 984.6 |
+| Redo delete (µs) | 406.2 / 567.2 | 155.4 / 195.7 | 724.6 / 956.6 | 155.6 / 242.8 |
+| Undo paste (µs) | 406.4 / 569.5 | 156.1 / 277.3 | 725.4 / 1017.5 | 163.0 / 279.2 |
+
+The first selection **is included**, but p95 misses the slowest of 24. Median
+first steps were 819.4 → 252.4 ms (Lines) and 827.5 → 238.1 ms (Rope).
+Stable text systems reuse exact measurements of identical fragments at one
+font size, bounded by 2 MiB of keys or 2,048 entries per text cache. Changing
+the system clears it. A new prefix still goes through the shaper: summing
+character advances would change kerning and bidirectional text. Neither the
+selection, clipped line, frame nor pixels are memoized by this optimization.
+
+All six `proof.bin` files compared byte-for-byte equal to the original
+313,820,294-byte recording (SHA-256
+`ce9e2ded4efe61e881ef8c127b464e5997bf1ec12839e688daf9a8fa2c9c4577`).
+Compare with `cmp` or `fc.exe /b` on the same host. Each of 432 snapshots
+includes full document bytes, caret, anchor, first visible line, IME rectangle,
+visible text and every pixel after the action, including undo and redo.
+Horizontal scrolling is checked through the visible result, not a private field.
+
+#### Where edit time went
+
+The first five timing columns on edit rows measure a separate document replay:
+edit, payload allocation, `replace` (including internal allocations and offsets),
+history range read, and remaining edit work including history and cursor updates.
+Both documents must agree after every edit. The paint estimate is from the end
+of `Device draw (CPU)` to the end of `Frame`, including bookkeeping. These
+are separate measurements, not additive components of one frame.
+
+| Paste stage (µs, p50/p95) | Lines before | Lines after | Rope before | Rope after |
+| --- | ---: | ---: | ---: | ---: |
+| Payload copy | 3.1 / 4.1 | 3.4 / 5.3 | 3.0 / 4.1 | 3.1 / 7.8 |
+| Replace | 73.9 / 115.3 | 77.4 / 129.8 | 23.6 / 29.3 | 23.1 / 31.9 |
+| Remaining edit | 25.5 / 31.6 | 10.9 / 14.9 | 29.5 / 33.1 | 13.2 / 19.1 |
+| Paint estimate | 139 / 202 | 141 / 225 | 148 / 174 | 142 / 217 |
+
+An instrumented copy counted one `Lines` prefix rebuild per paste and four
+per delete (p95 at most 0.3 µs total each, near timer resolution). In two
+isolated document replays without painting, paste `record_edit` including
+cursor and redo maintenance cost 20–23 µs at p50 for Lines and 15–28 µs for
+Rope. These allocator-sensitive diagnostics are not subtractions from the
+frame benchmark. Ropey's internal index updates remain part of its splice. Streaming directly
+into chunks slowed Lines paste splicing, so the original batcher stays. The
+main deletion win was reading the removed text for undo: Lines 37.5 / 52.3 →
+23.0 / 39.5 µs, Rope 347.3 / 469.3 → 27.8 / 46.6 µs. The rope reads one
+slice for ordinary LF ranges and preserves normalized line breaks otherwise.
+Not every stage improved: direct Lines undo-delete rose from 68.8 to 72.9 µs
+at p50, despite the faster frame.
+
+#### Startup and other probes
+
+Across 20 fresh processes per version, constructor including font discovery
+was 81.0 / 101.2 → 79.9 / 84.4 ms. From constructor start, first headless
+frame was 166.0 / 195.0 → 135.0 / 139.1 ms and the second frame with populated
+shaped text was 224.7 / 254.8 → 136.4 / 140.6 ms. These are not cold OS
+caches, native first interaction or display latency. Font discovery stays
+synchronous; postponing it could change first-frame metrics and fallback.
+
+Separate 3840 x 2160 probe: 2,000 buttons labeled from nonempty lockfile lines,
+three warmups and 24 measurements per stage, three runs per version. Standard
+Base64 encoding alone fell from 46.02 / 52.05 to 27.37 / 29.87 ms. All
+24,883,200 RGB and 33,177,600 encoded bytes matched the original; the encoded
+bytes also matched Python's `base64.b64encode`. This excludes JSON and transport.
+
+| Other stages (ms, p50/p95) | Measured | Scope |
+| --- | ---: | --- |
+| Forced frame without raster | 0.29 / 0.48 | Includes view and scene preparation |
+| Full raster | 8.06 / 8.95 | CPU renderer, full damage |
+| Masked copy | 5.07 / 5.47 | RAM destination, not a native surface |
+| Screenshot | 33.45 / 37.39 | Repaint and RGB conversion, before encoding |
+| Accessibility tree / with JSON | 0.11 / 0.12 and 4.94 / 6.46 | Full query, no transport |
+| Arena snapshot | 0.41 / 0.48 | Input to projection, not native control updates |
+| Web diff / full HTML | 0.30 / 0.40 and 1.62 / 1.71 | Separate generation paths |
+| Change one label / pointer motion | 0.25 / 0.39 and 1.06 / 1.41 | Default layout |
+| Same actions with Taffy | 4.85 / 5.64 and 4.55 / 5.16 | One exploratory run, not a solver-only timing |
+
+An instrumented MSVC release copy of `bench_workloads` on a GTX 1070 used
+24 warmups and 240 frames per case. Offscreen dashboard instance building
+took 59.9 / 94.9 µs vs serialization 2.1 / 3.3 µs. With 40 changing text rows
+these were 4,148 / 4,901 and 10.8 / 17.8 µs respectively, with zero atlas
+pressure resets. On a hidden Windows surface, dashboard acquisition took
+3.84 / 8.89 ms and the present call 0.13 / 0.16 ms. These are CPU spans,
+not device timestamps. The paired follow-up below isolates the effects of
+changing shaped-run preparation and Taffy invalidation, not shaders.
+
+Dashboard pointer sweeps took 24.0 / 27.1 µs and clipped wheel scrolling
+894.8 / 1,000.6 µs. In a separate 10,000-frame shaped CPU churn trace, 24
+frames compacted interned data, 196 cleared the shaped-run cache, and none
+cleared raster keys or images. Only four of the slowest 100 frames cleared
+shaped runs; none compacted interned data. The resets don't explain most tails.
+
+For 24 one-row scrolls of lockfile labels in an 80 x 24 terminal, coalescing
+adjacent same-style writes in a diagnostic reduced p50/p95 bytes from
+20,384 / 23,121 to 1,662 / 1,832. At a **simulated** 115,200 baud (10 bits
+per byte), that is 1.77 / 2.01 s vs 0.145 / 0.159 s. Decoded writes and final
+cursor/style matched this trace, but the wire bytes differ, so the terminal
+backend is unchanged. No physical terminal, embedded panel transfer or live
+native-control update was measured. No UTF validator appeared in the measured
+editor path that justified a replacement.
+
+### Taffy layout and GPU text churn (2026-12-13)
+
+The baseline includes the editor changes above. Before editing the solver or
+shaper, we rebuilt and ran both original release probes, saved their binaries
+and captured separate untimed reference replays. The input remained the
+114,272-byte `Cargo.lock` identified above, **not** the updated build lock.
+The only build-lock change adds a direct edge to the same `unicode-linebreak`
+already used by Cosmic Text. No benchmark code, features, sample counts or
+timed boundaries changed. Driver SHA-256:
+
+- Taffy: `0324ea32a37aeaa560ef1791661fc3fe23a71c44a0178e17fadbb90f298754d8`
+- GPU: `a33f613bade4e6c0c00c07bc946aabf35eeae854feedd3cef4e02ca5aff7b17c`
+
+Windows, Ryzen 5 2600, fat LTO, one codegen unit. Four fresh processes per
+version per probe, in order AB, BA, AB, BA (A = saved baseline). Values are
+the median of each run's nearest-rank percentiles, in ms. Ratios use unrounded
+medians. No builds or readbacks ran during the timed comparisons.
+
+| Workload | Before p50 / p95 | After p50 / p95 | p50 speedup |
+| --- | ---: | ---: | ---: |
+| Taffy: one changing label | 4.489 / 5.158 | 0.190 / 0.238 | 23.61× |
+| Taffy: pointer movement | 5.505 / 6.503 | 0.981 / 1.242 | 5.61× |
+| Taffy: forced frame without raster | 3.923 / 4.696 | 3.170 / 3.641 | 1.24× |
+| Offscreen churn: frame submission | 8.401 / 9.701 | 0.897 / 1.188 | 9.37× |
+| Offscreen churn: build instances | 4.237 / 5.239 | 0.569 / 0.781 | 7.45× |
+| Hidden surface churn: frame submission | 8.563 / 10.093 | 5.228 / 10.284 | 1.64× |
+| Hidden surface churn: build instances | 4.203 / 5.227 | 0.604 / 0.856 | 6.96× |
+
+The GNULLVM probe runs Taffy 0.16.1 over 2,000 unvirtualized buttons from
+the first nonempty lockfile lines, at 3840 × 2160, with three warmups and
+24 samples per stage. The first two rows include the view, layout, diff and
+damage-scoped CPU paint. The third forces `resize` even at the same size,
+discarding the retained tree. It still pays for a full solve. The normal path
+rechecks changed labels against the solver's previous width requests and
+walks the resulting geometry every time. See [reuse rules](../../ARCHITECTURE.md#frame-updates-and-inspection).
+
+The MSVC probe uses wgpu 31.0.1 on a GTX 1070 at 900 × 700. It runs dashboard
+updates, 40 changing event rows, full redraws and a virtual table, with 24
+warmups and 240 measured `frame_with` submissions per case. The churn rows
+change text and color every frame. Word shapes are shared, not final strings,
+positions, instances or rendered frames. All submissions were checked.
+Offscreen serialization took 16.0 / 25.5 → 8.5 / 14.9 µs. Atlas upload p95
+was 0.1 µs, with no pressure resets in either version.
+
+**The hidden surface p95 did not improve.** The CPU spent 0.063 / 0.081 →
+3.878 / 8.927 ms acquiring the next surface texture. The present call itself
+took 0.135 / 0.194 → 0.124 / 0.167 ms. These spans are not GPU execution or
+display latency. Neither workload reached 100×.
+
+**Output check.** Separate replays compared all 83 Taffy states (56 CPU
+framebuffers plus 27 no-raster frames) and all 1,056 offscreen GPU readbacks,
+including warmups and controls. All 1,857,945,600 CPU and 2,661,120,000 GPU
+pixel bytes matched directly. The arena, scene, resolved text and damage also
+matched after mapping unkeyed node IDs and parent references one-to-one for
+each entire replay. Raw IDs differ because `location_hash` includes the
+compiled file-string address. The 4K RGB and Base64 files matched the original
+in every timed run. The 432-state Lines/Rope editor replay matched the original
+313,820,294 bytes without normalization. No hidden-surface pixels were read.
+
+#### Reproduce the layout and GPU probes
+
+The [probe patch](layout-gpu-replay.patch) copies the workload and renderer
+sources into `target/layout-replay/` and instruments only those copies. Use a
+fresh directory for each revision. From the checkout root in Git Bash:
+
+```sh
+git apply docs/benchmarks/layout-gpu-replay.patch
+git show 3edf813:Cargo.lock > target/layout-replay/Cargo.lock
+for probe in probe device; do
+    cp Cargo.lock "target/layout-replay/$probe/Cargo.lock"
+    cargo tree --manifest-path "target/layout-replay/$probe/Cargo.toml" --depth 0
+done
+cd target/layout-replay
+cargo +stable-x86_64-pc-windows-gnullvm build --locked --release --manifest-path probe/Cargo.toml --features taffy --bins
+cargo +stable-x86_64-pc-windows-msvc build --locked --release --manifest-path device/Cargo.toml --bins
+probe/target/release/view-probe.exe timed
+device/target/release/device-probe.exe --gpu
+device/target/release/device-probe.exe --gpu --surface
+```
+
+`cargo tree` trims the checkout's lockfile to each standalone build. The
+working directory's `Cargo.lock` is **input data** and must stay unchanged.
+For the untimed checks, run `PROOF=layout.bin probe/target/release/layout-proof.exe proof`
+and `PROOF=device.bin device/target/release/device-proof.exe --gpu` separately.
+Use new output names: the recorders append to the files. Each frame contains
+two little-endian `u64` length-prefixed blocks: scene metadata, then pixels.
+Compare pixels as raw bytes, not through the node ID mapping.
+
 ### Windows optimization preflight
 
 The bitmap base was `de68615`. The candidate included the reactive, table,

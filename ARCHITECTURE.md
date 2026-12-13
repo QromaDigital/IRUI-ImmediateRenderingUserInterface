@@ -20,3 +20,61 @@ The backend boundary is defined by [`IRUIBackend`](crates/irui-core/src/backend.
 See [the guide](GUIDE.md) for extending a UI and
 [dependency triage](docs/dependency-triage.md)
 for the reason behind native dependency pins.
+
+## Frame updates and inspection
+
+After the view and its messages run, [frame updates](crates/irui-frontends/src/ui/updates.rs)
+apply bindings in registration order. `Signal::peek_ref` lets the interner read
+text without cloning it or registering a dependency. Bindings and repaint
+requests each walk the arena forward until an ID cannot be found in the
+remaining nodes. Only then do they build a lookup table. Repaint requests stay
+in order because merging damage rectangles depends on insertion order. A
+moved or removed node still contributes its previous rectangle.
+
+For a [column of signal labels](crates/irui-frontends/src/ui/signal_column.rs),
+the built-in bitmap layout can update a single row in place. The view still
+runs. Each call checks the source location, signal ID, order, style and signal
+epoch while folding the measured leaf hashes into the new root hash. Only
+one signal write since the last committed column qualifies. If its new text
+measures to the same height, the other rows retain their positions. Scene
+construction still covers the viewport and damage, including offscreen edits.
+On divergence the builder restores the matched prefix and its bindings before
+continuing normally, without invoking application code twice. Reflow, extra
+writes, custom layouts and shaped text use the normal layout path.
+
+With `taffy-layout`, an app keeps one [solver tree](crates/irui-layout/src/taffy_layout.rs)
+for ordinary flow. The root, viewport, child and sibling links, widget kinds
+and interned styles must still match. On a label edit, the solver rechecks
+the measured size at every width it previously requested. A bitwise size
+change, missing measurements or a full width history dirties the node and
+its ancestors. Other text edits always dirty their node. Taffy still runs
+and the frontend still walks its output in paint order. Scroll, floating
+and custom widget layouts use fresh solves. Layout invalidation, including
+text-system replacement and interner compaction, drops the retained tree.
+
+The [shaper](crates/irui-layout/src/shaping.rs) shares unscaled word glyphs
+between measurement and drawing of printable ASCII. It uses Cosmic Text's
+line-break boundaries, keeps trailing spaces as individual words and adjusts
+cluster byte offsets for each occurrence. Cosmic Text still lays out the
+line at the requested size. Breaks between punctuation characters can be
+part of a programming ligature, so those lines use the ordinary shaper, as
+do long tokens, wrapped measurement, controls and non-ASCII text. Word
+entries belong to one font system and are bounded by count and byte length.
+
+Motion state follows the key, not the arena position. Stable keys use a dense
+array in registration order. When keys change, the index preserves surviving
+positions and velocities and drops missing keys. Repeated keys share the first
+template. Axes with the same tuning share the [exact spring coefficients](crates/irui-core/src/anim.rs),
+not their targets or results. Every moving rectangle advances on each step.
+
+Regions with bindings, motion or live focus need their children during replay.
+Other eligible regions store a placeholder alongside their capture metadata
+and write its slot directly into the frame's node-to-region map.
+
+[Inspection](crates/irui-frontends/src/ui/inspect.rs) walks the frame and
+expands those placeholders in child order. A committed arena can use its
+rectangle array directly. After a skipped frame, the rebuilt arena can have
+a different shape, so inspection matches retained rectangles by ID instead.
+The accessibility walk carries the nearest accessible parent and its depth;
+structural wrappers do not add indentation. The snapshot writer consumes this
+walk directly rather than searching a second copy of the tree for each parent.

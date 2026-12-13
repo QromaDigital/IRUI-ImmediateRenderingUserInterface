@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>IRUI LiveView Counter</title>
+<style>
+  body { max-width: 36rem; margin: 2rem auto; padding: 0 1rem; font: 1rem system-ui; }
+  #counter { position: relative; height: 116px; border: 1px solid #888; }
+  #counter button { cursor: pointer; }
+</style>
+<h1>IRUI LiveView Counter</h1>
+<p>Clicks travel to Rust, which updates the IRUI scene and applies a binary patch.</p>
+<div id="counter" aria-live="polite"></div>
+<p id="status" role="status"></p>
+<script type="module">
+  const counter = document.querySelector("#counter");
+  const status = document.querySelector("#status");
+  let busy = false;
+
+  async function view(path, options) {
+    const response = await fetch(path, options);
+    if (!response.ok) throw new Error(`Counter request failed (${response.status})`);
+    // Only the loopback Rust process generates this escaped LiveView HTML.
+    counter.innerHTML = await response.text();
+  }
+
+  counter.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-irui-id]");
+    if (!button || busy) return;
+    const id = button.dataset.iruiId;
+    // IRUE + version + event count + Click tag + little-endian u64.
+    const wire = new Uint8Array([73, 82, 85, 69, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    new DataView(wire.buffer).setBigUint64(7, BigInt(id), true);
+    busy = true;
+    try {
+      await view("/click", {
+        method: "POST", headers: {"Content-Type": "application/octet-stream"},
+        body: wire,
+      });
+      counter.querySelector(`button[data-irui-id="${id}"]`)?.focus();
+      status.textContent = "";
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      busy = false;
+    }
+  });
+
+  view("/view").catch((error) => { status.textContent = error.message; });
+</script>

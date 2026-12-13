@@ -1,14 +1,19 @@
-//! Automatic GPU→CPU fallback: one binary, runtime choice.
+//! GPU rendering with optional CPU fallback.
 //!
-//! [`FallbackDevice`] tries the wgpu renderer first and falls back to
-//! the tiny-skia CPU device (device-level composition for offscreen /
-//! embedded hosts). [`run_windowed_auto`] probes GPU device creation
-//! *before* opening a window. The
-//! wgpu runner reports init failure only after the model has been
-//! consumed, so it cannot be the fallback trigger. Documented
-//! limit: a surface that fails *after* a successful probe still ends
-//! via the wgpu runner's own error path; the probe covers the
-//! "GPU unavailable" case (no adapter/device) that fallback exists for.
+//! Enable `softbuffer` for windowed apps or `tiny-skia` for offscreen
+//! rendering. With `softbuffer`, [`run`] probes GPU device creation before
+//! opening the window, while it can still pass the model to the CPU runner.
+//! If the probe succeeds but surface creation fails, the GPU runner returns
+//! an error instead of switching to CPU rendering.
+//!
+#![cfg_attr(
+    feature = "softbuffer",
+    doc = "- Windowed fallback: [`run_windowed_auto`]."
+)]
+#![cfg_attr(
+    feature = "tiny-skia",
+    doc = "- Offscreen fallback: [`FallbackDevice`]."
+)]
 
 #[cfg(all(feature = "window", any(feature = "tiny-skia", feature = "softbuffer")))]
 use irui_backend_gpu::gpu::WgpuRenderer;
@@ -98,10 +103,9 @@ impl IRUIBackend for FallbackDevice {
     }
 }
 
-/// The minimal entry point: run a `Program` in a
-/// window. With `softbuffer` compiled in this dispatches through
-/// [`run_windowed_auto`] (GPU probed at startup, CPU fallback);
-/// without it, the wgpu runner directly.
+/// Run a `Program` in a window. Enable `softbuffer` for CPU fallback
+/// if the startup GPU probe fails. Otherwise this uses wgpu directly.
+#[cfg_attr(feature = "softbuffer", doc = "See [`run_windowed_auto`] for details.")]
 #[cfg(feature = "window")]
 pub fn run<P: irui_frontends::ui::Program>(
     model: P::Model,

@@ -1,10 +1,49 @@
 # GUIDE.md — IRUI tutorial
 
-These snippets follow the runnable [examples](examples). Use stable Rust
-with the MSVC toolchain on Windows. See [Contributing](CONTRIBUTING.md)
-for toolchain setup.
+## 1. Open a window with `irui::app`
 
-## 1. Messages and update — `examples/counter.rs`
+Create a project with stable Rust (use [MSVC on Windows](CONTRIBUTING.md)):
+
+```sh
+cargo new counter
+cd counter
+cargo add irui
+```
+
+Replace `src/main.rs` with this counter:
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    irui::app(0_i32, |count, ui| {
+        ui.label(format!("Clicked {count} times"));
+        if ui.button("Click me") {
+            *count += 1;
+        }
+    })
+    .title("Counter")
+    .run()
+}
+```
+
+Run `cargo run` and click **Click me**. `irui::app` keeps the count between
+calls to the closure. `ui.button` returns `true` when activated, so you can
+update the count right there. Checkboxes and text inputs can edit fields
+of a state struct directly:
+
+```rust
+ui.checkbox(&mut state.enabled, "Enabled");
+ui.text_input(&mut state.name, "Name", irui::Style::default());
+```
+
+If you prefer methods, implement `ImmediateApp` on your struct and pass it
+to `irui::immediate`. The remaining sections use the runnable [examples](examples)
+from the IRUI checkout.
+
+## 2. Messages and update — `examples/counter.rs`
+
+To handle actions in one place instead, have widgets emit messages and
+implement `Program::update`. This version runs headlessly and writes a
+screenshot instead of opening a window.
 
 ```rust
 use irui::*;
@@ -42,7 +81,7 @@ app.write_ppm("frame.ppm").unwrap();        // CPU-rendered screenshot
 `ARCHITECTURE.md`). Hit-testing uses last frame's rects — `app.find_rect("+")`
 in tests finds a button's laid-out rect for simulating clicks.
 
-## 2. Side effects and async work — `examples/effects.rs`
+## 3. Side effects and async work — `examples/effects.rs`
 
 `update` returns a `Task`: work to run after the model changed, whose
 result comes back as another message. Return `Task::none()` when there is
@@ -101,26 +140,6 @@ wake for finished work and timers on their own; with nothing in flight
 `app.wake_deadline()` is `None` and the app sleeps. Custom hosts call
 `app.set_waker(..)` and run a frame when it fires. In tests,
 `app.settle(timeout)` runs frames until every task has delivered.
-
-## 3. Immediate responses
-
-Skip messages when you want direct mutation:
-
-```rust
-fn view(m: &mut Model, ui: &mut Ui<'_, Msg>) {
-    ui.column(Style::default().gap(8.0), |ui| {
-        if ui.button("save") { m.saved = true; }          // clicked?
-        ui.checkbox(&mut m.enabled, "enabled");            // toggles *bool
-        if ui.text_input(&mut m.name, "name", Style::default()) { /* edited */ }
-    });
-}
-```
-
-Or write the app in egui/CPUI *style* directly against IRUI's `Ui` via the
-`ImmediateApp` adapter (`fn ui(&mut self, ui: &mut Ui<'_, NoMsg>)`, run as
-`App::<Immediate<MyApp>>`, `crates/irui-frontends/src/extend.rs`). Note: this is a shape wrapper
-for IRUI's own widgets — IRUI is not source-compatible with egui/CPUI,
-and no egui/CPUI code runs unmodified.
 
 ## 4. Reactive signals
 
@@ -200,12 +219,12 @@ if ui.custom(Box::new(Dial { on: m.on }), Style::default()) { m.on = !m.on; }
 Pressing the widget captures the pointer: drag events (`ev.dragging`)
 arrive even outside its rect until `ev.released`.
 
-## 7. Real window + GPU — `examples/windowed.rs`
+## 7. Window runners and GPU fallback — `examples/windowed.rs`
 
 `window` is a default feature, so these need no extra flags unless you
 built with `default-features = false`. Sizes are logical pixels: the window
-follows the display's scale factor. The minimal entry point is `irui::run(model, title, size)` (see
-`examples/happy_path.rs`): with `softbuffer` also enabled it probes
+follows the display's scale factor. The counter's `.run()` calls
+`irui::run` (see `examples/happy_path.rs`): with `softbuffer` also enabled it probes
 for a GPU at startup and falls back to the CPU runner automatically;
 with only `window`, it runs the wgpu runner directly.
 

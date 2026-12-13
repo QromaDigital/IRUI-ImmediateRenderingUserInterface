@@ -11,6 +11,15 @@ tracking. Write a plain `view` function. The desktop runner sleeps between
 wakeups, and an unchanged tree skips layout and paint. When pixels change,
 the CPU renderer repaints the damaged rectangles.
 
+<p>
+<img src="embedded/screenshots/thermostat.png" width="240" alt="Thermostat in the simulator, with room temperature, target, fan and backlight controls">
+<img src="embedded/screenshots/damage-tick.png" width="240" alt="The same thermostat with only the temperature label and progress bar highlighted in magenta">
+</p>
+
+The [embedded thermostat](embedded/README.md#numbers) sends **0 pixels while
+idle**. On a one-second temperature tick it sends **9,212 of 76,800 pixels
+(12%)**, shown in magenta. These are simulator measurements.
+
 - **One scene.** Draw with `wgpu`, CPU rendering through `softbuffer`, or a
   bare-metal strip renderer on top of a dependency-free `no_std` core. The
   STM32F411 firmware build is 66 KB of flash. The emulated demo uses about
@@ -85,10 +94,12 @@ The CLI also offers Elm, dashboard and TUI templates. [CLI guide](docs/cli.md)
 | egui 0.38 | **304.3 µs** | Layout through tessellation |
 | Iced 0.14 with tiny-skia | **2,458.3 µs** | Forced full CPU repaint with shaped text |
 
-On this fixture, Iced's forced repaint took **10.3×** as long as IRUI's.
-The Iced driver clears its draw list every frame. Both libraries shape
-text with different font and rasterization paths. These Windows headless
-runs used a Ryzen 5 2600. [Comparisons, timed scopes and raw trials](docs/benchmarks/README.md#windows-shaped-text-framework-rerun)
+Iced's forced full CPU repaint took **10.3×** as long as IRUI's in the
+[Windows shaped-text run](docs/benchmarks/README.md#windows-shaped-text-framework-rerun)
+on a Ryzen 5 2600. The [corrected Debian rerun](https://github.com/QromaDigital/IRUI-compare-bench/blob/7f77450fd75a8a1d9a6391711d5cb197a4a1e0e4/README.md#iced-forced-full-repaint-corrected-rerun)
+on an EPYC 9V74 measured **2.3×** (707.2 vs 303.1 µs). Both reset Iced's
+draw list every frame and exclude window presentation. The machines and
+sampling schedules differ, so each ratio applies only to its own run.
 
 On a GTX 1070, IRUI, eframe, and Iced had similar native wgpu frame cadence.
 GPUI's Direct3D 11 path recorded shorter callback intervals and the lowest

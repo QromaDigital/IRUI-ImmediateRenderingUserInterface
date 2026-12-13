@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::cell::Cell;
-use core::cell::RefCell;
+use core::cell::{Ref, RefCell};
 use core::hash::{BuildHasher, Hasher};
 
 pub use crate::geom::*;
@@ -293,6 +293,10 @@ impl<T> Arena<T> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.slots.capacity()
+    }
+    /// Makes room for at least `additional` more values without reallocating.
+    pub fn reserve(&mut self, additional: usize) {
+        self.slots.reserve(additional);
     }
     /// Stores `v` and returns its slot index.
     #[inline]
@@ -1652,6 +1656,12 @@ impl<T: Clone + PartialEq> Signal<T> {
     pub fn peek(&self) -> T {
         self.inner.borrow().0.clone()
     }
+    /// Borrows the value without cloning it or recording a dependency.
+    /// Drop the borrow before writing to this signal, including through a clone.
+    #[inline]
+    pub fn peek_ref(&self) -> Ref<'_, T> {
+        Ref::map(self.inner.borrow(), |state| &state.0)
+    }
     /// How many times the value has changed.
     #[inline]
     pub fn version(&self) -> u64 {
@@ -1800,6 +1810,9 @@ mod tests {
             c.fetch_add(1, SeqCst);
         });
         let s = Signal::new(1i32);
+        let (value, untracked) = track(|| *s.peek_ref());
+        assert_eq!(value, 1);
+        assert!(untracked.is_empty());
         let (v, deps) = track(|| s.get());
         let before = n.load(SeqCst);
         s.set(1);

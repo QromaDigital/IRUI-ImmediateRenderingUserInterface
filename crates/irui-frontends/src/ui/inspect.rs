@@ -1,0 +1,218 @@
+use super::*;
+use std::collections::HashSet;
+use std::fmt::Write;
+
+enum TreeSource<'a> {
+    Frame(&'a AppInner),
+    Region(&'a RegionEntry, Option<Rect>),
+}
+
+impl TreeSource<'_> {
+    fn walk<Parent: Copy>(
+        &self,
+        index: usize,
+        parent: Parent,
+        sibling: usize,
+        visit: &mut impl FnMut(&Node, Option<Rect>, Parent, usize) -> Parent,
+    ) {
+        let (nodes, rect) = match self {
+            Self::Frame(frame) => {
+                let nodes = frame.arena.as_slice();
+                let rect = if frame.arena_holds_prev {
+                    frame.prev_rects.get(index).copied()
+                } else {
+                    frame.rect_of_id(nodes[index].id)
+                };
+                if let Some(slot) = frame.arena_lazy_slot(index) {
+                    return Self::Region(&frame.memo.entries[slot], rect)
+                        .walk(0, parent, sibling, visit);
+                }
+                (nodes, rect)
+            }
+            Self::Region(entry, origin) => {
+                let rect = origin.and_then(|origin| {
+                    let local = entry.cached_local_rects().get(index)?;
+                    Some(Rect::new(
+                        origin.x + local.x,
+                        origin.y + local.y,
+                        local.w,
+                        local.h,
+                    ))
+                });
+                (entry.cached_nodes(), rect)
+            }
+        };
+        let node = &nodes[index];
+        let child_parent = visit(node, rect, parent, sibling);
+        let mut child = node.first_child();
+        let mut ordinal = 0;
+        while let Some(index) = child {
+            self.walk(index, child_parent, ordinal, visit);
+            child = nodes[index].next_sibling();
+            ordinal += 1;
+        }
+    }
+}
+
+impl AppInner {
+    fn visit_tree<Parent: Copy>(
+        &self,
+        root_parent: Parent,
+        mut visit: impl FnMut(&Node, Option<Rect>, Parent, usize) -> Parent,
+    ) {
+        if self.arena.alive() != 0 {
+            TreeSource::Frame(self).walk(self.last_root, root_parent, 0, &mut visit);
+        }
+    }
+
+    fn accessible_label(&self, node: &Node) -> Option<(AccessRole, String)> {
+        if let Some(info) = self.access_info.get(&node.id) {
+            return Some((info.role, info.label.clone()));
+        }
+        let text = || self.interner.resolve(node.text).to_owned();
+        Some(match node.kind {
+            Kind::Button | Kind::Checkbox => (AccessRole::Button, text()),
+            Kind::Slider => (AccessRole::Slider, text()),
+            Kind::Progress => (
+                AccessRole::ProgressBar,
+                format!("{:.0}%", node.value.clamp(0.0, 1.0) * 100.0),
+            ),
+            Kind::TextInput => (AccessRole::TextInput, text()),
+            Kind::Label => (AccessRole::Text, text()),
+            _ => return None,
+        })
+    }
+
+    fn visit_access(&self, mut emit: impl FnMut(AccessNode, usize)) {
+        const LINEAR_FOCUS_LIMIT: usize = 24;
+        let mut focus_index: Option<HashSet<NodeId, BuildFastHasher>> = None;
+        let mut in_focus_ring = |id| {
+            if self.focusables.len() <= LINEAR_FOCUS_LIMIT {
+                self.focusables.contains(&id)
+            } else {
+                focus_index
+                    .get_or_insert_with(|| self.focusables.iter().copied().collect())
+                    .contains(&id)
+            }
+        };
+        self.visit_tree((None, 0), |node, rect, ancestry, _| {
+            let Some(rect) = rect else { return ancestry };
+            let Some((role, label)) = self.accessible_label(node) else {
+                return ancestry;
+            };
+            let (parent, depth) = ancestry;
+            let id = node.id;
+            let focusable = node.is_keyboard_button()
+                || node.kind == Kind::TextInput
+                || (node.kind == Kind::Container && in_focus_ring(id))
+                || self
+                    .customs
+                    .get(&id)
+                    .is_some_and(|widget| widget.focusable());
+            emit(
+                AccessNode {
+                    id,
+                    parent,
+                    role,
+                    label,
+                    rect,
+                    focused: self.focus == Some(id),
+                    disabled: node.is_disabled(),
+                    focusable,
+                },
+                depth,
+            );
+            (Some(id), depth + 1)
+        });
+    }
+}
+
+impl<P: Program> App<P> {
+    /// Live accessibility tree data for this frame: built-in widgets get
+    /// roles/labels from their kind+text; custom widgets override via
+    /// `CustomWidget::accessibility`. Platform adapters (e.g.
+    /// `to_accesskit_node`, feature `accesskit`) consume this list.
+    pub fn accessibility_tree(&self) -> Vec<AccessNode> {
+        let mut nodes = Vec::new();
+        self.inner.visit_access(|node, _| nodes.push(node));
+        nodes
+    }
+
+    /// Wire-ready snapshot of the whole arena tree for the patch protocol: every node with parent link, kind, resolved
+    /// text, laid-out rect and style, in DFS order. Empty before the
+    /// first frame.
+    pub fn arena_snapshot(&self) -> Vec<NodeSnapshot> {
+        let mut nodes = Vec::with_capacity(self.inner.arena.alive());
+        self.inner
+            .visit_tree(None, |node, rect, parent, sibling_index| {
+                nodes.push(NodeSnapshot {
+                    id: node.id,
+                    parent,
+                    sibling_index,
+                    kind: node.kind,
+                    text: self.inner.interner.resolve(node.text).to_owned(),
+                    rect: rect.unwrap_or(Rect::EMPTY),
+                    style: self.inner.styles.get(node.style).clone(),
+                    value: node.value,
+                    checked: node.checked,
+                });
+                Some(node.id)
+            });
+        nodes
+    }
+
+    /// Indented inspector dump of the last frame's tree (kind, rect, text) —
+    /// Floem-inspector-style debugging for tests and tooling.
+    pub fn debug_tree(&self) -> String {
+        if self.inner.arena.alive() == 0 {
+            return "(no frame yet)".to_owned();
+        }
+        let mut output = String::new();
+        self.inner.visit_tree(0, |node, rect, depth, _| {
+            let text = self.inner.interner.resolve(node.text);
+            let end = text
+                .char_indices()
+                .nth(28)
+                .map_or(text.len(), |(end, _)| end);
+            writeln!(
+                output,
+                "{:indent$}{:?} {:?} {:?}",
+                "",
+                node.kind,
+                rect,
+                &text[..end],
+                indent = depth * 2
+            )
+            .unwrap();
+            depth + 1
+        });
+        output
+    }
+}
+
+impl<P: Program> TestHarness<P> {
+    /// Deterministic indented rendering of the accessibility tree
+    /// (parent-link depth), suitable for snapshot assertions.
+    pub fn a11y_snapshot(&self) -> String {
+        let mut output = String::new();
+        self.app.inner.visit_access(|node, depth| {
+            write!(
+                output,
+                "{:indent$}{:?} {:?}",
+                "",
+                node.role,
+                node.label,
+                indent = depth * 2
+            )
+            .unwrap();
+            if node.focused {
+                output.push_str(" [focused]");
+            }
+            if node.disabled {
+                output.push_str(" [disabled]");
+            }
+            output.push('\n');
+        });
+        output
+    }
+}

@@ -579,11 +579,11 @@ impl<M> Ui<'_, M> {
     }
 
     pub(crate) fn last_node_id(&self) -> Option<NodeId> {
-        let parent = self.stack.last()?.arena_idx;
         self.arena
-            .get(parent)
+            .get(self.stack.last()?.arena_idx)
             .last_child()
             .map(|c| self.arena.get(c).id)
+            .or_else(|| self.signal_column.last_id(self.prev_arena_nodes))
     }
 
     pub(crate) fn tooltip_for(&mut self, id: NodeId, text: &str) {

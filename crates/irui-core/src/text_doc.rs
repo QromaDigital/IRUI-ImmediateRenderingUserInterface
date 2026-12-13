@@ -64,26 +64,36 @@ pub trait Document {
     }
     /// The text between two positions, lines joined by `\n`.
     fn text_range(&self, from: Pos, to: Pos) -> String {
-        let mut out = String::new();
-        for i in from.line..=to.line.min(self.line_count().saturating_sub(1)) {
-            let l = self.line(i);
-            let s = if i == from.line {
-                from.col.min(l.len())
-            } else {
-                0
-            };
-            let e = if i == to.line {
-                to.col.min(l.len())
-            } else {
-                l.len()
-            };
-            if i > from.line {
-                out.push('\n');
-            }
-            out.push_str(l.get(s..e.max(s)).unwrap_or(""));
-        }
-        out
+        collect_range(
+            from,
+            to,
+            (from.line..self.line_count()).map(|index| self.line(index)),
+        )
     }
+}
+
+/// Collect a range from an iterator starting at `from.line`, without line terminators.
+#[doc(hidden)]
+pub fn collect_range(from: Pos, to: Pos, lines: impl Iterator<Item = impl AsRef<str>>) -> String {
+    let mut out = String::new();
+    for (index, line) in (from.line..=to.line).zip(lines) {
+        let text = line.as_ref();
+        let start = if index == from.line {
+            from.col.min(text.len())
+        } else {
+            0
+        };
+        let end = if index == to.line {
+            to.col.min(text.len())
+        } else {
+            text.len()
+        };
+        if index > from.line {
+            out.push('\n');
+        }
+        out.push_str(text.get(start..end).unwrap_or(""));
+    }
+    out
 }
 
 const CHUNK_TARGET: usize = 256;
@@ -524,6 +534,19 @@ impl Document for Lines {
     fn dropped_lines(&self) -> u64 {
         self.dropped
     }
+    fn text_range(&self, from: Pos, to: Pos) -> String {
+        let Some((block, chunk, offset)) = self.locate(from.line) else {
+            return String::new();
+        };
+        let lines = self
+            .supers
+            .range(block..)
+            .flat_map(|block| &block.chunks)
+            .skip(chunk)
+            .flatten()
+            .skip(offset);
+        collect_range(from, to, lines)
+    }
     fn replace(&mut self, from: Pos, to: Pos, with: &str) -> bool {
         if self.read_only {
             return false;
@@ -535,7 +558,6 @@ impl Document for Lines {
             if let Some(nl) = with.find('\n') {
                 let second = &with[nl + 1..];
                 if !second.contains('\n') {
-                    // Single newline (Enter) fast path: O(1) local chunk insert.
                     let line = &mut self.supers[si].chunks[ci][li];
                     let mut next = String::with_capacity(second.len() + (line.len() - to.col));
                     next.push_str(second);
@@ -546,6 +568,7 @@ impl Document for Lines {
                     sb.chunks[ci].insert(li + 1, next);
                     sb.total += 1;
                     self.total += 1;
+                    self.rebuild_prefix_from(si + 1);
                     self.maybe_split(si, ci);
                     self.revision = DocumentRevision::fresh();
                     return true;
@@ -600,7 +623,14 @@ impl Document for Lines {
 pub fn end_of_insert(at: Pos, s: &str) -> Pos {
     match s.rfind('\n') {
         None => Pos::new(at.line, at.col + s.len()),
-        Some(i) => Pos::new(at.line + s.matches('\n').count(), s.len() - i - 1),
+        Some(index) => {
+            let breaks = s.as_bytes()[..index]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1;
+            Pos::new(at.line + breaks, s.len() - index - 1)
+        }
     }
 }
 
@@ -800,7 +830,11 @@ impl DocEdit {
         group: Group,
     ) -> bool {
         self.core.discard_stale(|&rev| rev == doc.revision());
-        let removed = doc.text_range(from, to);
+        let removed = if from == to {
+            String::new()
+        } else {
+            doc.text_range(from, to)
+        };
         if !doc.replace(from, to, with) {
             return false;
         }
@@ -1040,6 +1074,25 @@ mod tests {
         assert_eq!(e.selected_text(&d).unwrap(), d.text());
         e.set_cursor(&d, Pos::new(9, 99), false);
         assert_eq!(e.cursor(), Pos::new(3, 11));
+    }
+
+    #[test]
+    fn newline_updates_later_blocks_and_undo_restores_the_range() {
+        let boundary = CHUNK_TARGET * (SUPER_MAX / 2);
+        let original = alloc::format!("{}end\nlast", "row\n".repeat(boundary));
+        let mut doc = Lines::from_text(&original);
+        let mut edit = DocEdit::default();
+        edit.set_cursor(&doc, Pos::new(1, 1), false);
+        assert!(edit.paste(&mut doc, "\n"));
+        assert_eq!(doc.line(boundary), "row");
+        assert_eq!(doc.line(boundary + 1), "end");
+        assert_eq!(
+            doc.text_range(Pos::new(boundary, 1), Pos::new(boundary + 2, 2)),
+            "ow\nend\nla"
+        );
+        assert!(edit.undo(&mut doc));
+        assert_eq!(doc.text(), original);
+        assert_eq!(doc.line(boundary), "end");
     }
 
     #[test]

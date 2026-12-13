@@ -151,6 +151,10 @@ required-features = ["win32"]
 name = "bench_native"
 required-features = ["window"]
 
+[[example]]
+name = "bench_text_view"
+required-features = ["shaped-text", "grapheme", "rope"]
+
 [profile.release]
 opt-level = 3
 lto = "fat"

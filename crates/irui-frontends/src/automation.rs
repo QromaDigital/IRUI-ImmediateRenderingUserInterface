@@ -639,20 +639,28 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// Standard base64 with padding.
 pub fn base64_encode(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for c in bytes.chunks(3) {
-        let n = (u32::from(c[0]) << 16)
-            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
-            | u32::from(*c.get(2).unwrap_or(&0));
-        for i in 0..4 {
-            if i <= c.len() {
-                s.push(B64[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                s.push('=');
-            }
-        }
+    fn encode([first, second, third]: [u8; 3]) -> [u8; 4] {
+        let bits = u32::from_be_bytes([0, first, second, third]) as usize;
+        [
+            B64[bits >> 18],
+            B64[(bits >> 12) & 63],
+            B64[(bits >> 6) & 63],
+            B64[bits & 63],
+        ]
     }
-    s
+    let (triples, tail) = bytes.as_chunks::<3>();
+    let mut encoded = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
+    for &triple in triples {
+        encoded.extend_from_slice(&encode(triple));
+    }
+    if !tail.is_empty() {
+        let mut padded = [0; 3];
+        padded[..tail.len()].copy_from_slice(tail);
+        let mut last = encode(padded);
+        last[tail.len() + 1..].fill(b'=');
+        encoded.extend_from_slice(&last);
+    }
+    String::from_utf8(encoded).expect("base64 alphabet is ASCII")
 }
 
 /// Decode standard base64 (padding optional). Returns `None` on bad input.

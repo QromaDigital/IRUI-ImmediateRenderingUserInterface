@@ -1448,7 +1448,9 @@ dependencies = [
  "cosmic-text",
  "irui-core",
  "ropey",
+ "sys-locale",
  "taffy",
+ "unicode-bidi",
  "unicode-linebreak",
  "unicode-segmentation",
 ]

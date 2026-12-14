@@ -14,7 +14,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 # cosmic-text shaping/rasterization plugin.
-shaped-text = ["dep:cosmic-text", "dep:unicode-linebreak"]
+shaped-text = ["dep:cosmic-text", "dep:unicode-linebreak", "dep:unicode-bidi", "dep:sys-locale"]
 # ropey-backed editor buffer plugin.
 rope = ["dep:ropey"]
 # Taffy whole-tree flex/grid/block solver plugin.
@@ -28,4 +28,8 @@ cosmic-text = { version = "0.19", optional = true }
 ropey = { version = "1.6", optional = true }
 taffy = { version = "0.16", optional = true }
 unicode-linebreak = { version = "0.1.5", optional = true }
+unicode-bidi = { version = "0.3", optional = true }
 unicode-segmentation = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+sys-locale = { version = "0.3", optional = true }

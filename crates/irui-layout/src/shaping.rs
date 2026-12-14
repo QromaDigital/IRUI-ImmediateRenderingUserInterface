@@ -7,16 +7,99 @@
 //! `FontSystem::new()` scans system fonts (up to ~1s) — create once, share.
 
 use cosmic_text::{
-    Attrs, AttrsList, Buffer, CacheKey, FontSystem, Metrics, ShapeLine, ShapeWord, Shaping,
-    SwashCache, Wrap,
+    Attrs, AttrsList, Buffer, CacheKey, Ellipsize, FontSystem, LayoutLine, Metrics, ShapeBuffer,
+    ShapeLine, ShapeSpan, ShapeWord, Shaping, SwashCache, Wrap,
 };
 use irui_core::core::{fnv1a, FastMap, GlyphImage, GlyphRef, OutlineCmd, Size, TextSystem};
 use std::sync::Mutex;
+use unicode_bidi::{BidiClass, BidiInfo};
 
 const MAX_RASTER_KEYS: usize = 4096;
 const MAX_SHAPED_RUNS: usize = 2048;
 const MAX_WORDS: usize = 2048;
 const MAX_WORD_BYTES: usize = 64;
+
+#[derive(Default)]
+struct DirectionalSpans {
+    by_direction: [FastMap<String, ShapeSpan>; 4],
+    bytes: usize,
+    count: usize,
+}
+
+impl DirectionalSpans {
+    fn width(&mut self, fs: &mut FontSystem, text: &str, px: f32) -> Option<f32> {
+        const MAX_BYTES: usize = 128 * 1024;
+        const MAX_SPANS: usize = 512;
+        let bidi = BidiInfo::new(text, None);
+        let [paragraph] = bidi.paragraphs.as_slice() else {
+            return None;
+        };
+        if bidi.original_classes.iter().any(|class| {
+            matches!(
+                class,
+                BidiClass::B
+                    | BidiClass::S
+                    | BidiClass::BN
+                    | BidiClass::LRE
+                    | BidiClass::RLE
+                    | BidiClass::LRO
+                    | BidiClass::RLO
+                    | BidiClass::PDF
+                    | BidiClass::LRI
+                    | BidiClass::RLI
+                    | BidiClass::FSI
+                    | BidiClass::PDI
+            )
+        }) {
+            return None;
+        }
+        let levels = bidi.reordered_levels(paragraph, paragraph.range.clone());
+        let rtl = paragraph.level.is_rtl();
+        let attrs = AttrsList::new(&Attrs::new());
+        let mut width = 0.0;
+        let mut start = 0;
+        for end in 1..=levels.len() {
+            let level = levels[start];
+            if end < levels.len() && levels[end] == level {
+                continue;
+            }
+            let fragment = &text[start..end];
+            let direction = 2 * usize::from(rtl) + usize::from(level.is_rtl());
+            let span = if let Some(span) = self.by_direction[direction].get(fragment) {
+                span
+            } else {
+                if fragment.len() > MAX_BYTES {
+                    return None;
+                }
+                if self.count >= MAX_SPANS || self.bytes + fragment.len() > MAX_BYTES {
+                    *self = Self::default();
+                }
+                let span = ShapeSpan::new(
+                    fs,
+                    fragment,
+                    &attrs,
+                    0..fragment.len(),
+                    rtl,
+                    level,
+                    Shaping::Advanced,
+                );
+                self.count += 1;
+                self.bytes += fragment.len();
+                self.by_direction[direction]
+                    .entry(fragment.to_owned())
+                    .or_insert(span)
+            };
+            let widths = span.words.iter().map(|word| word.width(px));
+            width += if rtl == level.is_rtl() {
+                widths.sum::<f32>()
+            } else {
+                widths.rev().sum::<f32>()
+            };
+            start = end;
+        }
+        Some(width)
+    }
+}
 
 struct AsciiWords {
     attrs: AttrsList,
@@ -122,6 +205,9 @@ struct Inner {
     cache: SwashCache,
     scratch_buf: Buffer,
     ascii_words: Option<AsciiWords>,
+    spans: DirectionalSpans,
+    layout_scratch: ShapeBuffer,
+    layout_lines: Vec<LayoutLine>,
     glyph_keys: FastMap<(char, u32), Option<(CacheKey, f32)>>,
     run_cache: FastMap<(u64, u32), (String, Vec<ShapedGlyphSlot>)>,
     scratch_alpha: Vec<u8>,
@@ -141,9 +227,91 @@ fn hash_cache_key(key: &CacheKey) -> u64 {
     fh.finish()
 }
 
+#[cfg(windows)]
+fn windows_fonts() -> Option<FontSystem> {
+    use cosmic_text::fontdb::Database;
+    use std::{env, fs, io, path::PathBuf, thread};
+
+    let workers = thread::available_parallelism().ok()?.get().min(6);
+    if workers == 1 {
+        return None;
+    }
+    let system = PathBuf::from(env::var_os("SYSTEMROOT")?).join("Fonts");
+    let mut directories = vec![system];
+    if let Ok(home) = env::var("USERPROFILE") {
+        let app_data = PathBuf::from(home).join("AppData");
+        for area in ["Local", "Roaming"] {
+            directories.push(
+                app_data
+                    .join(area)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+    }
+    let mut files = Vec::new();
+    for dir in directories {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("ttf" | "ttc" | "otf" | "otc" | "TTF" | "TTC" | "OTF" | "OTC")
+            ) {
+                files.push(path);
+            }
+        }
+    }
+    if files.len() < workers {
+        return None;
+    }
+    let mut database = Database::new();
+    thread::scope(|scope| {
+        let mut batches = Vec::new();
+        for paths in files.chunks(files.len().div_ceil(workers)) {
+            batches.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let mut batch = Database::new();
+                        for path in paths {
+                            batch.load_font_file(path).ok()?;
+                        }
+                        Some(batch)
+                    })
+                    .ok()?,
+            );
+        }
+        for batch in batches {
+            for face in batch.join().ok()??.faces() {
+                database.push_face_info(face.clone());
+            }
+        }
+        Some(())
+    })?;
+    database.set_monospace_family("Noto Sans Mono");
+    database.set_sans_serif_family("Open Sans");
+    database.set_serif_family("DejaVu Serif");
+    Some(FontSystem::new_with_locale_and_db(
+        sys_locale::get_locale()?,
+        database,
+    ))
+}
+
 impl CosmicTextSystem {
     /// Scans system fonts, which can take up to a second. Create once and share.
     pub fn new() -> Self {
+        #[cfg(windows)]
+        let mut fs = windows_fonts().unwrap_or_else(FontSystem::new);
+        #[cfg(not(windows))]
         let mut fs = FontSystem::new();
         let scratch_buf = Buffer::new(&mut fs, Metrics::new(14.0, 14.0 * 1.25));
         Self {
@@ -152,6 +320,9 @@ impl CosmicTextSystem {
                 cache: SwashCache::new(),
                 scratch_buf,
                 ascii_words: None,
+                spans: DirectionalSpans::default(),
+                layout_scratch: ShapeBuffer::default(),
+                layout_lines: Vec::new(),
                 glyph_keys: FastMap::default(),
                 run_cache: FastMap::default(),
                 scratch_alpha: Vec::new(),
@@ -235,6 +406,16 @@ impl CosmicTextSystem {
         let mut inner = self.lock();
         let line_height = font_size * 1.25;
         if wrap == Wrap::None {
+            if text.len() >= 128
+                && !text.is_ascii()
+                && font_size > 0.0
+                && line_height <= 1_000_000.0
+            {
+                let Inner { fs, spans, .. } = &mut *inner;
+                if let Some(width) = spans.width(fs, text, font_size) {
+                    return Size::new(width.max(0.0), line_height);
+                }
+            }
             if let Some(line) = Self::ascii_line(&mut inner, text, font_size) {
                 // shortcut: single unwrapped LTR line; bidirectional text needs visual ordering.
                 // Keep Cosmic Text's per-word and per-span addition order without positioning glyphs.
@@ -308,8 +489,21 @@ impl CosmicTextSystem {
                 }
             };
             let hinting = inner.scratch_buf.hinting();
+            let mut scratch = std::mem::take(&mut inner.layout_scratch);
+            let mut lines = std::mem::take(&mut inner.layout_lines);
             if let Some(line) = Self::ascii_line(inner, text, px) {
-                for run in line.layout(px, Some(1_000_000.0), Wrap::None, None, None, hinting) {
+                line.layout_to_buffer(
+                    &mut scratch,
+                    px,
+                    Some(1_000_000.0),
+                    Wrap::None,
+                    Ellipsize::None,
+                    None,
+                    &mut lines,
+                    None,
+                    hinting,
+                );
+                for run in &lines {
                     collect(&run.glyphs);
                 }
             } else {
@@ -318,6 +512,8 @@ impl CosmicTextSystem {
                     collect(run.glyphs);
                 }
             }
+            inner.layout_scratch = scratch;
+            inner.layout_lines = lines;
             if inner.run_cache.len() >= MAX_SHAPED_RUNS {
                 inner.run_cache.clear();
             }
@@ -688,6 +884,56 @@ mod tests {
                 && cmds.iter().any(|c| matches!(c, OutlineCmd::Close))
                 && cmds.iter().any(|c| matches!(c, OutlineCmd::MoveTo(..)))
         );
+    }
+
+    #[test]
+    fn directional_prefixes_match_full_layout() {
+        let system = CosmicTextSystem::new();
+        for prefix in ["office AV ", "\u{05d0}\u{05d1} "] {
+            let base = prefix.repeat(32);
+            let suffix = "(fr)- 123 \u{0633}\u{0644}\u{0627}\u{0645} AV \u{05d0}\u{05d1} 42  \t\u{2067}RTL\u{2069}\nnext";
+            for (end, _) in suffix.char_indices() {
+                let text = format!("{base}{}", &suffix[..end]);
+                for px in [13.0, 18.75] {
+                    let measured = system.measure(&text, px);
+                    let mut inner = system.lock();
+                    CosmicTextSystem::shape_into_scratch(
+                        &mut inner,
+                        &text,
+                        px,
+                        Wrap::None,
+                        1_000_000.0,
+                    );
+                    let (width, height) = CosmicTextSystem::measure_buf(&inner.scratch_buf, px);
+                    assert_eq!(measured, Size::new(width, height), "{text:?} at {px}");
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_preserves_font_order_and_defaults() {
+        let Some(parallel) = windows_fonts() else {
+            return;
+        };
+        let reference = FontSystem::new();
+        assert_eq!(parallel.locale(), reference.locale());
+        let faces = |system: &FontSystem| {
+            system
+                .db()
+                .faces()
+                .map(|face| (face.id, face.index, face.post_script_name.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(faces(&parallel), faces(&reference));
+        use cosmic_text::Family;
+        for family in [Family::Serif, Family::SansSerif, Family::Monospace] {
+            assert_eq!(
+                parallel.db().family_name(&family),
+                reference.db().family_name(&family)
+            );
+        }
     }
 
     #[test]

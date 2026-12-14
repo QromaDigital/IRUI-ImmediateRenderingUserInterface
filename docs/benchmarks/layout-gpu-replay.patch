@@ -186,7 +186,7 @@ copy from crates/irui-backend-gpu/src/gpu.rs
 copy to target/layout-replay/device/src/gpu.rs
 --- a/crates/irui-backend-gpu/src/gpu.rs
 +++ b/target/layout-replay/device/src/gpu.rs
-@@ -1267,6 +1267,7 @@
+@@ -1253,6 +1253,7 @@
      }
 
      fn glyph_instances(&mut self, items: &[DisplayItem], inr: &Interner) {
@@ -194,7 +194,7 @@ copy to target/layout-replay/device/src/gpu.rs
          self.instances.clear();
          self.instances.reserve(items.len());
          let has_image = |k: u64| {
-@@ -1286,6 +1287,7 @@
+@@ -1272,6 +1273,7 @@
                  self.target_size,
                  has_image,
              );
@@ -202,26 +202,23 @@ copy to target/layout-replay/device/src/gpu.rs
              return;
          }
          build_instances(
-@@ -1312,14 +1314,18 @@
+@@ -1298,12 +1300,16 @@
      fn draw_into(&mut self, view: &TextureView) {
          #[cfg(feature = "shaped-text")]
          if let Some(atlas) = &mut self.dynamic {
 +            let start=std::time::Instant::now();
              atlas.upload(&self.queue);
--        }
 +            crate::mark("atlas_upload",start);
-+        }
-+        let start=std::time::Instant::now();
-         self.instance_bytes.clear();
+         }
          if !self.instances.is_empty() {
-             self.instance_bytes.reserve(self.instances.len() * 56);
-             for inst in &self.instances {
-                 inst.write_bytes(&mut self.instance_bytes);
-             }
+             const STRIDE: usize = InstanceData::STRIDE;
+             let reallocated = self.ensure_vbuf((self.instances.len() * STRIDE) as u64);
++            let start=std::time::Instant::now();
+             let bytes = InstanceData::upload_bytes(&self.instances);
 +            crate::mark("serialize",start);
-             let reallocated = self.ensure_vbuf(self.instance_bytes.len() as u64);
              let vbuf = self.vbuf.as_ref().unwrap();
-             if reallocated || self.prev_instance_bytes.len() != self.instance_bytes.len() {
+             if reallocated || self.prev_instance_bytes.len() != bytes.len() {
+                 self.queue.write_buffer(vbuf, 0, &bytes);
 diff --git a/crates/irui-backend-gpu/src/glyph_atlas.rs b/target/layout-replay/device/src/glyph_atlas.rs
 copy from crates/irui-backend-gpu/src/glyph_atlas.rs
 copy to target/layout-replay/device/src/glyph_atlas.rs
@@ -289,7 +286,7 @@ diff --git a/target/layout-replay/device/Cargo.toml b/target/layout-replay/devic
 new file mode 100644
 --- /dev/null
 +++ b/target/layout-replay/device/Cargo.toml
-@@ -0,0 +1,24 @@
+@@ -0,0 +1,25 @@
 +[package]
 +name = "device-probe"
 +version = "0.0.0"
@@ -304,6 +301,7 @@ new file mode 100644
 +irui-core = {path="../../../crates/irui-core"}
 +irui-frontends = {path="../../../crates/irui-frontends"}
 +wgpu = "31"
++bytemuck = { version = "1.14", features = ["derive"] }
 +pollster = "1.0"
 +winit = "0.30"
 +[patch.crates-io]

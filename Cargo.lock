@@ -1386,6 +1386,7 @@ dependencies = [
  "accesskit",
  "accesskit_winit",
  "arboard",
+ "bytemuck",
  "irui-core",
  "irui-frontends",
  "irui-layout",

@@ -62,6 +62,10 @@ part of a programming ligature, so those ASCII lines use the ordinary shaper,
 as do long tokens, wrapped measurement and controls. The ASCII layout pass
 reuses scratch buffers, not positions. GPU draws prepare instances before
 waiting for the surface, then upload dirty atlas regions only with a target.
+On little-endian hosts the renderer borrows the packed instance array as
+bytes. The layout has no padding, checked at compile time. Big-endian hosts
+reverse each four-byte float for upload. Dirty ranges still compare bytes
+against the last upload, including signed zeros and NaN payloads.
 
 For long multilingual prefixes the shaper recomputes bidi levels for each
 input. It reuses unscaled Cosmic Text spans by exact bytes, paragraph direction

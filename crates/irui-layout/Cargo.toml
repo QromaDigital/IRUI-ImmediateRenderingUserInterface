@@ -1,6 +1,6 @@
 [package]
 name = "irui-layout"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 3: swappable layout/text solver plugins (taffy whole-tree solver, cosmic-text shaping, ropey editor buffer, grapheme cursoring) over irui-core types."
@@ -23,7 +23,7 @@ taffy-layout = ["dep:taffy"]
 grapheme = ["dep:unicode-segmentation"]
 
 [dependencies]
-irui-core = { path = "../irui-core", version = "0.2.0" }
+irui-core = { path = "../irui-core", version = "0.2.1" }
 cosmic-text = { version = "0.19", optional = true }
 ropey = { version = "1.6", optional = true }
 str_indices = { version = "0.4", optional = true }

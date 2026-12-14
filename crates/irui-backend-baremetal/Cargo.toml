@@ -1,6 +1,6 @@
 [package]
 name = "irui-backend-baremetal"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 4 bare-metal backend: caller-owned fixed buffers, strip rendering, bounded input queue, exact RAM budget. `no_std`, depends only on irui-core."
@@ -17,5 +17,5 @@ rustdoc-args = ["--cfg", "docsrs"]
 embedded-graphics = ["dep:embedded-graphics"]
 
 [dependencies]
-irui-core = { path = "../irui-core", version = "0.2.0", default-features = false }
+irui-core = { path = "../irui-core", version = "0.2.1", default-features = false }
 embedded-graphics = { version = "0.8", optional = true }

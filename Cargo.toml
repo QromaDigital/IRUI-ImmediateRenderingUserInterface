@@ -1,6 +1,6 @@
 [package]
 name = "irui"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version.workspace = true
 description = "Immediate-mode Rust UI that sleeps when nothing changes and renders on CPU or GPU from one scene, with damage-tracked repaint and a dependency-free core."
@@ -118,18 +118,18 @@ persist = ["dep:serde", "dep:serde_json", "dep:tempfile"]
 
 [dependencies]
 # Layer 2 core; dependency-free itself, see crates/irui-core.
-irui-core = { path = "crates/irui-core", version = "0.2.0" }
+irui-core = { path = "crates/irui-core", version = "0.2.1" }
 # Layer 3 solver plugins, see crates/irui-layout.
-irui-layout = { path = "crates/irui-layout", version = "0.2.0" }
+irui-layout = { path = "crates/irui-layout", version = "0.2.1" }
 # Layer 1 front-end, see crates/irui-frontends.
-irui-frontends = { path = "crates/irui-frontends", version = "0.2.0" }
+irui-frontends = { path = "crates/irui-frontends", version = "0.2.1" }
 # Layer 4 backends, see crates/irui-backend-*.
-irui-backend-gpu = { path = "crates/irui-backend-gpu", version = "0.2.0" }
-irui-backend-cpu = { path = "crates/irui-backend-cpu", version = "0.2.0" }
+irui-backend-gpu = { path = "crates/irui-backend-gpu", version = "0.2.1" }
+irui-backend-cpu = { path = "crates/irui-backend-cpu", version = "0.2.1" }
 # Layer 4 terminal target, see crates/irui-backend-tui.
-irui-backend-tui = { path = "crates/irui-backend-tui", version = "0.2.0" }
+irui-backend-tui = { path = "crates/irui-backend-tui", version = "0.2.1" }
 # Layer 4 native OS hosts, see crates/irui-backend-os (feature `win32`).
-irui-backend-os = { path = "crates/irui-backend-os", version = "0.2.0", optional = true }
+irui-backend-os = { path = "crates/irui-backend-os", version = "0.2.1", optional = true }
 serde_json = { version = "1.0.157", optional = true }
 serde = { version = "1.0.230", optional = true, features = ["derive"] }
 tempfile = { version = "3.27.0", optional = true }

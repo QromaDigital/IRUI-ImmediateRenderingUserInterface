@@ -99,6 +99,8 @@ pub fn collect_range(from: Pos, to: Pos, lines: impl Iterator<Item = impl AsRef<
 const CHUNK_TARGET: usize = 256;
 const CHUNK_MAX: usize = 512;
 const SUPER_MAX: usize = 64;
+const SPARE_LINES: usize = 4 * CHUNK_TARGET;
+const SPARE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone)]
 struct SuperBlock {
@@ -123,6 +125,7 @@ impl SuperBlock {
 #[derive(Debug, Clone)]
 pub struct Lines {
     revision: DocumentRevision,
+    spare: Vec<String>,
     supers: VecDeque<SuperBlock>,
     /// Monotonic starting line index (`+ prefix_base`) of each superblock for O(log S) lookup.
     prefix: VecDeque<usize>,
@@ -155,6 +158,7 @@ impl Lines {
         Self {
             revision: DocumentRevision::fresh(),
             supers: VecDeque::from([SuperBlock::single(String::new())]),
+            spare: Vec::new(),
             prefix: VecDeque::from([0]),
             prefix_base: 0,
             total: 1,
@@ -281,17 +285,19 @@ impl Lines {
             }
             let sb = &mut self.supers[si];
             let ch_len = sb.chunks[ci].len();
-            if li == 0 && count >= ch_len && sb.chunks.len() > 1 {
-                sb.chunks.remove(ci);
-                sb.total -= ch_len;
-                self.total -= ch_len;
-                count -= ch_len;
-                self.rebuild_prefix_from(si + 1);
-                continue;
-            }
             let ch = &mut sb.chunks[ci];
-            let take = count.min(ch.len() - li);
-            ch.drain(li..li + take);
+            let take = count.min(ch_len - li);
+            let removed = ch.drain(li..li + take);
+            if self.max_lines.is_none() && self.spare.len() < SPARE_LINES {
+                for mut line in removed.take(SPARE_LINES - self.spare.len()) {
+                    if line.capacity() <= SPARE_CAPACITY {
+                        line.clear();
+                        self.spare.push(line);
+                    }
+                }
+            } else {
+                drop(removed);
+            }
             sb.total -= take;
             self.total -= take;
             count -= take;
@@ -433,6 +439,7 @@ impl Lines {
         Self {
             revision: DocumentRevision::fresh(),
             supers,
+            spare: Vec::new(),
             prefix,
             prefix_base: 0,
             total,
@@ -588,30 +595,23 @@ impl Document for Lines {
             head.truncate(from.col);
             head.push_str(first);
         }
-        let rest: Vec<&str> = parts.collect();
         if from.line != to.line {
             self.remove_lines(from.line + 1, to.line - from.line);
         }
-        if rest.is_empty() {
+        if first.len() == with.len() {
             if let Some((si, ci, li)) = self.locate(from.line) {
                 self.supers[si].chunks[ci][li].push_str(&tail);
             }
         } else {
-            let n = rest.len();
-            let new_lines: Vec<String> = rest
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    if i + 1 == n {
-                        let mut s = String::with_capacity(p.len() + tail.len());
-                        s.push_str(p);
-                        s.push_str(&tail);
-                        s
-                    } else {
-                        String::from(p)
-                    }
-                })
-                .collect();
+            let mut new_lines = Vec::with_capacity(self.spare.len().min(with.len()));
+            let mut spare = self.spare.drain(..);
+            for part in parts {
+                let mut line = spare.next().unwrap_or_default();
+                line.push_str(part);
+                new_lines.push(line);
+            }
+            drop(spare);
+            new_lines.last_mut().unwrap().push_str(&tail);
             self.insert_lines(from.line + 1, new_lines);
         }
         self.revision = DocumentRevision::fresh();
@@ -1093,6 +1093,31 @@ mod tests {
         assert!(edit.undo(&mut doc));
         assert_eq!(doc.text(), original);
         assert_eq!(doc.line(boundary), "end");
+    }
+
+    #[test]
+    fn multiline_undo_reuses_only_bounded_empty_buffers() {
+        let original = ["head", "", "abc", &"x".repeat(SPARE_CAPACITY + 1), "tail"].join("\n");
+        let mut document = Lines::from_text(&original);
+        let mut edit = DocEdit::default();
+        edit.select_all(&document);
+        assert!(edit.paste(&mut document, "new"));
+        assert!(document
+            .spare
+            .iter()
+            .all(|line| line.is_empty() && line.capacity() <= SPARE_CAPACITY));
+        assert!(edit.undo(&mut document));
+        assert_eq!(document.text(), original);
+        assert!(edit.redo(&mut document));
+        assert_eq!(document.text(), "new");
+        assert!(document.replace(
+            Pos::default(),
+            Pos::default(),
+            &"a\n".repeat(SPARE_LINES + 5)
+        ));
+        assert!(document.replace(Pos::default(), Pos::new(SPARE_LINES + 5, 0), ""));
+        assert_eq!(document.text(), "new");
+        assert_eq!(document.spare.len(), SPARE_LINES);
     }
 
     #[test]

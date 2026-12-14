@@ -1136,7 +1136,7 @@ impl<'a, M> Ui<'a, M> {
     pub fn last_submitted(&self) -> bool {
         self.last_focused() && self.input.key == Some(KeyAction::Enter)
     }
-    fn set_access(&mut self, id: NodeId, role: AccessRole, label: impl Into<String>) {
+    pub(crate) fn set_access(&mut self, id: NodeId, role: AccessRole, label: impl Into<String>) {
         self.access.insert(
             id,
             AccessInfo {

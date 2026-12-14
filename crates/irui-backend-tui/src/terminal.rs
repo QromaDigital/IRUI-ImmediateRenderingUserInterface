@@ -175,16 +175,23 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
             self.drawn_once = true;
         }
         for y in 0..self.rows {
+            let mut style = None;
             for x in 0..cols {
                 let i = idx(x, y);
                 if self.grid[i] != self.prev[i] {
                     let c = self.grid[i];
-                    let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 1);
-                    let _ = match c.bg {
-                        Some((r, g, b)) => write!(self.buf, "\x1b[48;2;{r};{g};{b}m"),
-                        None => write!(self.buf, "\x1b[38;2;{};{};{}m", c.fg.0, c.fg.1, c.fg.2),
-                    };
+                    let next = (c.bg, c.fg);
+                    if style != Some(next) {
+                        let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 1);
+                        let _ = match c.bg {
+                            Some((r, g, b)) => write!(self.buf, "\x1b[48;2;{r};{g};{b}m"),
+                            None => write!(self.buf, "\x1b[38;2;{};{};{}m", c.fg.0, c.fg.1, c.fg.2),
+                        };
+                        style = Some(next);
+                    }
                     self.buf.push(c.ch);
+                } else {
+                    style = None;
                 }
             }
         }
@@ -228,6 +235,21 @@ mod tests {
         terminal.draw(&[], &[rect], &interner);
 
         assert_eq!(terminal.out, empty.out);
+    }
+
+    #[test]
+    fn changed_runs_stop_at_gaps_and_style_changes() {
+        let mut names = Interner::new();
+        let mut terminal = TerminalDevice::new(Vec::new(), 6, 2);
+        terminal.draw(&[], &[text_item(&mut names, "abcde", 0.0)], &names);
+        assert!(String::from_utf8_lossy(&terminal.out).contains("mabcde"));
+        terminal.out.clear();
+        let mut last = text_item(&mut names, "Z", 40.0);
+        if let DisplayItem::Text(text) = &mut last {
+            text.color = Color::rgb(1, 2, 3);
+        }
+        terminal.draw(&[], &[text_item(&mut names, "12c45", 0.0), last], &names);
+        assert_eq!(terminal.out, b"\x1b[1;1H\x1b[38;2;255;255;255m12\x1b[1;4H\x1b[38;2;255;255;255m45\x1b[1;6H\x1b[38;2;1;2;3mZ\x1b[0m");
     }
 
     #[test]

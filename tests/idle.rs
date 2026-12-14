@@ -192,6 +192,39 @@ fn timers_wake_once_then_the_app_sleeps() {
 }
 
 #[test]
+fn springs_follow_keys_and_forget_removed_rows() {
+    view_app!(MotionRows, Vec<u64>, |keys, ui| {
+        for &key in keys.iter() {
+            ui.key(key);
+            ui.motion(key, Spring::critically_damped(0.0, 0.0, key as f64 * 8.0));
+            ui.label(format!("row {key}"));
+        }
+    });
+    let mut app = App::<MotionRows>::new(vec![1, 2], Size::new(400.0, 200.0));
+    let input = FrameInput::default();
+    app.frame(&input);
+    let first = app.find_rect("row 1").unwrap().y;
+    let second = app.find_rect("row 2").unwrap().y;
+    app.model.reverse();
+    app.frame(&input);
+    for (key, from, to) in [(1, first, second), (2, second, first)] {
+        let mut spring = Spring::critically_damped(from.into(), to.into(), key as f64 * 8.0);
+        spring.step_exact(1.0 / 60.0);
+        assert_eq!(
+            app.find_rect(&format!("row {key}")).unwrap().y,
+            spring.x as f32
+        );
+    }
+    assert!(app.wake_deadline().is_some());
+    app.model.clear();
+    app.frame(&input);
+    assert_eq!(app.wake_deadline(), None);
+    app.model.push(2);
+    app.frame(&input);
+    assert_eq!(app.find_rect("row 2").unwrap().y, first);
+}
+
+#[test]
 fn finished_animations_stop_waking_the_app() {
     view_app!(Slide, f32, |x, ui| {
         ui.row(Style::default().padding_all(*x), |ui| {

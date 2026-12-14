@@ -2,9 +2,9 @@ use crate::GpuError;
 use std::sync::mpsc::{channel, TryRecvError};
 use std::time::{Duration, Instant};
 use wgpu::{
-    Buffer, BufferDescriptor, BufferUsages, Device, Extent3d, Queue, Surface, SurfaceCapabilities,
-    SurfaceConfiguration, Texture, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureUsages, TextureView, TextureViewDescriptor,
+    Buffer, BufferDescriptor, BufferUsages, Device, Extent3d, PresentMode, Queue, Surface,
+    SurfaceCapabilities, SurfaceConfiguration, Texture, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
 };
 
 pub(crate) fn tex2d(
@@ -194,16 +194,14 @@ pub(crate) fn surface_config(
     format: TextureFormat,
     width: u32,
     height: u32,
+    requested_mode: Option<&str>,
 ) -> SurfaceConfiguration {
-    // Prefer VSync (`Fifo`) for lowest GPU/power strain and swapchain VRAM
-    // (avoids uncapped `Immediate` tearing and triple-buffered `Mailbox`).
-    let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
-        wgpu::PresentMode::Fifo
+    let present_mode = if requested_mode == Some("mailbox")
+        && caps.present_modes.contains(&PresentMode::Mailbox)
+    {
+        PresentMode::Mailbox
     } else {
-        *caps
-            .present_modes
-            .first()
-            .unwrap_or(&wgpu::PresentMode::Fifo)
+        PresentMode::Fifo
     };
     SurfaceConfiguration {
         usage: TextureUsages::RENDER_ATTACHMENT,
@@ -239,7 +237,8 @@ pub(crate) fn request_surface(
     let caps = surface.get_capabilities(&adapter);
     let fmt = pick(&caps.formats).ok_or(GpuError::NoSurfaceFormat)?;
     let (dev, q, name) = open_device(&adapter, label, ts)?;
-    let cfg = surface_config(&caps, fmt, width, height);
+    let requested_mode = std::env::var("IRUI_PRESENT_MODE").ok();
+    let cfg = surface_config(&caps, fmt, width, height, requested_mode.as_deref());
     surface.configure(&dev, &cfg);
     Ok((dev, q, cfg, name))
 }

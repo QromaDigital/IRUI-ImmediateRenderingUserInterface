@@ -38,6 +38,22 @@ pub enum Kind {
 /// was measured to fit exactly.
 const WRAP_SLACK: f32 = 0.01;
 
+#[doc(hidden)]
+pub fn measure_label(
+    cache: &mut TextCache,
+    interner: &Interner,
+    text: InternId,
+    font_size: f32,
+    width: f32,
+) -> Size {
+    let size = cache.measure_size(interner, text, font_size);
+    if width > 0.0 && size.w > width + WRAP_SLACK {
+        cache.measure_wrapped_str(interner, text, font_size, width)
+    } else {
+        size
+    }
+}
+
 /// A widget from another toolkit (Floem/Xilem-style custom view) hosted inside
 /// IRUI's tree: it measures itself, paints into the shared scene, and
 /// receives pointer events. Implementations are recreated by the view each
@@ -156,6 +172,7 @@ pub const NO_NODE: u32 = u32::MAX;
 const FLAG_DISABLED: u8 = 1 << 0;
 const FLAG_KEYBOARD_BUTTON: u8 = 1 << 1;
 const FLAG_HAS_GROW_CHILD: u8 = 1 << 2;
+const FLAG_ORDERED_LABELS: u8 = 1 << 3;
 
 #[inline(always)]
 fn opt_idx(raw: u32) -> Option<usize> {
@@ -207,6 +224,18 @@ pub struct Node {
 const _: () = assert!(core::mem::size_of::<Node>() <= 88);
 
 impl Node {
+    #[doc(hidden)]
+    pub fn mark_ordered_labels(&mut self) {
+        self.flags |= FLAG_ORDERED_LABELS;
+    }
+
+    #[doc(hidden)]
+    pub fn refresh_leaf_hash(&mut self, styles: &StyleTable) -> u64 {
+        self.own_hash = node_own_hash(self, styles, None);
+        self.hash = self.own_hash;
+        self.hash
+    }
+
     /// A childless node with default style and no content.
     #[inline]
     pub fn new(id: NodeId, kind: Kind) -> Self {
@@ -615,15 +644,8 @@ impl LayoutCtx<'_> {
         let sz = Size::new;
         let s = match n.kind {
             Kind::Label => {
-                let ts = self.text.measure_size(self.interner, n.text, st.font_size);
                 let aw = avail.w - pad.horizontal();
-                // Small slack: `w + pad - pad` can land a hair under `w`.
-                let ts = if aw > 0.0 && ts.w > aw + WRAP_SLACK {
-                    self.text
-                        .measure_wrapped_str(self.interner, n.text, st.font_size, aw)
-                } else {
-                    ts
-                };
+                let ts = measure_label(self.text, self.interner, n.text, st.font_size, aw);
                 sz(ts.w + pad.horizontal(), ts.h + pad.vertical())
             }
             Kind::Button | Kind::TextInput => {
@@ -957,6 +979,61 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
     FlatLayoutCtx<'_, F>
 {
     #[inline]
+    fn measured(
+        &mut self,
+        index: usize,
+        previous: Option<usize>,
+        hash: u64,
+        width: u32,
+        height: u32,
+    ) -> Option<Size> {
+        let matches = |slot: &MeasuredSlot| {
+            slot.valid && slot.hash == hash && slot.kw == width && slot.kh == height
+        };
+        let current = &mut self.cur_measured[index];
+        if !matches(current) {
+            *current = *self
+                .prev_measured
+                .get(previous?)
+                .filter(|slot| matches(slot))?;
+        }
+        self.cache.hits += 1;
+        Some(current.size)
+    }
+
+    #[inline]
+    fn measure_child(&mut self, index: usize, previous: Option<usize>, avail: Size) -> Size {
+        let node = self.arena.get(index);
+        if node.kind == Kind::Container
+            && node.child_count == 0
+            && node.subtree_size > 1
+            && self.customs.is_none_or(|registry| registry.is_empty())
+        {
+            if let Some(size) = self.measured(index, previous, node.hash, avail.w.to_bits(), 0) {
+                return size;
+            }
+        }
+        if node.kind != Kind::Label || node.style != StyleId::DEFAULT {
+            return self.measure(index, previous, avail);
+        }
+        let width = avail.w.to_bits();
+        if let Some(size) = self.measured(index, previous, node.hash, width, 0) {
+            return size;
+        }
+        self.cache.misses += 1;
+        let font_size = self.styles.get(node.style).font_size;
+        let size = measure_label(self.text, self.interner, node.text, font_size, avail.w);
+        self.cur_measured[index] = MeasuredSlot {
+            hash: node.hash,
+            kw: width,
+            kh: 0,
+            size,
+            valid: true,
+        };
+        size
+    }
+
+    #[inline]
     fn measure(&mut self, idx: usize, prev_idx: Option<usize>, avail: Size) -> Size {
         let node = self.arena.get(idx);
         let sflags = self.styles.flags_of(node.style);
@@ -1021,17 +1098,8 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
             Kind::Label => (avail.w.to_bits(), 0),
             _ => (0, 0),
         };
-        let cm = self.cur_measured[idx];
-        if cm.valid && cm.hash == node.hash && cm.kw == kw && cm.kh == kh {
-            self.cache.hits += 1;
-            return cm.size;
-        }
-        if let Some(pm) = prev_idx.and_then(|pi| self.prev_measured.get(pi)) {
-            if pm.valid && pm.hash == node.hash && pm.kw == kw && pm.kh == kh {
-                self.cache.hits += 1;
-                self.cur_measured[idx] = *pm;
-                return pm.size;
-            }
+        if let Some(size) = self.measured(idx, prev_idx, node.hash, kw, kh) {
+            return size;
         }
         // Text-bearing built-in leaves are already O(1) cached in `TextCache`;
         // skipping `LayoutCache::map` avoids 65k-entry HashMap churn on dynamic text.
@@ -1143,7 +1211,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                     .flatten();
                 if (cflags & style_flags::HAS_MARGIN) == 0 {
                     let ca = Size::new(inner_w, inner_h);
-                    let cs = known.unwrap_or_else(|| self.measure(c, pc, ca));
+                    let cs = known.unwrap_or_else(|| self.measure_child(c, pc, ca));
                     main += ax.main(cs);
                     cross = cross.max(ax.cross(cs));
                 } else {
@@ -1318,10 +1386,24 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                         && measured.kh == kh
                     {
                         self.cache.hits += 1;
+                        if ch.child_count == 0
+                            && cst.width.is_none()
+                            && !is_scroll_viewport
+                            && self.styles.flags_of(ch.style)
+                                & (style_flags::HAS_MARGIN | style_flags::HAS_CLAMP)
+                                == 0
+                        {
+                            rects[c] =
+                                Rect::new(ct.x, ct.y + cursor, ct.w.max(0.0), measured.size.h);
+                            order.push(c as u32);
+                            cursor += measured.size.h + gap;
+                            pc = pc.and_then(|previous| self.prev_nodes[previous].next_sibling());
+                            continue;
+                        }
                         measured.size
                     } else {
                         fixed_text_input_height(ch, cst)
-                            .unwrap_or_else(|| self.measure(c, pc, avail))
+                            .unwrap_or_else(|| self.measure_child(c, pc, avail))
                     };
                     let m = cst.margin;
                     let ca = (ct.w - m.horizontal()).max(0.0);
@@ -1539,9 +1621,17 @@ pub fn diff_flat(
         }
         let pr = prev_rects[pi];
         let nr = cur_rects[ci];
+        if !can_skip_subtrees {
+            if pn.own_hash != cn.own_hash || pr != nr {
+                d.add(pr.union(nr));
+            }
+            pi += 1;
+            ci += 1;
+            continue;
+        }
         let p_is_lazy = prev_lazy.get(pi).copied().unwrap_or(u32::MAX) != u32::MAX;
         let c_is_lazy = cur_lazy.get(ci).copied().unwrap_or(u32::MAX) != u32::MAX;
-        if can_skip_subtrees && p_is_lazy && c_is_lazy {
+        if p_is_lazy && c_is_lazy {
             if pn.hash != cn.hash || pn.subtree_size != cn.subtree_size || pr != nr {
                 d.add(pr.union(nr));
             }
@@ -1563,35 +1653,33 @@ pub fn diff_flat(
         } else {
             None
         };
-        if can_skip_subtrees {
-            if let (Some(ps), Some(cs)) = (p_span, c_span) {
-                if (ps > 1 || cs > 1 || p_is_lazy || c_is_lazy)
-                    && pn.hash == cn.hash
-                    && pn.subtree_size == cn.subtree_size
-                    && pr == nr
-                {
-                    pi += ps;
-                    ci += cs;
-                    continue;
-                }
-                // Changed region transitioning between lazy and expanded (or moved lazy region).
-                if p_is_lazy || c_is_lazy {
-                    let mut u = pr.union(nr);
-                    if !c_is_lazy {
-                        for &r in &cur_rects[ci..ci + cs] {
-                            u = u.union(r);
-                        }
+        if let (Some(ps), Some(cs)) = (p_span, c_span) {
+            if (ps > 1 || cs > 1 || p_is_lazy || c_is_lazy)
+                && pn.hash == cn.hash
+                && pn.subtree_size == cn.subtree_size
+                && pr == nr
+            {
+                pi += ps;
+                ci += cs;
+                continue;
+            }
+            // Changed region transitioning between lazy and expanded (or moved lazy region).
+            if p_is_lazy || c_is_lazy {
+                let mut u = pr.union(nr);
+                if !c_is_lazy {
+                    for &r in &cur_rects[ci..ci + cs] {
+                        u = u.union(r);
                     }
-                    if !p_is_lazy {
-                        for &r in &prev_rects[pi..pi + ps] {
-                            u = u.union(r);
-                        }
-                    }
-                    d.add(u);
-                    pi += ps;
-                    ci += cs;
-                    continue;
                 }
+                if !p_is_lazy {
+                    for &r in &prev_rects[pi..pi + ps] {
+                        u = u.union(r);
+                    }
+                }
+                d.add(u);
+                pi += ps;
+                ci += cs;
+                continue;
             }
         }
         if pn.own_hash != cn.own_hash || pr != nr {
@@ -1798,7 +1886,13 @@ pub fn build_scene_flat<F>(
                 self.items.push(DisplayItem::PushClip { rect });
             }
             let mut cur = node.first_child();
+            let ordered = node.flags & FLAG_ORDERED_LABELS != 0 && !self.shaped;
             while let Some(c) = cur {
+                if ordered
+                    && self.rects[c].y >= self.viewport.bottom().max(self.damage_bounds.bottom())
+                {
+                    break;
+                }
                 let cn = self.arena.get(c);
                 cur = cn.next_sibling();
                 if cn.first_child().is_none() {
@@ -1949,6 +2043,11 @@ impl Damage {
     pub fn add(&mut self, mut r: Rect) {
         if r.is_empty() {
             return;
+        }
+        if let [bounds] = self.rects.as_slice() {
+            if bounds.union(r) == *bounds {
+                return;
+            }
         }
         loop {
             let mut merged = None;
@@ -2536,7 +2635,7 @@ impl SceneCtx<'_> {
                     let line = self.interner.resolve(node.text);
                     let w = |b: usize| {
                         let b = line.floor_char_boundary(b);
-                        self.text.measure_any(&line[..b], fs)
+                        self.text.measure_editor(&line[..b], fs).w
                     };
                     let (lo, hi) = (
                         c.cursor.min(c.anchor) as usize,

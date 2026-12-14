@@ -138,11 +138,14 @@ impl<'a, M> Ui<'a, M> {
         let focused = self.focus_register(id);
         let prev = self.prev_rect(id);
         let inp = self.input;
-        let measure = field_measure(self.text_cache, fs);
-        let ascii_adv = self
-            .text_cache
-            .is_none_or(|c| c.system().is_none())
-            .then_some(fs * 0.6);
+        let cache = self.text_cache.filter(|cache| cache.system().is_some());
+        let measure = |text: &str| {
+            cache.map_or_else(
+                || measure_text_size(text, fs),
+                |cache| cache.measure_editor(text, fs),
+            )
+        };
+        let ascii_adv = cache.is_none().then_some(fs * 0.6);
         let rows_n = (((h - 2.0) / line_h).floor() as usize).max(1);
 
         // The document dropped lines (capped log): keep caret and view on
@@ -305,6 +308,7 @@ impl<'a, M> Ui<'a, M> {
             });
         let text_style = Style::default().font_size(fs).fg(fg);
         let end = (tv.first_line + rows_n).min(total);
+        let mut caret_start = None;
         for line in tv.first_line..end {
             self.key(0x7465_7874_7669_6577 ^ line as u64);
             self.row(Style::default().height(line_h), |ui| {
@@ -320,6 +324,9 @@ impl<'a, M> Ui<'a, M> {
                 let li = ui.push_node(Kind::Label, shown, text_style.clone(), 0.0, false);
                 let in_sel = sa != sb && sa.line <= line && line <= sb.line;
                 let has_caret = focused && caret.line == line;
+                if has_caret {
+                    caret_start = Some(b0);
+                }
                 // Every row carries a caret record (hidden when unused): it
                 // also marks the label as one unwrapped line.
                 let clip = |c: usize| (c.clamp(b0, b1) - b0) as u32;
@@ -350,7 +357,8 @@ impl<'a, M> Ui<'a, M> {
         self.stack.pop();
         if focused {
             let line = tv.doc.line(caret.line);
-            let (b0, _) = line_window(&line, tv.scroll_x, text_w, ascii_adv, &measure);
+            let b0 = caret_start
+                .unwrap_or_else(|| line_window(&line, tv.scroll_x, text_w, ascii_adv, &measure).0);
             let x = text_x + measure(&line[b0..caret.col.max(b0).min(line.len())]).w;
             let row = caret.line.saturating_sub(tv.first_line) as f32;
             self.ime_area = Some(Rect::new(x, top + row * line_h, 1.5, line_h));

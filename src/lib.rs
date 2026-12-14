@@ -1,10 +1,27 @@
 //! # IRUI: an immediate-mode UI that does no work when nothing changes
 //!
-//! An [`App`] owns a model and calls your [`Program::view`] whenever input, a
-//! [`Signal`] write or a timer wakes it. The view rebuilds a node tree in a
-//! slab arena; IRUI hashes each subtree, reuses cached layout for unchanged
-//! ones, diffs the result against the previous frame and repaints only the
-//! damaged rectangles. When nothing changed, the frame ends before layout.
+//! Add `irui` with `cargo add irui` and put this in `src/main.rs`. Run
+//! `cargo run` to open a counter window with the default features.
+//!
+//! ```no_run
+//! # #[cfg(feature = "window")]
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     irui::app(0_i32, |count, ui| {
+//!         ui.label(format!("Clicked {count} times"));
+//!         if ui.button("Click me") {
+//!             *count += 1;
+//!         }
+//!     })
+//!     .title("Counter")
+//!     .run()
+//! }
+//! # #[cfg(not(feature = "window"))] fn main() {}
+//! ```
+//!
+//! [`app`] owns the initial count and passes it to your closure by mutable
+//! reference. The window sleeps between input events, signal writes and
+//! timers. IRUI reuses layout for unchanged subtrees and repaints only
+//! damaged rectangles. An unchanged frame ends before layout.
 //!
 //! The resulting batched scene is backend-neutral: the built-in CPU
 //! rasterizer, the wgpu renderer (`window`), the terminal device and the
@@ -12,11 +29,16 @@
 //!
 //! State can flow three ways, freely mixed in one view:
 //!
-//! - **Messages**: widgets emit a `Msg` that [`Program::update`] applies
-//!   after the view returns, as in the example below.
-//! - **Immediate responses**: `if ui.button("+") { m.count += 1 }`.
+//! - **Immediate responses**: change state directly, as in the counter above.
 //! - **Signals**: reading a [`Signal`] in the view records a dependency, so a
 //!   later `set` wakes only the frames that read it.
+//! - **Messages**: widgets emit a `Msg` that [`Program::update`] applies
+//!   after the view returns, as in the example below.
+//!
+//! ## Render a frame without a window
+//!
+//! For tests or screenshots, drive an [`App`] directly. This example uses
+//! messages and writes a CPU-rendered image to `frame.ppm`.
 //!
 //! ```rust,no_run
 //! use irui::prelude::*;

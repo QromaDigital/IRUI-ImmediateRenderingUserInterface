@@ -14,11 +14,16 @@ use irui_core::text_edit::{
 };
 use irui_core::tree::*;
 use std::any::Any;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod inspect;
+mod signal_column;
+use signal_column::SignalColumn;
+mod updates;
+use updates::FrameMotion;
 mod text_view;
 pub use text_view::TextView;
 
@@ -206,6 +211,19 @@ pub enum AccessValue {
 }
 
 impl FrameInput {
+    fn has_pointer_edge(&self) -> bool {
+        self.click_edge
+            || self.right_click
+            || self.middle_click
+            || self.scroll_x != 0.0
+            || self.scroll_y != 0.0
+    }
+    fn has_access_action(&self) -> bool {
+        self.access_click.is_some() || self.access_value.is_some()
+    }
+    fn needs_region_hit_test(&self) -> bool {
+        self.has_pointer_edge() || self.mouse_down || self.has_access_action()
+    }
     fn has_text_or_key(&self) -> bool {
         !self.text.is_empty()
             || self.backspace
@@ -220,14 +238,7 @@ impl FrameInput {
     /// as opposed to state that persists across frames (pointer position,
     /// held button, IME preedit).
     fn has_edge_events(&self) -> bool {
-        self.click_edge
-            || self.right_click
-            || self.middle_click
-            || self.scroll_x != 0.0
-            || self.scroll_y != 0.0
-            || self.has_text_or_key()
-            || self.access_click.is_some()
-            || self.access_value.is_some()
+        self.has_pointer_edge() || self.has_text_or_key() || self.has_access_action()
     }
     /// Whether this frame carries any input beyond pointer position.
     pub fn has_events(&self) -> bool {
@@ -459,7 +470,7 @@ impl MemoCache {
         }
         self.index.get(&id).copied()
     }
-    fn end_frame(&mut self, cur_lazy: &mut [u32], lazy_pairs: &[(usize, u32)]) -> bool {
+    fn end_frame(&mut self, cur_lazy: &mut [u32]) -> bool {
         if self.touched == self.entries.len() {
             return false;
         }
@@ -484,8 +495,10 @@ impl MemoCache {
         for (i, e) in self.entries.iter().enumerate() {
             self.index.insert(e.id, i);
         }
-        for &(idx, old_slot) in lazy_pairs {
-            cur_lazy[idx] = remap[old_slot as usize];
+        for slot in cur_lazy {
+            if *slot != u32::MAX {
+                *slot = remap[*slot as usize];
+            }
         }
         true
     }
@@ -536,7 +549,6 @@ struct RegionExtras {
 #[derive(Default)]
 struct RegionCache {
     arena: Arena<Node>,
-    lazy_root: Option<Node>,
     cached_local_rects: Vec<Rect>,
     local_bounds: Rect,
     cached_layout_size: (u32, u32),
@@ -557,6 +569,7 @@ struct RegionEntry {
     last_frame: u64,
     capture_idx: u32,
     capture_len: u32,
+    lazy_root: Option<Node>,
     cacheable: bool,
     unwrapped: bool,
     extras: Option<Box<RegionExtras>>,
@@ -585,14 +598,17 @@ impl RegionEntry {
                     .map(|r| Rect::new(r.x - origin.x, r.y - origin.y, r.w, r.h)),
             );
             cache.record_layout(origin);
-            if nodes[start].hash != 0 {
+            let needs_children = self.extras.as_ref().is_some_and(|extras| {
+                extras.focus.is_some() || !extras.bindings.is_empty() || !extras.motions.is_empty()
+            });
+            if nodes[start].hash != 0 && !needs_children {
                 // Retain the full subtree hash and logical size in a childless placeholder.
                 let mut root = cache.arena.get(0).clone();
                 root.set_first_child(None);
                 root.set_last_child(None);
                 root.child_count = 0;
                 root.set_has_grow_child(false);
-                cache.lazy_root = Some(root);
+                self.lazy_root = Some(root);
             }
         }
         self.capture_epoch = 0;
@@ -614,7 +630,6 @@ impl RegionCache {
             });
             self.arena.alloc(copy);
         }
-        self.lazy_root = None;
         self.cached_local_rects.clear();
         self.cached_scene_gen = None;
     }
@@ -697,11 +712,13 @@ pub struct Ui<'a, M> {
     interner: &'a mut Interner,
     prev_rects: PrevRects<'a>,
     input: &'a FrameInput,
+    needs_region_hit_test: bool,
     viewport: Option<Size>,
     customs: &'a mut WidgetRegistry,
     access: &'a mut FastMap<NodeId, AccessInfo>,
     pub(crate) capture: &'a mut Option<NodeId>,
     bindings: &'a mut Vec<(NodeId, BoundValue)>,
+    signal_column: SignalColumn,
     motions: &'a mut Vec<(u64, Spring)>,
     pub(crate) focus: &'a mut Option<NodeId>,
     prev_focus: Option<NodeId>,
@@ -709,7 +726,7 @@ pub struct Ui<'a, M> {
     pub(crate) focusables: &'a mut Vec<NodeId>,
     focused_button: Option<usize>,
     memo: &'a mut MemoCache,
-    lazy_pairs: Vec<(usize, u32)>,
+    lazy_slots: Vec<u32>,
     built_regions: Vec<u32>,
     lazy_node_delta: usize,
     allow_lazy_memo: bool,
@@ -952,11 +969,13 @@ impl<'a, M> Ui<'a, M> {
             interner,
             prev_rects,
             input,
+            needs_region_hit_test: input.needs_region_hit_test(),
             viewport: None,
             customs,
             access,
             capture,
             bindings,
+            signal_column: SignalColumn::default(),
             motions,
             focus,
             prev_focus,
@@ -964,7 +983,7 @@ impl<'a, M> Ui<'a, M> {
             focusables,
             focused_button: None,
             memo,
-            lazy_pairs: Vec::new(),
+            lazy_slots: Vec::new(),
             built_regions: Vec::new(),
             lazy_node_delta: 0,
             allow_lazy_memo: false,
@@ -1259,25 +1278,22 @@ impl<'a, M> Ui<'a, M> {
 
     #[track_caller]
     #[inline]
-    fn label_str(&mut self, text: &str) {
-        if self.next_key.is_none() && self.next_motion.is_none() {
-            self.refresh_label_style();
-            let tid = self.interner.get_or_intern(text);
-            let (parent, id) = self.resolve_id_unkeyed(Kind::Label, std::panic::Location::caller());
-            let flags = (Kind::Label as u64) | ((tid.0 as u64) << 8);
-            let own_hash = mix_u64(
-                mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, id), flags),
-                self.label_style_hash,
-            );
-            let mut node = Node::new(id, Kind::Label);
-            node.text = tid;
-            node.style = self.label_style_id;
-            node.own_hash = own_hash;
-            let idx = self.arena.alloc(node);
-            irui_core::tree::link_child(self.arena, self.styles, parent, idx);
-            return;
-        }
-        self.push_node(Kind::Label, text, Style::default(), 0.0, false);
+    fn label_str(&mut self, text: &str) -> NodeId {
+        self.refresh_label_style();
+        let text = self.interner.get_or_intern(text);
+        let (parent, id) = self.resolve_id(Kind::Label, std::panic::Location::caller(), true);
+        let flags = (Kind::Label as u64) | ((text.0 as u64) << 8);
+        let mut node = Node::new(id, Kind::Label);
+        node.text = text;
+        node.style = self.label_style_id;
+        node.motion_key = self.take_motion_key();
+        node.own_hash = mix_u64(
+            mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, id), flags),
+            self.label_style_hash,
+        );
+        let index = self.arena.alloc(node);
+        self.link_child(parent, index);
+        id
     }
     /// A text label with a style.
     #[track_caller]
@@ -1321,6 +1337,7 @@ impl<'a, M> Ui<'a, M> {
     #[track_caller]
     #[inline]
     fn button_default_str(&mut self, text: &str) -> bool {
+        self.flush_signal_column();
         if self.next_key.is_none() && self.next_motion.is_none() {
             let t = self.ext.theme;
             let key = (t.accent, t.on_accent, t.radius_md.to_bits());
@@ -1429,13 +1446,22 @@ impl<'a, M> Ui<'a, M> {
     }
     /// A label bound to `sig`: when the signal changes, only this label repaints.
     #[track_caller]
+    #[inline(always)]
     pub fn label_signal(&mut self, sig: &Signal<String>) {
-        self.label_signal_styled(sig, Style::default());
+        if self.match_signal_label(sig) {
+            return;
+        }
+        self.push_signal_label(sig);
+    }
+    #[track_caller]
+    fn push_signal_label(&mut self, sig: &Signal<String>) {
+        let id = self.label_str(&sig.peek_ref());
+        self.bindings.push((id, BoundValue::Text(sig.clone())));
     }
     /// A styled label bound to `sig`.
     #[track_caller]
     pub fn label_signal_styled(&mut self, sig: &Signal<String>, s: Style) {
-        let idx = self.push_node(Kind::Label, &sig.peek(), s, 0.0, false);
+        let idx = self.push_node(Kind::Label, &sig.peek_ref(), s, 0.0, false);
         self.bindings
             .push((self.arena.get(idx).id, BoundValue::Text(sig.clone())));
     }
@@ -1571,6 +1597,7 @@ impl<'a, M> Ui<'a, M> {
     /// skips its inner regions too.
     #[track_caller]
     pub fn memo(&mut self, key: u64, inputs: u64, f: impl FnOnce(&mut Self)) {
+        self.flush_signal_column();
         let (parent_idx, pid) = {
             let top = self.stack.last().unwrap();
             (top.arena_idx, top.parent_id)
@@ -1651,6 +1678,7 @@ impl<'a, M> Ui<'a, M> {
         entry.viewport = self.viewport;
         entry.cacheable = cacheable;
         entry.unwrapped = unwrapped;
+        entry.lazy_root = None;
         exit_track(track_start, |deps| entry.deps.set_from(deps));
 
         let region_nodes = if defer_capture {
@@ -1666,7 +1694,6 @@ impl<'a, M> Ui<'a, M> {
                 cache.capture_contiguous(&self.arena.as_slice()[idx..], idx);
             } else {
                 capture_subtree_into(self.arena, idx, &mut cache.arena);
-                cache.lazy_root = None;
                 cache.cached_local_rects.clear();
                 cache.cached_scene_gen = None;
             }
@@ -1861,8 +1888,11 @@ impl<'a, M> Ui<'a, M> {
                 return (false, cur_epoch);
             }
         }
+        if !self.needs_region_hit_test && self.capture.is_none() {
+            return (true, cur_epoch);
+        }
         let inp = self.input;
-        if inp.access_click.is_some() || inp.access_value.is_some() || self.capture.is_some() {
+        if inp.has_access_action() || self.capture.is_some() {
             let region_nodes = if has_prev_capture {
                 &self.prev_arena_nodes[c_idx..c_idx + c_len]
             } else {
@@ -1876,13 +1906,7 @@ impl<'a, M> Ui<'a, M> {
                 return (false, cur_epoch);
             }
         }
-        if inp.click_edge
-            || inp.right_click
-            || inp.middle_click
-            || inp.mouse_down
-            || inp.scroll_y != 0.0
-            || inp.scroll_x != 0.0
-        {
+        if inp.has_pointer_edge() || inp.mouse_down {
             if let Some(m) = inp.mouse {
                 if has_prev_capture {
                     if c_idx + c_len > self.prev_arena_rects.len() {
@@ -1924,25 +1948,21 @@ impl<'a, M> Ui<'a, M> {
         (true, cur_epoch)
     }
 
+    #[inline]
     fn replay_region(&mut self, slot: usize) {
         let entry = &self.memo.entries[slot];
-        let cache = entry.cache.as_ref().unwrap();
-        let nodes = cache.arena.as_slice();
         let base = self.arena.alive();
-        let can_replay_lazy = self.allow_lazy_memo
-            && self.region_depth == 0
-            && irui_layout::USES_BUILT_IN_LAYOUT
-            && cache.cached_local_rects.len() == nodes.len()
-            && cache.lazy_root.is_some()
-            && entry.extras.as_ref().is_none_or(|ex| {
-                ex.focus.is_none() && ex.bindings.is_empty() && ex.motions.is_empty()
-            });
-        if can_replay_lazy {
-            self.arena.alloc(cache.lazy_root.as_ref().unwrap().clone());
-            self.lazy_pairs.push((base, slot as u32));
-            self.lazy_node_delta += nodes.len() - 1;
+        let lazy_root = entry
+            .lazy_root
+            .as_ref()
+            .filter(|_| self.allow_lazy_memo && self.region_depth == 0);
+        if let Some(root) = lazy_root {
+            self.arena.alloc(root.clone());
+            self.lazy_slots.resize(base, u32::MAX);
+            self.lazy_slots.push(slot as u32);
+            self.lazy_node_delta += entry.capture_len as usize - 1;
         } else {
-            for node in nodes {
+            for node in entry.cached_nodes() {
                 let mut copy = node.clone();
                 copy.hash = 0;
                 copy.own_hash = 0;
@@ -1959,20 +1979,25 @@ impl<'a, M> Ui<'a, M> {
             base,
         );
 
+        if entry.extras.is_some() {
+            self.replay_registrations(slot, base);
+        } else if self.region_depth > 0 {
+            self.region_nested_buf.push(entry.id);
+        }
+    }
+
+    fn replay_registrations(&mut self, slot: usize, base: usize) {
+        let entry = &self.memo.entries[slot];
         let id = entry.id;
-        let Some(extras) = entry.extras.as_deref() else {
-            if self.region_depth > 0 {
-                self.region_nested_buf.push(id);
-            }
-            return;
-        };
+        let extras = entry.extras.as_deref().unwrap();
         self.focusables.extend_from_slice(&extras.focusables);
         self.ext
             .passive_focusables
             .extend_from_slice(&extras.passive_focusables);
         if let Some(focus) = extras.focus {
             *self.focus = Some(focus);
-            if let Some(i) = nodes
+            if let Some(i) = entry
+                .cached_nodes()
                 .iter()
                 .position(|n| n.id == focus && n.is_keyboard_button() && !n.is_disabled())
             {
@@ -2060,6 +2085,7 @@ impl<'a, M> Ui<'a, M> {
         loc: &'static std::panic::Location<'static>,
         commit: bool,
     ) -> (usize, NodeId) {
+        self.flush_signal_column();
         let key = if commit {
             self.next_key.take()
         } else {
@@ -2114,6 +2140,14 @@ impl<'a, M> Ui<'a, M> {
         self.push_node_interned(kind, tid, style, value, checked)
     }
 
+    fn take_motion_key(&mut self) -> u64 {
+        let Some(motion) = self.next_motion.take() else {
+            return 0;
+        };
+        self.motions.push(motion);
+        motion.0
+    }
+
     #[track_caller]
     #[inline]
     fn push_node_interned(
@@ -2129,20 +2163,13 @@ impl<'a, M> Ui<'a, M> {
         if style.width.is_none() && kind == Kind::Slider {
             style.width = Some(160.0);
         }
-        let motion_key = match self.next_motion.take() {
-            Some((mk, tmpl)) => {
-                self.motions.push((mk, tmpl));
-                mk
-            }
-            None => 0,
-        };
         let style_id = self.styles.intern(style);
         let mut node = Node::new(id, kind);
         node.text = text_id;
         node.value = value;
         node.checked = checked;
         node.style = style_id;
-        node.motion_key = motion_key;
+        node.motion_key = self.take_motion_key();
         let idx = self.arena.alloc(node);
         self.link_child(parent, idx);
         idx
@@ -2794,6 +2821,8 @@ struct AppInner {
     interner: Interner,
     text_cache: TextCache,
     layout_cache: LayoutCache,
+    #[cfg(feature = "taffy-layout")]
+    taffy: Option<irui_layout::taffy_layout::RetainedTaffy>,
     prev_rects: Vec<Rect>,
     prev_order: Vec<u32>,
     prev_contiguous: Vec<u8>,
@@ -2804,7 +2833,6 @@ struct AppInner {
     cur_contiguous: Vec<u8>,
     cur_measured: Vec<MeasuredSlot>,
     cur_lazy: Vec<u32>,
-    lazy_pairs: Vec<(usize, u32)>,
     built_regions: Vec<u32>,
     lazy_prev_rects: Vec<(NodeId, Rect)>,
     hovered_scene: Vec<DisplayItem>,
@@ -2818,6 +2846,7 @@ struct AppInner {
     last_had_motion: bool,
     scene: Vec<DisplayItem>,
     previous_scene: Vec<DisplayItem>,
+    scene_has_clips: bool,
     customs: WidgetRegistry,
     access_info: FastMap<NodeId, AccessInfo>,
     hit_index: FlatSpatialIndex,
@@ -2831,9 +2860,9 @@ struct AppInner {
     perfetto: Option<crate::perfetto::Trace>,
     flight: VecDeque<FlightRecord>,
     bindings: Vec<(NodeId, BoundValue)>,
-    motions_pending: Vec<(u64, Spring)>,
+    motion: FrameMotion,
+    signal_column: SignalColumn,
     executor: Executor,
-    motion_states: FastMap<u64, [Spring; 4]>,
     pending_force: Vec<NodeId>,
     last_damage: Vec<Rect>,
     ink_damage: InkDamage,
@@ -2963,7 +2992,21 @@ impl AppInner {
             }
         })
     }
+    fn swap_layout_buffers(&mut self) {
+        std::mem::swap(&mut self.prev_rects, &mut self.cur_rects);
+        std::mem::swap(&mut self.prev_order, &mut self.cur_order);
+        std::mem::swap(&mut self.prev_contiguous, &mut self.cur_contiguous);
+        std::mem::swap(&mut self.prev_measured, &mut self.cur_measured);
+    }
     fn invalidate_layout(&mut self) {
+        #[cfg(feature = "taffy-layout")]
+        {
+            self.taffy = None;
+        }
+        self.invalidate_frame_geometry();
+    }
+    fn invalidate_frame_geometry(&mut self) {
+        self.signal_column = SignalColumn::default();
         self.layout_cache.clear();
         self.prev_arena.reset();
         self.arena_holds_prev = false;
@@ -3379,13 +3422,6 @@ impl<P: Program> App<P> {
     pub(crate) fn is_custom_widget(&self, id: NodeId) -> bool {
         self.inner.customs.contains_key(&id)
     }
-    fn has_active_motion(&self) -> bool {
-        self.inner
-            .motion_states
-            .values()
-            .any(|s| s.iter().any(|sp| !sp.is_settled()))
-    }
-
     fn update(&mut self, msg: P::Msg) {
         let cmd = P::update(&mut self.model, msg);
         self.effects.spawn(cmd);
@@ -3567,6 +3603,11 @@ impl<P: Program> App<P> {
     /// Resize the logical viewport. The CPU framebuffer becomes
     /// `viewport * scale_factor()` physical pixels (when CPU rendering is enabled).
     pub fn resize(&mut self, viewport: Size) {
+        if viewport == self.viewport {
+            self.inner.invalidate_frame_geometry();
+        } else {
+            self.inner.invalidate_layout();
+        }
         self.viewport = viewport;
         let s = self.inner.scale;
         let (pw, ph) = (
@@ -3578,7 +3619,6 @@ impl<P: Program> App<P> {
         } else {
             (self.renderer.w, self.renderer.h) = (pw, ph);
         }
-        self.inner.invalidate_layout();
     }
 
     /// Runs one frame with the built-in CPU renderer: view, layout, diff and damage-scoped paint.
@@ -3610,7 +3650,9 @@ impl<P: Program> App<P> {
             }
         }
         self.inner.motion_wake_at = self
-            .has_active_motion()
+            .inner
+            .motion
+            .is_active()
             .then(|| Instant::now() + Duration::from_millis(16));
         P::after_frame(self, input);
     }
@@ -3661,6 +3703,9 @@ impl<P: Program> App<P> {
             d.arena_holds_prev = false;
         }
         d.arena.reset();
+        if !d.signal_column.begin(d.prev_arena.as_slice()) {
+            d.arena.reserve(d.prev_arena.alive());
+        }
         let root = d.arena.alloc(Node::new(ROOT_ID, Kind::Container));
         d.last_root = root;
         d.last_mouse = input.mouse;
@@ -3669,22 +3714,12 @@ impl<P: Program> App<P> {
         d.customs.clear();
         d.access_info.clear();
         d.bindings.clear();
-        d.motions_pending.clear();
+        d.motion.pending.clear();
         d.last_damage.clear();
 
         d.memo.begin_frame();
         d.lazy_prev_rects.clear();
-        if !d.prev_lazy.is_empty()
-            && (input.click_edge
-                || input.right_click
-                || input.middle_click
-                || input.mouse_down
-                || input.scroll_y != 0.0
-                || input.scroll_x != 0.0
-                || d.capture.is_some()
-                || input.access_click.is_some()
-                || input.access_value.is_some())
-        {
+        if !d.prev_lazy.is_empty() && (input.needs_region_hit_test() || d.capture.is_some()) {
             let m = input.mouse;
             let cap = d.capture;
             let ac = input.access_click;
@@ -3745,7 +3780,7 @@ impl<P: Program> App<P> {
                 &mut d.access_info,
                 &mut d.capture,
                 &mut d.bindings,
-                &mut d.motions_pending,
+                &mut d.motion.pending,
                 &d.context,
                 &mut d.focus,
                 &mut d.focusables,
@@ -3754,8 +3789,8 @@ impl<P: Program> App<P> {
                 root,
                 std::mem::take(&mut d.ui_stack),
             );
-            ui.lazy_pairs = std::mem::take(&mut d.lazy_pairs);
-            ui.lazy_pairs.clear();
+            ui.lazy_slots = std::mem::take(&mut d.cur_lazy);
+            ui.lazy_slots.clear();
             ui.built_regions = std::mem::take(&mut d.built_regions);
             ui.built_regions.clear();
             ui.allow_lazy_memo = true;
@@ -3776,7 +3811,9 @@ impl<P: Program> App<P> {
             ui.ext.modal_focus = None;
             ui.edit_states = std::mem::take(&mut d.edit_states);
             ui.text_cache = Some(&d.text_cache);
+            ui.signal_column = std::mem::take(&mut d.signal_column);
             P::view(&mut self.model, &mut ui);
+            d.signal_column = ui.signal_column;
             if let Some(idx) = ui.focused_button {
                 let (id, sid) = {
                     let n = ui.arena.get(idx);
@@ -3814,14 +3851,14 @@ impl<P: Program> App<P> {
                 d.loc_counts,
                 d.fmt_buf,
                 d.ui_stack,
-                d.lazy_pairs,
+                d.cur_lazy,
                 d.built_regions,
                 d.region_nested_buf,
             ) = (
                 ui.loc_counts,
                 ui.fmt_buf,
                 ui.stack,
-                ui.lazy_pairs,
+                ui.lazy_slots,
                 ui.built_regions,
                 ui.region_nested_buf,
             );
@@ -3847,79 +3884,52 @@ impl<P: Program> App<P> {
         self.resubscribe();
 
         let d = &mut self.inner;
-        if !d.bindings.is_empty() {
-            let bindings = std::mem::take(&mut d.bindings);
-            let by_id: FastMap<NodeId, usize> =
-                d.arena.iter_alive().map(|(i, n)| (n.id, i)).collect();
-            for (id, bound) in &bindings {
-                let Some(&idx) = by_id.get(id) else {
-                    continue;
-                };
-                match bound {
-                    BoundValue::Text(s) => {
-                        let n = d.arena.get_mut(idx);
-                        n.text = d.interner.get_or_intern(&s.peek());
-                        n.own_hash = 0;
-                    }
-                    BoundValue::Number(s) => {
-                        let n = d.arena.get_mut(idx);
-                        n.value = s.peek();
-                        n.own_hash = 0;
-                    }
-                    BoundValue::Bool(s) => {
-                        let n = d.arena.get_mut(idx);
-                        n.checked = s.peek();
-                        n.own_hash = 0;
-                    }
-                    BoundValue::DerivedText(f) => {
-                        let n = d.arena.get_mut(idx);
-                        n.text = d.interner.get_or_intern(&f());
-                        n.own_hash = 0;
-                    }
-                }
-            }
+        let vp_rect = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
+        let (h0, m0) = (d.layout_cache.hits, d.layout_cache.misses);
+        let label_damage = d.update_signal_column(
+            vp_rect,
+            !theme_changed
+                && !had_msgs
+                && !input.has_events()
+                && input.mouse.is_none()
+                && d.last_hover.is_none()
+                && forced.is_empty()
+                && d.pending_force.is_empty(),
+        );
+        if label_damage.is_none() {
+            d.apply_bindings();
+            d.capture_signal_column();
         }
         (self.stats.memo_hits, self.stats.memo_misses) = (d.memo.hits, d.memo.misses);
 
-        let root_hash = hash_subtree_tracked(
-            &mut d.arena,
-            &d.styles,
-            &d.carets,
-            root,
-            &mut d.cur_contiguous,
-        );
+        let root_hash = if label_damage.is_some() {
+            d.arena.get(root).hash
+        } else {
+            hash_subtree_tracked(
+                &mut d.arena,
+                &d.styles,
+                &d.carets,
+                root,
+                &mut d.cur_contiguous,
+            )
+        };
         let n_nodes = d.arena.alive();
-        d.cur_lazy.clear();
-        if !d.lazy_pairs.is_empty() {
+        if !d.cur_lazy.is_empty() {
             d.cur_lazy.resize(n_nodes, u32::MAX);
-            for &(idx, slot) in &d.lazy_pairs {
-                d.cur_lazy[idx] = slot;
-            }
         }
         let hover_now = self.hover_at(input.mouse);
         let d = &mut self.inner;
-        let (hover_changed, identical, prev_m) = (
-            hover_now != d.last_hover,
-            d.last_root_hash == Some(root_hash),
-            d.motion_states.len(),
-        );
-        if prev_m != 0 {
-            let live: HashSet<_, BuildFastHasher> = d
-                .arena
-                .iter_alive()
-                .map(|(_, n)| n.motion_key)
-                .filter(|&k| k != 0)
-                .collect();
-            d.motion_states.retain(|k, _| live.contains(k));
-        }
+        let hover_changed = hover_now != d.last_hover;
+        let identical = d.last_root_hash == Some(root_hash);
+        let removed_motion = d.motion.index_and_prune();
         if !had_msgs
             && !input.has_events()
             && !hover_changed
             && identical
             && !has_unused_regions
-            && prev_m == d.motion_states.len()
-            && !self.has_active_motion()
-            && self.inner.pending_force.is_empty()
+            && !removed_motion
+            && !d.motion.is_active()
+            && d.pending_force.is_empty()
             && forced.is_empty()
         {
             if !self.inner.built_regions.is_empty() {
@@ -3938,79 +3948,41 @@ impl<P: Program> App<P> {
         let d = &mut self.inner;
         d.last_root_hash = Some(root_hash);
         marks[0] = ts();
-        let ((h0, m0), vp_rect) = (
-            (d.layout_cache.hits, d.layout_cache.misses),
-            Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h),
-        );
+        let has_motion = !d.motion.pending.is_empty();
+        let is_incremental = label_damage.is_some();
+        let mut damage = if let Some(damage) = label_damage {
+            damage
+        } else {
+            d.cur_rects.clear();
+            d.cur_rects.resize(n_nodes, Rect::EMPTY);
+            d.cur_order.clear();
+            d.cur_order.reserve(n_nodes);
+            d.cur_measured.clear();
+            d.cur_measured.resize(n_nodes, MeasuredSlot::default());
+            let can_skip = !has_motion && !d.last_had_motion && d.customs.is_empty();
+            arrange_with_floating_flat(d, root, vp_rect, flow_children, can_skip);
 
-        d.cur_rects.clear();
-        d.cur_rects.resize(n_nodes, Rect::EMPTY);
-        d.cur_order.clear();
-        d.cur_order.reserve(n_nodes);
-        d.cur_measured.clear();
-        d.cur_measured.resize(n_nodes, MeasuredSlot::default());
-        let has_motion = !d.motion_states.is_empty() || !d.motions_pending.is_empty();
-        let can_skip = !has_motion && !d.last_had_motion && d.customs.is_empty();
-        arrange_with_floating_flat(d, root, vp_rect, flow_children, can_skip);
-
-        if has_motion {
-            let pending = std::mem::take(&mut d.motions_pending);
-            for (idx, n) in d.arena.as_slice().iter().enumerate() {
-                let key = n.motion_key;
-                if key == 0 {
-                    continue;
-                }
-                let t = d.cur_rects[idx];
-                let vals = [t.x as f64, t.y as f64, t.w as f64, t.h as f64];
-                let sp = d
-                    .motion_states
-                    .entry(key)
-                    .or_insert_with(|| vals.map(|v| Spring::new(v, v)));
-                if let Some((_, tmpl)) = pending.iter().find(|(k, _)| *k == key) {
-                    for s in sp.iter_mut() {
-                        (s.stiffness, s.damping) = (tmpl.stiffness, tmpl.damping);
-                    }
-                }
-                for (s, v) in sp.iter_mut().zip(vals) {
-                    s.target = v;
-                    s.step_exact(1.0 / 60.0);
-                }
-                d.cur_rects[idx] = Rect::new(
-                    sp[0].x as f32,
-                    sp[1].x as f32,
-                    sp[2].x.max(0.0) as f32,
-                    sp[3].x.max(0.0) as f32,
-                );
+            if has_motion {
+                d.motion.advance(d.arena.as_slice(), &mut d.cur_rects);
             }
-        }
 
-        let mut damage = diff_flat(
-            &d.prev_rects,
-            d.prev_arena.as_slice(),
-            d.arena.as_slice(),
-            &d.cur_rects,
-            &d.prev_contiguous,
-            &d.cur_contiguous,
-            &d.prev_lazy,
-            &d.cur_lazy,
-            can_skip,
-        );
+            diff_flat(
+                &d.prev_rects,
+                d.prev_arena.as_slice(),
+                d.arena.as_slice(),
+                &d.cur_rects,
+                &d.prev_contiguous,
+                &d.cur_contiguous,
+                &d.prev_lazy,
+                &d.cur_lazy,
+                can_skip,
+            )
+        };
         if theme_changed {
             self.renderer.clear = d.ext.theme.background;
             damage.add(vp_rect);
         }
-        if !forced.is_empty() || !d.pending_force.is_empty() {
-            let pending_force = std::mem::take(&mut d.pending_force);
-            let cur_nodes = d.arena.as_slice();
-            for id in forced.into_iter().chain(pending_force) {
-                if let Some(pos) = cur_nodes.iter().position(|n| n.id == id) {
-                    damage.add(d.cur_rects[pos]);
-                }
-                if let Some(r) = d.rect_of_id(id) {
-                    damage.add(r);
-                }
-            }
-        }
+        d.add_requested_damage(forced, &mut damage);
         if hover_changed {
             if let Some(r) = d.last_hover.and_then(|id| d.rect_of_id(id)) {
                 damage.add(r);
@@ -4077,7 +4049,7 @@ impl<P: Program> App<P> {
         } else {
             damage.bounds()
         };
-        if d.cpu_render && !identical {
+        if d.cpu_render && !identical && d.scene_has_clips {
             std::mem::swap(&mut d.scene, &mut d.previous_scene);
         }
         d.scene.clear();
@@ -4174,7 +4146,12 @@ impl<P: Program> App<P> {
         );
         if d.cpu_render {
             if !identical {
-                add_clip_damage(&d.previous_scene, &d.scene, vp_rect, &mut damage);
+                let previous = if d.scene_has_clips {
+                    &d.previous_scene[..]
+                } else {
+                    &[]
+                };
+                add_clip_damage(previous, &d.scene, vp_rect, &mut damage);
             }
             d.next_shadows.extend(
                 d.scene
@@ -4226,6 +4203,7 @@ impl<P: Program> App<P> {
             (&d.scaled_batches[..], &d.scaled_scene[..])
         };
         let batch_count = batches.len();
+        d.scene_has_clips = batches.iter().any(|batch| batch.kind == BatchKind::Clip);
         d.last_damage.extend_from_slice(&damage.rects);
         marks[2] = ts();
         device.set_clear(self.renderer.clear);
@@ -4259,14 +4237,14 @@ impl<P: Program> App<P> {
         d.prev_arena_epoch = d.prev_arena_epoch.wrapping_add(1).max(1);
         // Previous-frame hit testing and damage still refer to the old slots.
         // Compact only when the new frame is ready to become the retained one.
-        d.memo.end_frame(&mut d.cur_lazy, &d.lazy_pairs);
+        d.memo.end_frame(&mut d.cur_lazy);
 
-        std::mem::swap(&mut d.prev_rects, &mut d.cur_rects);
-        std::mem::swap(&mut d.prev_order, &mut d.cur_order);
-        std::mem::swap(&mut d.prev_contiguous, &mut d.cur_contiguous);
-        std::mem::swap(&mut d.prev_measured, &mut d.cur_measured);
+        d.swap_layout_buffers();
         std::mem::swap(&mut d.prev_lazy, &mut d.cur_lazy);
         d.arena_holds_prev = true;
+        if !is_incremental {
+            d.signal_column.commit(&d.prev_measured);
+        }
         d.last_had_motion = has_motion;
         d.retained_cell.take();
         d.prev_rects_cell.take();
@@ -4432,233 +4410,6 @@ impl<P: Program> App<P> {
                 _ => None,
             })
             .collect()
-    }
-
-    /// Live accessibility tree data for this frame: built-in widgets get
-    /// roles/labels from their kind+text; custom widgets override via
-    /// `CustomWidget::accessibility`. Platform adapters (e.g.
-    /// `to_accesskit_node`, feature `accesskit`) consume this list.
-    pub fn accessibility_tree(&self) -> Vec<AccessNode> {
-        fn emit_node(
-            d: &AppInner,
-            node: &Node,
-            rect: Option<Rect>,
-            parent: Option<NodeId>,
-            out: &mut Vec<AccessNode>,
-        ) -> Option<NodeId> {
-            let id = node.id;
-            if let Some(rect) = rect {
-                let mapped = d
-                    .access_info
-                    .get(&id)
-                    .map(|i| (i.role, i.label.clone()))
-                    .or_else(|| {
-                        let t = || d.interner.resolve(node.text).to_owned();
-                        Some(match node.kind {
-                            Kind::Button | Kind::Checkbox => (AccessRole::Button, t()),
-                            Kind::Slider => (AccessRole::Slider, t()),
-                            Kind::Progress => (
-                                AccessRole::ProgressBar,
-                                format!("{:.0}%", node.value.clamp(0.0, 1.0) * 100.0),
-                            ),
-                            Kind::TextInput => (AccessRole::TextInput, t()),
-                            Kind::Label => (AccessRole::Text, t()),
-                            _ => return None,
-                        })
-                    });
-                if let Some((role, label)) = mapped {
-                    let focusable = node.is_keyboard_button()
-                        || node.kind == Kind::TextInput
-                        || (node.kind == Kind::Container && d.focusables.contains(&id))
-                        || d.customs.get(&id).is_some_and(|w| w.focusable());
-                    out.push(AccessNode {
-                        id,
-                        parent,
-                        role,
-                        label,
-                        rect,
-                        focused: d.focus == Some(id),
-                        disabled: node.is_disabled(),
-                        focusable,
-                    });
-                    return Some(id);
-                }
-            }
-            parent
-        }
-        fn walk_template(
-            d: &AppInner,
-            e: &RegionEntry,
-            origin: Option<Rect>,
-            k: usize,
-            parent: Option<NodeId>,
-            out: &mut Vec<AccessNode>,
-        ) {
-            let nodes = e.cached_nodes();
-            let local_rects = e.cached_local_rects();
-            let node = &nodes[k];
-            let rect = origin.and_then(|o| {
-                local_rects
-                    .get(k)
-                    .map(|lr| Rect::new(o.x + lr.x, o.y + lr.y, lr.w, lr.h))
-            });
-            let np = emit_node(d, node, rect, parent, out);
-            let mut c = node.first_child();
-            while let Some(ci) = c {
-                walk_template(d, e, origin, ci, np, out);
-                c = nodes[ci].next_sibling();
-            }
-        }
-        fn walk(d: &AppInner, idx: usize, parent: Option<NodeId>, out: &mut Vec<AccessNode>) {
-            let node = d.arena.get(idx);
-            if let Some(slot) = d.arena_lazy_slot(idx) {
-                let e = &d.memo.entries[slot];
-                walk_template(d, e, d.rect_of_id(node.id), 0, parent, out);
-                return;
-            }
-            let np = emit_node(d, node, d.rect_of_id(node.id), parent, out);
-            let mut c = node.first_child();
-            while let Some(ci) = c {
-                walk(d, ci, np, out);
-                c = d.arena.get(ci).next_sibling();
-            }
-        }
-        let mut out = Vec::new();
-        if self.inner.arena.alive() > 0 {
-            walk(&self.inner, self.inner.last_root, None, &mut out);
-        }
-        out
-    }
-
-    /// Wire-ready snapshot of the whole arena tree for the patch protocol: every node with parent link, kind, resolved
-    /// text, laid-out rect and style, in DFS order. Empty before the
-    /// first frame.
-    pub fn arena_snapshot(&self) -> Vec<NodeSnapshot> {
-        fn walk_template(
-            d: &AppInner,
-            e: &RegionEntry,
-            origin: Rect,
-            k: usize,
-            parent: Option<NodeId>,
-            si: usize,
-            out: &mut Vec<NodeSnapshot>,
-        ) {
-            let nodes = e.cached_nodes();
-            let local_rects = e.cached_local_rects();
-            let n = &nodes[k];
-            let lr = local_rects.get(k).copied().unwrap_or(Rect::EMPTY);
-            out.push(NodeSnapshot {
-                id: n.id,
-                parent,
-                sibling_index: si,
-                kind: n.kind,
-                text: d.interner.resolve(n.text).to_owned(),
-                rect: Rect::new(origin.x + lr.x, origin.y + lr.y, lr.w, lr.h),
-                style: d.styles.get(n.style).clone(),
-                value: n.value,
-                checked: n.checked,
-            });
-            let (mut c, mut i) = (n.first_child(), 0);
-            while let Some(ci) = c {
-                walk_template(d, e, origin, ci, Some(n.id), i, out);
-                c = nodes[ci].next_sibling();
-                i += 1;
-            }
-        }
-        fn walk(
-            d: &AppInner,
-            idx: usize,
-            parent: Option<NodeId>,
-            si: usize,
-            out: &mut Vec<NodeSnapshot>,
-        ) {
-            let n = d.arena.get(idx);
-            if let Some(slot) = d.arena_lazy_slot(idx) {
-                let e = &d.memo.entries[slot];
-                let origin = d.rect_of_id(n.id).unwrap_or(Rect::EMPTY);
-                walk_template(d, e, origin, 0, parent, si, out);
-                return;
-            }
-            out.push(NodeSnapshot {
-                id: n.id,
-                parent,
-                sibling_index: si,
-                kind: n.kind,
-                text: d.interner.resolve(n.text).to_owned(),
-                rect: d.rect_of_id(n.id).unwrap_or(Rect::EMPTY),
-                style: d.styles.get(n.style).clone(),
-                value: n.value,
-                checked: n.checked,
-            });
-            for (i, c) in children(&d.arena, idx).into_iter().enumerate() {
-                walk(d, c, Some(n.id), i, out);
-            }
-        }
-        let mut out = Vec::new();
-        if self.inner.arena.alive() > 0 {
-            walk(&self.inner, self.inner.last_root, None, 0, &mut out);
-        }
-        out
-    }
-
-    /// Indented inspector dump of the last frame's tree (kind, rect, text) —
-    /// Floem-inspector-style debugging for tests and tooling.
-    pub fn debug_tree(&self) -> String {
-        if self.inner.arena.alive() == 0 {
-            return "(no frame yet)".to_owned();
-        }
-        fn walk_template(
-            d: &AppInner,
-            e: &RegionEntry,
-            origin: Option<Rect>,
-            k: usize,
-            depth: usize,
-            out: &mut String,
-        ) {
-            let nodes = e.cached_nodes();
-            let local_rects = e.cached_local_rects();
-            let n = &nodes[k];
-            let short: String = d.interner.resolve(n.text).chars().take(28).collect();
-            let rect = origin.and_then(|o| {
-                local_rects
-                    .get(k)
-                    .map(|lr| Rect::new(o.x + lr.x, o.y + lr.y, lr.w, lr.h))
-            });
-            out.push_str(&format!(
-                "{}{:?} {:?} {:?}\n",
-                "  ".repeat(depth),
-                n.kind,
-                rect,
-                short
-            ));
-            let mut c = n.first_child();
-            while let Some(ci) = c {
-                walk_template(d, e, origin, ci, depth + 1, out);
-                c = nodes[ci].next_sibling();
-            }
-        }
-        fn walk(d: &AppInner, idx: usize, depth: usize, out: &mut String) {
-            let n = d.arena.get(idx);
-            if let Some(slot) = d.arena_lazy_slot(idx) {
-                let e = &d.memo.entries[slot];
-                walk_template(d, e, d.rect_of_id(n.id), 0, depth, out);
-                return;
-            }
-            let short: String = d.interner.resolve(n.text).chars().take(28).collect();
-            out.push_str(&format!(
-                "{}{:?} {:?} {:?}\n",
-                "  ".repeat(depth),
-                n.kind,
-                d.rect_of_id(n.id),
-                short
-            ));
-            for c in children(&d.arena, idx) {
-                walk(d, c, depth + 1, out);
-            }
-        }
-        let mut s = String::new();
-        walk(&self.inner, self.inner.last_root, 0, &mut s);
-        s
     }
 }
 
@@ -4854,27 +4605,6 @@ impl<P: Program> TestHarness<P> {
         self.app.frame(&FrameInput::default());
         true
     }
-    /// Deterministic indented rendering of the accessibility tree
-    /// (parent-link depth), suitable for snapshot assertions.
-    pub fn a11y_snapshot(&self) -> String {
-        let (nodes, mut s) = (self.access_nodes(), String::new());
-        for n in &nodes {
-            let (mut d, mut cur) = (0usize, n.parent);
-            while let Some(pid) = cur {
-                d += 1;
-                cur = nodes.iter().find(|m| m.id == pid).and_then(|m| m.parent);
-            }
-            s.push_str(&format!("{}{:?} {:?}", "  ".repeat(d), n.role, n.label));
-            if n.focused {
-                s.push_str(" [focused]");
-            }
-            if n.disabled {
-                s.push_str(" [disabled]");
-            }
-            s.push('\n');
-        }
-        s
-    }
 }
 
 fn word_range(text: &str, at: usize) -> std::ops::Range<usize> {
@@ -5028,6 +4758,25 @@ fn arrange_with_floating_flat(
     let arrange_sub = |d: &mut AppInner, idx, rect, allow_skip| {
         if irui_layout::USES_BUILT_IN_LAYOUT {
             arrange_builtin(d, idx, rect, allow_skip);
+            return;
+        }
+        #[cfg(feature = "taffy-layout")]
+        if !has_floating && d.scroll_offsets.is_empty() && d.customs.is_empty() {
+            irui_layout::taffy_layout::arrange_taffy_with(
+                &d.arena,
+                &d.styles,
+                &d.interner,
+                &mut d.text_cache,
+                &mut d.layout_cache,
+                idx,
+                rect,
+                None,
+                Some(&mut d.taffy),
+                |index, bounds| {
+                    d.cur_rects[index] = bounds;
+                    d.cur_order.push(index as u32);
+                },
+            );
             return;
         }
         // Scrolled subtrees still use the built-in layout for intrinsic content sizing.
@@ -5247,6 +4996,61 @@ mod tests {
         for bad in [0.0, -1.0, f32::NAN] {
             app.set_scale_factor(bad);
             assert_eq!((app.scale_factor(), app.renderer.w), (1.0, 100));
+        }
+    }
+
+    #[cfg(feature = "taffy-layout")]
+    #[test]
+    fn retained_taffy_matches_fresh_solves_across_edits() {
+        #[derive(Clone)]
+        struct Form(&'static str, bool, f32);
+        impl ImmediateApp for Form {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.column(Style::default().width(self.2), |ui| {
+                    ui.label(self.0);
+                    if self.1 {
+                        ui.button("Save");
+                    }
+                });
+                if !self.1 {
+                    ui.button("Save");
+                }
+            }
+        }
+        let make = || App::<Immediate<Form>>::new(Form("one", true, 90.0), Size::new(200.0, 160.0));
+        let (mut retained, mut fresh) = (make(), make());
+        for form in [
+            Form("one", true, 90.0),
+            Form("two", true, 90.0),
+            Form("several words that need to wrap", true, 90.0),
+            Form("short", true, 90.0),
+            Form("short", false, 90.0),
+            Form("short", false, 160.0),
+            Form("one", true, 90.0),
+        ] {
+            retained.model = form.clone();
+            fresh.model = form;
+            fresh.inner.taffy = None;
+            retained.frame(&FrameInput::default());
+            fresh.frame(&FrameInput::default());
+            assert!(retained.inner.taffy.is_some());
+            assert_eq!(retained.arena_snapshot(), fresh.arena_snapshot());
+            assert_eq!(retained.last_damage_rects(), fresh.last_damage_rects());
+            assert_eq!(retained.scene(), fresh.scene());
+            assert_eq!(retained.renderer.fb, fresh.renderer.fb);
+            for viewport in [retained.viewport, Size::new(220.0, 160.0)] {
+                let same_size = viewport == retained.viewport;
+                retained.resize(viewport);
+                assert_eq!(retained.inner.taffy.is_some(), same_size);
+                fresh.resize(viewport);
+                fresh.inner.taffy = None;
+                retained.frame(&FrameInput::default());
+                fresh.frame(&FrameInput::default());
+                assert_eq!(retained.arena_snapshot(), fresh.arena_snapshot());
+                assert_eq!(retained.last_damage_rects(), fresh.last_damage_rects());
+                assert_eq!(retained.scene(), fresh.scene());
+                assert_eq!(retained.renderer.fb, fresh.renderer.fb);
+            }
         }
     }
 

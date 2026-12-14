@@ -147,6 +147,42 @@ fn hover_over_an_overflowing_cached_button_matches_a_fresh_frame() {
 }
 
 #[test]
+fn inspection_preserves_parentage_and_geometry_on_skips_and_region_replay() {
+    view_app!(Options, (), |_, ui| {
+        ui.label("header");
+        for index in 0..32 {
+            ui.reactive(index, |ui| {
+                ui.column(Style::default(), |ui| {
+                    let mut selected = true;
+                    ui.toggle(&mut selected, format!("option {index}"));
+                });
+            });
+        }
+    });
+    let mut harness = TestHarness::<Options>::new((), Size::new(480.0, 1000.0));
+    let nodes = harness.access_nodes();
+    let arena = harness.app.arena_snapshot();
+    let layout = harness.layout_snapshot();
+    let snapshot = harness.a11y_snapshot();
+    assert_eq!(nodes.len(), 65);
+    for [toggle, label] in nodes[1..].as_chunks::<2>().0 {
+        assert!(toggle.focusable);
+        assert_eq!(label.parent, Some(toggle.id));
+    }
+    assert!(snapshot.contains("\n  Text \"option 31\"\n"));
+    for repaint in [false, true, false] {
+        if repaint {
+            harness.app.request_repaint(ROOT_ID);
+        }
+        assert_eq!(harness.frame(&idle()).skipped, !repaint);
+        assert_eq!(harness.access_nodes(), nodes);
+        assert_eq!(harness.app.arena_snapshot(), arena);
+        assert_eq!(harness.layout_snapshot(), layout);
+        assert_eq!(harness.a11y_snapshot(), snapshot);
+    }
+}
+
+#[test]
 fn accessibility_survives_reuse() {
     let mut app = App::<RowsApp>::new(Rows::new(3), Size::new(400.0, 300.0));
     app.frame(&idle());

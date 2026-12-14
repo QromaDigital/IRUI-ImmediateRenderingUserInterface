@@ -16,7 +16,7 @@ permissions:
 jobs:
   software-cadence:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       BASE_SHA: ${{ github.event.pull_request.base.sha }}
       BEFORE_SHA: ${{ github.event.before }}
@@ -31,12 +31,12 @@ jobs:
       - name: Build identical native fixtures on the base and candidate
         shell: bash
         run: |
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/irui-native-target"
           bin="$RUNNER_TEMP/irui-native-bin"
           output="$RUNNER_TEMP/irui-native-runs"
           mkdir -p "$bin" "$output"
           printf 'build\tcommit\n' > "$output/revisions.tsv"
           build() {
+            local -x CARGO_TARGET_DIR="$RUNNER_TEMP/irui-native-target/$2"
             cargo +stable build --manifest-path "$1/Cargo.toml" --locked --release --no-default-features --features softbuffer,shaped-text --example bench_native
             cp "$CARGO_TARGET_DIR/release/examples/bench_native" "$bin/$2"
             printf '%s\t%s\n' "$2" "$3" >> "$output/revisions.tsv"

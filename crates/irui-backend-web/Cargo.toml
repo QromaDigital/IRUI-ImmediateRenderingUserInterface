@@ -1,6 +1,6 @@
 [package]
 name = "irui-backend-web"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 4 web target: binary arena-patch protocol plus LiveView DOM projection (consumer session projecting patches to HTML), no_std+alloc."
@@ -15,4 +15,4 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 # Pure no_std+alloc: the protocol layer must compile for
 # wasm32-unknown-unknown with no std surface.
-irui-core = { path = "../irui-core", version = "0.2.0", default-features = false }
+irui-core = { path = "../irui-core", version = "0.2.1", default-features = false }

@@ -10,7 +10,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use core::cell::Cell;
-use core::cell::RefCell;
+use core::cell::{Ref, RefCell};
 use core::hash::{BuildHasher, Hasher};
 
 pub use crate::geom::*;
@@ -293,6 +293,10 @@ impl<T> Arena<T> {
     #[inline]
     pub fn capacity(&self) -> usize {
         self.slots.capacity()
+    }
+    /// Makes room for at least `additional` more values without reallocating.
+    pub fn reserve(&mut self, additional: usize) {
+        self.slots.reserve(additional);
     }
     /// Stores `v` and returns its slot index.
     #[inline]
@@ -937,9 +941,17 @@ impl TextSystem for DefaultTextSystem {
 /// clocks or live logs never grow memory without bound.
 const MAX_TEXT_CACHE_ENTRIES: usize = 65_536;
 
+#[derive(Default)]
+struct EditorMetrics {
+    font_bits: u32,
+    bytes: usize,
+    fragments: FastMap<String, Size>,
+}
+
 /// `(text, font_size)` -> measured/shaped text. This is the cache that makes
 /// repeated frames measure text in O(1) regardless of string length growth.
 pub struct TextCache {
+    editor: RefCell<EditorMetrics>,
     map: FastMap<(InternId, u32, u32), Rc<ShapedText>>,
     sizes: FastMap<(InternId, u32, u32), Size>,
     wrapped: FastMap<(InternId, u32, u32), Vec<InternId>>,
@@ -956,6 +968,7 @@ pub struct TextCache {
 impl Default for TextCache {
     fn default() -> Self {
         Self {
+            editor: RefCell::default(),
             map: FastMap::default(),
             sizes: FastMap::default(),
             wrapped: FastMap::default(),
@@ -982,13 +995,46 @@ impl TextCache {
     pub fn measure_any(&self, s: &str, fs: f32) -> f32 {
         self.active_system().measure(s, fs).w
     }
+    /// Exact unwrapped editor measurements, without interning transient line prefixes.
+    #[doc(hidden)]
+    pub fn measure_editor(&self, text: &str, font_size: f32) -> Size {
+        const MAX_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_FRAGMENTS: usize = 2048;
+        let system = self.active_system();
+        if !system.stable_glyphs() || text.len() > MAX_BYTES {
+            return system.measure(text, font_size);
+        }
+        let font_bits = font_size.to_bits();
+        {
+            let editor = self.editor.borrow();
+            if editor.font_bits == font_bits {
+                if let Some(&size) = editor.fragments.get(text) {
+                    return size;
+                }
+            }
+        }
+        let size = system.measure(text, font_size);
+        let mut editor = self.editor.borrow_mut();
+        if editor.font_bits != font_bits
+            || editor.bytes + text.len() > MAX_BYTES
+            || editor.fragments.len() >= MAX_FRAGMENTS
+        {
+            editor.fragments.clear();
+            editor.font_bits = font_bits;
+            editor.bytes = 0;
+        }
+        editor.bytes += text.len();
+        editor.fragments.insert(text.to_owned(), size);
+        size
+    }
     /// Number of cached entries.
     pub fn len(&self) -> usize {
         (self.sizes.len() + self.fast_len).max(self.map.len())
+            + self.editor.borrow().fragments.len()
     }
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.sizes.is_empty() && self.fast_len == 0 && self.map.is_empty()
+        self.len() == 0
     }
     /// Use a custom shaping backend for measurement (and glyph rasterization
     /// where the backend provides it). Clears cached measurements.
@@ -998,6 +1044,7 @@ impl TextCache {
     }
     /// Drops every cached measurement.
     pub fn clear(&mut self) {
+        *self.editor.get_mut() = EditorMetrics::default();
         self.map.clear();
         self.sizes.clear();
         self.wrapped.clear();
@@ -1652,6 +1699,12 @@ impl<T: Clone + PartialEq> Signal<T> {
     pub fn peek(&self) -> T {
         self.inner.borrow().0.clone()
     }
+    /// Borrows the value without cloning it or recording a dependency.
+    /// Drop the borrow before writing to this signal, including through a clone.
+    #[inline]
+    pub fn peek_ref(&self) -> Ref<'_, T> {
+        Ref::map(self.inner.borrow(), |state| &state.0)
+    }
     /// How many times the value has changed.
     #[inline]
     pub fn version(&self) -> u64 {
@@ -1800,6 +1853,9 @@ mod tests {
             c.fetch_add(1, SeqCst);
         });
         let s = Signal::new(1i32);
+        let (value, untracked) = track(|| *s.peek_ref());
+        assert_eq!(value, 1);
+        assert!(untracked.is_empty());
         let (v, deps) = track(|| s.get());
         let before = n.load(SeqCst);
         s.set(1);

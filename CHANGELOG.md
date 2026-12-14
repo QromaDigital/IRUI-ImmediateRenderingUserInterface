@@ -2,6 +2,23 @@
 
 Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.2.1] — 2026-12-14
+
+### Added
+
+- Find widgets by exact accessibility label and optional role with
+  `irui tree --label` or the `irui_find` MCP tool. Matches include node IDs and ancestry.
+- Perfetto frame spans report what triggered the frame and which phases ran.
+- A standalone browser LiveView counter demonstrates binary events and scene patches.
+- Set `IRUI_PRESENT_MODE=mailbox` to opt into Mailbox on supported GPU surfaces.
+  FIFO remains the default and fallback.
+
+### Changed
+
+- Reduce work in large reactive lists, accessibility snapshots, editor undo
+  and selection, Taffy layout, GPU uploads, screenshots and terminal redraws.
+- Start the README and guide with the windowed counter.
+
 ## [0.2.0] — 2026-12-12
 
 ### Upgrading from 0.1

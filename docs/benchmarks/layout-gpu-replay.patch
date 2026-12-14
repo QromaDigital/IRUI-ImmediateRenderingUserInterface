@@ -1,0 +1,461 @@
+diff --git a/examples/bench_support/mod.rs b/target/layout-replay/device/src/bench_support.rs
+copy from examples/bench_support/mod.rs
+copy to target/layout-replay/device/src/bench_support.rs
+diff --git a/examples/bench_workloads.rs b/target/layout-replay/device/src/main.rs
+copy from examples/bench_workloads.rs
+copy to target/layout-replay/device/src/main.rs
+--- a/examples/bench_workloads.rs
++++ b/target/layout-replay/device/src/main.rs
+@@ -1,5 +1,13 @@
+ //! Headless dashboard, input, resize, animation, and churn workloads.
+ mod bench_support;
++mod gpu;
++mod error;
++mod wgpu_resources;
++use error::GpuError;
++use gpu::WgpuRenderer;
++use std::cell::RefCell;
++thread_local!{static TIMINGS:RefCell<Vec<(&'static str,f64)>>=RefCell::new(Vec::with_capacity(10000));}
++fn mark(name:&'static str,start:std::time::Instant){let micros=start.elapsed().as_secs_f64()*1e6;TIMINGS.with_borrow_mut(|times|times.push((name,micros)));}
+
+ use bench_support::{configure_text, measure};
+ use irui::*;
+@@ -225,8 +233,14 @@
+ #[cfg(feature = "window")]
+ fn gpu() {
+     let mut app = App::<Immediate<Dashboard>>::new(Dashboard::default(), Size::new(WIDTH, HEIGHT));
+-    let mut renderer =
+-        WgpuRenderer::new_offscreen(WIDTH as u32, HEIGHT as u32).expect("offscreen adapter");
++    let event_loop = winit::event_loop::EventLoop::new().unwrap();
++    let mut renderer = if std::env::args().any(|arg|arg=="--surface") {
++        let attrs=winit::window::Window::default_attributes().with_visible(false).with_inner_size(winit::dpi::PhysicalSize::new(WIDTH as u32,HEIGHT as u32));
++        let window=std::sync::Arc::new(event_loop.create_window(attrs).unwrap());
++        let instance=wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
++        let surface=instance.create_surface(window).unwrap();
++        WgpuRenderer::for_surface(&instance,surface,WIDTH as u32,HEIGHT as u32).unwrap()
++    } else { WgpuRenderer::new_offscreen(WIDTH as u32, HEIGHT as u32).expect("offscreen adapter") };
+     app.set_cpu_render(false);
+     app.register_image(
+         "telemetry",
+@@ -238,13 +252,14 @@
+         app.set_text_system(text.clone());
+         renderer.set_dynamic_text_system(text);
+     }
+-    let timestamps = renderer.enable_profiling();
++    let timestamps = false;
+     println!(
+         "adapter={} gpu_timestamps={timestamps}",
+         renderer.adapter_name
+     );
+     for (name, workload) in [
+         ("wgpu offscreen update", GpuWorkload::Update),
++        ("text churn", GpuWorkload::Update),
+         ("wgpu offscreen full redraw", GpuWorkload::FullRedraw),
+         (
+             "wgpu offscreen virtual table",
+@@ -252,10 +267,12 @@
+         ),
+     ] {
+         app.model.gpu = Some(workload);
++        app.model.long_churn = name=="text churn";
+         let mut submissions = Vec::with_capacity(FRAMES);
+         let mut draws = Vec::with_capacity(FRAMES);
+         let previous = renderer.frames_presented;
+         for index in 0..WARMUP + FRAMES {
++            if index == WARMUP { TIMINGS.with_borrow_mut(Vec::clear); }
+             app.model.tick += 1;
+             if let Some(GpuWorkload::Table(state)) = &mut app.model.gpu {
+                 state.scroll_to_row(32 + (index % 48) * 31);
+@@ -276,6 +293,13 @@
+             (WARMUP + FRAMES) as u64
+         );
+         bench_support::report(name, submissions);
++        TIMINGS.with_borrow(|times| {
++            for key in ["build","atlas_upload","serialize","acquire","present"] {
++                let samples:Vec<_>=times.iter().filter_map(|&(phase,time)|(phase==key).then_some(time)).collect();
++                if !samples.is_empty() {bench_support::report(key,samples);}
++            }
++            println!("resets {}",times.iter().filter(|(name,_)|*name=="reset").count());
++        });
+         if timestamps {
+             assert_eq!(draws.len(), FRAMES);
+             bench_support::report(&format!("{name} (device draw)"), draws);
+diff --git a/examples/bench_workloads.rs b/target/layout-replay/device/src/bin/device-proof.rs
+copy from examples/bench_workloads.rs
+copy to target/layout-replay/device/src/bin/device-proof.rs
+--- a/examples/bench_workloads.rs
++++ b/target/layout-replay/device/src/bin/device-proof.rs
+@@ -1,5 +1,13 @@
+ //! Headless dashboard, input, resize, animation, and churn workloads.
+-mod bench_support;
++#[path="../bench_support.rs"] mod bench_support;
++#[path="../gpu.rs"] mod gpu;
++#[path="../error.rs"] mod error;
++#[path="../wgpu_resources.rs"] mod wgpu_resources;
++use error::GpuError;
++use gpu::WgpuRenderer;
++use std::cell::RefCell;
++thread_local!{static TIMINGS:RefCell<Vec<(&'static str,f64)>>=RefCell::new(Vec::with_capacity(10000));}
++fn mark(name:&'static str,start:std::time::Instant){let micros=start.elapsed().as_secs_f64()*1e6;TIMINGS.with_borrow_mut(|times|times.push((name,micros)));}
+
+ use bench_support::{configure_text, measure};
+ use irui::*;
+@@ -225,8 +233,14 @@
+ #[cfg(feature = "window")]
+ fn gpu() {
+     let mut app = App::<Immediate<Dashboard>>::new(Dashboard::default(), Size::new(WIDTH, HEIGHT));
+-    let mut renderer =
+-        WgpuRenderer::new_offscreen(WIDTH as u32, HEIGHT as u32).expect("offscreen adapter");
++    let event_loop = winit::event_loop::EventLoop::new().unwrap();
++    let mut renderer = if std::env::args().any(|arg|arg=="--surface") {
++        let attrs=winit::window::Window::default_attributes().with_visible(false).with_inner_size(winit::dpi::PhysicalSize::new(WIDTH as u32,HEIGHT as u32));
++        let window=std::sync::Arc::new(event_loop.create_window(attrs).unwrap());
++        let instance=wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
++        let surface=instance.create_surface(window).unwrap();
++        WgpuRenderer::for_surface(&instance,surface,WIDTH as u32,HEIGHT as u32).unwrap()
++    } else { WgpuRenderer::new_offscreen(WIDTH as u32, HEIGHT as u32).expect("offscreen adapter") };
+     app.set_cpu_render(false);
+     app.register_image(
+         "telemetry",
+@@ -238,13 +252,14 @@
+         app.set_text_system(text.clone());
+         renderer.set_dynamic_text_system(text);
+     }
+-    let timestamps = renderer.enable_profiling();
++    let timestamps = false;
+     println!(
+         "adapter={} gpu_timestamps={timestamps}",
+         renderer.adapter_name
+     );
+     for (name, workload) in [
+         ("wgpu offscreen update", GpuWorkload::Update),
++        ("text churn", GpuWorkload::Update),
+         ("wgpu offscreen full redraw", GpuWorkload::FullRedraw),
+         (
+             "wgpu offscreen virtual table",
+@@ -252,10 +267,12 @@
+         ),
+     ] {
+         app.model.gpu = Some(workload);
++        app.model.long_churn = name=="text churn";
+         let mut submissions = Vec::with_capacity(FRAMES);
+         let mut draws = Vec::with_capacity(FRAMES);
+         let previous = renderer.frames_presented;
+         for index in 0..WARMUP + FRAMES {
++            if index == WARMUP { TIMINGS.with_borrow_mut(Vec::clear); }
+             app.model.tick += 1;
+             if let Some(GpuWorkload::Table(state)) = &mut app.model.gpu {
+                 state.scroll_to_row(32 + (index % 48) * 31);
+@@ -264,6 +281,7 @@
+             let frame = app.frame_with(&FrameInput::default(), &mut renderer);
+             let elapsed = start.elapsed().as_secs_f64() * 1e6;
+             assert!(!frame.skipped);
++            record(&app,&renderer.read_offscreen().unwrap().2);
+             if index >= WARMUP {
+                 submissions.push(elapsed);
+                 if let Some(gpu_us) = renderer.last_gpu_us() {
+@@ -276,9 +294,26 @@
+             (WARMUP + FRAMES) as u64
+         );
+         bench_support::report(name, submissions);
++        TIMINGS.with_borrow(|times| {
++            for key in ["build","atlas_upload","serialize","acquire","present"] {
++                let samples:Vec<_>=times.iter().filter_map(|&(phase,time)|(phase==key).then_some(time)).collect();
++                if !samples.is_empty() {bench_support::report(key,samples);}
++            }
++            println!("resets {}",times.iter().filter(|(name,_)|*name=="reset").count());
++        });
+         if timestamps {
+             assert_eq!(draws.len(), FRAMES);
+             bench_support::report(&format!("{name} (device draw)"), draws);
+         }
+     }
+ }
++
++fn record<Model: ImmediateApp>(app: &App<Immediate<Model>>, pixels: &[u8]) {
++    use std::io::Write;
++    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(std::env::var("PROOF").unwrap()).unwrap();
++    let data = format!("{:?} {:?} {:?} {:?}",app.arena_snapshot(),app.scene(),app.scene_texts(),app.last_damage_rects());
++    for bytes in [data.as_bytes(), pixels] {
++        file.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
++        file.write_all(bytes).unwrap();
++    }
++}
+diff --git a/crates/irui-backend-gpu/src/gpu.rs b/target/layout-replay/device/src/gpu.rs
+copy from crates/irui-backend-gpu/src/gpu.rs
+copy to target/layout-replay/device/src/gpu.rs
+--- a/crates/irui-backend-gpu/src/gpu.rs
++++ b/target/layout-replay/device/src/gpu.rs
+@@ -1253,6 +1253,7 @@
+     }
+
+     fn glyph_instances(&mut self, items: &[DisplayItem], inr: &Interner) {
++        let start=std::time::Instant::now();
+         self.instances.clear();
+         self.instances.reserve(items.len());
+         let has_image = |k: u64| {
+@@ -1272,6 +1273,7 @@
+                 self.target_size,
+                 has_image,
+             );
++            crate::mark("build",start);
+             return;
+         }
+         build_instances(
+@@ -1298,12 +1300,16 @@
+     fn draw_into(&mut self, view: &TextureView) {
+         #[cfg(feature = "shaped-text")]
+         if let Some(atlas) = &mut self.dynamic {
++            let start=std::time::Instant::now();
+             atlas.upload(&self.queue);
++            crate::mark("atlas_upload",start);
+         }
+         if !self.instances.is_empty() {
+             const STRIDE: usize = InstanceData::STRIDE;
+             let reallocated = self.ensure_vbuf((self.instances.len() * STRIDE) as u64);
++            let start=std::time::Instant::now();
+             let bytes = InstanceData::upload_bytes(&self.instances);
++            crate::mark("serialize",start);
+             let vbuf = self.vbuf.as_ref().unwrap();
+             if reallocated || self.prev_instance_bytes.len() != bytes.len() {
+                 self.queue.write_buffer(vbuf, 0, &bytes);
+diff --git a/crates/irui-backend-gpu/src/glyph_atlas.rs b/target/layout-replay/device/src/glyph_atlas.rs
+copy from crates/irui-backend-gpu/src/glyph_atlas.rs
+copy to target/layout-replay/device/src/glyph_atlas.rs
+--- a/crates/irui-backend-gpu/src/glyph_atlas.rs
++++ b/target/layout-replay/device/src/glyph_atlas.rs
+@@ -225,6 +225,7 @@
+                 break;
+             }
+             self.entries.clear();
++            crate::mark("reset",std::time::Instant::now());
+             self.shaped_entries.clear();
+             self.shelf = Shelf::default();
+             self.pixels[(shelf::ATLAS_SIZE[0] * shelf::RESERVED_ROWS) as usize..].fill(0);
+diff --git a/crates/irui-backend-gpu/src/glyph_atlas_shelf.rs b/target/layout-replay/device/src/glyph_atlas_shelf.rs
+copy from crates/irui-backend-gpu/src/glyph_atlas_shelf.rs
+copy to target/layout-replay/device/src/glyph_atlas_shelf.rs
+diff --git a/crates/irui-backend-gpu/src/error.rs b/target/layout-replay/device/src/error.rs
+copy from crates/irui-backend-gpu/src/error.rs
+copy to target/layout-replay/device/src/error.rs
+diff --git a/crates/irui-backend-gpu/src/wgpu_resources.rs b/target/layout-replay/device/src/wgpu_resources.rs
+copy from crates/irui-backend-gpu/src/wgpu_resources.rs
+copy to target/layout-replay/device/src/wgpu_resources.rs
+--- a/crates/irui-backend-gpu/src/wgpu_resources.rs
++++ b/target/layout-replay/device/src/wgpu_resources.rs
+@@ -251,13 +251,17 @@
+     cfg: Option<&SurfaceConfiguration>,
+     draw: impl FnOnce(&TextureView),
+ ) {
++    let start=Instant::now();
+     match surface.get_current_texture() {
+         wgpu::CurrentSurfaceTexture::Success(frame)
+         | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
++            crate::mark("acquire",start);
+             let view = tex_view(&frame.texture);
+             draw(&view);
+             drop(view);
++            let start=Instant::now();
+             q.present(frame);
++            crate::mark("present",start);
+         }
+         wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+             if let Some(c) = cfg {
+diff --git a/target/layout-replay/probe/Cargo.toml b/target/layout-replay/probe/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/target/layout-replay/probe/Cargo.toml
+@@ -0,0 +1,16 @@
++[package]
++name = "view-probe"
++version = "0.0.0"
++edition = "2021"
++[workspace]
++[dependencies]
++irui = { path = "../../..", default-features = false, features = ["automation", "shaped-text", "grapheme", "rope"] }
++irui-backend-web = { path = "../../../crates/irui-backend-web" }
++[features]
++taffy = ["irui/taffy-layout"]
++[patch.crates-io]
++cosmic-text = { git = "https://github.com/pop-os/cosmic-text.git", rev = "8195b1160ea3aaa7c0fd1b079158de808dc027fb" }
++[profile.release]
++lto = "fat"
++codegen-units = 1
++panic = "abort"
+diff --git a/target/layout-replay/device/Cargo.toml b/target/layout-replay/device/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/target/layout-replay/device/Cargo.toml
+@@ -0,0 +1,25 @@
++[package]
++name = "device-probe"
++version = "0.0.0"
++edition = "2021"
++[workspace]
++[features]
++default = ["shaped-text", "window"]
++window = []
++shaped-text = []
++[dependencies]
++irui = {path="../../..",default-features=false,features=["shaped-text", "grapheme", "rope"]}
++irui-core = {path="../../../crates/irui-core"}
++irui-frontends = {path="../../../crates/irui-frontends"}
++wgpu = "31"
++bytemuck = { version = "1.14", features = ["derive"] }
++pollster = "1.0"
++winit = "0.30"
++[patch.crates-io]
++cosmic-text = { git = "https://github.com/pop-os/cosmic-text.git", rev = "8195b1160ea3aaa7c0fd1b079158de808dc027fb" }
++wayland-scanner = { path="../../../vendor/wayland-scanner" }
++sctk-adwaita = { path="../../../vendor/sctk-adwaita" }
++[profile.release]
++lto = "fat"
++codegen-units = 1
++panic = "abort"
+diff --git a/target/layout-replay/probe/src/main.rs b/target/layout-replay/probe/src/main.rs
+new file mode 100644
+--- /dev/null
++++ b/target/layout-replay/probe/src/main.rs
+@@ -0,0 +1,62 @@
++use irui::*;
++use irui_backend_web::{diff,liveview::LiveView};
++use std::{time::Instant,hint::black_box,rc::Rc};
++struct Rows { rows: Vec<String>, tick: usize }
++impl ImmediateApp for Rows {
++    fn ui(&mut self, ui:&mut Ui<'_, NoMsg>) {
++        ui.column(Style::default(),|ui| {
++            ui.label(format!("tick {}",self.tick));
++            for text in &self.rows { ui.button(text); }
++        });
++    }
++}
++fn time<Output>(name:&str,mut work:impl FnMut()->Output) {
++    let mut samples=Vec::new();
++    for step in 0..27 {
++        let start=Instant::now();
++        let result=black_box(work());
++        let elapsed=start.elapsed().as_secs_f64()*1e3;
++        if step>=3 {samples.push(elapsed);}
++        drop(result);
++    }
++    samples.sort_by(f64::total_cmp);
++    println!("{name} {:.4} {:.4}",samples[11],samples[22]);
++}
++fn main() {
++    let source=std::fs::read_to_string("Cargo.lock").unwrap();
++    let model=Rows{rows:source.lines().filter(|line|!line.is_empty()).take(2000).map(str::to_owned).collect(),tick:0};
++    assert_eq!(model.rows.len(),2000);
++    let size=Size::new(3840.,2160.);
++    let mut app=App::<Immediate<Rows>>::new(model,size);
++    app.set_text_system(Rc::new(CosmicTextSystem::new()));
++    let input=FrameInput::default();
++    app.frame(&input);
++    let old=app.arena_snapshot();
++    time("change-one",|| {app.model.tick+=1;app.frame(&input)});
++    let mut pointer=0;
++    time("pointer",|| {pointer+=1;app.frame(&FrameInput{mouse:Some(Point::new(35.,(pointer*33%2000) as f32)),..Default::default()})});
++    time("snapshot",||app.arena_snapshot());
++    let new=app.arena_snapshot();
++    let mut live=LiveView::new();
++    live.apply_patch(&diff(&[],&new,(size.w,size.h))).unwrap();
++    time("web-diff",||diff(&old,&new,(size.w,size.h)));
++    time("html",||live.html());
++    time("tree",||app.accessibility_tree());
++    time("tree-json",||automation::tree_json(&app.accessibility_tree()).to_string());
++    app.resize(size);
++    app.frame(&input);
++    let damage=Damage{rects:vec![Rect::new(0.,0.,size.w,size.h)]};
++    let mut renderer=CpuRenderer::new(3840,2160,app.renderer.clear);
++    time("paint-4k",||renderer.render_with_assets(app.scene(),app.interner(),&damage,app.text_cache().system(),Some(app.images())));
++    let mut surface=vec![0u32;renderer.fb.len()];
++    time("masked-copy-4k",|| {for (dst,src) in surface.iter_mut().zip(&renderer.fb){*dst=*src & 0x00ffffff;} black_box(&surface);});
++    time("grab-4k",||automation::screenshot(&app));
++    let (_,_,rgb)=automation::screenshot(&app);
++    assert_eq!(rgb.len(),3840*2160*3);
++    time("base64-4k",||automation::base64_encode(&rgb));
++    let path=std::env::args().nth(1).unwrap();
++    std::fs::write(format!("{path}.rgb"),&rgb).unwrap();
++    std::fs::write(format!("{path}.b64"),automation::base64_encode(&rgb)).unwrap();
++    app.set_cpu_render(false);
++    time("full-frame-no-raster",||{app.resize(size);app.frame(&input)});
++}
+diff --git a/target/layout-replay/probe/src/bin/layout-proof.rs b/target/layout-replay/probe/src/bin/layout-proof.rs
+new file mode 100644
+--- /dev/null
++++ b/target/layout-replay/probe/src/bin/layout-proof.rs
+@@ -0,0 +1,75 @@
++use irui::*;
++use irui_backend_web::{diff,liveview::LiveView};
++use std::{time::Instant,hint::black_box,rc::Rc};
++struct Rows { rows: Vec<String>, tick: usize }
++impl ImmediateApp for Rows {
++    fn ui(&mut self, ui:&mut Ui<'_, NoMsg>) {
++        ui.column(Style::default(),|ui| {
++            ui.label(format!("tick {}",self.tick));
++            for text in &self.rows { ui.button(text); }
++        });
++    }
++}
++fn time<Output>(name:&str,mut work:impl FnMut()->Output) {
++    let mut samples=Vec::new();
++    for step in 0..27 {
++        let start=Instant::now();
++        let result=black_box(work());
++        let elapsed=start.elapsed().as_secs_f64()*1e3;
++        if step>=3 {samples.push(elapsed);}
++        drop(result);
++    }
++    samples.sort_by(f64::total_cmp);
++    println!("{name} {:.4} {:.4}",samples[11],samples[22]);
++}
++fn main() {
++    let source=std::fs::read_to_string("Cargo.lock").unwrap();
++    let model=Rows{rows:source.lines().filter(|line|!line.is_empty()).take(2000).map(str::to_owned).collect(),tick:0};
++    assert_eq!(model.rows.len(),2000);
++    let size=Size::new(3840.,2160.);
++    let mut app=App::<Immediate<Rows>>::new(model,size);
++    app.set_text_system(Rc::new(CosmicTextSystem::new()));
++    let input=FrameInput::default();
++    app.frame(&input);
++    snapshot(&app);
++    let old=app.arena_snapshot();
++    time("change-one",|| {app.model.tick+=1;app.frame(&input);snapshot(&app);});
++    let mut pointer=0;
++    time("pointer",|| {pointer+=1;app.frame(&FrameInput{mouse:Some(Point::new(35.,(pointer*33%2000) as f32)),..Default::default()});snapshot(&app);});
++    time("snapshot",||app.arena_snapshot());
++    let new=app.arena_snapshot();
++    let mut live=LiveView::new();
++    live.apply_patch(&diff(&[],&new,(size.w,size.h))).unwrap();
++    time("web-diff",||diff(&old,&new,(size.w,size.h)));
++    time("html",||live.html());
++    time("tree",||app.accessibility_tree());
++    time("tree-json",||automation::tree_json(&app.accessibility_tree()).to_string());
++    app.resize(size);
++    app.frame(&input);
++    snapshot(&app);
++    let damage=Damage{rects:vec![Rect::new(0.,0.,size.w,size.h)]};
++    let mut renderer=CpuRenderer::new(3840,2160,app.renderer.clear);
++    time("paint-4k",||renderer.render_with_assets(app.scene(),app.interner(),&damage,app.text_cache().system(),Some(app.images())));
++    let mut surface=vec![0u32;renderer.fb.len()];
++    time("masked-copy-4k",|| {for (dst,src) in surface.iter_mut().zip(&renderer.fb){*dst=*src & 0x00ffffff;} black_box(&surface);});
++    time("grab-4k",||automation::screenshot(&app));
++    let (_,_,rgb)=automation::screenshot(&app);
++    assert_eq!(rgb.len(),3840*2160*3);
++    time("base64-4k",||automation::base64_encode(&rgb));
++    let path=std::env::args().nth(1).unwrap();
++    std::fs::write(format!("{path}.rgb"),&rgb).unwrap();
++    std::fs::write(format!("{path}.b64"),automation::base64_encode(&rgb)).unwrap();
++    app.set_cpu_render(false);
++    time("full-frame-no-raster",||{app.resize(size);app.frame(&input);record(&app,&[]);});
++}
++
++fn snapshot(app:&App<Immediate<Rows>>) { let mut bytes=Vec::with_capacity(app.renderer.fb.len()*4); for pixel in &app.renderer.fb { bytes.extend_from_slice(&pixel.to_le_bytes()); } record(app,&bytes); }
++fn record<Model: ImmediateApp>(app: &App<Immediate<Model>>, pixels: &[u8]) {
++    use std::io::Write;
++    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(std::env::var("PROOF").unwrap()).unwrap();
++    let data = format!("{:?} {:?} {:?} {:?}",app.arena_snapshot(),app.scene(),app.scene_texts(),app.last_damage_rects());
++    for bytes in [data.as_bytes(), pixels] {
++        file.write_all(&(bytes.len() as u64).to_le_bytes()).unwrap();
++        file.write_all(bytes).unwrap();
++    }
++}

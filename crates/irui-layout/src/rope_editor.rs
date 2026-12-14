@@ -3,7 +3,7 @@
 //! edits on large documents. Convert with `to_string` via `text()`.
 
 use irui_core::core::KeyAction;
-use irui_core::text_doc::{DocumentRevision, Pos};
+use irui_core::text_doc::{collect_range, DocumentRevision, Pos};
 use ropey::Rope;
 use std::borrow::Cow;
 
@@ -164,13 +164,35 @@ impl irui_core::text_doc::Document for RopeEditor {
         if i >= self.rope.len_lines() {
             return Cow::Borrowed("");
         }
-        match Cow::from(self.rope.line(i)) {
-            Cow::Borrowed(b) => Cow::Borrowed(b.trim_end_matches(is_break)),
-            Cow::Owned(mut o) => {
-                o.truncate(o.trim_end_matches(is_break).len());
-                Cow::Owned(o)
+        line_text(self.rope.line(i))
+    }
+    fn text_range(&self, from: Pos, to: Pos) -> String {
+        if from >= to || from.line >= self.line_count() {
+            return String::new();
+        }
+        if from.line == to.line {
+            let line = self.line(from.line);
+            return line
+                .get(from.col..to.col.min(line.len()))
+                .unwrap_or_default()
+                .to_owned();
+        }
+        if to.line < self.line_count()
+            && from.col <= self.line(from.line).len()
+            && to.col <= self.line(to.line).len()
+        {
+            let start = self.rope.line_to_byte(from.line) + from.col;
+            let end = self.rope.line_to_byte(to.line) + to.col;
+            if let Some(slice) = self.rope.get_byte_slice(start..end) {
+                let text = String::from(slice);
+                if !text.contains('\r')
+                    && str_indices::lines_lf::count_breaks(&text) == to.line - from.line
+                {
+                    return text;
+                }
             }
         }
+        collect_range(from, to, self.rope.lines_at(from.line).map(line_text))
     }
     fn replace(&mut self, from: Pos, to: Pos, with: &str) -> bool {
         let at =
@@ -179,6 +201,16 @@ impl irui_core::text_doc::Document for RopeEditor {
         self.replace_chars(s, e, with);
         self.cursor = self.cursor.min(self.rope.len_bytes());
         true
+    }
+}
+
+fn line_text(line: ropey::RopeSlice<'_>) -> Cow<'_, str> {
+    match Cow::from(line) {
+        Cow::Borrowed(text) => Cow::Borrowed(text.trim_end_matches(is_break)),
+        Cow::Owned(mut text) => {
+            text.truncate(text.trim_end_matches(is_break).len());
+            Cow::Owned(text)
+        }
     }
 }
 
@@ -198,6 +230,45 @@ impl Default for RopeEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranges_preserve_byte_columns_and_normalize_line_endings() {
+        use irui_core::text_doc::Document;
+        for separator in [
+            "\n", "\r\n", "\r", "\u{b}", "\u{c}", "\u{85}", "\u{2028}", "\u{2029}",
+        ] {
+            let middle = "界".repeat(1600);
+            let editor = RopeEditor::new(format!("éab{separator}{middle}{separator}אב"));
+            assert_eq!(
+                editor.text_range(Pos::new(0, 2), Pos::new(2, 2)),
+                format!("ab\n{middle}\nא")
+            );
+            assert_eq!(
+                editor.text_range(Pos::new(0, 1), Pos::new(2, 99)),
+                format!("\n{middle}\nאב")
+            );
+            assert_eq!(editor.text_range(Pos::new(2, 2), Pos::new(8, 0)), "ב");
+            assert_eq!(editor.text_range(Pos::new(2, 0), Pos::new(2, 3)), "");
+        }
+    }
+
+    #[test]
+    fn mixed_line_break_ranges_match_line_by_line_extraction() {
+        use irui_core::text_doc::Document;
+        let editor = RopeEditor::new(format!(
+            "a\n{}\n\r\nb\u{2028}c\rd\u{85}e\n",
+            "界".repeat(1600)
+        ));
+        for first in 0..editor.line_count() {
+            for last in first + 1..editor.line_count() {
+                let from = Pos::new(first, editor.line(first).len());
+                let to = Pos::new(last, editor.line(last).len());
+                let expected =
+                    collect_range(from, to, (first..=last).map(|line| editor.line(line)));
+                assert_eq!(editor.text_range(from, to), expected, "{from:?}..{to:?}");
+            }
+        }
+    }
 
     #[test]
     fn rope_editor_operations_and_multibyte_move_end() {

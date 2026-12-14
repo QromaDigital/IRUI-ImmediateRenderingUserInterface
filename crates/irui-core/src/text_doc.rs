@@ -64,31 +64,43 @@ pub trait Document {
     }
     /// The text between two positions, lines joined by `\n`.
     fn text_range(&self, from: Pos, to: Pos) -> String {
-        let mut out = String::new();
-        for i in from.line..=to.line.min(self.line_count().saturating_sub(1)) {
-            let l = self.line(i);
-            let s = if i == from.line {
-                from.col.min(l.len())
-            } else {
-                0
-            };
-            let e = if i == to.line {
-                to.col.min(l.len())
-            } else {
-                l.len()
-            };
-            if i > from.line {
-                out.push('\n');
-            }
-            out.push_str(l.get(s..e.max(s)).unwrap_or(""));
-        }
-        out
+        collect_range(
+            from,
+            to,
+            (from.line..self.line_count()).map(|index| self.line(index)),
+        )
     }
+}
+
+/// Collect a range from an iterator starting at `from.line`, without line terminators.
+#[doc(hidden)]
+pub fn collect_range(from: Pos, to: Pos, lines: impl Iterator<Item = impl AsRef<str>>) -> String {
+    let mut out = String::new();
+    for (index, line) in (from.line..=to.line).zip(lines) {
+        let text = line.as_ref();
+        let start = if index == from.line {
+            from.col.min(text.len())
+        } else {
+            0
+        };
+        let end = if index == to.line {
+            to.col.min(text.len())
+        } else {
+            text.len()
+        };
+        if index > from.line {
+            out.push('\n');
+        }
+        out.push_str(text.get(start..end).unwrap_or(""));
+    }
+    out
 }
 
 const CHUNK_TARGET: usize = 256;
 const CHUNK_MAX: usize = 512;
 const SUPER_MAX: usize = 64;
+const SPARE_LINES: usize = 4 * CHUNK_TARGET;
+const SPARE_CAPACITY: usize = 256;
 
 #[derive(Debug, Clone)]
 struct SuperBlock {
@@ -113,6 +125,7 @@ impl SuperBlock {
 #[derive(Debug, Clone)]
 pub struct Lines {
     revision: DocumentRevision,
+    spare: Vec<String>,
     supers: VecDeque<SuperBlock>,
     /// Monotonic starting line index (`+ prefix_base`) of each superblock for O(log S) lookup.
     prefix: VecDeque<usize>,
@@ -145,6 +158,7 @@ impl Lines {
         Self {
             revision: DocumentRevision::fresh(),
             supers: VecDeque::from([SuperBlock::single(String::new())]),
+            spare: Vec::new(),
             prefix: VecDeque::from([0]),
             prefix_base: 0,
             total: 1,
@@ -271,17 +285,19 @@ impl Lines {
             }
             let sb = &mut self.supers[si];
             let ch_len = sb.chunks[ci].len();
-            if li == 0 && count >= ch_len && sb.chunks.len() > 1 {
-                sb.chunks.remove(ci);
-                sb.total -= ch_len;
-                self.total -= ch_len;
-                count -= ch_len;
-                self.rebuild_prefix_from(si + 1);
-                continue;
-            }
             let ch = &mut sb.chunks[ci];
-            let take = count.min(ch.len() - li);
-            ch.drain(li..li + take);
+            let take = count.min(ch_len - li);
+            let removed = ch.drain(li..li + take);
+            if self.max_lines.is_none() && self.spare.len() < SPARE_LINES {
+                for mut line in removed.take(SPARE_LINES - self.spare.len()) {
+                    if line.capacity() <= SPARE_CAPACITY {
+                        line.clear();
+                        self.spare.push(line);
+                    }
+                }
+            } else {
+                drop(removed);
+            }
             sb.total -= take;
             self.total -= take;
             count -= take;
@@ -423,6 +439,7 @@ impl Lines {
         Self {
             revision: DocumentRevision::fresh(),
             supers,
+            spare: Vec::new(),
             prefix,
             prefix_base: 0,
             total,
@@ -524,6 +541,19 @@ impl Document for Lines {
     fn dropped_lines(&self) -> u64 {
         self.dropped
     }
+    fn text_range(&self, from: Pos, to: Pos) -> String {
+        let Some((block, chunk, offset)) = self.locate(from.line) else {
+            return String::new();
+        };
+        let lines = self
+            .supers
+            .range(block..)
+            .flat_map(|block| &block.chunks)
+            .skip(chunk)
+            .flatten()
+            .skip(offset);
+        collect_range(from, to, lines)
+    }
     fn replace(&mut self, from: Pos, to: Pos, with: &str) -> bool {
         if self.read_only {
             return false;
@@ -535,7 +565,6 @@ impl Document for Lines {
             if let Some(nl) = with.find('\n') {
                 let second = &with[nl + 1..];
                 if !second.contains('\n') {
-                    // Single newline (Enter) fast path: O(1) local chunk insert.
                     let line = &mut self.supers[si].chunks[ci][li];
                     let mut next = String::with_capacity(second.len() + (line.len() - to.col));
                     next.push_str(second);
@@ -546,6 +575,7 @@ impl Document for Lines {
                     sb.chunks[ci].insert(li + 1, next);
                     sb.total += 1;
                     self.total += 1;
+                    self.rebuild_prefix_from(si + 1);
                     self.maybe_split(si, ci);
                     self.revision = DocumentRevision::fresh();
                     return true;
@@ -565,30 +595,23 @@ impl Document for Lines {
             head.truncate(from.col);
             head.push_str(first);
         }
-        let rest: Vec<&str> = parts.collect();
         if from.line != to.line {
             self.remove_lines(from.line + 1, to.line - from.line);
         }
-        if rest.is_empty() {
+        if first.len() == with.len() {
             if let Some((si, ci, li)) = self.locate(from.line) {
                 self.supers[si].chunks[ci][li].push_str(&tail);
             }
         } else {
-            let n = rest.len();
-            let new_lines: Vec<String> = rest
-                .into_iter()
-                .enumerate()
-                .map(|(i, p)| {
-                    if i + 1 == n {
-                        let mut s = String::with_capacity(p.len() + tail.len());
-                        s.push_str(p);
-                        s.push_str(&tail);
-                        s
-                    } else {
-                        String::from(p)
-                    }
-                })
-                .collect();
+            let mut new_lines = Vec::with_capacity(self.spare.len().min(with.len()));
+            let mut spare = self.spare.drain(..);
+            for part in parts {
+                let mut line = spare.next().unwrap_or_default();
+                line.push_str(part);
+                new_lines.push(line);
+            }
+            drop(spare);
+            new_lines.last_mut().unwrap().push_str(&tail);
             self.insert_lines(from.line + 1, new_lines);
         }
         self.revision = DocumentRevision::fresh();
@@ -600,7 +623,14 @@ impl Document for Lines {
 pub fn end_of_insert(at: Pos, s: &str) -> Pos {
     match s.rfind('\n') {
         None => Pos::new(at.line, at.col + s.len()),
-        Some(i) => Pos::new(at.line + s.matches('\n').count(), s.len() - i - 1),
+        Some(index) => {
+            let breaks = s.as_bytes()[..index]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count()
+                + 1;
+            Pos::new(at.line + breaks, s.len() - index - 1)
+        }
     }
 }
 
@@ -800,7 +830,11 @@ impl DocEdit {
         group: Group,
     ) -> bool {
         self.core.discard_stale(|&rev| rev == doc.revision());
-        let removed = doc.text_range(from, to);
+        let removed = if from == to {
+            String::new()
+        } else {
+            doc.text_range(from, to)
+        };
         if !doc.replace(from, to, with) {
             return false;
         }
@@ -1040,6 +1074,50 @@ mod tests {
         assert_eq!(e.selected_text(&d).unwrap(), d.text());
         e.set_cursor(&d, Pos::new(9, 99), false);
         assert_eq!(e.cursor(), Pos::new(3, 11));
+    }
+
+    #[test]
+    fn newline_updates_later_blocks_and_undo_restores_the_range() {
+        let boundary = CHUNK_TARGET * (SUPER_MAX / 2);
+        let original = alloc::format!("{}end\nlast", "row\n".repeat(boundary));
+        let mut doc = Lines::from_text(&original);
+        let mut edit = DocEdit::default();
+        edit.set_cursor(&doc, Pos::new(1, 1), false);
+        assert!(edit.paste(&mut doc, "\n"));
+        assert_eq!(doc.line(boundary), "row");
+        assert_eq!(doc.line(boundary + 1), "end");
+        assert_eq!(
+            doc.text_range(Pos::new(boundary, 1), Pos::new(boundary + 2, 2)),
+            "ow\nend\nla"
+        );
+        assert!(edit.undo(&mut doc));
+        assert_eq!(doc.text(), original);
+        assert_eq!(doc.line(boundary), "end");
+    }
+
+    #[test]
+    fn multiline_undo_reuses_only_bounded_empty_buffers() {
+        let original = ["head", "", "abc", &"x".repeat(SPARE_CAPACITY + 1), "tail"].join("\n");
+        let mut document = Lines::from_text(&original);
+        let mut edit = DocEdit::default();
+        edit.select_all(&document);
+        assert!(edit.paste(&mut document, "new"));
+        assert!(document
+            .spare
+            .iter()
+            .all(|line| line.is_empty() && line.capacity() <= SPARE_CAPACITY));
+        assert!(edit.undo(&mut document));
+        assert_eq!(document.text(), original);
+        assert!(edit.redo(&mut document));
+        assert_eq!(document.text(), "new");
+        assert!(document.replace(
+            Pos::default(),
+            Pos::default(),
+            &"a\n".repeat(SPARE_LINES + 5)
+        ));
+        assert!(document.replace(Pos::default(), Pos::new(SPARE_LINES + 5, 0), ""));
+        assert_eq!(document.text(), "new");
+        assert_eq!(document.spare.len(), SPARE_LINES);
     }
 
     #[test]

@@ -6,12 +6,180 @@
 //!
 //! `FontSystem::new()` scans system fonts (up to ~1s) — create once, share.
 
-use cosmic_text::{Attrs, Buffer, CacheKey, FontSystem, Metrics, Shaping, SwashCache, Wrap};
+use cosmic_text::{
+    Attrs, AttrsList, Buffer, CacheKey, Ellipsize, FontSystem, LayoutLine, Metrics, ShapeBuffer,
+    ShapeLine, ShapeSpan, ShapeWord, Shaping, SwashCache, Wrap,
+};
 use irui_core::core::{fnv1a, FastMap, GlyphImage, GlyphRef, OutlineCmd, Size, TextSystem};
 use std::sync::Mutex;
+use unicode_bidi::{BidiClass, BidiInfo};
 
 const MAX_RASTER_KEYS: usize = 4096;
 const MAX_SHAPED_RUNS: usize = 2048;
+const MAX_WORDS: usize = 2048;
+const MAX_WORD_BYTES: usize = 64;
+
+#[derive(Default)]
+struct DirectionalSpans {
+    by_direction: [FastMap<String, ShapeSpan>; 4],
+    bytes: usize,
+    count: usize,
+}
+
+impl DirectionalSpans {
+    fn width(&mut self, fs: &mut FontSystem, text: &str, px: f32) -> Option<f32> {
+        const MAX_BYTES: usize = 128 * 1024;
+        const MAX_SPANS: usize = 512;
+        let bidi = BidiInfo::new(text, None);
+        let [paragraph] = bidi.paragraphs.as_slice() else {
+            return None;
+        };
+        if bidi.original_classes.iter().any(|class| {
+            matches!(
+                class,
+                BidiClass::B
+                    | BidiClass::S
+                    | BidiClass::BN
+                    | BidiClass::LRE
+                    | BidiClass::RLE
+                    | BidiClass::LRO
+                    | BidiClass::RLO
+                    | BidiClass::PDF
+                    | BidiClass::LRI
+                    | BidiClass::RLI
+                    | BidiClass::FSI
+                    | BidiClass::PDI
+            )
+        }) {
+            return None;
+        }
+        let levels = bidi.reordered_levels(paragraph, paragraph.range.clone());
+        let rtl = paragraph.level.is_rtl();
+        let attrs = AttrsList::new(&Attrs::new());
+        let mut width = 0.0;
+        let mut start = 0;
+        for end in 1..=levels.len() {
+            let level = levels[start];
+            if end < levels.len() && levels[end] == level {
+                continue;
+            }
+            let fragment = &text[start..end];
+            let direction = 2 * usize::from(rtl) + usize::from(level.is_rtl());
+            let span = if let Some(span) = self.by_direction[direction].get(fragment) {
+                span
+            } else {
+                if fragment.len() > MAX_BYTES {
+                    return None;
+                }
+                if self.count >= MAX_SPANS || self.bytes + fragment.len() > MAX_BYTES {
+                    *self = Self::default();
+                }
+                let span = ShapeSpan::new(
+                    fs,
+                    fragment,
+                    &attrs,
+                    0..fragment.len(),
+                    rtl,
+                    level,
+                    Shaping::Advanced,
+                );
+                self.count += 1;
+                self.bytes += fragment.len();
+                self.by_direction[direction]
+                    .entry(fragment.to_owned())
+                    .or_insert(span)
+            };
+            let widths = span.words.iter().map(|word| word.width(px));
+            width += if rtl == level.is_rtl() {
+                widths.sum::<f32>()
+            } else {
+                widths.rev().sum::<f32>()
+            };
+            start = end;
+        }
+        Some(width)
+    }
+}
+
+struct AsciiWords {
+    attrs: AttrsList,
+    line: ShapeLine,
+    words: FastMap<String, ShapeWord>,
+}
+
+impl AsciiWords {
+    fn new(fs: &mut FontSystem, buffer: &mut Buffer) -> Self {
+        let attrs = Attrs::new();
+        buffer.set_text(" ", &attrs, Shaping::Advanced, None);
+        let line = buffer.line_shape(fs, 0).expect("single ASCII span").clone();
+        Self {
+            attrs: AttrsList::new(&attrs),
+            line,
+            words: FastMap::default(),
+        }
+    }
+
+    fn write_word(&mut self, fs: &mut FontSystem, token: &str, offset: usize, index: usize) {
+        let span = &mut self.line.spans[0];
+        let blank = token == " ";
+        let shaped = if let Some(shaped) = self.words.get(token) {
+            shaped
+        } else {
+            if self.words.len() >= MAX_WORDS {
+                self.words.clear();
+            }
+            let shaped = ShapeWord::new(
+                fs,
+                token,
+                &self.attrs,
+                0..token.len(),
+                span.level,
+                blank,
+                Shaping::Advanced,
+            );
+            self.words.entry(token.to_owned()).or_insert(shaped)
+        };
+        if index == span.words.len() {
+            span.words.push(shaped.clone());
+        } else {
+            span.words[index].blank = blank;
+            span.words[index].glyphs.clone_from(&shaped.glyphs);
+        }
+        for glyph in &mut span.words[index].glyphs {
+            glyph.start += offset;
+            glyph.end += offset;
+        }
+    }
+
+    fn shape(&mut self, fs: &mut FontSystem, text: &str) -> Option<&ShapeLine> {
+        let mut start = 0;
+        let mut count = 0;
+        for (end, _) in unicode_linebreak::linebreaks(text) {
+            if end < text.len()
+                && text.as_bytes()[end - 1].is_ascii_punctuation()
+                && text.as_bytes()[end].is_ascii_punctuation()
+            {
+                return None;
+            }
+            let word = text[start..end].trim_end_matches(' ');
+            if word.len() > MAX_WORD_BYTES {
+                return None;
+            }
+            if !word.is_empty() {
+                self.write_word(fs, word, start, count);
+                count += 1;
+                start += word.len();
+            }
+            while start < end {
+                self.write_word(fs, " ", start, count);
+                count += 1;
+                start += 1;
+            }
+        }
+        self.line.spans[0].words.truncate(count);
+        Some(&self.line)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct ShapedGlyphSlot {
@@ -36,6 +204,10 @@ struct Inner {
     fs: FontSystem,
     cache: SwashCache,
     scratch_buf: Buffer,
+    ascii_words: Option<AsciiWords>,
+    spans: DirectionalSpans,
+    layout_scratch: ShapeBuffer,
+    layout_lines: Vec<LayoutLine>,
     glyph_keys: FastMap<(char, u32), Option<(CacheKey, f32)>>,
     run_cache: FastMap<(u64, u32), (String, Vec<ShapedGlyphSlot>)>,
     scratch_alpha: Vec<u8>,
@@ -55,9 +227,91 @@ fn hash_cache_key(key: &CacheKey) -> u64 {
     fh.finish()
 }
 
+#[cfg(windows)]
+fn windows_fonts() -> Option<FontSystem> {
+    use cosmic_text::fontdb::Database;
+    use std::{env, fs, io, path::PathBuf, thread};
+
+    let workers = thread::available_parallelism().ok()?.get().min(6);
+    if workers == 1 {
+        return None;
+    }
+    let system = PathBuf::from(env::var_os("SYSTEMROOT")?).join("Fonts");
+    let mut directories = vec![system];
+    if let Ok(home) = env::var("USERPROFILE") {
+        let app_data = PathBuf::from(home).join("AppData");
+        for area in ["Local", "Roaming"] {
+            directories.push(
+                app_data
+                    .join(area)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Fonts"),
+            );
+        }
+    }
+    let mut files = Vec::new();
+    for dir in directories {
+        let entries = match fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        for entry in entries {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let path = entry.path();
+            if matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("ttf" | "ttc" | "otf" | "otc" | "TTF" | "TTC" | "OTF" | "OTC")
+            ) {
+                files.push(path);
+            }
+        }
+    }
+    if files.len() < workers {
+        return None;
+    }
+    let mut database = Database::new();
+    thread::scope(|scope| {
+        let mut batches = Vec::new();
+        for paths in files.chunks(files.len().div_ceil(workers)) {
+            batches.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        let mut batch = Database::new();
+                        for path in paths {
+                            batch.load_font_file(path).ok()?;
+                        }
+                        Some(batch)
+                    })
+                    .ok()?,
+            );
+        }
+        for batch in batches {
+            for face in batch.join().ok()??.faces() {
+                database.push_face_info(face.clone());
+            }
+        }
+        Some(())
+    })?;
+    database.set_monospace_family("Noto Sans Mono");
+    database.set_sans_serif_family("Open Sans");
+    database.set_serif_family("DejaVu Serif");
+    Some(FontSystem::new_with_locale_and_db(
+        sys_locale::get_locale()?,
+        database,
+    ))
+}
+
 impl CosmicTextSystem {
     /// Scans system fonts, which can take up to a second. Create once and share.
     pub fn new() -> Self {
+        #[cfg(windows)]
+        let mut fs = windows_fonts().unwrap_or_else(FontSystem::new);
+        #[cfg(not(windows))]
         let mut fs = FontSystem::new();
         let scratch_buf = Buffer::new(&mut fs, Metrics::new(14.0, 14.0 * 1.25));
         Self {
@@ -65,6 +319,10 @@ impl CosmicTextSystem {
                 fs,
                 cache: SwashCache::new(),
                 scratch_buf,
+                ascii_words: None,
+                spans: DirectionalSpans::default(),
+                layout_scratch: ShapeBuffer::default(),
+                layout_lines: Vec::new(),
                 glyph_keys: FastMap::default(),
                 run_cache: FastMap::default(),
                 scratch_alpha: Vec::new(),
@@ -109,6 +367,34 @@ impl CosmicTextSystem {
         self.inner.lock().expect("cosmic-text lock poisoned")
     }
 
+    fn ascii_line<'inner>(
+        inner: &'inner mut Inner,
+        text: &str,
+        px: f32,
+    ) -> Option<&'inner ShapeLine> {
+        if !(px > 0.0 && px * 1.25 <= 1_000_000.0)
+            || !text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+        {
+            return None;
+        }
+        let Inner {
+            fs,
+            scratch_buf,
+            ascii_words,
+            ..
+        } = inner;
+        if text.as_bytes().contains(&b' ') {
+            if let Some(line) = ascii_words
+                .get_or_insert_with(|| AsciiWords::new(fs, scratch_buf))
+                .shape(fs, text)
+            {
+                return Some(line);
+            }
+        }
+        scratch_buf.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        scratch_buf.line_shape(fs, 0)
+    }
+
     fn measure_inner(&self, text: &str, font_size: f32, max_w: Option<f32>) -> Size {
         if text.is_empty() && max_w.is_none() {
             return Size::new(0.0, font_size * 1.25);
@@ -119,16 +405,18 @@ impl CosmicTextSystem {
         };
         let mut inner = self.lock();
         let line_height = font_size * 1.25;
-        if wrap == Wrap::None
-            && font_size > 0.0
-            && line_height <= 1_000_000.0
-            && text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
-        {
-            let Inner {
-                fs, scratch_buf, ..
-            } = &mut *inner;
-            scratch_buf.set_text(text, &Attrs::new(), Shaping::Advanced, None);
-            if let Some(line) = scratch_buf.line_shape(fs, 0) {
+        if wrap == Wrap::None {
+            if text.len() >= 128
+                && !text.is_ascii()
+                && font_size > 0.0
+                && line_height <= 1_000_000.0
+            {
+                let Inner { fs, spans, .. } = &mut *inner;
+                if let Some(width) = spans.width(fs, text, font_size) {
+                    return Size::new(width.max(0.0), line_height);
+                }
+            }
+            if let Some(line) = Self::ascii_line(&mut inner, text, font_size) {
                 // shortcut: single unwrapped LTR line; bidirectional text needs visual ordering.
                 // Keep Cosmic Text's per-word and per-span addition order without positioning glyphs.
                 let width = line
@@ -180,10 +468,10 @@ impl CosmicTextSystem {
             .get(&run_key)
             .is_some_and(|(cached_text, _)| cached_text == text);
         if !hit {
-            Self::shape_into_scratch(inner, text, px, Wrap::None, 1_000_000.0);
             let mut slots = Vec::new();
-            for run in inner.scratch_buf.layout_runs() {
-                for g in run.glyphs {
+            let mut collect = |glyphs: &[cosmic_text::LayoutGlyph]| {
+                slots.reserve(glyphs.len());
+                for g in glyphs {
                     let phys = g.physical((0.0, 0.0), 1.0);
                     let key = phys.cache_key;
                     let key_u64 = hash_cache_key(&key);
@@ -199,7 +487,33 @@ impl CosmicTextSystem {
                         ch,
                     });
                 }
+            };
+            let hinting = inner.scratch_buf.hinting();
+            let mut scratch = std::mem::take(&mut inner.layout_scratch);
+            let mut lines = std::mem::take(&mut inner.layout_lines);
+            if let Some(line) = Self::ascii_line(inner, text, px) {
+                line.layout_to_buffer(
+                    &mut scratch,
+                    px,
+                    Some(1_000_000.0),
+                    Wrap::None,
+                    Ellipsize::None,
+                    None,
+                    &mut lines,
+                    None,
+                    hinting,
+                );
+                for run in &lines {
+                    collect(&run.glyphs);
+                }
+            } else {
+                Self::shape_into_scratch(inner, text, px, Wrap::None, 1_000_000.0);
+                for run in inner.scratch_buf.layout_runs() {
+                    collect(run.glyphs);
+                }
             }
+            inner.layout_scratch = scratch;
+            inner.layout_lines = lines;
             if inner.run_cache.len() >= MAX_SHAPED_RUNS {
                 inner.run_cache.clear();
             }
@@ -573,6 +887,56 @@ mod tests {
     }
 
     #[test]
+    fn directional_prefixes_match_full_layout() {
+        let system = CosmicTextSystem::new();
+        for prefix in ["office AV ", "\u{05d0}\u{05d1} "] {
+            let base = prefix.repeat(32);
+            let suffix = "(fr)- 123 \u{0633}\u{0644}\u{0627}\u{0645} AV \u{05d0}\u{05d1} 42  \t\u{2067}RTL\u{2069}\nnext";
+            for (end, _) in suffix.char_indices() {
+                let text = format!("{base}{}", &suffix[..end]);
+                for px in [13.0, 18.75] {
+                    let measured = system.measure(&text, px);
+                    let mut inner = system.lock();
+                    CosmicTextSystem::shape_into_scratch(
+                        &mut inner,
+                        &text,
+                        px,
+                        Wrap::None,
+                        1_000_000.0,
+                    );
+                    let (width, height) = CosmicTextSystem::measure_buf(&inner.scratch_buf, px);
+                    assert_eq!(measured, Size::new(width, height), "{text:?} at {px}");
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_discovery_preserves_font_order_and_defaults() {
+        let Some(parallel) = windows_fonts() else {
+            return;
+        };
+        let reference = FontSystem::new();
+        assert_eq!(parallel.locale(), reference.locale());
+        let faces = |system: &FontSystem| {
+            system
+                .db()
+                .faces()
+                .map(|face| (face.id, face.index, face.post_script_name.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(faces(&parallel), faces(&reference));
+        use cosmic_text::Family;
+        for family in [Family::Serif, Family::SansSerif, Family::Monospace] {
+            assert_eq!(
+                parallel.db().family_name(&family),
+                reference.db().family_name(&family)
+            );
+        }
+    }
+
+    #[test]
     fn single_line_measurement_matches_the_full_layout() {
         let system = CosmicTextSystem::new();
         let printable: String = (b' '..=b'~').map(char::from).collect();
@@ -603,6 +967,48 @@ mod tests {
                     Size::new(width, height),
                     "{text:?} at {font_size}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn reused_words_match_full_glyph_positions_and_keys() {
+        let system = CosmicTextSystem::new();
+        let mut inner = system.lock();
+        for px in [13.25, 18.0, 41.5] {
+            for text in [
+                "AVATAR office efficient",
+                "  office  AVATAR   ",
+                "a longer prefix office AVATAR",
+                "a ( b )  12.34  12:34 - next",
+                "!= |> -> foo-bar/baz ...",
+                "abc\t123",
+                "abc \u{627}\u{644} 123",
+                "123 \u{5d0}\u{5d1} (abc)",
+                "\u{301} office\nAVATAR",
+                &format!("{} office", "a".repeat(MAX_WORD_BYTES + 1)),
+            ] {
+                let key = CosmicTextSystem::ensure_shaped_run(&mut inner, text, px);
+                CosmicTextSystem::shape_into_scratch(&mut inner, text, px, Wrap::None, 1_000_000.0);
+                let mut expected = inner.scratch_buf.layout_runs().flat_map(|run| run.glyphs);
+                for slot in &inner.run_cache[&key].1 {
+                    let glyph = expected.next().expect(text);
+                    let physical = glyph.physical((0.0, 0.0), 1.0);
+                    assert_eq!(slot.key, physical.cache_key, "{text}");
+                    assert_eq!(
+                        (slot.x, slot.y),
+                        (physical.x as f32, physical.y as f32),
+                        "{text}"
+                    );
+                    assert_eq!(
+                        slot.ch,
+                        text.get(glyph.start..glyph.end)
+                            .and_then(|cluster| cluster.chars().next())
+                            .unwrap_or(' '),
+                        "{text}"
+                    );
+                }
+                assert!(expected.next().is_none(), "{text}");
             }
         }
     }

@@ -155,7 +155,7 @@ struct GpuImage {
 /// One instanced quad (Glacex-style): a shared unit-quad vertex buffer plus
 /// per-instance rect/color/uv/radius-kind data, expanded in the shader.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, bytemuck::NoUninit)]
 struct InstanceData {
     rect: [f32; 4],
     color: [f32; 4],
@@ -163,30 +163,18 @@ struct InstanceData {
     radius_kind: [f32; 2],
 }
 impl InstanceData {
-    #[inline]
-    fn write_bytes(&self, dst: &mut Vec<u8>) {
-        let mut buf = [0u8; 56];
-        let mut off = 0usize;
-        for f in [
-            self.rect[0],
-            self.rect[1],
-            self.rect[2],
-            self.rect[3],
-            self.color[0],
-            self.color[1],
-            self.color[2],
-            self.color[3],
-            self.uv_rect[0],
-            self.uv_rect[1],
-            self.uv_rect[2],
-            self.uv_rect[3],
-            self.radius_kind[0],
-            self.radius_kind[1],
-        ] {
-            buf[off..off + 4].copy_from_slice(&f.to_le_bytes());
-            off += 4;
+    const STRIDE: usize = core::mem::size_of::<Self>();
+
+    fn upload_bytes(instances: &[Self]) -> std::borrow::Cow<'_, [u8]> {
+        let bytes = bytemuck::cast_slice(instances);
+        if cfg!(target_endian = "little") {
+            return std::borrow::Cow::Borrowed(bytes);
         }
-        dst.extend_from_slice(&buf);
+        let mut little_endian = bytes.to_vec();
+        for component in little_endian.as_chunks_mut::<4>().0 {
+            component.reverse();
+        }
+        std::borrow::Cow::Owned(little_endian)
     }
 }
 
@@ -786,7 +774,6 @@ pub struct WgpuRenderer {
     vbuf_cap: u64,
     instances: Vec<InstanceData>,
     draw_cmds: Vec<DrawCmd>,
-    instance_bytes: Vec<u8>,
     prev_instance_bytes: Vec<u8>,
     surface: Option<SurfaceTarget>,
     offscreen: Option<(Texture, TextureView)>,
@@ -926,7 +913,7 @@ impl WgpuRenderer {
                 attributes: &[vattr(0, 0, Float32x2)],
             }),
             Some(wgpu::VertexBufferLayout {
-                array_stride: 56,
+                array_stride: InstanceData::STRIDE as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
                 attributes: &[
                     vattr(0, 1, Float32x4),
@@ -998,7 +985,6 @@ impl WgpuRenderer {
             vbuf_cap: 0,
             instances: Vec::new(),
             draw_cmds: Vec::new(),
-            instance_bytes: Vec::new(),
             prev_instance_bytes: Vec::new(),
             surface: None,
             offscreen: None,
@@ -1114,6 +1100,8 @@ impl WgpuRenderer {
     }
 
     /// Surface renderer for a winit window.
+    /// Set `IRUI_PRESENT_MODE=mailbox` before creation to prefer the newest
+    /// pending frame. Defaults to FIFO and uses FIFO if Mailbox is unavailable.
     pub fn for_surface(
         inst: &wgpu::Instance,
         surface: Surface<'static>,
@@ -1286,7 +1274,6 @@ impl WgpuRenderer {
                 self.target_size,
                 has_image,
             );
-            atlas.upload(&self.queue);
             return;
         }
         build_instances(
@@ -1310,24 +1297,23 @@ impl WgpuRenderer {
         );
     }
 
-    fn draw_into(&mut self, view: &TextureView, items: &[DisplayItem], inr: &Interner) {
-        self.glyph_instances(items, inr);
-        self.instance_bytes.clear();
+    fn draw_into(&mut self, view: &TextureView) {
+        #[cfg(feature = "shaped-text")]
+        if let Some(atlas) = &mut self.dynamic {
+            atlas.upload(&self.queue);
+        }
         if !self.instances.is_empty() {
-            self.instance_bytes.reserve(self.instances.len() * 56);
-            for inst in &self.instances {
-                inst.write_bytes(&mut self.instance_bytes);
-            }
-            let reallocated = self.ensure_vbuf(self.instance_bytes.len() as u64);
+            const STRIDE: usize = InstanceData::STRIDE;
+            let reallocated = self.ensure_vbuf((self.instances.len() * STRIDE) as u64);
+            let bytes = InstanceData::upload_bytes(&self.instances);
             let vbuf = self.vbuf.as_ref().unwrap();
-            if reallocated || self.prev_instance_bytes.len() != self.instance_bytes.len() {
-                self.queue.write_buffer(vbuf, 0, &self.instance_bytes);
+            if reallocated || self.prev_instance_bytes.len() != bytes.len() {
+                self.queue.write_buffer(vbuf, 0, &bytes);
                 self.prev_instance_bytes.clear();
-                self.prev_instance_bytes
-                    .extend_from_slice(&self.instance_bytes);
+                self.prev_instance_bytes.extend_from_slice(&bytes);
             } else {
-                let (cur, _) = self.instance_bytes.as_chunks::<56>();
-                let (prev, _) = self.prev_instance_bytes.as_chunks::<56>();
+                let (cur, _) = bytes.as_chunks::<STRIDE>();
+                let (prev, _) = self.prev_instance_bytes.as_chunks::<STRIDE>();
                 if let Some(first) = cur.iter().zip(prev).position(|(a, b)| a != b) {
                     let last_rev = cur
                         .iter()
@@ -1335,12 +1321,11 @@ impl WgpuRenderer {
                         .zip(prev.iter().rev())
                         .position(|(a, b)| a != b)
                         .unwrap();
-                    let start = first * 56;
-                    let end = (cur.len() - last_rev) * 56;
+                    let start = first * STRIDE;
+                    let end = (cur.len() - last_rev) * STRIDE;
                     self.queue
-                        .write_buffer(vbuf, start as u64, &self.instance_bytes[start..end]);
-                    self.prev_instance_bytes[start..end]
-                        .copy_from_slice(&self.instance_bytes[start..end]);
+                        .write_buffer(vbuf, start as u64, &bytes[start..end]);
+                    self.prev_instance_bytes[start..end].copy_from_slice(&bytes[start..end]);
                 }
             }
         } else {
@@ -1518,9 +1503,10 @@ impl GpuDevice for WgpuRenderer {
         WgpuRenderer::sync_images(self, images);
     }
     fn draw(&mut self, _: &[Batch], items: &[DisplayItem], inr: &Interner) {
+        self.glyph_instances(items, inr);
         if let Some((_, view)) = &self.offscreen {
             let view = view.clone();
-            self.draw_into(&view, items, inr);
+            self.draw_into(&view);
             return;
         }
         let Some(st) = self.surface.take() else {
@@ -1531,7 +1517,7 @@ impl GpuDevice for WgpuRenderer {
             &self.device.clone(),
             &self.queue.clone(),
             Some(&st.config),
-            |v| self.draw_into(v, items, inr),
+            |v| self.draw_into(v),
         );
         self.surface = Some(st);
     }
@@ -1556,11 +1542,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn instance_upload_preserves_little_endian_float_bits() {
+        let instance = InstanceData {
+            rect: [-0.0, 1.0, 2.0, 3.0],
+            color: [4.0, 5.0, 6.0, 7.0],
+            uv_rect: [8.0, 9.0, 10.0, 11.0],
+            radius_kind: [12.0, f32::from_bits(0x7fc0_1234)],
+        };
+        let instances = [instance; 2];
+        let bytes = InstanceData::upload_bytes(&instances);
+        let expected: Vec<_> = instance
+            .rect
+            .into_iter()
+            .chain(instance.color)
+            .chain(instance.uv_rect)
+            .chain(instance.radius_kind)
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_eq!(*bytes, expected.repeat(2));
+        if cfg!(target_endian = "little") {
+            assert_eq!(bytes.as_ptr(), instances.as_ptr().cast());
+        }
+    }
+
+    #[test]
+    fn mailbox_requires_opt_in_and_surface_support() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+        let mut caps = wgpu::SurfaceCapabilities {
+            present_modes: vec![Mailbox, Fifo],
+            ..Default::default()
+        };
+        let mode = |caps: &wgpu::SurfaceCapabilities, request| {
+            surface_config(caps, TextureFormat::Bgra8UnormSrgb, 900, 700, request).present_mode
+        };
+        assert_eq!(mode(&caps, None), Fifo);
+        assert_eq!(mode(&caps, Some("immediate")), Fifo);
+        assert_eq!(mode(&caps, Some("mailbox")), Mailbox);
+        caps.present_modes = vec![Immediate, Fifo];
+        assert_eq!(mode(&caps, Some("mailbox")), Fifo);
+    }
+
+    #[test]
     fn config_instances_wgsl_and_batches() {
         use wgpu::{CompositeAlphaMode as A, PresentMode as P, TextureFormat as F};
         let mut caps = wgpu::SurfaceCapabilities::default();
         caps.alpha_modes.clear();
-        let fb = surface_config(&caps, F::Bgra8Unorm, 0, 0);
+        let fb = surface_config(&caps, F::Bgra8Unorm, 0, 0, None);
         assert_eq!(
             (
                 fb.format,
@@ -1573,7 +1600,7 @@ mod tests {
         );
         caps.present_modes = vec![P::Mailbox, P::Fifo];
         caps.alpha_modes = vec![A::PreMultiplied, A::Opaque];
-        let pr = surface_config(&caps, F::Bgra8UnormSrgb, 31, 22);
+        let pr = surface_config(&caps, F::Bgra8UnormSrgb, 31, 22, None);
         assert_eq!(
             (
                 pr.format,
@@ -1693,20 +1720,12 @@ mod tests {
         gpu.draw(&[], &changed, &inr);
         assert_eq!(gpu.read_offscreen().unwrap().2, incremental);
 
-        let staging_ptrs = |gpu: &WgpuRenderer| {
-            let mut ptrs = [
-                gpu.instance_bytes.as_ptr(),
-                gpu.prev_instance_bytes.as_ptr(),
-            ];
-            ptrs.sort_unstable();
-            ptrs
-        };
         let instance_ptr = gpu.instances.as_ptr();
-        let upload_ptrs = staging_ptrs(&gpu);
+        let upload_ptr = gpu.prev_instance_bytes.as_ptr();
         for items in [&[][..], &small, &[][..], &small] {
             gpu.draw(&[], items, &inr);
             assert_eq!(gpu.instances.as_ptr(), instance_ptr);
-            assert_eq!(staging_ptrs(&gpu), upload_ptrs);
+            assert_eq!(gpu.prev_instance_bytes.as_ptr(), upload_ptr);
             assert_eq!(
                 &gpu.read_offscreen().unwrap().2,
                 if items.is_empty() { &clear } else { &exp }

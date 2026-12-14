@@ -1521,7 +1521,7 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                         }
                         covered = color.a == 255
                             && *radius <= 0.0
-                            && border.is_none()
+                            && border.is_none_or(|edge| edge.a == 255)
                             && rect.x <= base_l
                             && rect.y <= base_t
                             && rect.right() >= base_r
@@ -2563,6 +2563,22 @@ mod tests {
         assert!(!r.blit_rgba8(0, 0, 1, 1, &[255; 4]));
         assert_eq!(r.fb, [Color::BLACK.to_argb(); 4]);
         assert_eq!(r.pixels_written, 0);
+    }
+
+    #[test]
+    fn only_opaque_borders_can_cover_the_clear() {
+        let damage = dmg(Rect::new(0.0, 0.0, 12.0, 8.0));
+        let interner = Interner::new();
+        for alpha in [0, 128, 255] {
+            let border = Color::WHITE.with_alpha(alpha);
+            let items = [ri(0.0, 0.0, 12.0, 8.0, Color::BLACK, 0.0, Some(border))];
+            let mut renderer = CpuRenderer::new(12, 8, Color::BLACK);
+            renderer.fb.fill(Color::WHITE.to_argb());
+            renderer.render(&items, &interner, &damage);
+            assert_eq!(renderer.pixel(0, 0), Color::rgb(alpha, alpha, alpha));
+            assert_eq!(renderer.pixel(5, 4), Color::BLACK);
+            assert_eq!(renderer.pixels_written, if alpha == 255 { 96 } else { 192 });
+        }
     }
 
     #[test]

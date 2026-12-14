@@ -55,40 +55,138 @@ impl Spring {
     /// std-only: exp/cos/sin are libm, like the OKLab conversions.
     #[cfg(feature = "std")]
     pub fn step_exact(&mut self, dt: f64) -> bool {
-        if self.stiffness <= 0.0 || dt <= 0.0 {
-            return self.step(dt);
-        }
-        let (omega, a, v0) = (self.stiffness.sqrt(), self.x - self.target, self.v);
-        let zeta = self.damping / (2.0 * omega);
-        let (x, v) = if (zeta - 1.0).abs() < 1e-9 {
-            let (e, c) = ((-omega * dt).exp(), v0 + omega * a);
-            (self.target + e * (a + c * dt), e * (v0 - omega * c * dt))
-        } else if zeta < 1.0 {
-            let (wd, decay) = (
-                omega * (1.0 - zeta * zeta).sqrt(),
-                (-zeta * omega * dt).exp(),
-            );
-            let ((cos, sin), b) = (
-                ((wd * dt).cos(), (wd * dt).sin()),
-                (v0 + zeta * omega * a) / wd,
-            );
-            (
-                self.target + decay * (a * cos + b * sin),
-                decay * (v0 * cos - (a * wd + zeta * omega * b) * sin),
-            )
-        } else {
-            let r2 = -omega * (zeta + (zeta * zeta - 1.0).sqrt());
-            let r1 = self.stiffness / r2;
-            let a1 = (v0 - r2 * a) / (r1 - r2);
-            let (a2, e1, e2) = (a - a1, (r1 * dt).exp(), (r2 * dt).exp());
-            (self.target + a1 * e1 + a2 * e2, a1 * r1 * e1 + a2 * r2 * e2)
-        };
-        (self.x, self.v) = (x, v);
+        (self.x, self.v) =
+            SpringStep::new(self.stiffness, self.damping, dt).advance(self.x, self.v, self.target);
         !self.is_settled()
     }
     /// Whether the spring is close enough to its target, and slow enough, to stop animating.
     pub fn is_settled(&self) -> bool {
-        (self.x - self.target).abs() < 1e-4 && self.v.abs() < 1e-3
+        Self::at_rest(self.x, self.v, self.target)
+    }
+    /// Tests a position and velocity against the same thresholds as [`Self::is_settled`].
+    pub fn at_rest(position: f64, velocity: f64, target: f64) -> bool {
+        (position - target).abs() < 1e-4 && velocity.abs() < 1e-3
+    }
+}
+
+/// Coefficients for advancing any number of springs with the same tuning and time step.
+#[cfg(feature = "std")]
+pub struct SpringStep(Solution);
+
+#[cfg(feature = "std")]
+enum Solution {
+    Euler {
+        stiffness: f64,
+        damping: f64,
+        dt: f64,
+    },
+    Critical {
+        omega: f64,
+        decay: f64,
+        dt: f64,
+    },
+    Under {
+        frequency: f64,
+        drag: f64,
+        decay: f64,
+        cos: f64,
+        sin: f64,
+    },
+    Over {
+        slow: f64,
+        fast: f64,
+        slow_decay: f64,
+        fast_decay: f64,
+    },
+}
+
+#[cfg(feature = "std")]
+impl SpringStep {
+    /// Prepares the solution used by [`Spring::step_exact`].
+    pub fn new(stiffness: f64, damping: f64, dt: f64) -> Self {
+        if stiffness <= 0.0 || dt <= 0.0 {
+            return Self(Solution::Euler {
+                stiffness,
+                damping,
+                dt,
+            });
+        }
+        let omega = stiffness.sqrt();
+        let zeta = damping / (2.0 * omega);
+        Self(if (zeta - 1.0).abs() < 1e-9 {
+            Solution::Critical {
+                omega,
+                decay: (-omega * dt).exp(),
+                dt,
+            }
+        } else if zeta < 1.0 {
+            let frequency = omega * (1.0 - zeta * zeta).sqrt();
+            Solution::Under {
+                frequency,
+                drag: zeta * omega,
+                decay: (-zeta * omega * dt).exp(),
+                cos: (frequency * dt).cos(),
+                sin: (frequency * dt).sin(),
+            }
+        } else {
+            let fast = -omega * (zeta + (zeta * zeta - 1.0).sqrt());
+            let slow = stiffness / fast;
+            Solution::Over {
+                slow,
+                fast,
+                slow_decay: (slow * dt).exp(),
+                fast_decay: (fast * dt).exp(),
+            }
+        })
+    }
+
+    /// Returns the new position and velocity for one axis.
+    #[inline]
+    pub fn advance(&self, position: f64, velocity: f64, target: f64) -> (f64, f64) {
+        let offset = position - target;
+        match self.0 {
+            Solution::Euler {
+                stiffness,
+                damping,
+                dt,
+            } => {
+                let next = velocity + ((target - position) * stiffness - velocity * damping) * dt;
+                (position + next * dt, next)
+            }
+            Solution::Critical { omega, decay, dt } => {
+                let slope = velocity + omega * offset;
+                (
+                    target + decay * (offset + slope * dt),
+                    decay * (velocity - omega * slope * dt),
+                )
+            }
+            Solution::Under {
+                frequency,
+                drag,
+                decay,
+                cos,
+                sin,
+            } => {
+                let amplitude = (velocity + drag * offset) / frequency;
+                (
+                    target + decay * (offset * cos + amplitude * sin),
+                    decay * (velocity * cos - (offset * frequency + drag * amplitude) * sin),
+                )
+            }
+            Solution::Over {
+                slow,
+                fast,
+                slow_decay,
+                fast_decay,
+            } => {
+                let first = (velocity - fast * offset) / (slow - fast);
+                let second = offset - first;
+                (
+                    target + first * slow_decay + second * fast_decay,
+                    first * slow * slow_decay + second * fast * fast_decay,
+                )
+            }
+        }
     }
 }
 

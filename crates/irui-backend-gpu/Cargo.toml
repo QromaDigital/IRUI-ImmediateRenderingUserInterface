@@ -1,6 +1,6 @@
 [package]
 name = "irui-backend-gpu"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 4 GPU target: wgpu instanced-quad renderer + winit runner over irui-core's batched scene."
@@ -14,7 +14,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 # wgpu renderer only (offscreen/windowless-capable): no winit.
-renderer = ["dep:wgpu", "dep:pollster"]
+renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 # Real window + GPU backend (winit runner + wgpu renderer).
 window = ["renderer", "dep:winit", "irui-frontends/winit-input"]
 # AccessKit tree conversion (forwarded; runner matches on its types).
@@ -30,10 +30,11 @@ clipboard = ["dep:arboard"]
 shaped-text = ["dep:irui-layout", "irui-layout/shaped-text"]
 
 [dependencies]
-irui-core = { path = "../irui-core", version = "0.2.0" }
-irui-frontends = { path = "../irui-frontends", version = "0.2.0" }
-irui-layout = { path = "../irui-layout", version = "0.2.0", optional = true }
+irui-core = { path = "../irui-core", version = "0.2.1" }
+irui-frontends = { path = "../irui-frontends", version = "0.2.1" }
+irui-layout = { path = "../irui-layout", version = "0.2.1", optional = true }
 wgpu = { version = "31", optional = true }
+bytemuck = { version = "1.14", features = ["derive"], optional = true }
 winit = { version = "0.30", optional = true }
 pollster = { version = "1.0", optional = true }
 accesskit = { version = "0.25", optional = true }

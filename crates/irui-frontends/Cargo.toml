@@ -1,6 +1,6 @@
 [package]
 name = "irui-frontends"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 1 front-end: the immediate/Elm Rust API (Ui/App/Program, app-shape adapters, normalized ui-events input) over irui-core."
@@ -31,8 +31,8 @@ html = []
 grapheme = ["irui-layout/grapheme"]
 
 [dependencies]
-irui-core = { path = "../irui-core", version = "0.2.0" }
-irui-layout = { path = "../irui-layout", version = "0.2.0" }
+irui-core = { path = "../irui-core", version = "0.2.1" }
+irui-layout = { path = "../irui-layout", version = "0.2.1" }
 accesskit = { version = "0.25", optional = true }
 ui-events = { version = "0.3", optional = true }
 winit = { version = "0.30", optional = true }

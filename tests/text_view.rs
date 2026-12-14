@@ -210,6 +210,111 @@ fn long_lines_are_windowed_around_the_caret() {
 }
 
 #[test]
+fn editor_metrics_distinguish_content_font_size_and_system() {
+    struct Metrics(f32, std::cell::Cell<usize>);
+    impl TextSystem for Metrics {
+        fn stable_glyphs(&self) -> bool {
+            true
+        }
+        fn measure(&self, text: &str, size: f32) -> Size {
+            self.1.set(self.1.get() + 1);
+            Size::new(self.0 * size * if text == "AV" { 1.5 } else { 2.0 }, size)
+        }
+    }
+    let mut cache = TextCache::default();
+    let system = std::rc::Rc::new(Metrics(1.0, Default::default()));
+    cache.set_system(system.clone());
+    assert_eq!(cache.measure_editor("AV", 14.0).w, 21.0);
+    assert_eq!(cache.measure_editor("AA", 14.0).w, 28.0);
+    assert_eq!(cache.measure_editor("AV", 14.0).w, 21.0);
+    assert_eq!(system.1.get(), 2);
+    assert_eq!(cache.measure_editor("AV", 16.0).w, 24.0);
+    cache.set_system(std::rc::Rc::new(Metrics(2.0, Default::default())));
+    assert_eq!(cache.measure_editor("AV", 16.0).w, 48.0);
+    cache.clear();
+    assert!(cache.is_empty());
+}
+
+#[cfg(feature = "shaped-text")]
+#[test]
+fn shaped_editor_matches_fresh_measurements_during_selection_and_undo() {
+    struct Uncached(std::rc::Rc<CosmicTextSystem>);
+    impl TextSystem for Uncached {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            self.0.measure(text, size)
+        }
+        fn measure_wrapped(&self, text: &str, size: f32, width: f32) -> Size {
+            self.0.measure_wrapped(text, size, width)
+        }
+        fn has_shaped_runs(&self) -> bool {
+            true
+        }
+        fn for_each_shaped_glyph(
+            &self,
+            text: &str,
+            size: f32,
+            emit: &mut dyn FnMut(f32, f32, u64, Option<core::GlyphRef<'_>>, char),
+        ) {
+            self.0.for_each_shaped_glyph(text, size, emit);
+        }
+    }
+    let system = std::rc::Rc::new(CosmicTextSystem::new());
+    let line = "AV ffi عربى אבג e\u{301} 👩\u{200d}💻 日本語 ".repeat(6);
+    let mut cached = harness(TextView::editor(Lines::from_text(&line)));
+    let mut fresh = harness(TextView::editor(Lines::from_text(&line)));
+    fresh
+        .app
+        .set_text_system(std::rc::Rc::new(Uncached(system.clone())));
+    cached.app.set_text_system(system);
+    cached.frame(&FrameInput::default());
+    fresh.frame(&FrameInput::default());
+    for input in [
+        FrameInput {
+            key: Some(KeyAction::End),
+            ..Default::default()
+        },
+        FrameInput {
+            key: Some(KeyAction::Left),
+            mods: SHIFT,
+            ..Default::default()
+        },
+        FrameInput {
+            mouse: Some(Point::new(140.5, 10.0)),
+            click_edge: true,
+            mods: SHIFT,
+            ..Default::default()
+        },
+        FrameInput {
+            paste: Some("To عربى".into()),
+            ..Default::default()
+        },
+        FrameInput {
+            command: Some(EditCommand::Undo),
+            ..Default::default()
+        },
+        FrameInput {
+            command: Some(EditCommand::Redo),
+            ..Default::default()
+        },
+    ] {
+        cached.frame(&input);
+        fresh.frame(&input);
+        assert_eq!(cached.app.model.doc, fresh.app.model.doc);
+        assert_eq!(
+            cached.app.model.edit.cursor(),
+            fresh.app.model.edit.cursor()
+        );
+        assert_eq!(
+            cached.app.model.edit.anchor(),
+            fresh.app.model.edit.anchor()
+        );
+        assert_eq!(cached.app.ime_cursor_area(), fresh.app.ime_cursor_area());
+        assert_eq!(cached.texts(), fresh.texts());
+        assert!(cached.app.renderer.fb == fresh.app.renderer.fb);
+    }
+}
+
+#[test]
 fn interner_is_rebuilt_before_it_grows_without_bound() {
     view_app!(Ticker, u64, |n, ui| {
         *n += 1;

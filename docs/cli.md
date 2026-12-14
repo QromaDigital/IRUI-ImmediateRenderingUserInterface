@@ -7,10 +7,11 @@ and replays input against a built-in counter demo, and serves an MCP server
 that can drive any running IRUI app built with the `automation` feature
 (see [Drive a running app](#drive-a-running-app)).
 
-Install the CLI and MCP server from crates.io.
+Install the CLI and MCP server from crates.io without the desktop window
+and GPU dependencies:
 
 ```sh
-cargo install irui --features mcp
+cargo install irui --locked --no-default-features --features mcp
 irui --help
 ```
 
@@ -35,7 +36,7 @@ entries automatically).
 `irui inspect --json` returns the built-in counter's viewport, text, and
 frame counters without writing a file. Use `irui render preview.ppm` to
 export an image locally. To build from source, run
-`cargo build --locked --release --features mcp --bin irui` in a checkout.
+`cargo build --locked --release --no-default-features --features mcp --bin irui` in a checkout.
 
 Run `irui replay trace.json new.ppm` to replay input on the built-in counter
 and write a PPM image to a new path. The command prints a stable accessibility
@@ -45,7 +46,12 @@ such as `[{"key":"Tab"},{"key":"Enter"}]`. Supported keys are `Tab`,
 `BackTab`, `Enter`, `Space`, and `Escape`. A pointer event uses `{"click":[x,y]}`
 with coordinates inside the 400 × 300 viewport.
 
-Use `cargo install irui --features png-output` to enable PNG.
+For PNG output, add `png-output` to the install command:
+
+```sh
+cargo install irui --locked --no-default-features --features mcp,png-output
+```
+
 Pass a `.png` output path to either `render` or `replay`; PPM remains the default.
 
 For MCP, point your client's stdio command at the built `irui` executable

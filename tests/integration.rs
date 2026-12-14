@@ -1407,6 +1407,15 @@ fn perfetto_trace_separates_phases_and_bounds_retained_frames() {
     assert!(app.frame(&FrameInput::default()).skipped);
     let cap = events(&app);
     let phases = |f| cap.iter().filter(move |e| e["args"]["frame"] == f);
+    // A key can run layout without causing a draw. A skipped frame does neither.
+    for (frame, layout, paint) in [(1, true, true), (2, true, false), (3, false, false)] {
+        let mut spans = phases(frame);
+        let args = &spans.next().unwrap()["args"];
+        assert_eq!(args["wake"], "host");
+        assert_eq!(args["layout_ran"], layout);
+        assert_eq!(args["paint_ran"], paint);
+        assert!(spans.all(|span| span["args"].get("wake").is_none()));
+    }
     assert_eq!(
         phases(1)
             .map(|e| e["name"].as_str().unwrap())

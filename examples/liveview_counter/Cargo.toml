@@ -1,0 +1,16 @@
+[package]
+name = "irui-liveview-counter"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "irui-liveview-counter"
+path = "counter.rs"
+
+[dependencies]
+irui-backend-web = { path = "../../crates/irui-backend-web" }
+irui-core = { path = "../../crates/irui-core" }
+irui-frontends = { path = "../../crates/irui-frontends" }

@@ -114,6 +114,28 @@ impl Server {
                     None,
                 ));
             }
+            "irui_find" => {
+                let Some(label) = args.get("label").and_then(Value::as_str) else {
+                    return Some(tool_error("Provide an exact accessible label"));
+                };
+                let role = match args.get("role") {
+                    None => None,
+                    Some(v) => match v.as_str().filter(|r| super::cli::ACCESS_ROLES.contains(r)) {
+                        Some(r) => Some(r),
+                        None => return Some(tool_error("Provide a valid accessibility role")),
+                    },
+                };
+                return Some(match self.automation(json!({"cmd": "tree"})) {
+                    Ok(tree) => {
+                        let result = super::cli::find_widgets(&tree, label, role);
+                        tool_result(
+                            super::cli::format_matches(&result),
+                            structured.then_some(result),
+                        )
+                    }
+                    Err(e) => tool_error(&e),
+                });
+            }
             "irui_tree" => "tree",
             "irui_stats" => "stats",
             "irui_screenshot" => "screenshot",
@@ -387,9 +409,9 @@ fn tools() -> Value {
     let empty = json!({"type": "object", "additionalProperties": false});
     let obj = |props: Value, required: &[&str]| json!({"type": "object", "additionalProperties": false, "required": required, "properties": props});
     let target = json!({
-        "node": {"type": "string", "description": "Node id from irui_tree"},
+        "node": {"type": "string", "description": "Node id from irui_tree or irui_find"},
         "label": {"type": "string", "description": "Exact accessible label, e.g. a button's text"},
-        "role": {"enum": ["button", "slider", "textInput", "progressBar", "text", "generic"]},
+        "role": {"enum": super::cli::ACCESS_ROLES},
         "x": {"type": "number", "minimum": 0, "description": "Viewport x in pixels"},
         "y": {"type": "number", "minimum": 0, "description": "Viewport y in pixels"}
     });
@@ -418,6 +440,8 @@ fn tools() -> Value {
         ("irui_attach", "Attach to a running IRUI app started with IRUI_AUTOMATION=1 (it prints its loopback address). Until then, app tools drive a built-in demo counter.",
          obj(json!({"address": {"type": "string", "description": "Loopback address, e.g. 127.0.0.1:47000"}}), &["address"]), false),
         ("irui_detach", "Detach from the running app; app tools go back to the built-in demo.", empty.clone(), false),
+        ("irui_find", "Find all widgets with an exact accessible label and optional role. Returns node ids, disabled state, and ancestry so you can choose the right node before acting.",
+         obj(json!({"label": target["label"], "role": target["role"]}), &["label"]), true),
         ("irui_tree", "Read the app's accessibility tree: node ids, roles, labels, rects, focus and disabled state.", empty.clone(), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),
         ("irui_screenshot", "Take a PNG screenshot of the app's current scene.", empty, true),

@@ -49,17 +49,37 @@ the measured size at every width it previously requested. A bitwise size
 change, missing measurements or a full width history dirties the node and
 its ancestors. Other text edits always dirty their node. Taffy still runs
 and the frontend still walks its output in paint order. Scroll, floating
-and custom widget layouts use fresh solves. Layout invalidation, including
-text-system replacement and interner compaction, drops the retained tree.
+and custom widget layouts use fresh solves. A same-size resize invalidates
+frame geometry and forces repaint but keeps the solver for revalidation.
+A different viewport, text-system replacement or interner compaction drops it.
 
 The [shaper](crates/irui-layout/src/shaping.rs) shares unscaled word glyphs
 between measurement and drawing of printable ASCII. It uses Cosmic Text's
 line-break boundaries, keeps trailing spaces as individual words and adjusts
 cluster byte offsets for each occurrence. Cosmic Text still lays out the
 line at the requested size. Breaks between punctuation characters can be
-part of a programming ligature, so those lines use the ordinary shaper, as
-do long tokens, wrapped measurement, controls and non-ASCII text. Word
-entries belong to one font system and are bounded by count and byte length.
+part of a programming ligature, so those ASCII lines use the ordinary shaper,
+as do long tokens, wrapped measurement and controls. The ASCII layout pass
+reuses scratch buffers, not positions. GPU draws prepare instances before
+waiting for the surface, then upload dirty atlas regions only with a target.
+
+For long multilingual prefixes the shaper recomputes bidi levels for each
+input. It reuses unscaled Cosmic Text spans by exact bytes, paragraph direction
+and span direction, then sums word widths in layout order at the current size.
+The per-font-system limit is 512 spans or 128 KiB of text keys, not a limit
+on glyph storage. Multiple paragraphs, tabs and explicit bidi controls take
+the full layout path. Caret and selection geometry share the editor's exact
+prefix measurements with clipping. Painting still lays out the visible string.
+
+On Windows, flat font directories are parsed in up to six batches. Merging
+them in discovery order preserves font IDs and fallback order. Directories
+with links or subdirectories, discovery errors and unsupported configurations
+use Cosmic Text's normal scan. Both paths finish before the first measurement.
+
+The [Lines editor](crates/irui-core/src/text_doc.rs) can reuse up to 1,024
+cleared string buffers of at most 256 bytes each after a multiline deletion.
+Undo still inserts the recorded bytes and updates the document index.
+Capped logs do not collect these buffers.
 
 Motion state follows the key, not the arena position. Stable keys use a dense
 array in registration order. When keys change, the index preserves surviving

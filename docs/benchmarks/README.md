@@ -209,8 +209,8 @@ For 24 one-row scrolls of lockfile labels in an 80 x 24 terminal, coalescing
 adjacent same-style writes in a diagnostic reduced p50/p95 bytes from
 20,384 / 23,121 to 1,662 / 1,832. At a **simulated** 115,200 baud (10 bits
 per byte), that is 1.77 / 2.01 s vs 0.145 / 0.159 s. Decoded writes and final
-cursor/style matched this trace, but the wire bytes differ, so the terminal
-backend is unchanged. No physical terminal, embedded panel transfer or live
+cursor/style matched this trace. This was a simulation; the December 14
+follow-up tests the actual backend. No physical terminal, embedded panel transfer or live
 native-control update was measured. No UTF validator appeared in the measured
 editor path that justified a replacement.
 
@@ -246,7 +246,7 @@ The GNULLVM probe runs Taffy 0.16.1 over 2,000 unvirtualized buttons from
 the first nonempty lockfile lines, at 3840 × 2160, with three warmups and
 24 samples per stage. The first two rows include the view, layout, diff and
 damage-scoped CPU paint. The third forces `resize` even at the same size,
-discarding the retained tree. It still pays for a full solve. The normal path
+which discarded the retained tree in this revision. The normal path
 rechecks changed labels against the solver's previous width requests and
 walks the resulting geometry every time. See [reuse rules](../../ARCHITECTURE.md#frame-updates-and-inspection).
 
@@ -275,7 +275,8 @@ in every timed run. The 432-state Lines/Rope editor replay matched the original
 
 #### Reproduce the layout and GPU probes
 
-The [probe patch](layout-gpu-replay.patch) copies the workload and renderer
+Use the [probe patch](layout-gpu-replay.patch) from the revision being built
+(`50fa4b2` for the December 13 results). It copies the workload and renderer
 sources into `target/layout-replay/` and instruments only those copies. Use a
 fresh directory for each revision. From the checkout root in Git Bash:
 
@@ -301,6 +302,109 @@ and `PROOF=device.bin device/target/release/device-proof.exe --gpu` separately.
 Use new output names: the recorders append to the files. Each frame contains
 two little-endian `u64` length-prefixed blocks: scene metadata, then pixels.
 Compare pixels as raw bytes, not through the node ID mapping.
+
+### Frozen regression reruns (2026-12-14)
+
+Before changing code, we saved and ran the release binaries from `50fa4b2`
+(previous PR). The follow-up uses the same Windows machine, drivers, inputs,
+features and timing boundaries as above. Keep the `3edf813` lockfile as input,
+not the lockfile used for compilation. Each arm uses a separate executable.
+Values are p50 / p95, lower is better. We report medians of per-process
+nearest ranks unless noted. These are workload measurements, not CI thresholds.
+
+For `bench_reactive` and `bench_text_view`, run follow-up, previous PR,
+previous PR, follow-up six times (12 fresh processes per arm per example).
+Changing one of 2,000 reactive rows dropped from **132.45 / 148.60 to
+111.30 / 126.60 Âµs**, below the original 127.3 Âµs median. Most siblings are
+unchanged lazy containers. They now check the measured slot before reading
+generic style data and use direct placement for simple stretched columns.
+Idle p50 moved from 54.10 to 54.25 Âµs and all-row p50 from 2,878 to 2,900 Âµs.
+
+| Editor | Lines previous PR | Lines follow-up | Rope previous PR | Rope follow-up |
+| --- | ---: | ---: | ---: | ---: |
+| First long selection (ms) | 241.55 / 325.46 | 21.84 / 34.46 | 231.18 / 294.28 | 17.82 / 18.72 |
+| All long selections (ms) | 13.855 / 16.045 | 1.495 / 1.815 | 13.236 / 15.160 | 1.305 / 1.570 |
+| Type (Âµs) | 68.75 / 104.45 | 25.30 / 56.85 | 69.45 / 118.20 | 32.25 / 62.30 |
+| Paste (Âµs) | 513.95 / 603.30 | 232.70 / 344.40 | 469.50 / 553.05 | 230.85 / 352.50 |
+| Delete (Âµs) | 178.90 / 271.50 | 163.25 / 248.20 | 181.95 / 267.20 | 182.15 / 287.90 |
+| Undo delete (Âµs) | 360.70 / 488.10 | 190.25 / 252.25 | 318.75 / 409.75 | 185.50 / 259.65 |
+| Direct undo delete, no frame (Âµs) | 73.35 / 92.85 | 35.10 / 47.35 | 23.60 / 32.40 | 24.35 / 33.85 |
+
+First-step values use the median and nearest-rank p95 (maximum) across 12
+processes. Lines runs first; Rope shares that process's font system. New
+prefixes still resolve bidi and shape changed spans. Scene construction used
+to remeasure the same editor prefixes for the two selection edges and caret.
+Sharing exact measurements with clipping cut median typing time from scene
+start to CPU draw from 43.5 to 3 Âµs (Lines) and 39.75 to 3 Âµs (Rope).
+Reusing cleared Lines buffers cut the undo splice itself from 72.2 to 34.1 Âµs.
+All 24 editor files matched the original 432 states byte-for-byte, including
+text, selection, undo, IME, scrolling as rendered and every pixel.
+
+Not every control improved. Rope delete p95 rose, and Rope undo-paste p50
+moved from 159.5 to 162.1 Âµs. Paste was particularly variable: the same
+previous-PR binary measured 274.65 Âµs (Lines) and 231.75 Âµs (Rope) at p50
+in the earlier series. Don't infer a stable 2Ã— paste gain from the final pair.
+
+For startup we used those 12 launches and two startup-only runs after each
+of the first four launches per arm (20 processes each). Windows font parsing
+now runs in parallel without deferring discovery or changing face order.
+These are fresh processes, not cold OS caches or native presentation times.
+
+| From constructor start (ms) | Previous PR | Follow-up |
+| --- | ---: | ---: |
+| Constructor including font discovery | 79.021 / 103.586 | 37.018 / 45.965 |
+| First headless frame | 133.548 / 185.315 | 83.459 / 107.584 |
+| Populated shaped frame | 134.941 / 187.185 | 84.900 / 109.201 |
+
+The 4K layout probe ran in the same AB, BA, AB, BA order as December 13.
+Each forced redraw still invalidates frame geometry, runs Taffy and walks the
+output. A same-size resize no longer destroys the solver. A single pass checks
+structure and refreshes changed text. Screenshot capture still repaints and
+converts every pixel. Large Base64 outputs use pairs of characters and up to
+four workers; the capture and encoding rows are separate timings.
+
+| 4K probe (ms) | Previous PR | Follow-up |
+| --- | ---: | ---: |
+| Taffy, one changed label | 0.204 / 0.309 | 0.179 / 0.231 |
+| Taffy, pointer movement | 0.967 / 1.478 | 0.804 / 1.104 |
+| Taffy, forced frame without raster | 3.299 / 3.993 | 0.233 / 0.254 |
+| RGB screenshot | 34.229 / 42.667 | 29.887 / 33.207 |
+| Base64 | 25.685 / 28.429 | 7.933 / 8.605 |
+
+The GPU probe rotated **ABC, CBA, BCA, ACB** separately for offscreen and
+hidden surfaces. A is the saved pre-GPU-optimization binary, B the previous
+PR and C the follow-up. The instrumented renderer moves the build and upload
+timers with their respective operations. All cases submit the same frames.
+
+| Text churn (ms) | Original rerun | Previous PR | Follow-up |
+| --- | ---: | ---: | ---: |
+| Offscreen submission | 8.444 / 9.616 | 0.884 / 1.234 | 0.822 / 1.123 |
+| Offscreen instance build | 4.303 / 5.016 | 0.548 / 0.788 | 0.491 / 0.650 |
+| Hidden submission | 8.827 / 10.479 | 5.215 / 10.211 | 5.110 / 10.150 |
+| Hidden instance build | 4.351 / 5.361 | 0.595 / 0.897 | 0.507 / 0.710 |
+| Surface acquisition | 0.062 / 0.083 | 3.888 / 8.951 | 3.952 / 9.008 |
+| Present call | 0.132 / 0.196 | 0.123 / 0.162 | 0.123 / 0.172 |
+
+Preparing instances before acquiring the texture reduces time holding it.
+Reusing layout scratch space reduces CPU work. The faster producer still waits
+for FIFO surface availability; no atlas pressure resets were observed. Hidden
+p95 was 10.141â€“10.173 ms versus 10.190â€“10.322 ms for the previous PR. That
+beats both comparison arms here, **not** the historical 10.093 ms. We did not
+change present mode or queue depth. This is not a display-latency measurement.
+
+The terminal backend now emits one positioning/style sequence per contiguous
+changed run within each row. Across the same 24 scrolls, actual p50 / p95
+traffic fell from 20,384 / 23,121 to 1,662 / 1,832 bytes. Decoding the initial
+frame and all scrolls gave identical cell writes, colors and final cursor/style.
+The byte stream intentionally differs. No physical transfer was timed.
+
+**Output checks.** All 536 reactive frames matched `3edf813` in a shared
+process (skip decisions, node counts, damage, scenes, resolved text and pixels).
+All four file workloads, 83 Taffy states and 1,056 offscreen GPU frames matched
+their original recordings using the ID mapping above. All 1,857,945,600 CPU
+and 2,661,120,000 GPU pixel bytes matched directly. Every 4K RGB and Base64
+capture matched; the encoding also matched Python's standard encoder. No
+hidden-window readback was performed.
 
 ### Windows optimization preflight
 

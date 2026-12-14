@@ -1286,7 +1286,6 @@ impl WgpuRenderer {
                 self.target_size,
                 has_image,
             );
-            atlas.upload(&self.queue);
             return;
         }
         build_instances(
@@ -1310,8 +1309,11 @@ impl WgpuRenderer {
         );
     }
 
-    fn draw_into(&mut self, view: &TextureView, items: &[DisplayItem], inr: &Interner) {
-        self.glyph_instances(items, inr);
+    fn draw_into(&mut self, view: &TextureView) {
+        #[cfg(feature = "shaped-text")]
+        if let Some(atlas) = &mut self.dynamic {
+            atlas.upload(&self.queue);
+        }
         self.instance_bytes.clear();
         if !self.instances.is_empty() {
             self.instance_bytes.reserve(self.instances.len() * 56);
@@ -1518,9 +1520,10 @@ impl GpuDevice for WgpuRenderer {
         WgpuRenderer::sync_images(self, images);
     }
     fn draw(&mut self, _: &[Batch], items: &[DisplayItem], inr: &Interner) {
+        self.glyph_instances(items, inr);
         if let Some((_, view)) = &self.offscreen {
             let view = view.clone();
-            self.draw_into(&view, items, inr);
+            self.draw_into(&view);
             return;
         }
         let Some(st) = self.surface.take() else {
@@ -1531,7 +1534,7 @@ impl GpuDevice for WgpuRenderer {
             &self.device.clone(),
             &self.queue.clone(),
             Some(&st.config),
-            |v| self.draw_into(v, items, inr),
+            |v| self.draw_into(v),
         );
         self.surface = Some(st);
     }

@@ -628,9 +628,10 @@ pub fn screenshot<P: Program>(app: &App<P>) -> (u32, u32, Vec<u8>) {
         return (0, 0, Vec::new());
     }
     let r = app.rasterize_snapshot(w, h, app.scene());
-    let mut rgb = Vec::with_capacity(r.fb.len() * 3);
-    for p in &r.fb {
-        rgb.extend_from_slice(&p.to_be_bytes()[1..]);
+    let mut rgb = vec![0; r.fb.len() * 3];
+    for (dest, pixel) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(&r.fb) {
+        let [_, red, green, blue] = pixel.to_be_bytes();
+        *dest = [red, green, blue];
     }
     (w, h, rgb)
 }
@@ -639,26 +640,46 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// Standard base64 with padding.
 pub fn base64_encode(bytes: &[u8]) -> String {
+    static PAIRS: [[u8; 2]; 4096] = {
+        let mut pairs = [[0; 2]; 4096];
+        let mut index = 0;
+        while index < pairs.len() {
+            pairs[index] = [B64[index >> 6], B64[index & 63]];
+            index += 1;
+        }
+        pairs
+    };
     fn encode([first, second, third]: [u8; 3]) -> [u8; 4] {
         let bits = u32::from_be_bytes([0, first, second, third]) as usize;
-        [
-            B64[bits >> 18],
-            B64[(bits >> 12) & 63],
-            B64[(bits >> 6) & 63],
-            B64[bits & 63],
-        ]
+        let [high, upper] = PAIRS[bits >> 12];
+        let [lower, low] = PAIRS[bits & 4095];
+        [high, upper, lower, low]
+    }
+    fn encode_chunk(input: &[[u8; 3]], output: &mut [[u8; 4]]) {
+        for (&triple, dest) in input.iter().zip(output) {
+            *dest = encode(triple);
+        }
     }
     let (triples, tail) = bytes.as_chunks::<3>();
-    let mut encoded = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
-    for &triple in triples {
-        encoded.extend_from_slice(&encode(triple));
+    let mut encoded = vec![0; bytes.len().div_ceil(3) * 4];
+    let output = encoded.as_chunks_mut::<4>().0;
+    if cfg!(not(target_family = "wasm")) && triples.len() >= 1024 * 1024 {
+        let workers = std::thread::available_parallelism().map_or(1, |count| count.get().min(4));
+        let chunk = triples.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            for (input, dest) in triples.chunks(chunk).zip(output.chunks_mut(chunk)) {
+                scope.spawn(move || encode_chunk(input, dest));
+            }
+        });
+    } else {
+        encode_chunk(triples, output);
     }
     if !tail.is_empty() {
         let mut padded = [0; 3];
         padded[..tail.len()].copy_from_slice(tail);
         let mut last = encode(padded);
         last[tail.len() + 1..].fill(b'=');
-        encoded.extend_from_slice(&last);
+        output[triples.len()] = last;
     }
     String::from_utf8(encoded).expect("base64 alphabet is ASCII")
 }
@@ -695,6 +716,12 @@ mod tests {
         }
         assert_eq!(base64_encode(b"Man"), "TWFu");
         assert_eq!(base64_encode(b"Ma"), "TWE=");
+        let mut large = b"Man".repeat(1024 * 1024 + 3);
+        large.push(b'M');
+        assert_eq!(
+            base64_encode(&large),
+            "TWFu".repeat(1024 * 1024 + 3) + "TQ=="
+        );
         assert!(base64_decode("!!").is_none());
     }
 

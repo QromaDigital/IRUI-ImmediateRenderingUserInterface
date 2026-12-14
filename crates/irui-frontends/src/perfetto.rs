@@ -9,9 +9,11 @@ pub(crate) type Marks = [Option<u64>; 4];
 pub(crate) struct Trace {
     start: Instant,
     frames: VecDeque<Span>,
+    pub(crate) next_wake: Option<&'static str>,
 }
 struct Span {
     start_us: u64,
+    wake: &'static str,
     frame: FlightRecord,
     marks: Marks,
 }
@@ -21,6 +23,7 @@ impl Trace {
         Self {
             start: Instant::now(),
             frames: VecDeque::with_capacity(capacity),
+            next_wake: None,
         }
     }
     pub(crate) fn push(
@@ -35,6 +38,7 @@ impl Trace {
         }
         self.frames.push_back(Span {
             start_us: started.duration_since(self.start).as_micros() as u64,
+            wake: self.next_wake.take().unwrap_or("host"),
             frame,
             marks,
         });
@@ -53,7 +57,7 @@ impl Trace {
                 if let Some(start) = start {
                     write!(
                         out,
-                        r#"{sep}{{"name":"{name}","cat":"IRUI","ph":"X","pid":{pid},"tid":1,"ts":{},"dur":{},"args":{{"frame":{},"skipped":{},"nodes":{},"damage_rects":{}}}}}"#,
+                        r#"{sep}{{"name":"{name}","cat":"IRUI","ph":"X","pid":{pid},"tid":1,"ts":{},"dur":{},"args":{{"frame":{},"skipped":{},"nodes":{},"damage_rects":{}"#,
                         span.start_us + start,
                         end - start,
                         f.frame,
@@ -61,6 +65,16 @@ impl Trace {
                         f.nodes,
                         f.damage_rects
                     )?;
+                    if name == "Frame" {
+                        write!(
+                            out,
+                            r#","wake":"{}","layout_ran":{},"paint_ran":{}"#,
+                            span.wake,
+                            layout.is_some(),
+                            draw.is_some()
+                        )?;
+                    }
+                    out.write_all(b"}}")?;
                     sep = ",";
                 }
             }

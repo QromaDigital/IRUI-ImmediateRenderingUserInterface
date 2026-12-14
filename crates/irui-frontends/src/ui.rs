@@ -3190,6 +3190,12 @@ impl<P: Program> App<P> {
     pub fn enable_perfetto_trace(&mut self) {
         self.inner.perfetto = Some(crate::perfetto::Trace::new(FLIGHT_CAPACITY));
     }
+    #[cfg(feature = "winit-input")]
+    pub(crate) fn trace_wake(&mut self, source: &'static str) {
+        if let Some(trace) = &mut self.inner.perfetto {
+            trace.next_wake = Some(source);
+        }
+    }
     /// Write the latest captured frames in Perfetto/Chrome Trace JSON format.
     /// Device spans time the caller, not GPU completion or display presentation.
     pub fn write_perfetto_trace(&self, out: impl std::io::Write) -> std::io::Result<()> {

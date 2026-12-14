@@ -89,6 +89,7 @@ Then inspect or screenshot it directly from the CLI—or point the MCP server at
 ```sh
 irui inspect --attach 127.0.0.1:41873 --json
 irui tree --attach 127.0.0.1:41873
+irui tree --attach 127.0.0.1:41873 --label Save --role button --json
 irui screenshot --attach 127.0.0.1:41873 live.ppm   # or live.png with --features png-output
 irui mcp --attach 127.0.0.1:41873
 ```
@@ -99,6 +100,7 @@ Live screenshots require a new output file with a `.ppm` or `.png` extension.
 
 | Tool | Does |
 | --- | --- |
+| `irui_find` | Exact accessible label and optional role; all matching nodes with ancestry |
 | `irui_tree` | Accessibility tree: node ids, roles, labels, rects, focus and disabled state |
 | `irui_click` | Clicks a node (`node` id or `label`, optional `role`) or a point (`x`, `y`) |
 | `irui_focus` | Moves keyboard focus to a node |
@@ -107,6 +109,13 @@ Live screenshots require a new output file with a `.ppm` or `.png` extension.
 | `irui_scroll` | Scrolls by `dy` pixels at a node or point |
 | `irui_screenshot` | Returns a PNG of the current scene |
 | `irui_stats` | Frame counters: frames, skipped frames, paint-skipped frames |
+
+When labels repeat, call `irui_find` with `{"label":"Save","role":"button"}`
+or filter the CLI tree as shown above. The returned `ancestors` run from
+root to parent and include accessibility nodes only. Choose the intended
+enabled widget, then pass its string `id` as the action's `node` argument.
+No match returns an empty list. Lookup uses the existing tree request,
+so it also works with earlier versions of the attached app.
 
 Action tools return the updated tree, so the agent sees the effect at once.
 Until you attach, the same tools drive the built-in counter, which makes them

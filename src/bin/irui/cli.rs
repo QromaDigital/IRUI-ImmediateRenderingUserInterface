@@ -21,6 +21,7 @@ const USAGE: &str = "usage: irui <command>
   inspect --attach <addr> [--json] Inspect a running app started with IRUI_AUTOMATION=1
   inspect --trace <trace.json> Replay a trace; print its accessibility tree without rendering
   tree [--attach <addr>] [--json] Print the accessibility tree (built-in demo or running app)
+    [--label <text> [--role <role>]] List exact matches with their ancestry
   screenshot --attach <addr> <out.png|out.ppm> [--json] Capture a screenshot from a running app
   render [--json] [--] [path] Write the counter scene (default: irui.ppm)
   replay <trace.json> <new-image> Replay the built-in counter; print its accessibility tree as JSON
@@ -335,9 +336,59 @@ fn inspect_attached(addr: &str, as_json: bool) -> Result<(), (u8, String)> {
     }
 }
 
+pub(super) const ACCESS_ROLES: [&str; 6] = [
+    "button",
+    "slider",
+    "textInput",
+    "progressBar",
+    "text",
+    "generic",
+];
+
+/// Filter the existing tree response on the client, so older attached apps
+/// need no new wire command. Ancestry contains accessibility nodes only.
+pub(super) fn find_widgets(tree: &Value, label: &str, role: Option<&str>) -> Value {
+    let nodes = tree["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let by_id: HashMap<_, _> = nodes
+        .iter()
+        .filter_map(|n| Some((n["id"].as_str()?, n)))
+        .collect();
+    let nodes: Vec<_> = nodes
+        .iter()
+        .filter(|n| n["label"] == label && role.is_none_or(|r| n["role"] == r))
+        .map(|n| {
+            let mut ancestors = Vec::new();
+            let mut visited = HashSet::new();
+            let mut parent = n["parent"].as_str();
+            while let Some(id) = parent.filter(|id| visited.insert(*id)) {
+                let Some(p) = by_id.get(id) else {
+                    break;
+                };
+                ancestors.push(json!({"id": id, "role": p["role"], "label": p["label"]}));
+                parent = p["parent"].as_str();
+            }
+            ancestors.reverse();
+            let mut n = n.clone();
+            n["ancestors"] = json!(ancestors);
+            n
+        })
+        .collect();
+    json!({"ok": true, "nodes": nodes})
+}
+
+pub(super) fn format_matches(result: &Value) -> String {
+    if result["nodes"].as_array().is_some_and(Vec::is_empty) {
+        return "No matching widgets.".into();
+    }
+    // The filtered output must include paths even when their nodes don't match.
+    serde_json::to_string_pretty(&result["nodes"]).expect("serializing a JSON value")
+}
+
 fn run_tree(args: &[OsString]) -> Result<(), (u8, String)> {
     let mut attach: Option<&str> = None;
     let mut as_json = false;
+    let mut label = None;
+    let mut role = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i]
@@ -353,9 +404,30 @@ fn run_tree(args: &[OsString]) -> Result<(), (u8, String)> {
                     .ok_or_else(|| (2, "--attach requires an address".into()))?;
                 attach = Some(addr);
             }
-            _ => return Err((2, "expected tree [--attach <addr>] [--json]".into())),
+            "--label" | "--role" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .and_then(|s| s.to_str())
+                    .ok_or_else(|| (2, format!("{a} requires a value")))?;
+                if a == "--label" {
+                    label = Some(value);
+                } else {
+                    role = Some(value);
+                }
+            }
+            _ => return Err((2, format!("unknown tree option {a:?}"))),
         }
         i += 1;
+    }
+    if role.is_some_and(|r| !ACCESS_ROLES.contains(&r)) {
+        return Err((
+            2,
+            format!("--role must be one of {}", ACCESS_ROLES.join(", ")),
+        ));
+    }
+    if role.is_some() && label.is_none() {
+        return Err((2, "--role requires --label".into()));
     }
     let reply = if let Some(addr) = attach {
         let mut conn = remote::Remote::connect(addr).map_err(|e| (1, e))?;
@@ -366,7 +438,14 @@ fn run_tree(args: &[OsString]) -> Result<(), (u8, String)> {
             a.frame(i);
         })
     };
-    if as_json {
+    if let Some(label) = label {
+        let result = find_widgets(&reply, label, role);
+        if as_json {
+            output(result)
+        } else {
+            output(format_matches(&result))
+        }
+    } else if as_json {
         output(reply)
     } else {
         let nodes = reply["nodes"].as_array().map(Vec::as_slice).unwrap_or(&[]);

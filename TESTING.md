@@ -62,7 +62,15 @@ file name: an existing file is never overwritten. Open the result in
 and the device draw call on the CPU timeline. These timings do not measure GPU
 completion or display presentation, and separate CPU raster time is not split out.
 
+Select a `Frame` span to see its `wake` source and which phases ran.
+The window runner records the first coalesced redraw request (`initial`,
+`input`, `resize`, `user_event`, `deadline`, or `smoke`), an unsolicited
+`window` redraw, an `init` frame or an `automation` frame. Direct calls from
+custom hosts report `host`. A key can trigger `layout_ran: true` with
+`paint_ran: false` when nothing needs drawing. The paint flag means the
+device draw path ran, not that pixels changed or reached the display.
+
 Custom hosts can call `App::enable_perfetto_trace()` and then write to any
 `std::io::Write` with `App::write_perfetto_trace()`. The capture keeps the
-latest 256 frames and records timings and counts, not text or input. Tracing
-is off by default.
+latest 256 frames and records timings, counts and source categories, not
+text or input payloads. Tracing is off by default.

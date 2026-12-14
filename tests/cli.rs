@@ -387,6 +387,7 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
             "irui_replay",
             "irui_attach",
             "irui_detach",
+            "irui_find",
             "irui_tree",
             "irui_stats",
             "irui_screenshot",
@@ -411,6 +412,10 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
                 | "irui_key"
         );
         let schema = &t["inputSchema"]["properties"];
+        if name == "irui_find" {
+            assert_eq!(t["inputSchema"]["required"], json!(["label"]));
+            assert_eq!(schema["role"]["enum"][0], "button");
+        }
         let keys = match name {
             "irui_key" => Some(&schema["key"]["enum"]),
             "irui_replay" => {

@@ -21,6 +21,7 @@ struct Model {
 #[derive(Clone)]
 enum Msg {
     Inc,
+    Save(i32),
 }
 /// A small app the tests know nothing special about: a counter, a text box
 /// and a checkbox.
@@ -31,6 +32,7 @@ impl Program for Form {
     fn update(m: &mut Model, msg: Msg) -> irui::Task<Msg> {
         match msg {
             Msg::Inc => m.count += 1,
+            Msg::Save(amount) => m.count += amount,
         }
         irui::Task::none()
     }
@@ -42,6 +44,22 @@ impl Program for Form {
             ui.label(format!("hello, {}", m.name));
             ui.checkbox(&mut m.agree, "I agree");
             ui.label(if m.agree { "agreed" } else { "not agreed" });
+            for (panel, amount) in [(1, 10), (2, 20)] {
+                ui.key(panel);
+                let mut scroll = irui::ScrollController::new(28.0);
+                ui.virtual_scroll(
+                    &mut scroll,
+                    1,
+                    28.0,
+                    |_| 0,
+                    |_| Some(0),
+                    |ui, _, _| {
+                        ui.add(Button::new("Save").on_press(Msg::Save(amount)));
+                    },
+                );
+            }
+            ui.add(Button::new("Save").on_press(Msg::Save(100)).enabled(false));
+            ui.label("Save");
         });
     }
 }
@@ -66,7 +84,7 @@ fn with_hosted_app<T: Send + 'static>(
         let _ = tx.send(());
         r
     });
-    while rx.try_recv().is_err() {
+    while rx.try_recv() == Err(mpsc::TryRecvError::Empty) {
         auto.wait_with(&mut app, Duration::from_millis(20), |a, i| {
             a.frame(i);
         });
@@ -306,6 +324,92 @@ fn mcp_server_attaches_to_a_running_app() {
     );
     assert_eq!(r[9]["result"]["isError"], true);
     assert_eq!((app.model.count, app.model.name.as_str()), (1, "Grace"));
+}
+
+#[test]
+fn widget_lookup_reads_duplicate_labels_and_clicks_only_the_selected_id() {
+    let (app, ()) = with_hosted_app(|addr| {
+        let frames = Conn::open(addr).req(json!({"cmd": "stats"}))["frames"].clone();
+        let bin = env!("CARGO_BIN_EXE_irui");
+        let addr = addr.to_string();
+        let run = |args: &[&str]| Command::new(bin).args(args).output().unwrap();
+        let out = run(&[
+            "tree", "--attach", &addr, "--label", "Save", "--role", "button", "--json",
+        ]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let cli: Value = serde_json::from_slice(&out.stdout).unwrap();
+
+        let mut child = Command::new(bin)
+            .args(["mcp", "--attach", &addr])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut rpc = |id: Option<u32>, method, params: Value| {
+            let mut request = json!({"jsonrpc": "2.0", "method": method, "params": params});
+            if let Some(id) = id {
+                request["id"] = json!(id);
+            }
+            writeln!(input, "{request}").unwrap();
+            if id.is_none() {
+                return Value::Null;
+            }
+            let mut line = String::new();
+            output.read_line(&mut line).unwrap();
+            serde_json::from_str::<Value>(&line).unwrap()["result"].clone()
+        };
+        rpc(
+            Some(1),
+            "initialize",
+            json!({"protocolVersion": "2025-06-18"}),
+        );
+        rpc(None, "notifications/initialized", json!({}));
+        let lookup = rpc(
+            Some(2),
+            "tools/call",
+            json!({"name":"irui_find","arguments":{"label":"Save","role":"button"}}),
+        );
+        assert_eq!(lookup["isError"], false, "{lookup}");
+        let result = &lookup["structuredContent"];
+        assert_eq!(result, &cli);
+        let nodes = result["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        assert_ne!(nodes[0]["id"], nodes[1]["id"]);
+        assert_eq!(nodes[1]["ancestors"][0]["label"], "Scrollable list");
+        assert_ne!(
+            nodes[0]["ancestors"][0]["id"],
+            nodes[1]["ancestors"][0]["id"]
+        );
+        assert_eq!(nodes[2]["disabled"], true);
+        assert_eq!(nodes[2]["ancestors"], json!([]));
+        let empty = rpc(
+            Some(3),
+            "tools/call",
+            json!({"name":"irui_find","arguments":{"label":"Missing"}}),
+        );
+        assert_eq!(empty["structuredContent"]["nodes"], json!([]));
+        let stats = rpc(
+            Some(4),
+            "tools/call",
+            json!({"name":"irui_stats","arguments":{}}),
+        );
+        assert_eq!(stats["structuredContent"]["frames"], frames);
+        let clicked = rpc(
+            Some(5),
+            "tools/call",
+            json!({"name":"irui_click","arguments":{"node":nodes[1]["id"]}}),
+        );
+        assert_eq!(clicked["isError"], false, "{clicked}");
+        drop(input);
+        assert!(child.wait().unwrap().success());
+    });
+    assert_eq!(app.model.count, 20);
 }
 
 #[test]

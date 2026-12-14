@@ -566,7 +566,8 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
         proxy: Option<EventLoopProxy<E>>,
         backend: B,
         init_error: Option<Box<dyn std::error::Error>>,
-        redraw_pending: bool,
+        // Keep the first request when winit coalesces redraws.
+        redraw_pending: Option<&'static str>,
         #[cfg(feature = "automation")]
         automation: Option<crate::automation::Automation>,
         /// Wake events sent by the automation thread and not yet received.
@@ -581,15 +582,16 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
             };
             let backend = &mut self.backend;
             auto.poll_with(app, |app, input| {
+                app.trace_wake("automation");
                 backend.on_redraw(app, &mut WinitInput::synthetic(input.clone()));
             });
         }
     }
     impl<P: Program, E: Send + 'static, B: WinitBackend<P, E>> Loop<P, E, B> {
-        fn request_redraw(&mut self) {
-            if !self.redraw_pending {
+        fn request_redraw(&mut self, source: &'static str) {
+            if self.redraw_pending.is_none() {
                 if let Some(w) = &self.window {
-                    self.redraw_pending = true;
+                    self.redraw_pending = Some(source);
                     w.request_redraw();
                 }
             }
@@ -623,7 +625,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                 }
             }
             if self.backend.on_user_event(ev, self.app.as_mut()) {
-                self.request_redraw();
+                self.request_redraw("user_event");
             }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
@@ -631,7 +633,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                 if Instant::now() >= d {
                     el.exit();
                 } else {
-                    self.request_redraw();
+                    self.request_redraw("smoke");
                 }
                 return;
             }
@@ -642,7 +644,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                 Some(t) => {
                     el.set_control_flow(ControlFlow::WaitUntil(t));
                     if Instant::now() >= t {
-                        self.request_redraw();
+                        self.request_redraw("deadline");
                     }
                 }
                 None => el.set_control_flow(ControlFlow::Wait),
@@ -710,6 +712,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
             }
             if self.trace_path.is_some() {
                 app.enable_perfetto_trace();
+                app.trace_wake("init");
             }
             if let Err(e) = self.backend.on_init(
                 el,
@@ -726,7 +729,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                 window.set_visible(true);
             }
             window.request_redraw();
-            self.redraw_pending = true;
+            self.redraw_pending = Some("initial");
             (self.app, self.window) = (Some(app), Some(window));
         }
         fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, ev: WindowEvent) {
@@ -750,12 +753,13 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                     }
                     self.backend
                         .on_resize(Size::new(s.width as f32, s.height as f32));
-                    self.request_redraw();
+                    self.request_redraw("resize");
                 }
                 WindowEvent::Resized(_) => {}
                 WindowEvent::RedrawRequested => {
-                    self.redraw_pending = false;
+                    let wake = self.redraw_pending.take().unwrap_or("window");
                     if let Some(a) = &mut self.app {
+                        a.trace_wake(wake);
                         self.backend.on_redraw(a, &mut self.input);
                         if let Some(t) = a.take_copied_text() {
                             self.backend.copy(&t);
@@ -771,7 +775,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                     }
                 }
                 other => match self.input.on_event(other, || self.backend.paste()) {
-                    InputResponse::Redraw => self.request_redraw(),
+                    InputResponse::Redraw => self.request_redraw("input"),
                     InputResponse::Exit => el.exit(),
                     InputResponse::NoRedraw => {}
                 },
@@ -799,7 +803,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
         proxy: None,
         backend,
         init_error: None,
-        redraw_pending: false,
+        redraw_pending: None,
         #[cfg(feature = "automation")]
         automation: None,
         #[cfg(feature = "automation")]

@@ -1,6 +1,6 @@
 [package]
 name = "irui-core"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 2 core: geometry, arena/style/signals, flex layout + structural-hash diff/damage, the batched scene and GpuDevice seam, CPU rasterizer. Dependency-free by default."

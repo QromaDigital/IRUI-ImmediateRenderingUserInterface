@@ -120,14 +120,14 @@ checksum = "361a90feb7004eca4019fb28352a9465666b24f840f5c3cddf0ff13920590b89"
 
 [[package]]
 name = "irui-backend-baremetal"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "irui-core",
 ]
 
 [[package]]
 name = "irui-core"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "irui-embedded-demo"

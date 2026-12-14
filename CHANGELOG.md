@@ -2,6 +2,13 @@
 
 Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.2.2] — 2026-12-14
+
+### Added
+
+- Use `Button::accessibility_label` to give an icon button a descriptive name
+  for screen readers and automation without changing its visible caption.
+
 ## [0.2.1] — 2026-12-14
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "irui-backend-os"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 4 native OS projector: diff arena snapshots onto live native widgets (changed properties only). Win32, AppKit, GTK and UIKit hosts behind the `windows`, `appkit`, `gtk` and `uikit` features."
@@ -39,7 +39,7 @@ harness = false
 required-features = ["uikit"]
 
 [dependencies]
-irui-core = { path = "../irui-core", version = "0.2.1" }
+irui-core = { path = "../irui-core", version = "0.2.2" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
@@ -53,7 +53,7 @@ objc2-foundation = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 # The Win32 host's message loop drives an irui-frontends App (`windows_host::run`).
-irui-frontends = { path = "../irui-frontends", version = "0.2.1", optional = true }
+irui-frontends = { path = "../irui-frontends", version = "0.2.2", optional = true }
 windows = { version = "0.101", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

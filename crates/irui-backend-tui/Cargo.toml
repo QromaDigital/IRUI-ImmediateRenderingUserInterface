@@ -1,6 +1,6 @@
 [package]
 name = "irui-backend-tui"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 rust-version.workspace = true
 description = "IRUI Layer 4 terminal target: ANSI TerminalDevice with UAX#14 wrapping and a crossterm input runner over the same scene/layout tree."
@@ -18,7 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 crossterm = ["dep:crossterm"]
 
 [dependencies]
-irui-core = { path = "../irui-core", version = "0.2.1" }
-irui-frontends = { path = "../irui-frontends", version = "0.2.1" }
+irui-core = { path = "../irui-core", version = "0.2.2" }
+irui-frontends = { path = "../irui-frontends", version = "0.2.2" }
 unicode-linebreak = "0.1.5"
 crossterm = { version = "0.29", optional = true }

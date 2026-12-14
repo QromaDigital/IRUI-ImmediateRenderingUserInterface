@@ -173,6 +173,12 @@ An `App` owns one window's scene. Layout, input and the accessibility tree
 use logical pixels. The runner draws at the display's physical resolution and
 follows scale-factor changes as the window moves between monitors.
 
+GPU windows use FIFO presentation by default. Set `IRUI_PRESENT_MODE=mailbox`
+before launch to let a newer frame replace one waiting for the next refresh
+without tearing. This can reduce waits during rapid updates but may use more
+GPU power. Unsupported surfaces and unrecognized settings use FIFO. CPU and
+offscreen rendering are unaffected.
+
 ## Minimum supported Rust version
 
 IRUI builds on Rust 1.96 and newer, with every Cargo feature enabled. CI

@@ -1100,6 +1100,8 @@ impl WgpuRenderer {
     }
 
     /// Surface renderer for a winit window.
+    /// Set `IRUI_PRESENT_MODE=mailbox` before creation to prefer the newest
+    /// pending frame. Defaults to FIFO and uses FIFO if Mailbox is unavailable.
     pub fn for_surface(
         inst: &wgpu::Instance,
         surface: Surface<'static>,
@@ -1564,11 +1566,28 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_requires_opt_in_and_surface_support() {
+        use wgpu::PresentMode::{Fifo, Immediate, Mailbox};
+        let mut caps = wgpu::SurfaceCapabilities {
+            present_modes: vec![Mailbox, Fifo],
+            ..Default::default()
+        };
+        let mode = |caps: &wgpu::SurfaceCapabilities, request| {
+            surface_config(caps, TextureFormat::Bgra8UnormSrgb, 900, 700, request).present_mode
+        };
+        assert_eq!(mode(&caps, None), Fifo);
+        assert_eq!(mode(&caps, Some("immediate")), Fifo);
+        assert_eq!(mode(&caps, Some("mailbox")), Mailbox);
+        caps.present_modes = vec![Immediate, Fifo];
+        assert_eq!(mode(&caps, Some("mailbox")), Fifo);
+    }
+
+    #[test]
     fn config_instances_wgsl_and_batches() {
         use wgpu::{CompositeAlphaMode as A, PresentMode as P, TextureFormat as F};
         let mut caps = wgpu::SurfaceCapabilities::default();
         caps.alpha_modes.clear();
-        let fb = surface_config(&caps, F::Bgra8Unorm, 0, 0);
+        let fb = surface_config(&caps, F::Bgra8Unorm, 0, 0, None);
         assert_eq!(
             (
                 fb.format,
@@ -1581,7 +1600,7 @@ mod tests {
         );
         caps.present_modes = vec![P::Mailbox, P::Fifo];
         caps.alpha_modes = vec![A::PreMultiplied, A::Opaque];
-        let pr = surface_config(&caps, F::Bgra8UnormSrgb, 31, 22);
+        let pr = surface_config(&caps, F::Bgra8UnormSrgb, 31, 22, None);
         assert_eq!(
             (
                 pr.format,

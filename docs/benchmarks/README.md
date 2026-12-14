@@ -448,6 +448,28 @@ in a separate trial also missed it (10.175 → 10.130 ms). No atlas resets
 occurred. All 1,056 offscreen scenes and readbacks matched the original using
 the same ID mapping and direct pixel comparison. No hidden surface was read back.
 
+#### Opt-in Mailbox presentation (2026-12-14)
+
+We reran the hidden `--gpu --surface` probe above on the GTX 1070 (Vulkan).
+Use the same release binary with `IRUI_PRESENT_MODE` unset (A) or launch it
+with `IRUI_PRESENT_MODE=mailbox` (B). Both requested a maximum frame latency
+of two. The probe logged the selected mode at creation, outside the timer:
+FIFO for A and Mailbox for B. On a surface without Mailbox, B uses FIFO too.
+
+| Text churn, ABBA twice (median p50 / p95, ms) | FIFO | Mailbox |
+| --- | ---: | ---: |
+| Hidden submission | 5.067 / 10.147 | 1.978 / 2.681 |
+| Surface acquisition | 4.030 / 9.061 | 0.028 / 0.040 |
+| Present call | 0.120 / 0.157 | 1.104 / 1.648 |
+
+All four Mailbox p95s beat the historical 10.093 ms. The present call took
+longer, but the reduction in acquisition waits more than offset it. This is
+a **presentation policy change**, not a FIFO speedup or a measurement of
+display latency. Mailbox can replace a pending frame before it reaches the
+display. Neither mode skipped rendering or submission. In separate untimed
+runs with `COPY_SRC` enabled, all 1,056 pre-present BGRA frames per mode
+matched the saved FIFO reference byte for byte.
+
 ### Windows optimization preflight
 
 The bitmap base was `de68615`. The candidate included the reactive, table,
@@ -608,7 +630,7 @@ The wgpu apps had similar frame cadence. GPUI had shorter callback intervals
 and the lowest working set. IRUI produced the smallest stripped executable
 and used less memory than the other wgpu apps. These intervals include each
 framework's pacing and submission behavior. GPUI uses DWM scheduling and a
-zero-sync-interval Direct3D present. IRUI uses FIFO presentation. The
+zero-sync-interval Direct3D present. IRUI defaults to FIFO presentation. The
 measurement does not resolve device-only draw or display scanout latency.
 The GNU release builds used Rust 1.99 for the wgpu apps and 1.100.1 for GPUI.
 IRUI used fat LTO. The comparison executables used thin LTO. GPUI's GNU

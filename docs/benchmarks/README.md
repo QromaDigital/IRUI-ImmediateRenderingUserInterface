@@ -406,6 +406,48 @@ and 2,661,120,000 GPU pixel bytes matched directly. Every 4K RGB and Base64
 capture matched; the encoding also matched Python's standard encoder. No
 hidden-window readback was performed.
 
+#### Rope delete and GPU submission tails (2026-12-14)
+
+These paired reruns compare `28cfd13` (A) with the next changes (B), not
+the best times from separate runs. Inputs, drivers, timing scopes and
+nearest-rank aggregation are unchanged. Values are p50 / p95.
+
+| Rope, BAAB six times (µs) | A | B | Lower B p95 |
+| --- | ---: | ---: | ---: |
+| Copy and normalize undo text | 27.45 / 44.40 | 8.85 / 14.30 | 12/12 |
+| Direct delete, no frame | 37.80 / 57.55 | 19.10 / 32.45 | 12/12 |
+| Delete including frame | 184.90 / 268.00 | 143.30 / 221.65 | 7/12 |
+| Undo delete including frame | 195.10 / 277.65 | 179.00 / 257.60 | 7/12 |
+
+Splicing took only 6.0 / 9.1 µs in A. B counts LF bytes with Ropey's
+`str_indices` dependency instead of decoding every character, checking for
+CR separately. The CPU renderer also avoids a redundant clear when an opaque
+square-cornered fill and opaque border cover the damage. The median time from
+draw start to frame end fell from 124 to 103 µs across 288 deletes per arm.
+Pooling all 288 samples instead of taking the median of the 12 p95s gives
+334.3 → 313.8 µs for the whole frame. Frame tails remain variable: Rope paste
+p95 rose from 344.85 to 362.55 µs and Lines selection p95 from 1.902 to
+2.085 ms. All 24 recordings matched the original 432 editor states byte for byte.
+The 83 layout states, 1,857,945,600 CPU pixel bytes, 4K RGB screenshot and
+Base64 encoding also matched the original using the comparison rules above.
+
+| GPU text churn, ABBA twice per mode | A | B | Lower B p95 |
+| --- | ---: | ---: | ---: |
+| Offscreen submission (ms) | 0.8112 / 1.0945 | 0.7990 / 1.0755 | 3/4 |
+| Hidden submission (ms) | 5.1006 / 10.1684 | 5.0834 / 10.1627 | 2/4 |
+| Hidden instance serialization (µs) | 24.60 / 43.60 | 0.05 / 0.10 | 4/4 |
+| Surface acquisition (ms) | 3.8850 / 8.9669 | 3.9409 / 9.0311 | 0/4 |
+
+B borrows the instance bytes directly on this machine. The serialization
+timer is now near clock resolution; it excludes buffer comparison and upload
+in both versions. The time saved on the CPU did **not** translate to a clear
+hidden-window win. Mean submission time was 6.938 ms in both arms, with FIFO
+and queue depth two unchanged. Acquisition took longer, not less. Neither
+arm beat the historical 10.093 ms p95. Moving serialization before acquisition
+in a separate trial also missed it (10.175 → 10.130 ms). No atlas resets
+occurred. All 1,056 offscreen scenes and readbacks matched the original using
+the same ID mapping and direct pixel comparison. No hidden surface was read back.
+
 ### Windows optimization preflight
 
 The bitmap base was `de68615`. The candidate included the reactive, table,

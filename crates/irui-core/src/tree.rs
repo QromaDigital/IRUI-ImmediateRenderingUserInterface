@@ -1004,6 +1004,15 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
     #[inline]
     fn measure_child(&mut self, index: usize, previous: Option<usize>, avail: Size) -> Size {
         let node = self.arena.get(index);
+        if node.kind == Kind::Container
+            && node.child_count == 0
+            && node.subtree_size > 1
+            && self.customs.is_none_or(|registry| registry.is_empty())
+        {
+            if let Some(size) = self.measured(index, previous, node.hash, avail.w.to_bits(), 0) {
+                return size;
+            }
+        }
         if node.kind != Kind::Label || node.style != StyleId::DEFAULT {
             return self.measure(index, previous, avail);
         }
@@ -1377,6 +1386,20 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                         && measured.kh == kh
                     {
                         self.cache.hits += 1;
+                        if ch.child_count == 0
+                            && cst.width.is_none()
+                            && !is_scroll_viewport
+                            && self.styles.flags_of(ch.style)
+                                & (style_flags::HAS_MARGIN | style_flags::HAS_CLAMP)
+                                == 0
+                        {
+                            rects[c] =
+                                Rect::new(ct.x, ct.y + cursor, ct.w.max(0.0), measured.size.h);
+                            order.push(c as u32);
+                            cursor += measured.size.h + gap;
+                            pc = pc.and_then(|previous| self.prev_nodes[previous].next_sibling());
+                            continue;
+                        }
                         measured.size
                     } else {
                         fixed_text_input_height(ch, cst)
@@ -2612,7 +2635,7 @@ impl SceneCtx<'_> {
                     let line = self.interner.resolve(node.text);
                     let w = |b: usize| {
                         let b = line.floor_char_boundary(b);
-                        self.text.measure_any(&line[..b], fs)
+                        self.text.measure_editor(&line[..b], fs).w
                     };
                     let (lo, hi) = (
                         c.cursor.min(c.anchor) as usize,

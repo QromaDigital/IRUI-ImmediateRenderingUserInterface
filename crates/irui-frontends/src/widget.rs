@@ -49,7 +49,7 @@ use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 
 use irui_core::core::{Direction, FastHasher, NodeId, Rect, Style};
-use irui_core::tree::Kind;
+use irui_core::tree::{AccessRole, Kind};
 
 use crate::ui::{ScrollAreaState, Ui};
 
@@ -290,6 +290,7 @@ pub(crate) enum ButtonFocus {
 #[must_use = "add the button with `ui.add(..)`"]
 pub struct Button<'a, M> {
     text: Cow<'a, str>,
+    accessibility_label: Option<Cow<'a, str>>,
     style: Style,
     enabled: bool,
     focus: ButtonFocus,
@@ -303,11 +304,21 @@ impl<'a, M> Button<'a, M> {
     pub fn new(text: impl Into<Cow<'a, str>>) -> Self {
         Self {
             text: text.into(),
+            accessibility_label: None,
             style: Style::default(),
             enabled: true,
             focus: ButtonFocus::Passive,
             on_press: None,
         }
+    }
+
+    /// Overrides the name exposed to screen readers and automation without
+    /// changing the visible caption. For example, use
+    /// `Button::new("×").accessibility_label("Close tab")`.
+    /// If omitted, the visible caption is used.
+    pub fn accessibility_label(mut self, label: impl Into<Cow<'a, str>>) -> Self {
+        self.accessibility_label = Some(label.into());
+        self
     }
 
     /// Queues `msg` for `update` when the button is pressed (Iced's
@@ -360,7 +371,11 @@ impl<M> Widget<M> for Button<'_, M> {
                 ui.pending.push(msg);
             }
         }
-        Response::new(clicked, false).with_pointer(ui)
+        let response = Response::new(clicked, false).with_pointer(ui);
+        if let (Some(label), Some(id)) = (self.accessibility_label, response.id()) {
+            ui.set_access(id, AccessRole::Button, label.into_owned());
+        }
+        response
     }
 }
 
@@ -917,7 +932,6 @@ mod tests {
     use crate::effect::Task;
     use crate::ui::{FrameInput, Program, TestHarness};
     use irui_core::core::{Point, Size};
-    use irui_core::tree::AccessRole;
 
     #[derive(Default)]
     struct Egui {
@@ -1060,6 +1074,56 @@ mod tests {
             Point::new(r.x + r.w * 0.52, r.y + r.h / 2.0),
         );
         assert_eq!(h.app.model.volume, 50.0);
+    }
+
+    #[test]
+    fn button_accessibility_label_changes_without_repaint() {
+        use crate::extend::{Immediate, ImmediateApp, NoMsg};
+
+        struct NamedButton(Option<&'static str>, usize);
+        impl ImmediateApp for NamedButton {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                let mut button = Button::new("×");
+                if let Some(label) = self.0 {
+                    button = button.accessibility_label(label);
+                }
+                if ui.add(button).clicked() {
+                    self.1 += 1;
+                }
+                ui.add(Button::new("Cancel"));
+            }
+        }
+
+        let mut h = TestHarness::<Immediate<NamedButton>>::new(
+            NamedButton(Some("Close tab"), 0),
+            Size::new(240.0, 100.0),
+        );
+        h.frame(&FrameInput::default());
+        let id = h.find_access(AccessRole::Button, "Close tab").unwrap().id;
+        assert!(h.find_access(AccessRole::Button, "Cancel").is_some());
+        assert_eq!(h.texts(), ["×", "Cancel"]);
+        #[cfg(feature = "accesskit")]
+        {
+            let kit = crate::extend::build_accesskit_tree_update(&h.app);
+            let node = &kit.nodes.iter().find(|(key, _)| key.0 == id).unwrap().1;
+            assert_eq!(node.label(), Some("Close tab"));
+        }
+
+        h.app.model.0 = Some("Close panel");
+        assert!(h.app.frame(&FrameInput::default()).skipped);
+        assert!(h.find_access(AccessRole::Button, "Close tab").is_none());
+        assert_eq!(
+            h.find_access(AccessRole::Button, "Close panel").unwrap().id,
+            id
+        );
+        assert!(h.click_role(AccessRole::Button, "Close panel"));
+        assert_eq!(h.app.model.1, 1);
+
+        h.app.model.0 = None;
+        h.frame(&FrameInput::default());
+        assert!(h.find_access(AccessRole::Button, "Close panel").is_none());
+        assert_eq!(h.find_access(AccessRole::Button, "×").unwrap().id, id);
+        assert_eq!(h.texts(), ["×", "Cancel"]);
     }
 
     #[test]

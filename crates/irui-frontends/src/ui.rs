@@ -2999,12 +2999,15 @@ impl AppInner {
         std::mem::swap(&mut self.prev_measured, &mut self.cur_measured);
     }
     fn invalidate_layout(&mut self) {
-        self.signal_column = SignalColumn::default();
-        self.layout_cache.clear();
         #[cfg(feature = "taffy-layout")]
         {
             self.taffy = None;
         }
+        self.invalidate_frame_geometry();
+    }
+    fn invalidate_frame_geometry(&mut self) {
+        self.signal_column = SignalColumn::default();
+        self.layout_cache.clear();
         self.prev_arena.reset();
         self.arena_holds_prev = false;
         self.prev_arena_epoch = self.prev_arena_epoch.wrapping_add(1).max(1);
@@ -3594,6 +3597,11 @@ impl<P: Program> App<P> {
     /// Resize the logical viewport. The CPU framebuffer becomes
     /// `viewport * scale_factor()` physical pixels (when CPU rendering is enabled).
     pub fn resize(&mut self, viewport: Size) {
+        if viewport == self.viewport {
+            self.inner.invalidate_frame_geometry();
+        } else {
+            self.inner.invalidate_layout();
+        }
         self.viewport = viewport;
         let s = self.inner.scale;
         let (pw, ph) = (
@@ -3605,7 +3613,6 @@ impl<P: Program> App<P> {
         } else {
             (self.renderer.w, self.renderer.h) = (pw, ph);
         }
-        self.inner.invalidate_layout();
     }
 
     /// Runs one frame with the built-in CPU renderer: view, layout, diff and damage-scoped paint.
@@ -5025,6 +5032,19 @@ mod tests {
             assert_eq!(retained.last_damage_rects(), fresh.last_damage_rects());
             assert_eq!(retained.scene(), fresh.scene());
             assert_eq!(retained.renderer.fb, fresh.renderer.fb);
+            for viewport in [retained.viewport, Size::new(220.0, 160.0)] {
+                let same_size = viewport == retained.viewport;
+                retained.resize(viewport);
+                assert_eq!(retained.inner.taffy.is_some(), same_size);
+                fresh.resize(viewport);
+                fresh.inner.taffy = None;
+                retained.frame(&FrameInput::default());
+                fresh.frame(&FrameInput::default());
+                assert_eq!(retained.arena_snapshot(), fresh.arena_snapshot());
+                assert_eq!(retained.last_damage_rects(), fresh.last_damage_rects());
+                assert_eq!(retained.scene(), fresh.scene());
+                assert_eq!(retained.renderer.fb, fresh.renderer.fb);
+            }
         }
     }
 

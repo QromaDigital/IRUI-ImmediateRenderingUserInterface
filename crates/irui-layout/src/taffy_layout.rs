@@ -54,22 +54,28 @@ pub struct RetainedTaffy {
 }
 
 impl RetainedTaffy {
-    fn matches(&self, arena: &Arena<Node>, root: usize, viewport: Size) -> bool {
-        self.viewport == viewport
-            && self.slots.len() == arena.alive()
-            && self.slots.last().is_some_and(|slot| slot.index == root)
-            && self.slots.iter().all(|slot| {
-                let node = arena.get(slot.index);
-                node.first_child() == slot.first_child
-                    && node.next_sibling() == slot.next_sibling
-                    && node.style == slot.style
-                    && node.kind == slot.kind
-            })
-    }
-
-    fn refresh(&mut self, arena: &Arena<Node>, mut measure: impl FnMut(usize, Size) -> Size) {
+    fn refresh(
+        &mut self,
+        arena: &Arena<Node>,
+        root: usize,
+        viewport: Size,
+        mut measure: impl FnMut(usize, Size) -> Size,
+    ) -> bool {
+        if self.viewport != viewport
+            || self.slots.len() != arena.alive()
+            || self.slots.last().is_none_or(|slot| slot.index != root)
+        {
+            return false;
+        }
         for slot in &mut self.slots {
             let node = arena.get(slot.index);
+            if node.first_child() != slot.first_child
+                || node.next_sibling() != slot.next_sibling
+                || node.style != slot.style
+                || node.kind != slot.kind
+            {
+                return false;
+            }
             if node.text == slot.text {
                 continue;
             }
@@ -83,6 +89,7 @@ impl RetainedTaffy {
                 self.tree.mark_dirty(slot.id).expect("taffy node");
             }
         }
+        true
     }
 }
 
@@ -287,13 +294,10 @@ pub fn arrange_taffy_with(
     let retained = retained.filter(|_| customs.is_none_or(WidgetRegistry::is_empty));
     let can_retain = retained.is_some();
     let state = retained.unwrap_or(&mut temporary);
-    let solver = if let Some(solver) = state
+    if !state
         .as_mut()
-        .filter(|solver| solver.matches(arena, idx, viewport))
+        .is_some_and(|solver| solver.refresh(arena, idx, viewport, &mut measure))
     {
-        solver.refresh(arena, &mut measure);
-        solver
-    } else {
         let count = arena.get(idx).subtree_size as usize;
         let mut solver = RetainedTaffy {
             tree: TaffyTree::with_capacity(count),
@@ -302,8 +306,9 @@ pub fn arrange_taffy_with(
         };
         solver.tree.disable_rounding();
         build(&mut solver, arena, styles, idx, idx);
-        state.insert(solver)
-    };
+        *state = Some(solver);
+    }
+    let solver = state.as_mut().expect("initialized taffy solver");
     let root_tid = solver.slots.last().expect("taffy root").id;
     solver
         .tree

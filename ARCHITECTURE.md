@@ -80,6 +80,10 @@ The [Lines editor](crates/irui-core/src/text_doc.rs) can reuse up to 1,024
 cleared string buffers of at most 256 bytes each after a multiline deletion.
 Undo still inserts the recorded bytes and updates the document index.
 Capped logs do not collect these buffers.
+The Rope editor can copy an undo range directly when the LF count matches
+the number of crossed lines and there is no CR. The count rules out other
+Unicode separators; checking CR separately catches CRLF. Otherwise it
+normalizes line endings through the document's line iterator.
 
 Motion state follows the key, not the arena position. Stable keys use a dense
 array in registration order. When keys change, the index preserves surviving

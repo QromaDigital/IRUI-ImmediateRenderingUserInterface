@@ -1448,6 +1448,7 @@ dependencies = [
  "cosmic-text",
  "irui-core",
  "ropey",
+ "str_indices",
  "sys-locale",
  "taffy",
  "unicode-bidi",

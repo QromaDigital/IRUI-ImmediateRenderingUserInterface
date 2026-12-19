@@ -1,32 +1,34 @@
 # IRUI on a microcontroller
 
-A thermostat UI running on an STM32F411 "Black Pill" with a 240x320 ST7789
+A thermostat UI for an STM32F411 "Black Pill" with a 240x320 ST7789
 SPI display. It uses the `no_std` IRUI core and the bare-metal backend, with
 no framebuffer: each frame renders only the changed pixels, a 16-row strip at
 a time, and streams them straight to the panel.
 
 <p>
 <img src="screenshots/thermostat.png" width="240" alt="The thermostat UI: room temperature card, target with minus and plus buttons, fan checkbox and backlight slider">
-<img src="screenshots/damage-tick.png" width="240" alt="The same screen with the pixels sent after a one-second temperature tick highlighted in magenta: only the temperature label and the progress bar">
+<img src="screenshots/damage-tick.png" width="240" alt="The same screen with the temperature label and progress bar highlighted in magenta">
 </p>
 
-*Left: the demo in the simulator. Right: the pixels a one-second temperature
-update sends to the display, highlighted. The rest of the screen is not
-touched. An idle frame sends nothing.*
+*Left: the simulator after five temperature ticks (19.4 to 19.9 °C). Right:
+the same frame with the pixels sent in that single repaint highlighted in
+magenta. An idle frame sends nothing.*
 
 ## Numbers
 
-From the STM32F411 release build and the QEMU Cortex-M4 run (`check.sh`):
+From the STM32F411 release build and the scripted QEMU Cortex-M4 run
+(`check.sh`, Rust 1.99.0), not measurements on a physical board:
 
 | | |
 |---|---|
-| Flash (whole firmware: UI, layout, renderer, font, display driver) | 66 KB |
-| Heap high-water mark for the UI | 18 KB (of a 48 KB heap) |
-| Render scratch (240 x 16 rows x 4 bytes) | 15 KB |
-| A full 240x320 framebuffer, for comparison | 300 KB (more than the chip's 128 KB of RAM) |
+| Flash (whole firmware: UI, layout, renderer, font, display driver) | 120,776 B (117.9 KiB) |
+| Static RAM reserved by the firmware, including heap and scratch | 65,064 B |
+| UI heap high-water mark (QEMU) | 16,948 B (16.6 KiB of a 48 KiB heap) |
+| Render scratch (240 x 16 rows x 4 bytes) | 15 KiB |
+| A full 240x320 ARGB framebuffer, for comparison | 300 KiB (more than the chip's 128 KiB of RAM) |
 | Pixels sent by the first frame | 76,800 (the whole screen) |
-| Pixels sent by a one-second temperature tick | 9,212 (12% of the screen) |
-| Pixels sent by a button press | 1,404 to 4,836 |
+| Pixels sent by the pictured temperature update (`warm-up-5s`) | 8,232 (11% of the screen) |
+| Pixels sent by `activate-minus` / `tap-plus` | 1,242 / 3,114 |
 | Pixels sent while idle | 0 |
 
 ## What is here
@@ -39,10 +41,10 @@ From the STM32F411 release build and the QEMU Cortex-M4 run (`check.sh`):
 | `stm32f4/` | Firmware for a real board. |
 | `check.sh` | Everything CI runs: tests, clippy, the simulator, QEMU, and the firmware build. |
 
-The QEMU run prints one line per script step with the pixel count and a CRC
-of every byte sent to the display. CI checks that these lines are identical
-to the desktop simulator's, so the microcontroller build produces exactly
-the pixels you see on the desktop.
+The QEMU run prints each step's pixel count, strip count and CRC of the strip
+coordinates and ARGB pixels before panel conversion. CI compares all 12
+reports with the desktop simulator. The host test also compares the panel
+after each partial redraw with a full repaint, pixel for pixel.
 
 ## Try it without hardware
 
@@ -51,6 +53,9 @@ cd embedded
 cargo run -p irui-embedded-sim -- --out shots        # writes shots/*.png
 cargo run -p irui-embedded-sim --features window -- --window
 ```
+
+The screenshot pair above comes from `shots/tick.png` and `shots/damage-tick.png`.
+`shots/thermostat.png` shows the final idle state.
 
 The window build needs SDL2 (`apt install libsdl2-dev`, `brew install sdl2`,
 or on Windows the SDL2 development libraries; see the
@@ -192,8 +197,17 @@ loop {
 `embedded-graphics` display driver: mipidsi (ST7789, ILI9341, GC9A01, ...),
 the simulator, or your own. For other transports, implement `StripSink`,
 which receives each painted rectangle as rows of `0xAARRGGBB` pixels;
-`argb_to_rgb565` converts them for 16-bit panels.
+`argb_to_rgb565` converts them for 16-bit panels. Two changed regions are sent
+as two windows unless they touch: on an SPI panel a new address window costs a
+few command bytes, less than resending the unchanged pixels between them.
 
-The UI uses IRUI's built-in 5x7 bitmap font, scaled to the requested size.
+`Screen::new` uses IRUI's built-in 5x7 bitmap font. The thermostat uses
+`Screen::with_text_system` to read antialiased Cantarell glyphs directly
+from flash. The 7,249-byte subset contains only the characters and sizes
+the demo needs. Missing glyphs fall back to the built-in font. To regenerate
+it, run `python demo/bake_font.py` from `embedded/` with Pillow 12.1.1
+(FreeType 2.14.1). Neither Python nor the full font is needed at build time.
+[Cantarell license (SIL OFL 1.1)](../vendor/sctk-adwaita/src/title/Cantarell-OFL.txt)
+
 Widgets available on bare metal: `column`, `row`, `container`, `spacer`,
 `label`, `label_fmt`, `button`, `checkbox`, `slider` and `progress`.

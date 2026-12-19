@@ -42,13 +42,14 @@
 //! ```
 
 use crate::stream::{StreamStats, StreamSurface, StripSink};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::panic::Location;
 use irui_core::core::{
     fnv1a, mix_u64, Arena, Color, Edges, FastMap, InternId, Interner, NodeId, Point, Rect, Style,
-    StyleTable, TextCache,
+    StyleTable, TextCache, TextSystem,
 };
 use irui_core::render::DisplayItem;
 use irui_core::tree::{
@@ -173,6 +174,12 @@ impl Screen {
             frames: 0,
             skipped: 0,
         }
+    }
+    /// A screen using the same custom font metrics and glyphs for layout and strip painting.
+    pub fn with_text_system(w: u32, h: u32, system: Rc<dyn TextSystem>) -> Self {
+        let mut screen = Self::new(w, h);
+        screen.text.set_system(system);
+        screen
     }
     /// Width and height in pixels.
     pub fn size(&self) -> (u32, u32) {
@@ -424,7 +431,13 @@ impl Screen {
         let stats = PaintStats {
             items: self.scene.len() as u32,
             rects: rects.len() as u32,
-            stream: surface.render(&self.scene, &self.interner, rects, sink)?,
+            stream: surface.render_with_sys(
+                &self.scene,
+                &self.interner,
+                rects,
+                self.text.system(),
+                sink,
+            )?,
         };
         self.damage.clear();
         self.full_repaint = false;

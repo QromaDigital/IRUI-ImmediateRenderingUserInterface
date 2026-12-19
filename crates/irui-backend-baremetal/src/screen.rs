@@ -42,17 +42,18 @@
 //! ```
 
 use crate::stream::{StreamStats, StreamSurface, StripSink};
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::panic::Location;
 use irui_core::core::{
     fnv1a, mix_u64, Arena, Color, Edges, FastMap, InternId, Interner, NodeId, Point, Rect, Style,
-    StyleTable, TextCache,
+    StyleTable, TextCache, TextSystem,
 };
 use irui_core::render::DisplayItem;
 use irui_core::tree::{
-    arrange_ex, build_scene_ex_vp, diff, hash_subtree, Damage, Kind, LayoutCache, Node,
+    arrange_ex, build_scene_ex_vp, diff_with_slack, hash_subtree, Damage, Kind, LayoutCache, Node,
 };
 
 /// The root node's id.
@@ -60,6 +61,10 @@ pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 /// Border/fill colour that marks the widget with keyboard/button focus.
 pub const FOCUS_COLOR: Color = Color::rgb(0xff, 0xe0, 0x80);
 const ACCENT: u32 = 0x2e8bff;
+/// Unchanged pixels a damage merge may resend. Zero: on an SPI panel a second
+/// address window costs a few command bytes, far less than resending the
+/// unchanged pixels between two regions (2 bytes each in RGB565).
+const MERGE_SLACK: f32 = 0.0;
 
 /// One input event. Touch panels send pointer events; boards with physical
 /// buttons send focus events.
@@ -170,6 +175,12 @@ impl Screen {
             skipped: 0,
         }
     }
+    /// A screen using the same custom font metrics and glyphs for layout and strip painting.
+    pub fn with_text_system(w: u32, h: u32, system: Rc<dyn TextSystem>) -> Self {
+        let mut screen = Self::new(w, h);
+        screen.text.set_system(system);
+        screen
+    }
     /// Width and height in pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.w, self.h)
@@ -276,7 +287,7 @@ impl Screen {
         if pressed_changed {
             for id in [self.pressed, pressed].into_iter().flatten() {
                 if let Some(&r) = self.retained.rects.get(&id) {
-                    self.damage.add(r);
+                    self.damage.add_with_slack(r, MERGE_SLACK);
                 }
             }
             self.pressed = pressed;
@@ -355,7 +366,12 @@ impl Screen {
             self.new_hashes.insert(n.id, n.own_hash);
             self.new_kinds.insert(n.id, n.kind);
         }
-        let d = diff(&self.retained, &self.new_rects, &self.new_hashes);
+        let d = diff_with_slack(
+            &self.retained,
+            &self.new_rects,
+            &self.new_hashes,
+            MERGE_SLACK,
+        );
         // A slider's knob overhangs its rect by 8 px at either end.
         for (id, &k) in &self.new_kinds {
             if k == Kind::Slider && self.retained.hashes.get(id) != self.new_hashes.get(id) {
@@ -363,12 +379,12 @@ impl Screen {
                     .into_iter()
                     .flatten()
                 {
-                    self.damage.add(r.inflate(8.0));
+                    self.damage.add_with_slack(r.inflate(8.0), MERGE_SLACK);
                 }
             }
         }
         for r in d.rects {
-            self.damage.add(r);
+            self.damage.add_with_slack(r, MERGE_SLACK);
         }
         core::mem::swap(&mut self.retained.rects, &mut self.new_rects);
         core::mem::swap(&mut self.retained.hashes, &mut self.new_hashes);
@@ -415,7 +431,13 @@ impl Screen {
         let stats = PaintStats {
             items: self.scene.len() as u32,
             rects: rects.len() as u32,
-            stream: surface.render(&self.scene, &self.interner, rects, sink)?,
+            stream: surface.render_with_sys(
+                &self.scene,
+                &self.interner,
+                rects,
+                self.text.system(),
+                sink,
+            )?,
         };
         self.damage.clear();
         self.full_repaint = false;
@@ -739,6 +761,42 @@ mod tests {
         s.update(Some(Input::PointerUp(fan)), |ui| view(ui, &mut m));
         assert!(m.on);
         s.paint(&mut surf, &mut fb).unwrap().unwrap();
+        assert_eq!(fb.px, reference(&s, w, h));
+    }
+
+    #[test]
+    fn nearby_changes_stream_as_separate_windows() {
+        let (w, h) = (200, 160);
+        let (mut s, mut scratch, mut fb) = rig(w, h);
+        let mut surf = StreamSurface::new(w, h, s.clear_color(), &mut scratch).unwrap();
+        // Narrow labels close together: the desktop rule would merge the two
+        // readings into one window that resends "Set point" between them.
+        let narrow = Style::default().width(60.0);
+        let readings = |ui: &mut Ui<'_>, t: i32| {
+            ui.column(Style::default().padding_all(8.0).gap(8.0), |ui| {
+                ui.label_fmt(narrow.clone(), format_args!("Temp {t}"));
+                ui.label_styled("Set point", narrow.clone());
+                ui.label_fmt(narrow.clone(), format_args!("Hum {t}"));
+            });
+        };
+        s.update(None, |ui| readings(ui, 10));
+        s.paint(&mut surf, &mut fb).unwrap();
+
+        s.update(None, |ui| readings(ui, 11));
+        let changed = s.pending_damage().to_vec();
+        assert_eq!(changed.len(), 2, "{changed:?}");
+        let before = fb.sent;
+        let st = s.paint(&mut surf, &mut fb).unwrap().unwrap();
+        assert_eq!(st.rects, 2);
+        // Only the two labels' pixels go out, not the unchanged label between them.
+        let windows: u64 = changed
+            .iter()
+            .map(|r| {
+                let (_, _, w, h) = crate::stream::pixel_area(*r, 200, 160).unwrap();
+                u64::from(w * h)
+            })
+            .sum();
+        assert_eq!(fb.sent - before, windows);
         assert_eq!(fb.px, reference(&s, w, h));
     }
 

@@ -6,7 +6,7 @@
 //! (for example 240 x 8 rows = 7.5 KiB) and sends each damaged region to a
 //! [`StripSink`], such as a SPI display driver, as soon as it is painted.
 
-use irui_core::core::{Color, Interner, Rect};
+use irui_core::core::{Color, Interner, Rect, TextSystem};
 use irui_core::render::{CpuRenderer, DisplayItem};
 
 /// A painted rectangle of pixels, handed to a [`StripSink`].
@@ -119,6 +119,16 @@ impl<'a> StreamSurface<'a> {
         damage: &[Rect],
         sink: &mut S,
     ) -> Result<StreamStats, S::Error> {
+        self.render_with_sys(items, interner, damage, None, sink)
+    }
+    pub(crate) fn render_with_sys<S: StripSink>(
+        &mut self,
+        items: &[DisplayItem],
+        interner: &Interner,
+        damage: &[Rect],
+        system: Option<&dyn TextSystem>,
+        sink: &mut S,
+    ) -> Result<StreamStats, S::Error> {
         let full = [Rect::new(0.0, 0.0, self.w as f32, self.h as f32)];
         let damage = if damage.is_empty() { &full[..] } else { damage };
         let (mut stats, mut err) = (StreamStats::default(), None);
@@ -127,13 +137,14 @@ impl<'a> StreamSurface<'a> {
             let Some((x, y, w, h)) = pixel_area(r, self.w, self.h) else {
                 continue;
             };
-            CpuRenderer::render_strips_in(
+            CpuRenderer::render_strips_in_with_sys(
                 self.w,
                 self.h,
                 (x, y, w, h),
                 self.clear,
                 items,
                 interner,
+                system,
                 self.scratch,
                 |first, px| {
                     if err.is_some() {

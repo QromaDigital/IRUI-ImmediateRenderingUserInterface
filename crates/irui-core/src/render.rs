@@ -631,6 +631,21 @@ impl CpuRenderer {
         items: &[DisplayItem],
         inr: &Interner,
         scratch: &mut [u32],
+        emit: impl FnMut(u32, &[u32]),
+    ) -> bool {
+        Self::render_strips_in_with_sys(w, h, area, clear, items, inr, None, scratch, emit)
+    }
+    /// Like [`Self::render_strips_in`], using `sys` for text when supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_strips_in_with_sys(
+        w: u32,
+        h: u32,
+        area: (u32, u32, u32, u32),
+        clear: Color,
+        items: &[DisplayItem],
+        inr: &Interner,
+        sys: Option<&dyn TextSystem>,
+        scratch: &mut [u32],
         mut emit: impl FnMut(u32, &[u32]),
     ) -> bool {
         if w == 0 || h == 0 || w > (1 << 24) || h > (1 << 24) || w.checked_mul(h).is_none() {
@@ -656,7 +671,7 @@ impl CpuRenderer {
             }
             let mut strip = CpuRenderer::with_fb(w, h, clear, px);
             let clip = Rect::new(ax as f32, first as f32, (ax1 - ax) as f32, rows as f32);
-            strip.render_rects_at::<true>(items, inr, &[clip], None, None, None, first);
+            strip.render_rects_at::<true>(items, inr, &[clip], sys, None, None, first);
             emit(first, strip.fb);
             first += rows;
         }

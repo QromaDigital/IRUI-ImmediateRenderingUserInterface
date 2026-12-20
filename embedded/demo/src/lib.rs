@@ -13,6 +13,9 @@
 
 extern crate alloc;
 
+mod font;
+
+use alloc::rc::Rc;
 use irui_backend_baremetal::screen::{Input, Screen, Ui};
 use irui_backend_baremetal::stream::{StreamSurface, Strip, StripSink};
 use irui_core::core::{Align, Color, Edges, Justify, Point, Style};
@@ -58,6 +61,11 @@ impl Default for Thermostat {
 }
 
 impl Thermostat {
+    /// Create the panel with the thermostat's flash-resident font.
+    pub fn screen() -> Screen {
+        Screen::with_text_system(WIDTH, HEIGHT, Rc::new(font::Cantarell))
+    }
+
     /// One second passes: the room drifts 0.1 °C toward the target (0.2 with
     /// the fan on). Returns `true` if the temperature changed.
     pub fn tick(&mut self) -> bool {
@@ -279,7 +287,7 @@ pub fn run_script<S: StripSink>(
     mut report: impl FnMut(&StepReport, &Screen),
 ) -> Result<Thermostat, S::Error> {
     let mut app = Thermostat::default();
-    let mut screen = Screen::new(WIDTH, HEIGHT);
+    let mut screen = Thermostat::screen();
     let mut surface =
         StreamSurface::new(WIDTH, HEIGHT, screen.clear_color(), scratch).expect("scratch rows");
     let mut sink = CrcSink::new(sink);
@@ -358,6 +366,50 @@ mod tests {
     use alloc::string::String;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    #[test]
+    fn streamed_frames_match_full_repaints_with_font_masks() {
+        use irui_core::core::{Rect, TextSystem};
+        use irui_core::render::{CpuRenderer, DisplayItem};
+        use irui_core::tree::Damage;
+
+        let mut app = Thermostat::default();
+        let mut screen = Thermostat::screen();
+        let mut scratch = vec![0; WIDTH as usize];
+        let mut surface =
+            StreamSurface::new(WIDTH, HEIGHT, screen.clear_color(), &mut scratch).unwrap();
+        let mut panel = vec![0; (WIDTH * HEIGHT) as usize];
+        let mut reference = CpuRenderer::new(WIDTH, HEIGHT, screen.clear_color());
+        let mut full = Damage::default();
+        full.add(Rect::new(0.0, 0.0, WIDTH as f32, HEIGHT as f32));
+        for &(name, step) in SCRIPT {
+            let mut sink = CrcSink::new(|strip: &Strip<'_>| {
+                let start = (strip.y * WIDTH + strip.x) as usize;
+                panel[start..start + strip.width as usize]
+                    .copy_from_slice(strip.rows().next().unwrap());
+            });
+            run_step(&mut app, &mut screen, &mut surface, &mut sink, name, step).unwrap();
+            for item in screen.scene() {
+                if let DisplayItem::Text(item) = item {
+                    let text = screen.interner().resolve(item.text);
+                    let mut has_coverage = false;
+                    font::Cantarell.for_each_glyph(text, item.size, &mut |ch, mask| {
+                        let mask =
+                            mask.unwrap_or_else(|| panic!("missing {ch:?} at {}px", item.size));
+                        has_coverage |= mask.alpha.iter().any(|alpha| (1..255).contains(alpha));
+                    });
+                    assert!(has_coverage, "no antialiasing in {text:?}");
+                }
+            }
+            reference.render_with_sys(
+                screen.scene(),
+                screen.interner(),
+                &full,
+                Some(&font::Cantarell),
+            );
+            assert!(panel == reference.fb, "{name} differs from a full repaint");
+        }
+    }
 
     #[test]
     fn script_repaints_only_what_changed() {

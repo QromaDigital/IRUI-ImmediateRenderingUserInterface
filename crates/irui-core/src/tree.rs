@@ -2032,15 +2032,59 @@ pub fn arrange_ex(
     .arrange(idx, rect, rects, order, &mut Vec::new());
 }
 
-/// Regions to repaint this frame. Nearby rectangles are merged, and past eight they collapse into one bounding box.
+/// Regions to repaint this frame. With [`Damage::add`], nearby rectangles are
+/// merged and past eight they collapse into one bounding box;
+/// [`Damage::add_with_slack`] sets how near is near enough.
 #[derive(Default, Clone)]
 pub struct Damage {
     /// Rectangles to repaint.
     pub rects: Vec<Rect>,
 }
+/// Unchanged pixels [`Damage::add`] will repaint to save drawing a separate
+/// region: about one draw call's worth on a GPU or CPU framebuffer.
+pub const DAMAGE_MERGE_SLACK: f32 = 4096.0;
+/// Most regions a [`Damage`] keeps before merging them.
+const MAX_DAMAGE_RECTS: usize = 8;
+
 impl Damage {
     /// Adds a region, merging it into an existing one when that is cheaper than drawing both.
-    pub fn add(&mut self, mut r: Rect) {
+    pub fn add(&mut self, r: Rect) {
+        self.merge_in(r, DAMAGE_MERGE_SLACK);
+        if self.rects.len() > MAX_DAMAGE_RECTS {
+            let all = self.bounds();
+            self.rects.clear();
+            self.rects.push(all);
+        }
+    }
+    /// Adds a region, merging it into an existing one only when they touch or
+    /// their union repaints at most `slack` unchanged pixels. Past eight
+    /// regions, the pair whose union repaints the fewest unchanged pixels is
+    /// merged, rather than everything collapsing into one bounding box.
+    ///
+    /// Use a small `slack` where each extra pixel costs bus time, such as an
+    /// SPI panel, where a new address window is only a few command bytes.
+    pub fn add_with_slack(&mut self, r: Rect, slack: f32) {
+        self.merge_in(r, slack);
+        while self.rects.len() > MAX_DAMAGE_RECTS {
+            let mut best = (0, 1, f32::INFINITY);
+            for i in 0..self.rects.len() {
+                for j in i + 1..self.rects.len() {
+                    let (a, b) = (self.rects[i], self.rects[j]);
+                    let waste = a.union(b).area() - a.area() - b.area();
+                    if waste < best.2 {
+                        best = (i, j, waste);
+                    }
+                }
+            }
+            let (i, j, _) = best;
+            let u = self.rects[i].union(self.rects[j]);
+            self.rects.swap_remove(j);
+            self.rects.swap_remove(i);
+            // The union may now touch another region.
+            self.merge_in(u, slack);
+        }
+    }
+    fn merge_in(&mut self, mut r: Rect, slack: f32) {
         if r.is_empty() {
             return;
         }
@@ -2055,7 +2099,7 @@ impl Damage {
             let r_area = r.area();
             for (i, ex) in self.rects.iter().enumerate() {
                 let u = ex.union(r);
-                if ex.intersect(r_inf).area() > 0.0 || u.area() <= ex.area() + r_area + 4096.0 {
+                if ex.intersect(r_inf).area() > 0.0 || u.area() <= ex.area() + r_area + slack {
                     r = u;
                     merged = Some(i);
                     break;
@@ -2069,11 +2113,6 @@ impl Damage {
             }
         }
         self.rects.push(r);
-        if self.rects.len() > 8 {
-            let all = self.bounds();
-            self.rects.clear();
-            self.rects.push(all);
-        }
     }
     /// Whether there is nothing to repaint.
     pub fn is_empty(&self) -> bool {
@@ -2350,21 +2389,40 @@ pub fn diff(
     new_hashes: &FastMap<NodeId, u64>,
 ) -> Damage {
     let mut d = Damage::default();
+    diff_each(old, new_rects, new_hashes, |r| d.add(r));
+    d
+}
+
+/// [`diff`], merging regions with [`Damage::add_with_slack`].
+pub fn diff_with_slack(
+    old: &Retained,
+    new_rects: &FastMap<NodeId, Rect>,
+    new_hashes: &FastMap<NodeId, u64>,
+    slack: f32,
+) -> Damage {
+    let mut d = Damage::default();
+    diff_each(old, new_rects, new_hashes, |r| d.add_with_slack(r, slack));
+    d
+}
+
+fn diff_each(
+    old: &Retained,
+    new_rects: &FastMap<NodeId, Rect>,
+    new_hashes: &FastMap<NodeId, u64>,
+    mut add: impl FnMut(Rect),
+) {
     for (id, &nr) in new_rects {
         match old.rects.get(id) {
-            None => d.add(nr),
-            Some(&or) if old.hashes.get(id) != new_hashes.get(id) || or != nr => {
-                d.add(or.union(nr))
-            }
+            None => add(nr),
+            Some(&or) if old.hashes.get(id) != new_hashes.get(id) || or != nr => add(or.union(nr)),
             _ => {}
         }
     }
     for (id, &or) in &old.rects {
         if !new_rects.contains_key(id) {
-            d.add(or);
+            add(or);
         }
     }
-    d
 }
 
 struct SceneCtx<'a> {
@@ -2997,6 +3055,46 @@ mod tests {
             );
             r
         }
+    }
+
+    #[test]
+    fn damage_slack_keeps_nearby_regions_apart_and_overflow_merges_the_cheapest_pair() {
+        // Two 60x20 value labels 50 px apart: the default merges them into a
+        // 60x90 box that resends 3000 unchanged pixels.
+        let (top, bottom) = (
+            Rect::new(0.0, 0.0, 60.0, 20.0),
+            Rect::new(0.0, 70.0, 60.0, 20.0),
+        );
+        let mut merged = Damage::default();
+        merged.add(top);
+        merged.add(bottom);
+        assert_eq!(merged.rects, [top.union(bottom)]);
+        let mut apart = Damage::default();
+        apart.add_with_slack(top, 0.0);
+        apart.add_with_slack(bottom, 0.0);
+        assert_eq!(apart.rects.len(), 2);
+        // Touching regions still merge.
+        apart.add_with_slack(Rect::new(60.0, 0.0, 10.0, 20.0), 0.0);
+        assert_eq!(apart.rects.len(), 2);
+
+        // Nine scattered cells: the two adjacent-column ones on the left merge,
+        // the rest stay apart instead of collapsing into the screen's bounds.
+        let mut many = Damage::default();
+        let mut cells: Vec<Rect> = (0..8)
+            .map(|i| Rect::new(100.0 * i as f32, 0.0, 10.0, 10.0))
+            .collect();
+        cells.push(Rect::new(0.0, 12.0, 10.0, 10.0));
+        for &c in &cells {
+            many.add_with_slack(c, 0.0);
+        }
+        assert_eq!(many.rects.len(), 8);
+        assert!(
+            many.rects.contains(&Rect::new(0.0, 0.0, 10.0, 22.0)),
+            "{:?}",
+            many.rects
+        );
+        let painted: f32 = many.rects.iter().map(Rect::area).sum();
+        assert_eq!(painted, 9.0 * 100.0 + 20.0);
     }
 
     #[test]

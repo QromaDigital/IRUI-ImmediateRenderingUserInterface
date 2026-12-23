@@ -1,0 +1,31 @@
+[package]
+name = "irui-bundle"
+version = "0.2.2"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Package, create delta/multi-file archives, sign, and publish verified update feeds for IRUI desktop apps."
+keywords = ["packager", "installer", "autoupdate", "minisign", "irui"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "irui-bundle"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+ed25519-compact = "2"
+flate2 = "1"
+getrandom = "0.4"
+irui-autoupdate = { path = "../irui-autoupdate", version = "0.2.2", features = ["delta"] }
+minisign = "0.11"
+rpm = { version = "0.30", default-features = false, features = ["payload", "gzip-compression"] }
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = "0.4"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -13,7 +13,7 @@ use std::{
 const USAGE: &str = "usage: irui <command>
 
   new <name> [options]        Scaffold a new IRUI project (--template immediate|elm|dashboard|tui,
-                              --path <dir>, --irui-path <path>, --json)
+                              --path <dir>, --irui-path <path>, --updatable, --json)
   doctor [--json]             Check Rust toolchain, compiled features, and GPU readiness
   version [--json]            Print the IRUI version
   features [--json]           List the compiled features

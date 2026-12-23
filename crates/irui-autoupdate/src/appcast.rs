@@ -1,0 +1,231 @@
+//! Sparkle-compatible appcasts for macOS.
+//!
+//! Reads Sparkle 2 `appcast.xml`, verifies `sparkle:edSignature` (base64 Ed25519
+//! over the archive bytes), and parses `CFBundleShortVersionString` from the
+//! extracted bundle's XML `Info.plist` so an old signed bundle cannot be
+//! advertised as a new version.
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use ed25519_compact::{PublicKey, Signature};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use semver::Version;
+
+use crate::manifest::{Channel, Format, ManifestError, Release};
+use crate::verify::VerifyError;
+
+fn text_of(reader: &mut Reader<&[u8]>, end: &str) -> Result<String, ManifestError> {
+    let mut out = String::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Text(t)) => out.push_str(t.as_ref()),
+            Ok(Event::CData(t)) => out.push_str(t.as_ref()),
+            Ok(Event::GeneralRef(r)) => {
+                let bad = |e: String| ManifestError::Json(format!("appcast: {e}"));
+                if let Some(c) = r.resolve_char_ref().map_err(|e| bad(e.to_string()))? {
+                    out.push(c);
+                } else {
+                    let name = r.as_ref();
+                    let resolved = quick_xml::escape::resolve_predefined_entity(name)
+                        .ok_or_else(|| bad(format!("unknown entity &{name};")))?;
+                    out.push_str(resolved);
+                }
+            }
+            Ok(Event::End(e)) if e.name().as_ref() == end => return Ok(out.trim().to_owned()),
+            Ok(Event::Eof) => return Err(ManifestError::Json("appcast: unexpected end".into())),
+            Err(e) => return Err(ManifestError::Json(format!("appcast: {e}"))),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct Item {
+    version: Option<String>,
+    short_version: Option<String>,
+    channel: Option<String>,
+    notes: Option<String>,
+    pub_date: Option<String>,
+    url: Option<String>,
+    signature: Option<String>,
+}
+
+impl Item {
+    fn into_release(self) -> Result<Release, ManifestError> {
+        let raw = self
+            .short_version
+            .or(self.version)
+            .ok_or_else(|| ManifestError::Json("appcast item has no sparkle:version".into()))?;
+        let version = Version::parse(raw.strip_prefix('v').unwrap_or(&raw))
+            .map_err(|_| ManifestError::Version(raw.clone()))?;
+        let channel = match self.channel {
+            None => Channel::Stable,
+            Some(c) => c.parse()?,
+        };
+        let url = self
+            .url
+            .ok_or_else(|| ManifestError::Json("appcast item has no enclosure url".into()))?;
+        if !url.starts_with("https://") {
+            return Err(ManifestError::InsecureUrl(url));
+        }
+        let signature = self
+            .signature
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(ManifestError::MissingSignature)?;
+        Ok(Release {
+            version,
+            channel,
+            format: Format::App,
+            url,
+            signature,
+            sha256: None,
+            notes: self.notes,
+            pub_date: self.pub_date,
+            expires_at: None,
+            min_version: None,
+            rollout_percent: None,
+            yanked: false,
+            revoked_versions: vec![],
+            deltas: vec![],
+        })
+    }
+}
+
+/// Parses every `<item>` of a Sparkle `appcast.xml`.
+pub fn parse_appcast(xml: &str) -> Result<Vec<Release>, ManifestError> {
+    let mut reader = Reader::from_str(xml);
+    let mut releases = Vec::new();
+    let mut item: Option<Item> = None;
+    loop {
+        let event = reader
+            .read_event()
+            .map_err(|e| ManifestError::Json(format!("appcast: {e}")))?;
+        let is_start = matches!(event, Event::Start(_));
+        match event {
+            Event::Start(e) if e.name().as_ref() == "item" => item = Some(Item::default()),
+            Event::End(e) if e.name().as_ref() == "item" => {
+                if let Some(done) = item.take() {
+                    releases.push(done.into_release()?);
+                }
+            }
+            Event::Start(e) | Event::Empty(e) if item.is_some() => {
+                let name = e.name().as_ref().to_owned();
+                let it = item.as_mut().expect("checked is_some above");
+                if name == "enclosure" {
+                    for attr in e.attributes().flatten() {
+                        let value = attr
+                            .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                            .map_err(|e| ManifestError::Json(format!("appcast: {e}")))?
+                            .into_owned();
+                        match attr.key.as_ref() {
+                            "url" => it.url = Some(value),
+                            "sparkle:edSignature" => it.signature = Some(value),
+                            "sparkle:version" => it.version = Some(value),
+                            "sparkle:shortVersionString" => it.short_version = Some(value),
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+                let target = match name.as_str() {
+                    "sparkle:version" => &mut it.version,
+                    "sparkle:shortVersionString" => &mut it.short_version,
+                    "sparkle:channel" => &mut it.channel,
+                    "description" => &mut it.notes,
+                    "pubDate" => &mut it.pub_date,
+                    _ => continue,
+                };
+                if is_start {
+                    *target = Some(text_of(&mut reader, &name)?);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    Ok(releases)
+}
+
+/// Verifies a `sparkle:edSignature` (base64 Ed25519) over `bytes` with a Sparkle
+/// public key (`SUPublicEDKey`, base64 of 32 bytes).
+pub fn verify_ed_signature(
+    public_key: &str,
+    signature: &str,
+    bytes: &[u8],
+) -> Result<(), VerifyError> {
+    let key: [u8; 32] = STANDARD
+        .decode(public_key.trim())
+        .ok()
+        .and_then(|k| k.try_into().ok())
+        .ok_or(VerifyError::PublicKey)?;
+    let key = PublicKey::from_slice(&key).map_err(|_| VerifyError::PublicKey)?;
+    let sig: [u8; 64] = STANDARD
+        .decode(signature.trim())
+        .ok()
+        .and_then(|s| s.try_into().ok())
+        .ok_or(VerifyError::SignatureFormat)?;
+    let sig = Signature::from_slice(&sig).map_err(|_| VerifyError::SignatureFormat)?;
+    key.verify(bytes, &sig)
+        .map_err(|_| VerifyError::BadSignature)
+}
+
+/// Reads `CFBundleShortVersionString` from an XML `Info.plist`.
+pub fn bundle_short_version(info_plist: &str) -> Option<String> {
+    let mut reader = Reader::from_str(info_plist);
+    let mut last_key = None;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) if e.name().as_ref() == "key" => {
+                last_key = text_of(&mut reader, "key").ok();
+            }
+            Event::Start(e) if e.name().as_ref() == "string" => {
+                let value = text_of(&mut reader, "string").ok()?;
+                if last_key.as_deref() == Some("CFBundleShortVersionString") {
+                    return Some(value);
+                }
+                last_key = None;
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAST: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
+  <channel>
+    <title>Demo</title>
+    <item>
+      <title>1.2.0</title>
+      <pubDate>Fri, 18 Dec 2026 21:00:00 +0000</pubDate>
+      <sparkle:version>1.2.0</sparkle:version>
+      <sparkle:shortVersionString>1.2.0</sparkle:shortVersionString>
+      <description><![CDATA[<p>Fixes</p>]]></description>
+      <enclosure url="https://x/Demo.app.tar.gz" length="10" type="application/octet-stream" sparkle:edSignature="c2ln"/>
+    </item>
+    <item>
+      <sparkle:version>2.0.0-beta.1</sparkle:version>
+      <sparkle:channel>beta</sparkle:channel>
+      <enclosure url="https://x/Demo-beta.app.tar.gz" length="10" sparkle:edSignature="c2ln"/>
+    </item>
+  </channel>
+</rss>"#;
+
+    #[test]
+    fn parses_items_channels_and_plist() {
+        let rs = parse_appcast(CAST).unwrap();
+        assert_eq!(rs.len(), 2);
+        assert_eq!(rs[0].version, Version::new(1, 2, 0));
+        assert_eq!(rs[0].channel, Channel::Stable);
+        assert_eq!(rs[1].channel, Channel::Beta);
+        let plist = r#"<?xml version="1.0"?><plist version="1.0"><dict>
+            <key>CFBundleShortVersionString</key><string>1.2.0</string>
+        </dict></plist>"#;
+        assert_eq!(bundle_short_version(plist).as_deref(), Some("1.2.0"));
+    }
+}

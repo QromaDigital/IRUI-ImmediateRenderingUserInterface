@@ -56,7 +56,9 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
         let _ = smoke;
         #[cfg(feature = "accesskit-winit")]
         {
+            _app.set_hidden_init(true);
             let _ = _app.frame_with(&irui_frontends::ui::FrameInput::default(), &mut r);
+            _app.set_hidden_init(false);
             self.extras
                 .install_a11y(_el, window, _proxy, _app, "windowed");
             // That frame ran only to build the accessibility tree while the

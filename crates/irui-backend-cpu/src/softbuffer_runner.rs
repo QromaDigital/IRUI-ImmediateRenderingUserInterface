@@ -202,7 +202,9 @@ pub fn run_windowed_cpu<P: Program>(
             ));
             #[cfg(feature = "accesskit-winit")]
             {
+                _app.set_hidden_init(true);
                 _app.frame(&irui_frontends::ui::FrameInput::default());
+                _app.set_hidden_init(false);
                 self.extras
                     .install_a11y(_el, window, _proxy, _app, "windowed-cpu");
                 // That frame ran only to build the accessibility tree while

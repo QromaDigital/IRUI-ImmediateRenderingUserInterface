@@ -117,6 +117,9 @@ pub fn run_tui<P: Program>(model: P::Model) -> Result<(), Box<dyn std::error::Er
     );
     app.set_cpu_render(false);
     app.frame_with(&FrameInput::default(), &mut dev);
+    if app.exit_requested() {
+        return Ok(());
+    }
     // Terminal events and effect wake-ups share one channel, so the loop
     // sleeps until either arrives or the app's next timer is due.
     let (tx, rx) = std::sync::mpsc::channel::<Option<std::io::Result<Event>>>();
@@ -141,6 +144,9 @@ pub fn run_tui<P: Program>(model: P::Model) -> Result<(), Box<dyn std::error::Er
             Ok(Some(ev)) => ev?,
             Ok(None) | Err(RecvTimeoutError::Timeout) => {
                 app.frame_with(&FrameInput::default(), &mut dev);
+                if app.exit_requested() {
+                    break;
+                }
                 continue;
             }
             Err(RecvTimeoutError::Disconnected) => break,
@@ -154,6 +160,9 @@ pub fn run_tui<P: Program>(model: P::Model) -> Result<(), Box<dyn std::error::Er
         }
         if let Some(f) = pointer.frame(&ev, dev.cell_w, dev.cell_h) {
             app.frame_with(&f, &mut dev);
+            if app.exit_requested() {
+                break;
+            }
         }
     }
     Ok(())

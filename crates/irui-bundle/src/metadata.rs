@@ -1,0 +1,245 @@
+//! `[package.metadata.irui-bundle]`, read from `cargo metadata` output.
+
+use irui_autoupdate::Channel;
+use serde::Deserialize;
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct BundleConfig {
+    pub identifier: String,
+    #[serde(default)]
+    pub product_name: Option<String>,
+    #[serde(default)]
+    pub icons: Vec<String>,
+    /// Package format names (`nsis`, `wix`, `deb`, `rpm`, `appimage`, `app`, `dmg`, `archive`).
+    #[serde(default)]
+    pub formats: Vec<String>,
+    pub update: Option<UpdateConfig>,
+    #[serde(default)]
+    pub windows: WindowsConfig,
+    #[serde(default)]
+    pub macos: MacOsConfig,
+    #[serde(default)]
+    pub linux: LinuxConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct UpdateConfig {
+    /// Minisign public key (base64 line).
+    pub pubkey: String,
+    /// Feed URL template with `{channel}` and `{target}`.
+    pub endpoint: String,
+    /// First entry is the default channel.
+    pub channels: Vec<Channel>,
+    /// Sparkle `SUPublicEDKey` for macOS appcasts.
+    #[serde(default)]
+    pub sparkle_pubkey: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum InstallerMode {
+    #[default]
+    PerUser,
+    PerMachine,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct WindowsConfig {
+    #[serde(default)]
+    pub installer_mode: InstallerMode,
+    /// `env:NAME` only.
+    pub certificate_thumbprint: Option<SecretRef>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct MacOsConfig {
+    /// `env:NAME` only.
+    pub signing_identity: Option<SecretRef>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct LinuxConfig {
+    /// Libraries left out of the AppImage, passed to cargo-packager's `excludedLibs`.
+    #[serde(default)]
+    pub appimage_exclude_libs: Vec<String>,
+}
+
+/// Environment variable reference (`env:NAME`) so signing secrets can never be
+/// committed literally to `Cargo.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretRef(pub String);
+
+impl SecretRef {
+    pub fn resolve(&self) -> Result<String, MetadataError> {
+        std::env::var(&self.0).map_err(|_| MetadataError::MissingEnv(self.0.clone()))
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretRef {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(d)?;
+        match raw.strip_prefix("env:") {
+            Some(name) if !name.is_empty() => Ok(SecretRef(name.to_owned())),
+            _ => Err(serde::de::Error::custom(
+                "signing settings must be written as \"env:VARIABLE_NAME\"; never put the value in Cargo.toml",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageInfo {
+    pub name: String,
+    pub version: semver::Version,
+    pub license: Option<String>,
+    pub description: Option<String>,
+    pub manifest_path: String,
+    pub config: BundleConfig,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum MetadataError {
+    #[error("could not read `cargo metadata` output: {0}")]
+    CargoMetadata(String),
+    #[error("no package{0} has a [package.metadata.irui-bundle] table; add one (see docs/AUTOUPDATE.md)")]
+    NotFound(String),
+    #[error(
+        "more than one package has [package.metadata.irui-bundle]: {0}; pick one with --package"
+    )]
+    Ambiguous(String),
+    #[error("[package.metadata.irui-bundle] in {package} is invalid: {message}")]
+    Invalid { package: String, message: String },
+    #[error("environment variable {0} is not set")]
+    MissingEnv(String),
+}
+
+#[derive(Deserialize)]
+struct CargoMetadata {
+    packages: Vec<CargoPackage>,
+}
+
+#[derive(Deserialize)]
+struct CargoPackage {
+    name: String,
+    version: semver::Version,
+    manifest_path: String,
+    #[serde(default)]
+    license: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    metadata: Option<serde_json::Value>,
+}
+
+/// Finds the package to bundle in `cargo metadata --format-version 1 --no-deps` output.
+pub fn select_package(
+    metadata_json: &str,
+    wanted: Option<&str>,
+) -> Result<PackageInfo, MetadataError> {
+    let meta: CargoMetadata = serde_json::from_str(metadata_json)
+        .map_err(|e| MetadataError::CargoMetadata(e.to_string()))?;
+    let mut found = Vec::new();
+    for p in meta.packages {
+        if wanted.is_some_and(|w| w != p.name) {
+            continue;
+        }
+        let Some(table) = p.metadata.as_ref().and_then(|m| m.get("irui-bundle")) else {
+            continue;
+        };
+        let config = BundleConfig::deserialize(table).map_err(|e| MetadataError::Invalid {
+            package: p.name.clone(),
+            message: e.to_string(),
+        })?;
+        if config
+            .update
+            .as_ref()
+            .is_some_and(|u| u.channels.is_empty())
+        {
+            return Err(MetadataError::Invalid {
+                package: p.name.clone(),
+                message: "update.channels must list at least one channel".into(),
+            });
+        }
+        found.push(PackageInfo {
+            name: p.name,
+            version: p.version,
+            license: p.license,
+            description: p.description,
+            manifest_path: p.manifest_path,
+            config,
+        });
+    }
+    match found.len() {
+        0 => Err(MetadataError::NotFound(
+            wanted.map(|w| format!(" named {w}")).unwrap_or_default(),
+        )),
+        1 => Ok(found.remove(0)),
+        _ => Err(MetadataError::Ambiguous(
+            found
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        )),
+    }
+}
+
+/// Pre-flight checks that catch configuration mistakes before running a release build.
+pub fn check_formats(config: &BundleConfig, formats: &[String]) -> Result<(), String> {
+    if config.icons.is_empty() && formats.iter().any(|f| f == "appimage") {
+        return Err(
+            "the appimage format needs a square PNG icon: add icons = [\"icons/icon.png\"] (512x512) to [package.metadata.irui-bundle]"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cargo_meta(table: serde_json::Value) -> String {
+        serde_json::json!({ "packages": [
+            { "name": "lib-only", "version": "0.1.0", "manifest_path": "/w/lib/Cargo.toml", "metadata": null },
+            { "name": "demo", "version": "1.2.3", "manifest_path": "/w/demo/Cargo.toml",
+              "metadata": { "irui-bundle": table } }
+        ]})
+        .to_string()
+    }
+
+    #[test]
+    fn parses_table_and_rejects_literal_secrets_and_typos() {
+        let meta = cargo_meta(serde_json::json!({
+            "identifier": "com.example.demo",
+            "formats": ["nsis"],
+            "update": { "pubkey": "RWQ", "endpoint": "https://x/{channel}/{target}.json", "channels": ["stable", "beta"] },
+            "windows": { "installer-mode": "per-machine", "certificate-thumbprint": "env:THUMB" }
+        }));
+        let pkg = select_package(&meta, None).unwrap();
+        assert_eq!(pkg.config.windows.installer_mode, InstallerMode::PerMachine);
+        assert_eq!(
+            pkg.config.windows.certificate_thumbprint,
+            Some(SecretRef("THUMB".into()))
+        );
+
+        let bad_secret = cargo_meta(serde_json::json!({
+            "identifier": "x", "macos": { "signing-identity": "literal-cert" }
+        }));
+        assert!(matches!(
+            select_package(&bad_secret, None),
+            Err(MetadataError::Invalid { .. })
+        ));
+
+        let typo = cargo_meta(serde_json::json!({ "identifier": "x", "identifer": "typo" }));
+        assert!(matches!(
+            select_package(&typo, None),
+            Err(MetadataError::Invalid { .. })
+        ));
+    }
+}

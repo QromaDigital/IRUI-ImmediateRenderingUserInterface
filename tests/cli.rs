@@ -374,29 +374,33 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
         )
     );
     let tools = r[2]["result"]["tools"].as_array().unwrap();
+    #[allow(unused_mut)]
+    let mut expected = vec![
+        "irui_version",
+        "irui_features",
+        "irui_scene_texts",
+        "irui_inspect",
+        "irui_replay",
+        "irui_attach",
+        "irui_detach",
+        "irui_find",
+        "irui_tree",
+        "irui_stats",
+        "irui_screenshot",
+        "irui_click",
+        "irui_focus",
+        "irui_scroll",
+        "irui_type",
+        "irui_key",
+    ];
+    #[cfg(feature = "autoupdate")]
+    expected.push("irui_verify_feed");
     assert_eq!(
         tools
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        [
-            "irui_version",
-            "irui_features",
-            "irui_scene_texts",
-            "irui_inspect",
-            "irui_replay",
-            "irui_attach",
-            "irui_detach",
-            "irui_find",
-            "irui_tree",
-            "irui_stats",
-            "irui_screenshot",
-            "irui_click",
-            "irui_focus",
-            "irui_scroll",
-            "irui_type",
-            "irui_key"
-        ]
+        expected
     );
     // Reading tools are read-only; tools that send input to the app are not.
     for t in tools {

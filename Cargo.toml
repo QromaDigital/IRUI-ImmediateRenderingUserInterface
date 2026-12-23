@@ -25,6 +25,8 @@ members = [
     "crates/irui-backend-web",
     "crates/irui-backend-os",
     "crates/irui-backend-baremetal",
+    "crates/irui-autoupdate",
+    "crates/irui-bundle",
 ]
 # embedded/ is a standalone workspace with its own lockfiles and target dirs.
 exclude = ["embedded"]
@@ -115,6 +117,13 @@ file-dialog = ["dep:rfd"]
 win32 = ["dep:irui-backend-os", "irui-backend-os/windows"]
 # Save/load app state as JSON in the platform config folder (persist.rs).
 persist = ["dep:serde", "dep:serde_json", "dep:tempfile"]
+# Opt-in signed auto-updates (channels, staged rollouts, revocation, offline
+# packages, multi-file archives, crash rollback) with zero HTTP deps.
+autoupdate = ["dep:irui-autoupdate"]
+# HTTPS feed and resumable Range downloads for `autoupdate`.
+autoupdate-http = ["autoupdate", "irui-autoupdate/http"]
+# Pure-Rust bsdiff 4.x delta patching with automatic fallback to full download.
+autoupdate-delta = ["autoupdate", "irui-autoupdate/delta"]
 
 [dependencies]
 # Layer 2 core; dependency-free itself, see crates/irui-core.
@@ -130,6 +139,8 @@ irui-backend-cpu = { path = "crates/irui-backend-cpu", version = "0.2.2" }
 irui-backend-tui = { path = "crates/irui-backend-tui", version = "0.2.2" }
 # Layer 4 native OS hosts, see crates/irui-backend-os (feature `win32`).
 irui-backend-os = { path = "crates/irui-backend-os", version = "0.2.2", optional = true }
+# Opt-in auto-updater (features `autoupdate`, `autoupdate-http`, `autoupdate-delta`).
+irui-autoupdate = { path = "crates/irui-autoupdate", version = "0.2.2", optional = true }
 serde_json = { version = "1.0.157", optional = true }
 serde = { version = "1.0.230", optional = true, features = ["derive"] }
 tempfile = { version = "3.27.0", optional = true }
@@ -154,6 +165,10 @@ required-features = ["window"]
 [[example]]
 name = "bench_text_view"
 required-features = ["shaped-text", "grapheme", "rope"]
+
+[[example]]
+name = "autoupdate_demo"
+required-features = ["autoupdate"]
 
 [profile.release]
 opt-level = 3

@@ -7,6 +7,7 @@
 pub mod palette;
 pub mod toast;
 pub mod tree_view;
+pub mod update_banner;
 
 use crate::ui::{App, Program};
 use std::time::Instant;
@@ -14,6 +15,7 @@ use std::time::Instant;
 pub use palette::CommandPalette;
 pub use toast::{show_toasts, Toast, ToastLevel, Toasts};
 pub use tree_view::{tree_view, TreeEvent, TreeRow, TreeState};
+pub use update_banner::{update_banner, UpdateBannerAction, UpdateBannerStatus};
 
 /// Ask `app` to run a frame at `at` (for example the next toast expiry).
 /// Does nothing for `None` or when the app already wakes earlier. The app

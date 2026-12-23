@@ -758,6 +758,7 @@ pub struct Ui<'a, M> {
     clipboard_out: Option<String>,
     ime_area: Option<Rect>,
     text_cache: Option<&'a TextCache>,
+    exit_requested: bool,
 }
 
 #[inline(always)]
@@ -1012,7 +1013,16 @@ impl<'a, M> Ui<'a, M> {
             clipboard_out: None,
             ime_area: None,
             text_cache: None,
+            exit_requested: false,
         }
+    }
+
+    /// Ask the host runner to close the window and exit cleanly after this frame.
+    ///
+    /// Supported by the windowed GPU/CPU runners (`winit`), the terminal runner
+    /// (`run_tui`), and the native Win32 host (`run_native`).
+    pub fn request_exit(&mut self) {
+        self.exit_requested = true;
     }
 
     #[inline(always)]
@@ -2893,6 +2903,9 @@ struct AppInner {
     scaled_batches: Vec<Batch>,
     images: ImageStore,
     title: String,
+    exit_requested: bool,
+    hidden_init: bool,
+    presented_frames: u64,
 }
 
 impl AppInner {
@@ -3272,6 +3285,33 @@ impl<P: Program> App<P> {
     /// clipboard. Empty when a [`Clipboard`] was installed with `set_clipboard`.
     pub fn take_copied_text(&mut self) -> Option<String> {
         self.inner.copied.take()
+    }
+    /// Ask the host runner to close the window and exit cleanly.
+    pub fn request_exit(&mut self) {
+        self.inner.exit_requested = true;
+    }
+    /// Whether the app has requested a clean exit via [`App::request_exit`] or
+    /// [`Ui::request_exit`].
+    pub fn exit_requested(&self) -> bool {
+        self.inner.exit_requested
+    }
+    /// Mark whether the current frame is a hidden host initialization frame
+    /// (for example building the initial accessibility tree before showing a
+    /// window). Hidden frames do not increment [`App::presented_frames`].
+    pub fn set_hidden_init(&mut self, hidden: bool) {
+        self.inner.hidden_init = hidden;
+    }
+    /// True while running a hidden initialization frame.
+    pub fn is_hidden_init(&self) -> bool {
+        self.inner.hidden_init
+    }
+    /// Number of non-hidden frames completed so far.
+    pub fn presented_frames(&self) -> u64 {
+        self.inner.presented_frames
+    }
+    /// True once at least one non-hidden frame has completed.
+    pub fn has_presented(&self) -> bool {
+        self.inner.presented_frames > 0
     }
     /// Caret rectangle of the focused text field, for the IME candidate
     /// window. `None` when no text field has focus: hosts turn IME off.
@@ -3654,6 +3694,9 @@ impl<P: Program> App<P> {
             .motion
             .is_active()
             .then(|| Instant::now() + Duration::from_millis(16));
+        if !self.inner.hidden_init {
+            self.inner.presented_frames = self.inner.presented_frames.saturating_add(1);
+        }
         P::after_frame(self, input);
     }
 
@@ -3846,6 +3889,9 @@ impl<P: Program> App<P> {
             d.ime_area = ui.ime_area;
             if let Some(t) = ui.clipboard_out.take() {
                 d.copied = Some(t);
+            }
+            if ui.exit_requested {
+                d.exit_requested = true;
             }
             (
                 d.loc_counts,

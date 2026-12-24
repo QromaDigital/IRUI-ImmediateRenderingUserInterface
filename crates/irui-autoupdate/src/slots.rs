@@ -1,5 +1,5 @@
 //! Atomic swap of a self-contained executable (Windows portable `.exe`, Linux
-//! `.AppImage`) or directory (macOS `.app` bundle, multi-file [`Format::Archive`]),
+//! `.AppImage`) or directory (macOS `.app` bundle, multi-file [`Format::Archive`](crate::manifest::Format::Archive)),
 //! post-launch health confirmation, power-loss recovery, and automatic rollback.
 
 use std::fs;

@@ -1,4 +1,4 @@
-//! Ready-made auto-update status banner built on the public [`Ui`](crate::ui::Ui) API.
+//! Ready-made auto-update status banner built on the public [`Ui`] API.
 //!
 //! Works with any app shape (`Program`, `ImmediateApp`, `ViewProgram`) and has
 //! zero networking or cryptography dependencies: pass an [`UpdateBannerStatus`]

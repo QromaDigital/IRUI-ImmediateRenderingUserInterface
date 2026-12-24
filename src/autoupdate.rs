@@ -3,9 +3,9 @@
 //!
 //! Runs checks and downloads on background threads without an async runtime:
 //!
-//! - **Elm `Program` / [`application`](crate::application) style:** hold an
+//! - **Elm `Program` / [`application`](fn@crate::application) style:** hold an
 //!   [`UpdateController`] in your model, forward [`UpdateMsg`] via
-//!   [`UpdateController::update`], and render [`irui::kit::update_banner`](crate::kit::update_banner).
+//!   [`UpdateController::update`], and render [`irui::kit::update_banner`](fn@crate::kit::update_banner).
 //! - **Immediate-mode [`app`](crate::app) / [`ImmediateApp`](crate::ImmediateApp) style:**
 //!   hold an [`ImmediateUpdater`] in your state; background threads write into
 //!   a reactive [`Signal`](crate::Signal) that wakes the sleeping event loop only
@@ -68,7 +68,7 @@ pub enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    /// Converts this status into an [`UpdateBannerStatus`] for [`crate::kit::update_banner`].
+    /// Converts this status into an [`UpdateBannerStatus`] for [`crate::kit::update_banner()`].
     pub fn to_banner_status(&self) -> UpdateBannerStatus {
         match self {
             Self::Idle => UpdateBannerStatus::Hidden,
@@ -218,7 +218,7 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
         }
     }
 
-    /// Banner status ready to pass straight into [`crate::kit::update_banner`].
+    /// Banner status ready to pass straight into [`crate::kit::update_banner()`].
     pub fn banner_status(&self) -> UpdateBannerStatus {
         self.status().to_banner_status()
     }
@@ -417,7 +417,7 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
             .clone()
     }
 
-    /// Banner status ready for [`crate::kit::update_banner`].
+    /// Banner status ready for [`crate::kit::update_banner()`].
     pub fn banner_status(&self) -> UpdateBannerStatus {
         self.status().to_banner_status()
     }

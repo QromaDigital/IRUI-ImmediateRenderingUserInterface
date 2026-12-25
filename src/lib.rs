@@ -97,6 +97,9 @@ const OPTIONAL_FEATURES: &[(&str, bool)] = &[
     ("file-dialog", cfg!(feature = "file-dialog")),
     ("win32", cfg!(feature = "win32")),
     ("persist", cfg!(feature = "persist")),
+    ("autoupdate", cfg!(feature = "autoupdate")),
+    ("autoupdate-http", cfg!(feature = "autoupdate-http")),
+    ("autoupdate-delta", cfg!(feature = "autoupdate-delta")),
 ];
 
 /// Optional features compiled into this build (for tooling/diagnostics).
@@ -118,6 +121,8 @@ pub use irui_backend_os::windows_host::run as run_native;
 #[cfg(all(feature = "win32", target_os = "windows"))]
 pub use irui_backend_os::HostError;
 
+#[cfg(feature = "autoupdate")]
+pub mod autoupdate;
 #[cfg(feature = "clipboard")]
 pub mod clipboard;
 #[cfg(feature = "file-dialog")]

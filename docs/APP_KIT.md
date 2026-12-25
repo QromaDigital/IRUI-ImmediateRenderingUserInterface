@@ -14,6 +14,7 @@ together.
 | Toasts | `irui::kit::toast` | nothing |
 | Command palette | `irui::kit::palette` | nothing |
 | Tree view | `irui::kit::tree_view` | nothing |
+| Update banner | `irui::kit::update_banner` | nothing (pairs with `autoupdate`) |
 | Snapshot tests | `irui::snapshot` | nothing |
 | Saved settings / state | `irui::persist` | feature `persist` (serde) |
 

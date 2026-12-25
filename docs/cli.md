@@ -21,6 +21,7 @@ Create a new project with a ready-to-run app and headless `TestHarness` test:
 
 ```sh
 irui new my-app                           # immediate-mode app (default)
+irui new my-app --updatable               # include irui-bundle metadata and autoupdate features
 irui new my-elm --template elm            # Elm/Iced-style application
 irui new my-dash --template dashboard     # panels, SplitPane, virtualized Table
 irui new my-tui --template tui            # terminal runner over the same scene
@@ -115,6 +116,7 @@ Live screenshots require a new output file with a `.ppm` or `.png` extension.
 | `irui_scroll` | Scrolls by `dy` pixels at a node or point |
 | `irui_screenshot` | Returns a PNG of the current scene |
 | `irui_stats` | Frame counters: frames, skipped frames, paint-skipped frames |
+| `irui_verify_feed` | (Feature `autoupdate`) Read-only validation of an update JSON feed in memory |
 
 When labels repeat, call `irui_find` with `{"label":"Save","role":"button"}`
 or filter the CLI tree as shown above. The returned `ancestors` run from

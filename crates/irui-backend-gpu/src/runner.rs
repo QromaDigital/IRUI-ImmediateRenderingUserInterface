@@ -5,7 +5,7 @@ use crate::gpu::WgpuRenderer;
 use crate::GpuError;
 use irui_core::core::*;
 use irui_frontends::ui::{App, Program};
-use irui_frontends::winit_input::{run_winit_loop, WinitBackend, WinitInput};
+use irui_frontends::winit_input::{run_winit_loop, PresentRetry, WinitBackend, WinitInput};
 use std::sync::Arc;
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, EventLoopProxy};
@@ -23,6 +23,7 @@ irui_frontends::define_winit_runner_extras!();
 struct GpuBackend {
     renderer: Option<WgpuRenderer>,
     extras: RunnerExtras,
+    retry: PresentRetry,
 }
 
 impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
@@ -56,7 +57,9 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
         let _ = smoke;
         #[cfg(feature = "accesskit-winit")]
         {
+            _app.set_hidden_init(true);
             let _ = _app.frame_with(&irui_frontends::ui::FrameInput::default(), &mut r);
+            _app.set_hidden_init(false);
             self.extras
                 .install_a11y(_el, window, _proxy, _app, "windowed");
             // That frame ran only to build the accessibility tree while the
@@ -79,8 +82,24 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
     }
     fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
         let Some(r) = &mut self.renderer else { return };
-        app.frame_with(&self.extras.take_frame(input), r);
+        // On a window surface the renderer submits a frame only after acquiring
+        // a surface texture, then presents it before returning from draw.
+        let before = r.frames_presented;
+        let stats = app.frame_with_present(&self.extras.take_frame(input), r, |r| {
+            r.frames_presented != before
+        });
+        if !stats.skipped {
+            let needs_first_frame = !app.has_presented();
+            self.retry.after_present(!needs_first_frame);
+            if needs_first_frame {
+                // The scene itself may be unchanged when the surface is available again.
+                app.resize(app.viewport);
+            }
+        }
         self.extras.after_frame(app);
+    }
+    fn wake_deadline(&self, app: Option<std::time::Instant>) -> Option<std::time::Instant> {
+        self.retry.wake_deadline(app)
     }
     fn paste(&self) -> Option<String> {
         self.extras.paste()

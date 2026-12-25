@@ -880,7 +880,7 @@ impl<P: Program> Win32App<P> {
         if painted {
             self.project();
         }
-        true
+        !self.app.exit_requested()
     }
 
     /// Match the app's logical viewport and the host's scale to the window.

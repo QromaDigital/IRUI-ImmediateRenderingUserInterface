@@ -1,0 +1,36 @@
+[package]
+name = "irui-autoupdate"
+version = "0.2.2"
+edition = "2021"
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Framework-independent, signature-verified auto-updater with channels, staged rollouts, delta updates, offline packages, and crash rollback for IRUI apps."
+keywords = ["updater", "autoupdate", "minisign", "desktop", "irui"]
+categories = ["os", "development-tools"]
+
+[features]
+default = []
+# HTTPS feed and resumable artifact downloads via ureq + OS native TLS.
+http = ["dep:ureq"]
+# Pure-Rust bsdiff + gzip binary delta patching with automatic fallback to full downloads.
+delta = ["dep:bsdiff"]
+
+[dependencies]
+base64 = "0.22"
+bsdiff = { version = "0.2", optional = true }
+ed25519-compact = "2"
+flate2 = "1"
+minisign-verify = "0.3"
+quick-xml = "0.43"
+semver = { version = "1", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tempfile = "3"
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default", "gzip"], optional = true }
+
+[dev-dependencies]
+minisign = "0.11"

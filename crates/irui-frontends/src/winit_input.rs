@@ -316,6 +316,22 @@ impl WinitInput {
     }
 }
 
+/// Schedules another redraw after a failed surface presentation.
+#[derive(Default)]
+pub struct PresentRetry(Option<Instant>);
+
+impl PresentRetry {
+    /// Retry a failed presentation after a short delay, or clear a pending retry.
+    pub fn after_present(&mut self, succeeded: bool) {
+        self.0 = (!succeeded).then(|| Instant::now() + Duration::from_millis(100));
+    }
+
+    /// Return the earliest deadline requested by the app or the surface.
+    pub fn wake_deadline(&self, app: Option<Instant>) -> Option<Instant> {
+        self.0.into_iter().chain(app).min()
+    }
+}
+
 /// Backend hooks for the shared winit event loop (`run_winit_loop`).
 pub trait WinitBackend<P: Program, E: 'static> {
     fn wake_event() -> E;
@@ -629,6 +645,10 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
             }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+            if self.app.as_ref().is_some_and(App::exit_requested) {
+                el.exit();
+                return;
+            }
             if let Some(d) = self.deadline {
                 if Instant::now() >= d {
                     el.exit();
@@ -761,6 +781,10 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                     if let Some(a) = &mut self.app {
                         a.trace_wake(wake);
                         self.backend.on_redraw(a, &mut self.input);
+                        if a.exit_requested() {
+                            el.exit();
+                            return;
+                        }
                         if let Some(t) = a.take_copied_text() {
                             self.backend.copy(&t);
                         }

@@ -43,6 +43,8 @@ use crate::ui::{App, FrameInput, Program, TestHarness, Ui};
 type ThemeFn<S> = dyn Fn(&S) -> Theme + Send + Sync + RefUnwindSafe + UnwindSafe;
 type SubscriptionFn<S, M> =
     dyn Fn(&S) -> Subscription<M> + Send + Sync + RefUnwindSafe + UnwindSafe;
+type FirstFrameFn<S> = dyn FnMut(&mut S) + Send + Sync + RefUnwindSafe + UnwindSafe;
+type AfterFrameFn<S> = dyn FnMut(&mut S) + Send + Sync + RefUnwindSafe + UnwindSafe;
 type ImmediateView<S> = fn(&mut S, &mut Ui<'_, NoMsg>);
 
 enum ThemeSource<S> {
@@ -80,6 +82,8 @@ pub struct Application<S, M, U, V, R = ()> {
     update: U,
     view: V,
     subscription: Option<Box<SubscriptionFn<S, M>>>,
+    on_first_frame: Option<Box<FirstFrameFn<S>>>,
+    after_frame: Option<Box<AfterFrameFn<S>>>,
     theme: ThemeSource<S>,
     title: String,
     size: Size,
@@ -106,6 +110,8 @@ where
         update,
         view,
         subscription: None,
+        on_first_frame: None,
+        after_frame: None,
         theme: ThemeSource::Default,
         title: "IRUI".to_owned(),
         size: Size::new(800.0, 600.0),
@@ -155,6 +161,29 @@ where
         f: impl Fn(&S) -> Subscription<M> + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
     ) -> Self {
         self.subscription = Some(Box::new(f));
+        self
+    }
+
+    /// Runs `f` once after the first successful presentation on the winit
+    /// window runners, or after the first non-hidden frame on a headless app.
+    ///
+    /// Useful for post-launch health confirmation (such as auto-update
+    /// rollback protection) or one-shot startup work that depends on a live
+    /// surface.
+    pub fn on_first_frame(
+        mut self,
+        f: impl FnMut(&mut S) + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
+    ) -> Self {
+        self.on_first_frame = Some(Box::new(f));
+        self
+    }
+
+    /// Runs `f` after every frame.
+    pub fn after_frame(
+        mut self,
+        f: impl FnMut(&mut S) + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
+    ) -> Self {
+        self.after_frame = Some(Box::new(f));
         self
     }
 
@@ -240,6 +269,17 @@ where
             None => Subscription::none(),
         }
     }
+    fn after_frame(app: &mut App<Self>, _: &FrameInput) {
+        if app.has_presented() {
+            if let Some(mut first) = app.model.on_first_frame.take() {
+                first(&mut app.model.state);
+            }
+        }
+        if let Some(mut cb) = app.model.after_frame.take() {
+            cb(&mut app.model.state);
+            app.model.after_frame = Some(cb);
+        }
+    }
 }
 
 /// An immediate-mode app driven by a state value and a closure (or
@@ -247,6 +287,8 @@ where
 pub struct ImmediateApplication<S, V> {
     state: S,
     view: V,
+    on_first_frame: Option<Box<FirstFrameFn<S>>>,
+    after_frame: Option<Box<AfterFrameFn<S>>>,
     theme: ThemeSource<S>,
     title: String,
     size: Size,
@@ -261,6 +303,8 @@ where
     ImmediateApplication {
         state: initial,
         view,
+        on_first_frame: None,
+        after_frame: None,
         theme: ThemeSource::Default,
         title: "IRUI".to_owned(),
         size: Size::new(800.0, 600.0),
@@ -303,6 +347,25 @@ where
         f: impl Fn(&S) -> Theme + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
     ) -> Self {
         self.theme = ThemeSource::Dynamic(Box::new(f));
+        self
+    }
+
+    /// Runs `f` once after the first successful presentation on the winit
+    /// window runners, or after the first non-hidden frame on a headless app.
+    pub fn on_first_frame(
+        mut self,
+        f: impl FnMut(&mut S) + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
+    ) -> Self {
+        self.on_first_frame = Some(Box::new(f));
+        self
+    }
+
+    /// Runs `f` after every frame.
+    pub fn after_frame(
+        mut self,
+        f: impl FnMut(&mut S) + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
+    ) -> Self {
+        self.after_frame = Some(Box::new(f));
         self
     }
 
@@ -378,6 +441,17 @@ where
     fn view(app: &mut Self, ui: &mut Ui<'_, NoMsg>) {
         app.theme.apply(&app.state, ui);
         (app.view)(&mut app.state, ui);
+    }
+    fn after_frame(app: &mut App<Self>, _: &FrameInput) {
+        if app.has_presented() {
+            if let Some(mut first) = app.model.on_first_frame.take() {
+                first(&mut app.model.state);
+            }
+        }
+        if let Some(mut cb) = app.model.after_frame.take() {
+            cb(&mut app.model.state);
+            app.model.after_frame = Some(cb);
+        }
     }
 }
 
@@ -545,5 +619,53 @@ mod tests {
         assert!(h.click_text("Inc"));
         h.frame(&FrameInput::default());
         assert_eq!(h.app.model.state().n, 1);
+    }
+
+    #[test]
+    fn on_first_frame_requires_successful_visible_presentation() {
+        let mut a = app((0u32, false), |state, ui| {
+            if ui.button("Quit") {
+                state.1 = true;
+                ui.request_exit();
+            }
+        })
+        .on_first_frame(|state| {
+            state.0 += 1;
+        })
+        .into_app();
+
+        // Hidden initialization frame must not count as presented.
+        let input = FrameInput::default();
+        a.set_hidden_init(true);
+        a.frame_and_present(&input, |_, _| true);
+        a.set_hidden_init(false);
+        assert!(!a.has_presented());
+        assert_eq!(a.model.state().0, 0);
+
+        a.frame_and_present(&input, |_, _| false);
+        assert!(!a.has_presented());
+        assert_eq!(a.model.state().0, 0);
+
+        // A retry can present an already-rendered framebuffer without repainting.
+        let stats = a.frame_and_present(&input, |app, _| {
+            assert_eq!(app.model.state().0, 0);
+            true
+        });
+        assert!(stats.skipped);
+        assert!(a.has_presented());
+        assert_eq!(a.presented_frames(), 1);
+        assert_eq!(a.model.state().0, 1);
+
+        a.frame_and_present(&input, |_, _| false);
+        assert_eq!(a.presented_frames(), 1);
+        a.frame_and_present(&input, |_, _| true);
+        assert_eq!(a.presented_frames(), 2);
+        assert_eq!(a.model.state().0, 1);
+
+        // Clicking Quit triggers `Ui::request_exit()` -> `App::exit_requested()`.
+        let mut h = TestHarness { app: a };
+        assert!(!h.app.exit_requested());
+        assert!(h.click_text("Quit"));
+        assert!(h.app.exit_requested());
     }
 }

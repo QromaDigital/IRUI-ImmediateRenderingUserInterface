@@ -137,6 +137,7 @@ need. Commonly used features:
 | `automation` | A loopback endpoint (`IRUI_AUTOMATION=1`) that tests and AI agents use to drive a running app |
 | `mcp` | The `irui` CLI and its [MCP server](docs/cli.md), which can attach to any app built with `automation` |
 | `persist` | Save app state as JSON in the platform config folder ([app kit](docs/APP_KIT.md)) |
+| `autoupdate`, `autoupdate-http`, `autoupdate-delta` | Opt-in signed auto-updates (channels, staged rollouts, revocation, delta patching, offline & multi-file packages, crash rollback; [packaging & auto-updates](docs/AUTOUPDATE.md)) |
 
 Experimental backends and optional plugins documented in [Cargo.toml](Cargo.toml):
 `win32` (native Win32 controls via `irui::run_native`), `tui` (terminal runner),
@@ -200,6 +201,7 @@ cargo-semver-checks.
 - [Roadmap](ROADMAP.md)
 - [Examples](examples/README.md): Studio, to-do, layouts and workbench walkthroughs
 - [App kit](docs/APP_KIT.md): undo/redo, toasts, command palettes and saved state
+- [Packaging and auto-updates](docs/AUTOUPDATE.md): `irui-bundle`, signed channels, staged rollouts, delta updates, and crash rollback
 - [Switching to IRUI](docs/migrating/README.md): guides for egui, Iced and other frameworks' users
 - [Architecture](ARCHITECTURE.md) and [design records](docs/adr): why IRUI works the way it does
 - [Testing](TESTING.md): headless input, pixel checks and GPU smoke runs

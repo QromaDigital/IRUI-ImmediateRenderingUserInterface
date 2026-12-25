@@ -758,6 +758,7 @@ pub struct Ui<'a, M> {
     clipboard_out: Option<String>,
     ime_area: Option<Rect>,
     text_cache: Option<&'a TextCache>,
+    exit_requested: bool,
 }
 
 #[inline(always)]
@@ -1012,7 +1013,16 @@ impl<'a, M> Ui<'a, M> {
             clipboard_out: None,
             ime_area: None,
             text_cache: None,
+            exit_requested: false,
         }
+    }
+
+    /// Ask the host runner to close the window and exit cleanly after this frame.
+    ///
+    /// Supported by the windowed GPU/CPU runners (`winit`), the terminal runner
+    /// (`run_tui`), and the native Win32 host (`run_native`).
+    pub fn request_exit(&mut self) {
+        self.exit_requested = true;
     }
 
     #[inline(always)]
@@ -2893,6 +2903,9 @@ struct AppInner {
     scaled_batches: Vec<Batch>,
     images: ImageStore,
     title: String,
+    exit_requested: bool,
+    hidden_init: bool,
+    presented_frames: u64,
 }
 
 impl AppInner {
@@ -3273,6 +3286,34 @@ impl<P: Program> App<P> {
     pub fn take_copied_text(&mut self) -> Option<String> {
         self.inner.copied.take()
     }
+    /// Ask the host runner to close the window and exit cleanly.
+    pub fn request_exit(&mut self) {
+        self.inner.exit_requested = true;
+    }
+    /// Whether the app has requested a clean exit via [`App::request_exit`] or
+    /// [`Ui::request_exit`].
+    pub fn exit_requested(&self) -> bool {
+        self.inner.exit_requested
+    }
+    /// Mark whether the current frame is a hidden host initialization frame
+    /// (for example building the initial accessibility tree before showing a
+    /// window). Hidden frames do not increment [`App::presented_frames`].
+    pub fn set_hidden_init(&mut self, hidden: bool) {
+        self.inner.hidden_init = hidden;
+    }
+    /// True while running a hidden initialization frame.
+    pub fn is_hidden_init(&self) -> bool {
+        self.inner.hidden_init
+    }
+    /// Number of non-hidden frames presented so far. For headless rendering,
+    /// completing a frame counts as presentation.
+    pub fn presented_frames(&self) -> u64 {
+        self.inner.presented_frames
+    }
+    /// True once at least one non-hidden frame has been presented.
+    pub fn has_presented(&self) -> bool {
+        self.inner.presented_frames > 0
+    }
     /// Caret rectangle of the focused text field, for the IME candidate
     /// window. `None` when no text field has focus: hosts turn IME off.
     pub fn ime_cursor_area(&self) -> Option<Rect> {
@@ -3623,22 +3664,45 @@ impl<P: Program> App<P> {
 
     /// Runs one frame with the built-in CPU renderer: view, layout, diff and damage-scoped paint.
     pub fn frame(&mut self, input: &FrameInput) -> FrameStats {
+        self.frame_and_present(input, |_, _| true)
+    }
+
+    /// Runs a CPU frame and lets a window host present the framebuffer.
+    /// `present` returns true only when the host successfully presents it.
+    pub fn frame_and_present(
+        &mut self,
+        input: &FrameInput,
+        present: impl FnOnce(&Self, &FrameStats) -> bool,
+    ) -> FrameStats {
         let mut dev = std::mem::take(&mut self.gpu);
-        let s = self.render_frame(input, &mut dev);
+        let stats = self.render_frame(input, &mut dev);
         self.gpu = dev;
-        self.finish_frame(input);
-        s
+        self.finish_frame(input, present(self, &stats));
+        stats
     }
 
     /// Frame with an explicit GPU device (e.g. the wgpu backend). The device
     /// receives the batched scene exactly when damage exists.
     pub fn frame_with(&mut self, input: &FrameInput, device: &mut dyn GpuDevice) -> FrameStats {
         let stats = self.render_frame(input, device);
-        self.finish_frame(input);
+        self.finish_frame(input, true);
         stats
     }
 
-    fn finish_frame(&mut self, input: &FrameInput) {
+    /// Runs a device frame and checks whether the device presented this frame
+    /// before dispatching [`Program::after_frame`].
+    pub fn frame_with_present<D: GpuDevice>(
+        &mut self,
+        input: &FrameInput,
+        device: &mut D,
+        did_present: impl FnOnce(&D) -> bool,
+    ) -> FrameStats {
+        let stats = self.render_frame(input, device);
+        self.finish_frame(input, did_present(device));
+        stats
+    }
+
+    fn finish_frame(&mut self, input: &FrameInput, presented: bool) {
         let ext = &mut self.inner.ext;
         if !input.mouse_down {
             ext.drag = None;
@@ -3654,6 +3718,9 @@ impl<P: Program> App<P> {
             .motion
             .is_active()
             .then(|| Instant::now() + Duration::from_millis(16));
+        if presented && !self.inner.hidden_init {
+            self.inner.presented_frames = self.inner.presented_frames.saturating_add(1);
+        }
         P::after_frame(self, input);
     }
 
@@ -3846,6 +3913,9 @@ impl<P: Program> App<P> {
             d.ime_area = ui.ime_area;
             if let Some(t) = ui.clipboard_out.take() {
                 d.copied = Some(t);
+            }
+            if ui.exit_requested {
+                d.exit_requested = true;
             }
             (
                 d.loc_counts,

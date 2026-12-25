@@ -119,18 +119,34 @@ fn rewrite_relative_patch_line(line: &str, base: &Path) -> Option<String> {
     Some(format!("{}{}{}", &line[..val_start], abs, &rest[end..]))
 }
 
-fn cargo_toml(name: &str, template: Template, irui_path: Option<&Path>) -> String {
-    let dep = match (template, irui_path) {
-        (Template::Tui, Some(p)) => format!(
+fn cargo_toml(name: &str, template: Template, irui_path: Option<&Path>, updatable: bool) -> String {
+    let dep = match (template, irui_path, updatable) {
+        (Template::Tui, Some(p), false) => format!(
             "irui = {{ path = \"{}\", default-features = false, features = [\"tui\"] }}",
             toml_path(p)
         ),
-        (Template::Tui, None) => format!(
+        (Template::Tui, None, false) => format!(
             "irui = {{ version = \"{}\", default-features = false, features = [\"tui\"] }}",
             irui::VERSION
         ),
-        (_, Some(p)) => format!("irui = {{ path = \"{}\" }}", toml_path(p)),
-        (_, None) => format!("irui = \"{}\"", irui::VERSION),
+        (Template::Tui, Some(p), true) => format!(
+            "irui = {{ path = \"{}\", default-features = false, features = [\"tui\", \"autoupdate-http\"] }}",
+            toml_path(p)
+        ),
+        (Template::Tui, None, true) => format!(
+            "irui = {{ version = \"{}\", default-features = false, features = [\"tui\", \"autoupdate-http\"] }}",
+            irui::VERSION
+        ),
+        (_, Some(p), false) => format!("irui = {{ path = \"{}\" }}", toml_path(p)),
+        (_, None, false) => format!("irui = \"{}\"", irui::VERSION),
+        (_, Some(p), true) => format!(
+            "irui = {{ path = \"{}\", features = [\"autoupdate-http\", \"autoupdate-delta\"] }}",
+            toml_path(p)
+        ),
+        (_, None, true) => format!(
+            "irui = {{ version = \"{}\", features = [\"autoupdate-http\", \"autoupdate-delta\"] }}",
+            irui::VERSION
+        ),
     };
     let patch_block = if template == Template::Tui {
         String::new()
@@ -139,8 +155,16 @@ fn cargo_toml(name: &str, template: Template, irui_path: Option<&Path>) -> Strin
             .and_then(extract_local_patches)
             .unwrap_or_default()
     };
+    let bundle_block = if updatable {
+        let id_slug = name.replace('_', "-");
+        format!(
+            "\n[package.metadata.irui-bundle]\nidentifier = \"com.example.{id_slug}\"\nproduct-name = \"{name}\"\nformats = [\"nsis\", \"deb\", \"rpm\", \"appimage\", \"app\", \"dmg\"]\n\n[package.metadata.irui-bundle.update]\n# Generate with: irui-bundle keygen --out ~/.irui-keys\npubkey = \"REPLACE_WITH_IRUI_BUNDLE_KEYGEN_OUTPUT\"\nendpoint = \"https://example.com/feed/{{channel}}/{{target}}.json\"\nchannels = [\"stable\", \"beta\", \"nightly\"]\n"
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dep}\n{patch_block}"
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n{dep}\n{bundle_block}{patch_block}"
     )
 }
 
@@ -460,6 +484,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), (u8, String)> {
     let mut template = Template::Immediate;
     let mut target_dir: Option<PathBuf> = None;
     let mut irui_path: Option<PathBuf> = None;
+    let mut updatable = false;
     let mut as_json = false;
 
     let mut i = 0;
@@ -490,6 +515,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), (u8, String)> {
                     .ok_or_else(|| (2, "--irui-path requires a directory".into()))?;
                 irui_path = Some(PathBuf::from(v));
             }
+            "--updatable" => updatable = true,
             "--json" => as_json = true,
             flag if flag.starts_with('-') => {
                 return Err((2, format!("unexpected option {flag:?} for `irui new`")));
@@ -534,7 +560,7 @@ pub(super) fn run(args: &[OsString]) -> Result<(), (u8, String)> {
     for (path, contents) in [
         (
             &cargo_path,
-            cargo_toml(&name, template, irui_path.as_deref()),
+            cargo_toml(&name, template, irui_path.as_deref(), updatable),
         ),
         (&main_path, main_rs(&name, template)),
         (&gitignore_path, "/target\n".to_owned()),

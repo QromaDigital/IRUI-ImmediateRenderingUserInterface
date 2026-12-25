@@ -328,6 +328,40 @@ impl Server {
                 Err((_, m)) => tool_error(&m),
             });
         }
+        #[cfg(feature = "autoupdate")]
+        if name == "irui_verify_feed" {
+            let Some(args) = args else {
+                return Ok(tool_error("Provide feed_json and channel"));
+            };
+            let Some(feed_json) = args.get("feed_json").and_then(Value::as_str) else {
+                return Ok(tool_error("Provide a feed_json string"));
+            };
+            let Some(channel_raw) = args.get("channel").and_then(Value::as_str) else {
+                return Ok(tool_error("Provide channel (stable, beta, or nightly)"));
+            };
+            let channel: irui::autoupdate::Channel = match channel_raw.parse() {
+                Ok(c) => c,
+                Err(e) => return Ok(tool_error(&e.to_string())),
+            };
+            return Ok(match irui_autoupdate::parse_release(feed_json, channel) {
+                Ok(rel) => {
+                    let summary = json!({
+                        "valid": true,
+                        "version": rel.version.to_string(),
+                        "channel": rel.channel.as_str(),
+                        "format": rel.format,
+                        "url": rel.url,
+                        "expires_at": rel.expires_at,
+                        "rollout_percent": rel.rollout_percent,
+                        "yanked": rel.yanked,
+                        "revoked_count": rel.revoked_versions.len(),
+                        "delta_count": rel.deltas.len(),
+                    });
+                    tool_result(summary.to_string(), structured.then_some(summary))
+                }
+                Err(e) => tool_error(&e.to_string()),
+            });
+        }
         let empty = Map::new();
         if let Some(r) = self.app_tool(name, args.unwrap_or(&empty), structured) {
             return Ok(r);
@@ -481,7 +515,8 @@ fn tools() -> Value {
         ("irui_key", "Press a key in the app. Returns the updated tree.",
          obj(json!({"key": {"enum": ["Tab", "BackTab", "Enter", "Space", "Left", "Right", "Home", "End", "Delete", "Backspace", "PageUp", "PageDown", "Escape"]}}), &["key"]), false),
     ];
-    let list: Vec<Value> = specs
+    #[allow(unused_mut)]
+    let mut list: Vec<Value> = specs
         .into_iter()
         .map(|(n, d, schema, read_only)| {
             json!({
@@ -490,6 +525,16 @@ fn tools() -> Value {
             })
         })
         .collect();
+    #[cfg(feature = "autoupdate")]
+    list.push(json!({
+        "name": "irui_verify_feed",
+        "description": "Validate an IRUI auto-update JSON feed document in memory for a channel (read-only; no network or filesystem access).",
+        "inputSchema": obj(json!({
+            "feed_json": {"type": "string", "maxLength": 65536},
+            "channel": {"enum": ["stable", "beta", "nightly"]}
+        }), &["feed_json", "channel"]),
+        "annotations": {"readOnlyHint": true, "openWorldHint": false}
+    }));
     json!({"tools": list})
 }
 

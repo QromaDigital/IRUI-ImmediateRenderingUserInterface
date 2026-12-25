@@ -23,7 +23,7 @@ use cortex_m_rt::entry;
 use embedded_alloc::LlffHeap;
 use embedded_hal::delay::DelayNs;
 use embedded_hal_bus::spi::ExclusiveDevice;
-use irui_backend_baremetal::screen::{Input, Screen};
+use irui_backend_baremetal::screen::Input;
 use irui_backend_baremetal::stream::{DrawTargetSink, StreamSurface};
 use irui_embedded_demo::{PeakAlloc, Thermostat, HEIGHT, SCRATCH_PIXELS, WIDTH};
 use mipidsi::interface::SpiInterface;
@@ -121,7 +121,7 @@ fn main() -> ! {
     let mut up = Button::new(gpiob.pb14.into_pull_up_input());
 
     let mut app = Thermostat::default();
-    let mut screen = Screen::new(WIDTH, HEIGHT);
+    let mut screen = Thermostat::screen();
     let mut surface = StreamSurface::new(WIDTH, HEIGHT, screen.clear_color(), SCRATCH).unwrap();
     screen.update(None, |ui| app.view(ui));
 

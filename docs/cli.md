@@ -120,10 +120,21 @@ Live screenshots require a new output file with a `.ppm` or `.png` extension.
 
 When labels repeat, call `irui_find` with `{"label":"Save","role":"button"}`
 or filter the CLI tree as shown above. The returned `ancestors` run from
-root to parent and include accessibility nodes only. Choose the intended
-enabled widget, then pass its string `id` as the action's `node` argument.
+root to parent and include accessibility nodes only. Each node's `row` lists
+the labels of its siblings on the same line, which tells identical buttons
+apart (the `Delete` beside `Invoice 123`). Choose the intended enabled
+widget, then pass its string `id` as the action's `node` argument.
 No match returns an empty list. Lookup uses the existing tree request,
 so it also works with earlier versions of the attached app.
+
+Widgets without a `ui.key(...)` get ids from their position. If a list
+reorders or refreshes between the lookup and the action, the same id can
+name a different row. So node actions check that the node still has the
+label and row from the last tree the agent saw, and fail with
+`node ... changed since it was read` instead of acting on the wrong row;
+read the tree again and retry. Keyed rows keep their id when they move,
+and an id whose row was removed fails with `no node ... in the current tree`.
+Key dynamic lists by their item id so that agents can act on them reliably.
 
 Action tools return the updated tree, so the agent sees the effect at once.
 Until you attach, the same tools drive the built-in counter, which makes them

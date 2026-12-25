@@ -101,7 +101,10 @@ fn headless(out: Option<PathBuf>) {
         for (name, shot, overlay) in &shots {
             match *name {
                 "idle-again" => save(shot, &dir.join("thermostat.png")),
-                "warm-up-5s" => save(overlay, &dir.join("damage-tick.png")),
+                "warm-up-5s" => {
+                    save(shot, &dir.join("tick.png"));
+                    save(overlay, &dir.join("damage-tick.png"));
+                }
                 _ => save(shot, &dir.join("first-frame.png")),
             }
         }
@@ -112,7 +115,7 @@ fn headless(out: Option<PathBuf>) {
 fn interactive() {
     use embedded_graphics_simulator::sdl2::{Keycode, Mod};
     use embedded_graphics_simulator::{SimulatorEvent, Window};
-    use irui_backend_baremetal::screen::{Input, Screen};
+    use irui_backend_baremetal::screen::Input;
     use irui_backend_baremetal::stream::StreamSurface;
     use irui_core::core::Point as UiPoint;
     use irui_embedded_demo::Thermostat;
@@ -124,7 +127,7 @@ fn interactive() {
         &OutputSettingsBuilder::new().scale(2).build(),
     );
     let mut app = Thermostat::default();
-    let mut screen = Screen::new(WIDTH, HEIGHT);
+    let mut screen = Thermostat::screen();
     let mut scratch = vec![0u32; SCRATCH_PIXELS];
     let mut surface = StreamSurface::new(WIDTH, HEIGHT, screen.clear_color(), &mut scratch)
         .expect("scratch rows");

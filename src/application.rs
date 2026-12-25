@@ -164,7 +164,8 @@ where
         self
     }
 
-    /// Runs `f` once after the first non-hidden frame has rendered.
+    /// Runs `f` once after the first successful presentation on the winit
+    /// window runners, or after the first non-hidden frame on a headless app.
     ///
     /// Useful for post-launch health confirmation (such as auto-update
     /// rollback protection) or one-shot startup work that depends on a live
@@ -349,7 +350,8 @@ where
         self
     }
 
-    /// Runs `f` once after the first non-hidden frame has rendered.
+    /// Runs `f` once after the first successful presentation on the winit
+    /// window runners, or after the first non-hidden frame on a headless app.
     pub fn on_first_frame(
         mut self,
         f: impl FnMut(&mut S) + Send + Sync + RefUnwindSafe + UnwindSafe + 'static,
@@ -620,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn on_first_frame_skips_hidden_init_and_request_exit_propagates() {
+    fn on_first_frame_requires_successful_visible_presentation() {
         let mut a = app((0u32, false), |state, ui| {
             if ui.button("Quit") {
                 state.1 = true;
@@ -633,20 +635,31 @@ mod tests {
         .into_app();
 
         // Hidden initialization frame must not count as presented.
+        let input = FrameInput::default();
         a.set_hidden_init(true);
-        a.frame(&FrameInput::default());
+        a.frame_and_present(&input, |_, _| true);
         a.set_hidden_init(false);
         assert!(!a.has_presented());
         assert_eq!(a.model.state().0, 0);
 
-        // First visible frame fires `on_first_frame` exactly once.
-        a.frame(&FrameInput::default());
+        a.frame_and_present(&input, |_, _| false);
+        assert!(!a.has_presented());
+        assert_eq!(a.model.state().0, 0);
+
+        // A retry can present an already-rendered framebuffer without repainting.
+        let stats = a.frame_and_present(&input, |app, _| {
+            assert_eq!(app.model.state().0, 0);
+            true
+        });
+        assert!(stats.skipped);
         assert!(a.has_presented());
         assert_eq!(a.presented_frames(), 1);
         assert_eq!(a.model.state().0, 1);
 
-        // Subsequent frames do not re-fire `on_first_frame`.
-        a.frame(&FrameInput::default());
+        a.frame_and_present(&input, |_, _| false);
+        assert_eq!(a.presented_frames(), 1);
+        a.frame_and_present(&input, |_, _| true);
+        assert_eq!(a.presented_frames(), 2);
         assert_eq!(a.model.state().0, 1);
 
         // Clicking Quit triggers `Ui::request_exit()` -> `App::exit_requested()`.

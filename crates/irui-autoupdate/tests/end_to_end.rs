@@ -362,6 +362,32 @@ fn multi_file_archive_verifies_every_file_swaps_and_rolls_back() {
 }
 
 #[test]
+fn failed_swap_restores_the_launch_path_and_allows_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let executable = dir.path().join("app.exe");
+    fs::write(&executable, b"old app").unwrap();
+    let slots = Slots::new(&executable);
+    let staged = slots.staging_path();
+    let original_state = slots.state().unwrap();
+    assert!(slots.swap_in(&staged, &v("2.0.0"), &v("1.0.0")).is_err());
+    assert_eq!(fs::read(&executable).unwrap(), b"old app");
+    assert_eq!(slots.state().unwrap(), original_state);
+    assert_eq!(slots.on_startup().unwrap(), Startup::Normal);
+
+    fs::write(&staged, b"new app").unwrap();
+    slots.swap_in(&staged, &v("2.0.0"), &v("1.0.0")).unwrap();
+    let pending_state = slots.state().unwrap();
+    fs::write(&staged, b"next app").unwrap();
+    assert!(matches!(
+        slots.swap_in(&staged, &v("3.0.0"), &v("2.0.0")),
+        Err(irui_autoupdate::SlotError::PendingUpdate(version)) if version == v("2.0.0")
+    ));
+    assert_eq!(fs::read(&executable).unwrap(), b"new app");
+    assert_eq!(fs::read(slots.previous_path()).unwrap(), b"old app");
+    assert_eq!(slots.state().unwrap(), pending_state);
+}
+
+#[test]
 fn power_loss_mid_swap_is_repaired_on_next_startup() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("demo.exe");
@@ -464,15 +490,17 @@ fn delta_update_succeeds_and_falls_back_to_full_on_corruption() {
         "full binary should not be fetched when delta succeeds"
     );
 
-    // 2. Fallback path: corrupted delta falls back cleanly to full download.
-    fs::write(&exe, &old_bytes).unwrap();
+    // 2. On a separate installation, a corrupted delta falls back to the full download.
+    let mut cfg = cfg;
+    cfg.executable = dir.path().join("demo-fallback.exe");
+    fs::write(&cfg.executable, &old_bytes).unwrap();
     let mut fetch2 = MockFetch::default();
     let hits2 = Arc::clone(&fetch2.hits);
     fetch2.insert(rel.deltas[0].url.clone(), b"corrupt-patch".to_vec());
     fetch2.insert(rel.url.clone(), new_bytes.clone());
-    let updater2 = Updater::new(cfg, fetch2);
+    let updater2 = Updater::new(cfg.clone(), fetch2);
     assert_eq!(updater2.install(&rel).unwrap(), Installed::Swapped);
-    assert_eq!(fs::read(&exe).unwrap(), new_bytes);
+    assert_eq!(fs::read(cfg.executable).unwrap(), new_bytes);
     assert!(
         hits2.lock().unwrap().contains(&rel.url),
         "must fall back to full download when delta fails"

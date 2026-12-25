@@ -3,7 +3,7 @@
 
 use irui_core::core::*;
 use irui_frontends::ui::{App, Program};
-use irui_frontends::winit_input::{run_winit_loop, WinitBackend, WinitInput};
+use irui_frontends::winit_input::{run_winit_loop, PresentRetry, WinitBackend, WinitInput};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use winit::event::WindowEvent;
@@ -86,18 +86,6 @@ fn prepare_cpu_present(
         }
     } else {
         copy(target, source);
-    }
-}
-
-#[derive(Default)]
-struct PresentRetry(Option<std::time::Instant>);
-
-impl PresentRetry {
-    fn after_present(&mut self, ok: bool) {
-        self.0 = (!ok).then(|| std::time::Instant::now() + std::time::Duration::from_millis(100));
-    }
-    fn wake_deadline(&self, app: Option<std::time::Instant>) -> Option<std::time::Instant> {
-        self.0.into_iter().chain(app).min()
     }
 }
 
@@ -223,13 +211,17 @@ pub fn run_windowed_cpu<P: Program>(
             self.force_full = true;
         }
         fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
-            let stats = app.frame(&self.extras.take_frame(input));
+            let input = self.extras.take_frame(input);
+            app.frame_and_present(&input, |app, stats| {
+                if stats.skipped && !self.force_full {
+                    return false;
+                }
+                let succeeded = self.present(app);
+                self.force_full = !succeeded;
+                self.retry.after_present(succeeded);
+                succeeded
+            });
             self.extras.after_frame(app);
-            if !stats.skipped || self.force_full {
-                let ok = self.present(app);
-                self.force_full = !ok;
-                self.retry.after_present(ok);
-            }
         }
         fn wake_deadline(&self, app: Option<std::time::Instant>) -> Option<std::time::Instant> {
             self.retry.wake_deadline(app)

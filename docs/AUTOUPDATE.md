@@ -9,7 +9,7 @@ split across two workspace crates and three Cargo features:
   freeze-attack expiry, pure-Rust bsdiff 4.x delta patching with automatic
   fallback to full download, resumable HTTP `Range` downloads, offline signed
   packages, multi-file `.tar.gz` bundles, system package manager detection, and
-  crash-safe atomic rollback.
+  automatic rollback after a failed startup.
 - **`irui-bundle`** (`crates/irui-bundle`): CLI that reads
   `[package.metadata.irui-bundle]`, drives
   [`cargo-packager`](https://github.com/crabnebula-dev/cargo-packager) (NSIS,
@@ -79,10 +79,14 @@ runtime (`Task::spawn_blocking` for Elm `Program` apps via
 apps via `irui::autoupdate::ImmediateUpdater`). Idle apps still use 0% CPU.
 
 1. Run `UpdateController::new(updater)` **before** opening the window to repair
-   any power-loss-interrupted swap or roll back an unconfirmed crashing release.
-2. Confirm health after the first visible frame via
-   `Application::on_first_frame` (hidden `accesskit-winit` init frames do not
-   trigger confirmation).
+   an interrupted update or roll back an unconfirmed crashing release. If an
+   interruption between renames leaves the launch path missing, an external
+   launcher or recovery process must restore the `.previous` slot before the
+   app can start.
+2. On the winit window runners, confirm health via `Application::on_first_frame`.
+   The hook runs after the first successful surface presentation. Hidden
+   `accesskit-winit` initialization and failed presentation attempts leave
+   confirmation pending.
 3. Render `irui::kit::update_banner` and call `ui.request_exit()` when
    `controller.should_exit()` becomes `true` (so Windows NSIS/WiX installers or
    relaunched binaries can replace files cleanly).
@@ -100,6 +104,6 @@ complete headless-testable example.
 | Freeze attacks | Optional `expires_at` (RFC 3339 UTC) is bound into the signed trusted comment and enforced against the clock. |
 | Broken release in the wild | `yanked: true` and `revoked_versions` immediately block distribution; crashing builds roll back automatically after an unconfirmed launch and are locally blocklisted. |
 | Corrupted delta patch | Deltas are minisign-verified, size-capped, SHA-256-checked, and the reconstructed full binary is verified against the full minisign signature; any failure falls back to a full download. |
-| Power loss / antivirus lock mid-update | State files use `NamedTempFile` + `sync_all()` + Windows retry backoff; missing binaries with `.previous` restore automatically on next start. |
+| Error or power loss mid-update | State files use `NamedTempFile` + `sync_all()` + Windows retry backoff. If replacing the target returns an error, the updater attempts to restore the previous build immediately. A recovery process can restore `.previous` if an interruption leaves the launch path missing. |
 | System package manager conflict | Detects `/usr/bin`, `/nix/store`, `/snap/`, `/app/bin` (Flatpak), Homebrew Cellar, and `WindowsApps` (MSIX) and reports `CheckOutcome::ManagedBySystem`. |
 | Committed signing secrets | `[package.metadata.irui-bundle]` refuses literal signing values; only `env:VARIABLE_NAME` parses. |

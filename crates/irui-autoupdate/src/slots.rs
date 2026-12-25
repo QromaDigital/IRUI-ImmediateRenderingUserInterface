@@ -1,4 +1,4 @@
-//! Atomic swap of a self-contained executable (Windows portable `.exe`, Linux
+//! Same-volume swap of a self-contained executable (Windows portable `.exe`, Linux
 //! `.AppImage`) or directory (macOS `.app` bundle, multi-file [`Format::Archive`](crate::manifest::Format::Archive)),
 //! post-launch health confirmation, power-loss recovery, and automatic rollback.
 
@@ -85,6 +85,18 @@ pub enum SlotError {
     /// Rollback requested but `.previous` does not exist.
     #[error("cannot roll back: {0} is missing")]
     NothingToRollBackTo(PathBuf),
+    /// A previous update still needs confirmation or rollback.
+    #[error("version {0} is awaiting health confirmation")]
+    PendingUpdate(Version),
+    /// The operation failed and restoring the target or its state also failed.
+    #[error("{operation}; recovery also failed: {recovery}")]
+    RecoveryFailed {
+        /// Original swap error.
+        operation: Box<SlotError>,
+        /// Error restoring the target or its update state.
+        #[source]
+        recovery: Box<SlotError>,
+    },
 }
 
 fn remove_path(path: &Path) -> io::Result<()> {
@@ -174,26 +186,57 @@ impl Slots {
 
     /// Swaps an already **verified** staged file or directory into place.
     ///
-    /// Writes the pending marker with `sync_all()` first so a power loss at any
-    /// step leaves either the old build intact or a missing target that
-    /// [`Slots::on_startup`] repairs automatically from `.previous`.
+    /// Writes the pending marker before moving the current build. A failed
+    /// replacement attempts to restore the launch path and clear the marker
+    /// before returning. A pending update keeps its previous build until
+    /// confirmation or rollback. If the process is interrupted between renames,
+    /// a separate recovery process can restore `.previous` via [`Slots::on_startup`].
     pub fn swap_in(&self, staged: &Path, new: &Version, old: &Version) -> Result<(), SlotError> {
+        let state = self.state()?;
+        if let Some(pending) = &state.pending {
+            return Err(SlotError::PendingUpdate(pending.version.clone()));
+        }
         let _ = remove_path(&self.rejected_path());
-        let mut state = self.state()?;
-        state.pending = Some(Pending {
-            version: new.clone(),
-            previous_version: old.clone(),
-            unconfirmed_launches: 0,
-        });
-        self.write_state(&state)?;
         let previous = self.previous_path();
         match remove_path(&previous) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(io_err("remove", &previous)(e)),
         }
-        fs::rename(&self.executable, &previous).map_err(io_err("move aside", &self.executable))?;
-        fs::rename(staged, &self.executable).map_err(io_err("move into place", staged))?;
+        let mut pending_state = state.clone();
+        pending_state.pending = Some(Pending {
+            version: new.clone(),
+            previous_version: old.clone(),
+            unconfirmed_launches: 0,
+        });
+        self.write_state(&pending_state)?;
+        if let Err(operation) = self.replace_target(staged, &previous) {
+            if !matches!(operation, SlotError::RecoveryFailed { .. }) {
+                // If the launch path was restored, there is no new build to confirm.
+                if let Err(recovery) = self.write_state(&state) {
+                    return Err(SlotError::RecoveryFailed {
+                        operation: Box::new(operation),
+                        recovery: Box::new(recovery),
+                    });
+                }
+            }
+            return Err(operation);
+        }
+        Ok(())
+    }
+
+    fn replace_target(&self, replacement: &Path, backup: &Path) -> Result<(), SlotError> {
+        fs::rename(&self.executable, backup).map_err(io_err("move aside", &self.executable))?;
+        if let Err(error) = fs::rename(replacement, &self.executable) {
+            let operation = io_err("move into place", replacement)(error);
+            return match fs::rename(backup, &self.executable) {
+                Ok(()) => Err(operation),
+                Err(error) => Err(SlotError::RecoveryFailed {
+                    operation: Box::new(operation),
+                    recovery: Box::new(io_err("restore from", backup)(error)),
+                }),
+            };
+        }
         Ok(())
     }
 
@@ -242,8 +285,7 @@ impl Slots {
         }
         let rejected = self.rejected_path();
         let _ = remove_path(&rejected);
-        fs::rename(&self.executable, &rejected).map_err(io_err("move aside", &self.executable))?;
-        fs::rename(&previous, &self.executable).map_err(io_err("restore", &previous))?;
+        self.replace_target(&previous, &rejected)?;
         if !state.blocked.contains(&pending.version) {
             state.blocked.push(pending.version.clone());
         }

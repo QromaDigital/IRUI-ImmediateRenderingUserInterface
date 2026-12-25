@@ -316,6 +316,22 @@ impl WinitInput {
     }
 }
 
+/// Schedules another redraw after a failed surface presentation.
+#[derive(Default)]
+pub struct PresentRetry(Option<Instant>);
+
+impl PresentRetry {
+    /// Retry a failed presentation after a short delay, or clear a pending retry.
+    pub fn after_present(&mut self, succeeded: bool) {
+        self.0 = (!succeeded).then(|| Instant::now() + Duration::from_millis(100));
+    }
+
+    /// Return the earliest deadline requested by the app or the surface.
+    pub fn wake_deadline(&self, app: Option<Instant>) -> Option<Instant> {
+        self.0.into_iter().chain(app).min()
+    }
+}
+
 /// Backend hooks for the shared winit event loop (`run_winit_loop`).
 pub trait WinitBackend<P: Program, E: 'static> {
     fn wake_event() -> E;

@@ -17,13 +17,14 @@ the CPU renderer repaints the damaged rectangles.
 </p>
 
 The [embedded thermostat](embedded/README.md#numbers) sends **0 pixels while
-idle**. On a one-second temperature tick it sends **9,212 of 76,800 pixels
-(12%)**, shown in magenta. These are simulator measurements.
+idle**. The temperature update shown in magenta sends **8,232 of 76,800
+pixels (11%)**. The simulator and emulated Cortex-M4 agree on every frame.
 
 - **One scene.** Draw with `wgpu`, CPU rendering through `softbuffer`, or a
   bare-metal strip renderer on top of a dependency-free `no_std` core. The
-  STM32F411 firmware build is 66 KB of flash. The emulated demo uses about
-  33 KB for the UI heap high-water mark and render scratch. [Embedded demo](embedded/README.md)
+  STM32F411 firmware uses 117.9 KiB of flash, including the antialiased font.
+  The demo uses a 15 KiB strip buffer and peaked at 16.6 KiB of heap in
+  QEMU. [Embedded demo](embedded/README.md)
 - **Headless tests and live automation.** Exercise clicks and keys through
   `TestHarness` and assert pixel or accessibility snapshots. Start an app
   built with `automation` using `IRUI_AUTOMATION=1` to drive it with

@@ -33,6 +33,12 @@
 //! optional `"role"`, or `{"x": 10, "y": 20}` in viewport pixels. Node ids are
 //! strings because they do not fit in a JSON double.
 //!
+//! Widgets without a `Ui::key` get ids from their position, so after a list
+//! reorders an id can name a different row. A node target may carry
+//! `"expect": {"label": ..., "row": [...]}`, copied from that node in `tree`
+//! (`row` lists the labels of its siblings on the same line); the request
+//! then fails instead of acting if the node no longer matches.
+//!
 //! A request that times out before execution is cancelled. If execution
 //! started before the timeout, the reply reports that its outcome is unknown.
 //!
@@ -506,12 +512,18 @@ impl Target {
 fn target<P: Program>(app: &App<P>, obj: &Map<String, Value>) -> Result<Target, String> {
     if let Some(v) = obj.get("node") {
         let id = parse_node_id(v).ok_or("\"node\" must be a node id string from tree")?;
-        return app
-            .accessibility_tree()
-            .into_iter()
-            .find(|n| n.id == id)
-            .map(Target::Node)
-            .ok_or_else(|| format!("no node {id} in the current tree"));
+        let mut nodes = app.accessibility_tree();
+        let i = nodes
+            .iter()
+            .position(|n| n.id == id)
+            .ok_or_else(|| format!("no node {id} in the current tree"))?;
+        if let Some(expect) = obj.get("expect") {
+            check_expected(&nodes, i, expect)?;
+        }
+        return Ok(Target::Node(nodes.swap_remove(i)));
+    }
+    if obj.contains_key("expect") {
+        return Err("\"expect\" needs a \"node\" target".into());
     }
     if let Some(label) = obj.get("label") {
         let label = label.as_str().ok_or("\"label\" must be a string")?;
@@ -547,6 +559,75 @@ fn target<P: Program>(app: &App<P>, obj: &Map<String, Value>) -> Result<Target, 
         ));
     }
     Ok(Target::Point(Point::new(x as f32, y as f32)))
+}
+
+/// Unkeyed widgets get position-based ids, so after a list reorders the same
+/// id can name another row's button. Refuse to act unless the node still has
+/// the label and row the caller read.
+fn check_expected(nodes: &[AccessNode], i: usize, expect: &Value) -> Result<(), String> {
+    let expect = expect
+        .as_object()
+        .ok_or("\"expect\" must be an object with \"label\" and/or \"row\"")?;
+    let (n, row) = (&nodes[i], &rows(nodes)[i]);
+    let label_ok = match expect.get("label") {
+        None => true,
+        Some(Value::String(l)) => *l == n.label,
+        Some(_) => return Err("\"expect.label\" must be a string".into()),
+    };
+    let row_ok = match expect.get("row") {
+        None => true,
+        Some(Value::Array(want)) => want
+            .iter()
+            .map(Value::as_str)
+            .eq(row.iter().map(|l| Some(*l))),
+        Some(_) => return Err("\"expect.row\" must be an array of labels".into()),
+    };
+    if label_ok && row_ok {
+        return Ok(());
+    }
+    Err(format!(
+        "node {} changed since it was read: expected label {} in row {}, found {:?} in row {:?}. \
+         The UI was re-rendered (a list may have reordered); read the tree again and pick the node anew.",
+        n.id,
+        expect.get("label").unwrap_or(&Value::Null),
+        expect.get("row").unwrap_or(&Value::Null),
+        n.label,
+        row,
+    ))
+}
+
+/// For each node, the labels of nodes with the same parent whose rects share a
+/// horizontal band with it, in tree order. Identical buttons in a list (a
+/// "Delete" on every row) differ by their row.
+pub fn rows(nodes: &[AccessNode]) -> Vec<Vec<&str>> {
+    let mut groups: std::collections::HashMap<Option<NodeId>, Vec<usize>> = Default::default();
+    for (i, n) in nodes.iter().enumerate() {
+        groups.entry(n.parent).or_default().push(i);
+    }
+    let mut rows = vec![Vec::new(); nodes.len()];
+    for mut group in groups.into_values() {
+        group.sort_by(|&a, &b| nodes[a].rect.y.total_cmp(&nodes[b].rect.y));
+        // Sorted by top edge, so later siblings overlap `i` until one starts below it.
+        for (k, &i) in group.iter().enumerate() {
+            let a = nodes[i].rect;
+            for &j in &group[k + 1..] {
+                let b = nodes[j].rect;
+                if b.y >= a.bottom() {
+                    break;
+                }
+                if b.bottom() > a.y {
+                    rows[i].push(j);
+                    rows[j].push(i);
+                }
+            }
+        }
+    }
+    rows.into_iter()
+        .map(|mut row| {
+            row.sort_unstable();
+            row.into_iter().map(|j| nodes[j].label.as_str()).collect()
+        })
+        .collect()
 }
 
 fn parse_node_id(v: &Value) -> Option<NodeId> {
@@ -602,8 +683,10 @@ fn parse_key(s: &str) -> Option<KeyAction> {
 pub fn tree_json(nodes: &[AccessNode]) -> Value {
     nodes
         .iter()
-        .map(|n| {
+        .zip(rows(nodes))
+        .map(|(n, row)| {
             json!({
+                "row": row,
                 "id": n.id.to_string(),
                 "parent": n.parent.map(|p| p.to_string()),
                 "role": role_name(n.role),
@@ -773,6 +856,93 @@ mod tests {
             assert_eq!(result.recv(), Err(mpsc::RecvError));
             assert_eq!(app.model, 0);
         }
+    }
+
+    #[test]
+    fn node_action_refuses_an_id_that_moved_to_another_row() {
+        use crate::effect::Task;
+        use crate::ui::Ui;
+        use irui_core::core::Size;
+        use irui_core::geom::Style;
+
+        /// Unkeyed rows, so each Delete's id comes from its position.
+        struct Invoices;
+        impl Program for Invoices {
+            type Model = Vec<u32>;
+            type Msg = ();
+            fn update(_: &mut Vec<u32>, (): ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(invoices: &mut Vec<u32>, ui: &mut Ui<'_, ()>) {
+                let mut delete = None;
+                ui.column(Style::default(), |ui| {
+                    for (i, n) in invoices.iter().enumerate() {
+                        ui.row(Style::default(), |ui| {
+                            ui.label(format!("Invoice {n}"));
+                            if ui.button("Delete") {
+                                delete = Some(i);
+                            }
+                        });
+                    }
+                });
+                if let Some(i) = delete {
+                    invoices.remove(i);
+                }
+            }
+        }
+
+        let mut app = App::<Invoices>::new(vec![1, 2], Size::new(200.0, 200.0));
+        app.frame(&FrameInput::default());
+        let call = |app: &mut App<Invoices>, req: Value| {
+            handle_request(app, &req, &mut |a, i| {
+                a.frame(i);
+            })
+        };
+        let delete_of = |tree: &Value, invoice: &str| {
+            let node = tree["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|n| n["label"] == "Delete" && n["row"] == json!([invoice]))
+                .unwrap_or_else(|| panic!("no Delete beside {invoice} in {tree}"))
+                .clone();
+            json!({"cmd": "click", "node": node["id"],
+                   "expect": {"label": node["label"], "row": node["row"]}})
+        };
+        let stale = delete_of(&call(&mut app, json!({"cmd": "tree"})), "Invoice 1");
+
+        // The list refreshes between reading the tree and clicking.
+        app.model.reverse();
+        app.frame(&FrameInput::default());
+        let old_id = parse_node_id(&stale["node"]).unwrap();
+        assert_eq!(
+            app.accessibility_tree()
+                .iter()
+                .find(|n| n.id == old_id)
+                .map(|n| n.label.as_str()),
+            Some("Delete"),
+            "the old id must now name invoice 2's button for this test to mean anything"
+        );
+        let reply = call(&mut app, stale);
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(
+            reply["error"]
+                .as_str()
+                .unwrap()
+                .contains("changed since it was read"),
+            "{reply}"
+        );
+        assert_eq!(app.model, [2, 1]);
+
+        let fresh = delete_of(&call(&mut app, json!({"cmd": "tree"})), "Invoice 1");
+        assert_eq!(call(&mut app, fresh)["ok"], true);
+        assert_eq!(app.model, [2]);
+
+        let bad = call(
+            &mut app,
+            json!({"cmd": "click", "label": "Delete", "expect": {}}),
+        );
+        assert_eq!(bad["error"], "\"expect\" needs a \"node\" target");
     }
 
     #[test]

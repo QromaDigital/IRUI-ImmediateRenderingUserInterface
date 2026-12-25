@@ -13,6 +13,7 @@ use super::replay;
 use irui::automation;
 use irui::App;
 use serde_json::{json, Map, Value};
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -33,6 +34,8 @@ struct Server {
     demo: Option<(String, String, Value)>,
     remote: Option<Remote>,
     local: Option<App<CounterApp>>,
+    /// Label and row of every node in the last tree the agent was shown, by id.
+    seen: HashMap<String, Value>,
 }
 
 impl Server {
@@ -43,11 +46,21 @@ impl Server {
             demo: None,
             remote,
             local: None,
+            seen: HashMap::new(),
         }
     }
 
     /// Send one automation request to the attached app, or to the built-in demo.
-    fn automation(&mut self, req: Value) -> Result<Value, String> {
+    /// A node action carries what the agent last saw of that node as `expect`,
+    /// so a re-render that moved the id to another row fails instead of acting.
+    fn automation(&mut self, mut req: Value) -> Result<Value, String> {
+        if let Some(seen) = req["node"]
+            .as_str()
+            .filter(|_| req.get("expect").is_none())
+            .and_then(|id| self.seen.get(id))
+        {
+            req["expect"] = seen.clone();
+        }
         let reply = match &mut self.remote {
             Some(r) => r.request(&req)?,
             None => {
@@ -58,6 +71,19 @@ impl Server {
             }
         };
         if reply["ok"] == true {
+            if let Some(nodes) = reply["nodes"].as_array() {
+                self.seen = nodes
+                    .iter()
+                    .filter_map(|n| {
+                        let mut expect = json!({"label": n["label"]});
+                        // Apps older than the row field still get the label check.
+                        if n["row"].is_array() {
+                            expect["row"] = n["row"].clone();
+                        }
+                        Some((n["id"].as_str()?.to_owned(), expect))
+                    })
+                    .collect();
+            }
             Ok(reply)
         } else {
             Err(reply["error"]
@@ -88,6 +114,7 @@ impl Server {
                 return Some(match Remote::connect(addr) {
                     Ok(r) => {
                         self.remote = Some(r);
+                        self.seen.clear();
                         match self.automation(json!({"cmd": "info"})) {
                             Ok(info) => tool_result(
                                 format!(
@@ -109,6 +136,7 @@ impl Server {
             }
             "irui_detach" => {
                 self.remote = None;
+                self.seen.clear();
                 return Some(tool_result(
                     "Detached; tools now drive the built-in demo.",
                     None,
@@ -409,7 +437,7 @@ fn tools() -> Value {
     let empty = json!({"type": "object", "additionalProperties": false});
     let obj = |props: Value, required: &[&str]| json!({"type": "object", "additionalProperties": false, "required": required, "properties": props});
     let target = json!({
-        "node": {"type": "string", "description": "Node id from irui_tree or irui_find"},
+        "node": {"type": "string", "description": "Node id from irui_tree or irui_find. Fails if that node's label or row changed since the tree was read; read it again and retry"},
         "label": {"type": "string", "description": "Exact accessible label, e.g. a button's text"},
         "role": {"enum": super::cli::ACCESS_ROLES},
         "x": {"type": "number", "minimum": 0, "description": "Viewport x in pixels"},
@@ -440,7 +468,7 @@ fn tools() -> Value {
         ("irui_attach", "Attach to a running IRUI app started with IRUI_AUTOMATION=1 (it prints its loopback address). Until then, app tools drive a built-in demo counter.",
          obj(json!({"address": {"type": "string", "description": "Loopback address, e.g. 127.0.0.1:47000"}}), &["address"]), false),
         ("irui_detach", "Detach from the running app; app tools go back to the built-in demo.", empty.clone(), false),
-        ("irui_find", "Find all widgets with an exact accessible label and optional role. Returns node ids, disabled state, and ancestry so you can choose the right node before acting.",
+        ("irui_find", "Find all widgets with an exact accessible label and optional role. Returns node ids, disabled state, ancestry, and row (labels beside the node, such as the invoice a Delete button belongs to) so you can choose the right node before acting.",
          obj(json!({"label": target["label"], "role": target["role"]}), &["label"]), true),
         ("irui_tree", "Read the app's accessibility tree: node ids, roles, labels, rects, focus and disabled state.", empty.clone(), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),

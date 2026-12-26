@@ -2,6 +2,33 @@
 
 Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.2.3] — 2026-12-26
+
+### Added
+
+- Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
+  `autoupdate-delta` features and the new `irui-autoupdate` crate: release
+  channels, staged rollouts, delta downloads and rollback after a failed startup.
+  See [Packaging and auto-updates](docs/AUTOUPDATE.md).
+- The new `irui-bundle` CLI packages installers, creates delta patches and
+  signs update feeds. `irui new my-app --updatable` scaffolds an updatable app.
+- `irui::kit::update_banner` shows update progress with Install, Restart and
+  Dismiss actions.
+- `Application::on_first_frame` runs after the first successful presentation,
+  and `ui.request_exit()` closes the app from a view.
+- `Screen::with_text_system` lets a bare-metal screen draw with a custom font.
+
+### Changed
+
+- The bare-metal backend sends nearby changed regions as separate display
+  windows. With its new antialiased font, the thermostat demo sends 8,232
+  pixels for a temperature update, down from 9,212.
+
+### Fixed
+
+- Automation and MCP clicks fail with "changed since it was read" when a list
+  reorders and the node ID now belongs to another row.
+
 ## [0.2.2] — 2026-12-14
 
 ### Added

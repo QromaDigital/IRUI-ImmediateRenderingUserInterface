@@ -1,6 +1,6 @@
 [package]
 name = "irui-bundle"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 rust-version.workspace = true
 license.workspace = true
@@ -18,7 +18,7 @@ base64 = "0.22"
 ed25519-compact = "2"
 flate2 = "1"
 getrandom = "0.4"
-irui-autoupdate = { path = "../irui-autoupdate", version = "0.2.2", features = ["delta"] }
+irui-autoupdate = { path = "../irui-autoupdate", version = "0.2.3", features = ["delta"] }
 minisign = "0.11"
 rpm = { version = "0.30", default-features = false, features = ["payload", "gzip-compression"] }
 semver = { version = "1", features = ["serde"] }

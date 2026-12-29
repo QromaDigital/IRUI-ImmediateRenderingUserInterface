@@ -6,6 +6,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- MCP: exposed `irui_hover` and `irui_paste` (backed by existing automation
+  commands), added `match: "contains"` (case-insensitive substring) to
+  `irui_find` and `irui_wait_for`, added `state: "idle"` to `irui_wait_for`,
+  and added `max_depth`/`offset`/`limit` filtering to `irui_tree`.
+
+### Added
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

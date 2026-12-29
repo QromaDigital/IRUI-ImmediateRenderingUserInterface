@@ -955,6 +955,7 @@ pub struct TextCache {
     map: FastMap<(InternId, u32, u32), Rc<ShapedText>>,
     sizes: FastMap<(InternId, u32, u32), Size>,
     wrapped: FastMap<(InternId, u32, u32), Vec<InternId>>,
+    ellipsized: FastMap<(InternId, u32, u32), InternId>,
     /// Direct-indexed fast table for the primary font size (unwrapped).
     fast_fs: u32,
     fast_sizes: Vec<Size>,
@@ -972,6 +973,7 @@ impl Default for TextCache {
             map: FastMap::default(),
             sizes: FastMap::default(),
             wrapped: FastMap::default(),
+            ellipsized: FastMap::default(),
             fast_fs: 14.0f32.to_bits(),
             fast_sizes: Vec::new(),
             fast_len: 0,
@@ -1048,6 +1050,7 @@ impl TextCache {
         self.map.clear();
         self.sizes.clear();
         self.wrapped.clear();
+        self.ellipsized.clear();
         self.fast_sizes.clear();
         self.fast_len = 0;
     }
@@ -1074,6 +1077,43 @@ impl TextCache {
             self.wrapped.insert(key, ids);
         }
         &self.wrapped[&key]
+    }
+    /// The first line of `text` cut to fit `max_w`, ending in `...`; `text`
+    /// itself when it already fits.
+    pub(crate) fn ellipsize_cached(
+        &mut self,
+        inr: &mut Interner,
+        text: InternId,
+        fs: f32,
+        max_w: f32,
+    ) -> InternId {
+        let key = (text, fs.to_bits(), max_w.to_bits());
+        if let Some(&id) = self.ellipsized.get(&key) {
+            return id;
+        }
+        let full = inr.resolve(text);
+        let line = full.split('\n').next().unwrap_or("");
+        let id = if line.len() == full.len() && self.measure_any(line, fs) <= max_w {
+            text
+        } else {
+            // Three dots: the built-in font has no ellipsis glyph.
+            let ends: Vec<usize> = line
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([line.len()])
+                .collect();
+            let keep = ends.partition_point(|&end| {
+                self.measure_any(&alloc::format!("{}...", &line[..end]), fs) <= max_w
+            });
+            let end = ends[keep.saturating_sub(1)];
+            let short = alloc::format!("{}...", line[..end].trim_end());
+            inr.get_or_intern(&short)
+        };
+        if self.ellipsized.len() >= 4096 {
+            self.ellipsized.clear();
+        }
+        self.ellipsized.insert(key, id);
+        id
     }
     #[inline]
     fn cached(

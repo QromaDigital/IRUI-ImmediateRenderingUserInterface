@@ -4,6 +4,14 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Label text styles: `Style::text_align`, `underline`, `strikethrough` and
+  `ellipsis` (one line ending in `...`), and the CSS properties `text-align`,
+  `text-decoration` and `text-overflow` in the HTML frontend. `Style` has a new
+  `text` field, so a `Style { .. }` literal without `..Style::default()` no
+  longer compiles. LiveView does not send text styles yet.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

@@ -42,7 +42,8 @@ pub use core::{
     char_advance, fnv1a, mix_u64, shape_text, visual_order, wrap_lines, Align, Arena,
     BuildFastHasher, Clipboard, Color, DefaultTextSystem, Direction, Edges, FastHasher, FastMap,
     GenHandle, Glyph, GlyphImage, InternId, Interner, Justify, KeyAction, NodeId, OutlineCmd,
-    Point, Rect, ShapedText, Signal, Size, Style, TextCache, TextEditor, TextSystem,
+    Point, Rect, ShapedText, Signal, Size, Style, TextAlign, TextCache, TextEditor, TextStyle,
+    TextSystem,
 };
 #[cfg(feature = "std")]
 pub use core::{deps_changed, register_wakeup, report_deps, signal_version, track, FileDialog};

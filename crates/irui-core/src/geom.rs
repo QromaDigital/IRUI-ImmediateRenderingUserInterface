@@ -523,6 +523,34 @@ impl StyleId {
     pub const DEFAULT: Self = Self(0);
 }
 
+/// Where a label's lines sit inside its box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextAlign {
+    /// Against the left edge.
+    #[default]
+    Start,
+    /// In the middle.
+    Center,
+    /// Against the right edge.
+    End,
+}
+
+/// How a label's text is laid out and decorated. Applies to labels; other
+/// widgets ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TextStyle {
+    /// Horizontal alignment of each line. A label only as wide as its text
+    /// (in a row, for example) has nowhere to move it.
+    pub align: TextAlign,
+    /// Draw a line under the text.
+    pub underline: bool,
+    /// Draw a line through the text.
+    pub strikethrough: bool,
+    /// Keep to one line and end it with `...` when it does not fit, instead
+    /// of wrapping.
+    pub ellipsis: bool,
+}
+
 /// Layout and paint properties for one node. Build one with the chained setters, starting from `Style::default()`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Style {
@@ -575,6 +603,8 @@ pub struct Style {
     /// Equal-track grid column count (Taffy-style grid, simplified): when
     /// set on a container, children flow row-major into `cols` equal tracks.
     pub grid_cols: Option<usize>,
+    /// Alignment, decoration and overflow of label text.
+    pub text: TextStyle,
 }
 
 impl Default for Style {
@@ -604,6 +634,7 @@ impl Default for Style {
             font_size: 14.0,
             radius: 0.0,
             grid_cols: None,
+            text: TextStyle::default(),
         }
     }
 }
@@ -696,6 +727,26 @@ impl Style {
     /// Sets the text size in logical pixels.
     pub fn font_size(mut self, v: f32) -> Self {
         self.font_size = v;
+        self
+    }
+    /// Sets the horizontal alignment of label text.
+    pub fn text_align(mut self, v: TextAlign) -> Self {
+        self.text.align = v;
+        self
+    }
+    /// Underlines label text.
+    pub fn underline(mut self) -> Self {
+        self.text.underline = true;
+        self
+    }
+    /// Draws a line through label text.
+    pub fn strikethrough(mut self) -> Self {
+        self.text.strikethrough = true;
+        self
+    }
+    /// Truncates a label with `...` instead of wrapping it.
+    pub fn ellipsis(mut self) -> Self {
+        self.text.ellipsis = true;
         self
     }
     /// Sets the corner radius.
@@ -819,6 +870,14 @@ impl Style {
             let m0 = mix_u64(opt_f(self.min_width), opt_f(self.max_width));
             let m1 = mix_u64(opt_f(self.min_height), opt_f(self.max_height));
             c3 = (c3 ^ mix_u64(m0, m1)).wrapping_mul(K3);
+        }
+        if self.text != TextStyle::default() {
+            let t = self.text;
+            let bits = (t.align as u64)
+                | ((t.underline as u64) << 2)
+                | ((t.strikethrough as u64) << 3)
+                | ((t.ellipsis as u64) << 4);
+            c3 = (c3 ^ (bits | 1 << 5)).wrapping_mul(K3);
         }
         let h = (c0 ^ c1.rotate_left(17)) ^ (c2.rotate_left(31) ^ c3.rotate_left(47));
         h ^ (h >> 29)

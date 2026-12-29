@@ -25,7 +25,7 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_WAIT_MS: u64 = 30_000;
 const DEFAULT_WAIT_MS: u64 = 5_000;
 const WAIT_STATES: &[&str] = &["present", "absent", "focused", "enabled", "idle"];
-const MATCH_MODES: &[&str] = &["exact", "contains"];
+const MATCH_MODES: &[&str] = &["exact", "contains", "fuzzy"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -536,16 +536,31 @@ fn rpc_error(id: &Value, code: i32, msg: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
 }
 
-/// Find widgets matching `label` by exact equality or case-insensitive substring.
+/// Find widgets matching `label` by exact equality, case-insensitive substring, or fuzzy score.
 fn find_matching_widgets(tree: &Value, label: &str, role: Option<&str>, mode: &str) -> Value {
+    let nodes = tree["nodes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if mode == "fuzzy" {
+        let mut scored: Vec<(i32, Value)> = nodes
+            .iter()
+            .filter(|n| role.is_none_or(|r| n["role"].as_str() == Some(r)))
+            .filter_map(|n| {
+                let text = n["label"].as_str()?;
+                let m = irui::fuzzy::fuzzy_match(label, text)?;
+                Some((m.score, n.clone()))
+            })
+            .collect();
+        scored.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let matches: Vec<Value> = scored.into_iter().map(|(_, n)| n).collect();
+        return json!({"count": matches.len(), "nodes": matches});
+    }
     if mode != "contains" {
         return super::cli::find_widgets(tree, label, role);
     }
     let needle = label.to_lowercase();
-    let matches: Vec<Value> = tree["nodes"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default()
+    let matches: Vec<Value> = nodes
         .iter()
         .filter(|n| {
             let role_ok = role.is_none_or(|r| n["role"].as_str() == Some(r));
@@ -818,6 +833,10 @@ mod tests {
         let found = find_matching_widgets(&tree, "save", Some("button"), "contains");
         assert_eq!(found["count"], 1);
         assert_eq!(found["nodes"][0]["id"], "1");
+
+        let fuzzy = find_matching_widgets(&tree, "svd", Some("button"), "fuzzy");
+        assert_eq!(fuzzy["count"], 1);
+        assert_eq!(fuzzy["nodes"][0]["id"], "1");
 
         let shallow = filter_tree(&tree["nodes"], Some(0), 0, None);
         assert_eq!(shallow.as_array().unwrap().len(), 2);

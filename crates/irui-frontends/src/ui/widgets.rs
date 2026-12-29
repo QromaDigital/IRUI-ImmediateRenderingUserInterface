@@ -1805,8 +1805,7 @@ impl<M> Ui<'_, M> {
                                                     .fg(t.on_accent)
                                                     .radius(t.radius_sm)
                                                     .padding(Edges::symmetric(
-                                                        t.space_md,
-                                                        t.space_sm,
+                                                        t.space_md, t.space_sm,
                                                     )),
                                             ),
                                         )
@@ -1823,10 +1822,7 @@ impl<M> Ui<'_, M> {
                                                 .fg(t.text_muted)
                                                 .border(t.border)
                                                 .radius(t.radius_sm)
-                                                .padding(Edges::symmetric(
-                                                    t.space_sm,
-                                                    t.space_sm,
-                                                )),
+                                                .padding(Edges::symmetric(t.space_sm, t.space_sm)),
                                         ),
                                     )
                                     .clicked()

@@ -1442,6 +1442,8 @@ mod signal_tls {
         pub(super) static WAKERS: RefCell<Vec<WakerEntry>> = const { RefCell::new(Vec::new()) };
         pub(super) static WAKER_COUNT: Cell<usize> = const { Cell::new(0) };
         pub(super) static NEXT_WAKER_ID: Cell<u64> = const { Cell::new(1) };
+        pub(super) static BATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+        pub(super) static BATCH_DIRTY: Cell<bool> = const { Cell::new(false) };
     }
 }
 
@@ -1576,6 +1578,125 @@ pub fn check_memo_deps(checked_epoch: u64, deps: &[(u64, u64)]) -> (u64, bool) {
 #[inline]
 pub fn signal_version(id: u64) -> u64 {
     SIGNAL_STATE.with(|s| s.borrow().versions.get(id as usize).copied().unwrap_or(0))
+}
+
+#[cfg(feature = "std")]
+fn fire_wakers() {
+    let wc = WAKER_COUNT.with(Cell::get);
+    if wc == 1 {
+        if let Some((_, cb)) = WAKERS.with(|w| w.borrow().first().cloned()) {
+            cb();
+        }
+    } else if wc > 1 {
+        for (_, cb) in WAKERS.with(|w| w.borrow().clone()) {
+            cb();
+        }
+    }
+}
+
+/// Runs `f` while coalescing signal wakeup notifications: all wakers run at
+/// most once when the outermost `batch` exits, even if multiple signals change.
+#[cfg(feature = "std")]
+pub fn batch_signals<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let depth = BATCH_DEPTH.with(|d| {
+                let next = d.get().saturating_sub(1);
+                d.set(next);
+                next
+            });
+            if depth == 0 && BATCH_DIRTY.with(|b| b.replace(false)) {
+                fire_wakers();
+            }
+        }
+    }
+    BATCH_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _guard = Guard;
+    f()
+}
+
+/// Runs `f` without recording any `Signal::get` calls into the enclosing
+/// [`track`] scope.
+#[cfg(feature = "std")]
+pub fn untracked<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard(u32, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TRACK_DEPTH.with(|d| d.set(self.0));
+            FAST_ACTIVE.with(|a| a.set(self.1));
+        }
+    }
+    let prev_depth = TRACK_DEPTH.with(|d| d.replace(0));
+    let prev_fast = FAST_ACTIVE.with(|a| a.replace(false));
+    let _guard = Guard(prev_depth, prev_fast);
+    f()
+}
+
+/// A lazily recomputed, memoized derived value over [`Signal`]s.
+///
+/// Re-evaluates only when one of the signals read during the previous
+/// evaluation changes, and forwards those dependencies to any enclosing
+/// [`track`] scope.
+#[cfg(feature = "std")]
+pub struct Computed<T> {
+    compute: alloc::boxed::Box<dyn Fn() -> T>,
+    cache: RefCell<ComputedState<T>>,
+}
+
+#[cfg(feature = "std")]
+struct ComputedState<T> {
+    initialized: bool,
+    value: Option<T>,
+    deps: Vec<(u64, u64)>,
+    checked_epoch: u64,
+}
+
+#[cfg(feature = "std")]
+impl<T: Clone> Computed<T> {
+    /// Creates a new derived value computed by `compute`.
+    pub fn new(compute: impl Fn() -> T + 'static) -> Self {
+        Self {
+            compute: alloc::boxed::Box::new(compute),
+            cache: RefCell::new(ComputedState {
+                initialized: false,
+                value: None,
+                deps: Vec::new(),
+                checked_epoch: 0,
+            }),
+        }
+    }
+
+    /// Returns the current derived value, recomputing only if a dependency changed.
+    pub fn get(&self) -> T {
+        let needs_recompute = {
+            let mut st = self.cache.borrow_mut();
+            if !st.initialized {
+                true
+            } else {
+                let (cur, changed) = check_memo_deps(st.checked_epoch, &st.deps);
+                if !changed {
+                    st.checked_epoch = cur;
+                }
+                changed
+            }
+        };
+        if needs_recompute {
+            let mut deps = Vec::new();
+            let val = track_into(&mut deps, || (self.compute)());
+            let cur = signal_epoch();
+            let mut st = self.cache.borrow_mut();
+            st.initialized = true;
+            st.value = Some(val.clone());
+            st.deps = deps;
+            st.checked_epoch = cur;
+            report_deps(&st.deps);
+            return val;
+        }
+        let st = self.cache.borrow();
+        report_deps(&st.deps);
+        st.value.clone().expect("initialized computed has a value")
+    }
 }
 /// Run `f` while recording every `Signal::get`. Returns the deps snapshot
 /// `(signal_id, version)` the app compares against next frame.
@@ -1815,15 +1936,10 @@ impl<T: Clone + PartialEq> Signal<T> {
             SIGNAL_CHANGE.with(|change| {
                 change.set((change.get().0.wrapping_add(1), self.id));
             });
-            let wc = WAKER_COUNT.with(Cell::get);
-            if wc == 1 {
-                if let Some((_, cb)) = WAKERS.with(|w| w.borrow().first().cloned()) {
-                    cb();
-                }
-            } else if wc > 1 {
-                for (_, cb) in WAKERS.with(|w| w.borrow().clone()) {
-                    cb();
-                }
+            if BATCH_DEPTH.with(Cell::get) > 0 {
+                BATCH_DIRTY.with(|b| b.set(true));
+            } else {
+                fire_wakers();
             }
         }
     }
@@ -1860,6 +1976,47 @@ impl<T: Clone + PartialEq> Signal<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn batch_untracked_and_computed_work() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+        let a = Signal::new(2);
+        let b = Signal::new(3);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let _guard = register_wakeup_guard(move || {
+            wakes_cb.fetch_add(1, SeqCst);
+        });
+
+        batch_signals(|| {
+            a.set(10);
+            b.set(20);
+        });
+        assert_eq!(wakes.load(SeqCst), 1);
+
+        let evals = Arc::new(AtomicUsize::new(0));
+        let (a_c, b_c, evals_c) = (a.clone(), b.clone(), Arc::clone(&evals));
+        let sum = Computed::new(move || {
+            evals_c.fetch_add(1, SeqCst);
+            a_c.get() + b_c.get()
+        });
+        assert_eq!(sum.get(), 30);
+        assert_eq!(sum.get(), 30);
+        assert_eq!(evals.load(SeqCst), 1);
+
+        let (_, deps) = track(|| {
+            let _ = untracked(|| a.get());
+        });
+        assert!(deps.is_empty());
+
+        a.set(15);
+        assert_eq!(sum.get(), 35);
+        assert_eq!(evals.load(SeqCst), 2);
+    }
 
     #[cfg(feature = "std")]
     #[test]

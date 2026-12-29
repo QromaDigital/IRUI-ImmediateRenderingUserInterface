@@ -32,6 +32,7 @@ pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 
 mod widgets;
 use irui_core::theme::Theme;
+pub use widgets::required_error;
 pub use widgets::ScrollAreaState;
 
 /// Persistent position and focus for one fixed-height [virtual scroll list](Ui::virtual_scroll).
@@ -836,6 +837,25 @@ impl Segmenter for Seg {
     }
 }
 
+/// One `•` per character, for password fields (3 bytes each in UTF-8).
+fn mask_chars(s: &str) -> String {
+    "•".repeat(s.chars().count())
+}
+
+/// Byte offset of `byte` in `real` expressed in its masked drawing.
+fn mask_byte(real: &str, byte: usize) -> usize {
+    real[..byte.min(real.len())].chars().count() * "•".len()
+}
+
+/// Char index of `drawn` (a masked drawing of `real`) as a byte offset in
+/// `real`.
+fn unmask_byte(real: &str, drawn: &str) -> usize {
+    let n = drawn.chars().count();
+    real.char_indices()
+        .nth(n)
+        .map_or(real.len(), |(byte, _)| byte)
+}
+
 /// Measures field text exactly like the scene builder does.
 fn field_measure(cache: Option<&TextCache>, fs: f32) -> impl Fn(&str) -> Size + '_ {
     let sys = cache.and_then(|c| c.system());
@@ -1439,6 +1459,7 @@ impl<'a, M> Ui<'a, M> {
     /// A checkbox that flips `v` when clicked. Returns `true` on the frame it changes.
     ///
     /// The value comes first and the label second, as in egui (changed in 0.2).
+    /// It takes keyboard focus (Tab) and flips on Space/Enter.
     #[track_caller]
     pub fn checkbox(&mut self, v: &mut bool, text: impl AsRef<str>) -> bool {
         self.checkbox_styled(v, text.as_ref(), Style::default())
@@ -1446,12 +1467,39 @@ impl<'a, M> Ui<'a, M> {
     /// A styled checkbox that flips `v` when clicked.
     #[track_caller]
     pub fn checkbox_styled(&mut self, v: &mut bool, text: impl AsRef<str>, s: Style) -> bool {
+        self.checkbox_impl(v, text.as_ref(), s, true)
+    }
+    /// A checkbox that cannot be changed while `enabled` is false: it is
+    /// greyed out, left out of the Tab ring, and exported as disabled to
+    /// assistive technology. Returns `true` on the frame it changes.
+    #[track_caller]
+    pub fn checkbox_enabled(&mut self, v: &mut bool, text: impl AsRef<str>, enabled: bool) -> bool {
+        self.checkbox_impl(v, text.as_ref(), Style::default(), enabled)
+    }
+    #[track_caller]
+    fn checkbox_impl(&mut self, v: &mut bool, text: &str, s: Style, enabled: bool) -> bool {
+        let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Checkbox);
-        let hit = self.activated(id);
+        // `key_activated` registers the widget in the Tab ring, so it must
+        // only run while enabled.
+        let hit = enabled && (self.activated(id) | self.key_activated(id));
         if hit {
             *v = !*v;
         }
-        self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, *v);
+        let s = if enabled {
+            s
+        } else {
+            let bg = t.disabled_fill(s.bg.unwrap_or(t.control));
+            let border = t.disabled_fill(s.border.unwrap_or(t.accent));
+            let fg = t.disabled_fill(if s.fg == Style::DEFAULT_FG {
+                t.text
+            } else {
+                s.fg
+            });
+            s.bg(bg).border(border).fg(fg)
+        };
+        let idx = self.push_node(Kind::Checkbox, text, s, 0.0, *v);
+        self.arena.get_mut(idx).set_disabled(!enabled);
         hit
     }
     /// A label bound to `sig`: when the signal changes, only this label repaints.
@@ -1492,18 +1540,31 @@ impl<'a, M> Ui<'a, M> {
     /// A checkbox bound to `sig`. Returns `true` on the frame it is clicked.
     #[track_caller]
     pub fn checkbox_signal(&mut self, text: impl AsRef<str>, sig: &Signal<bool>) -> bool {
+        self.checkbox_signal_enabled(text.as_ref(), sig, true)
+    }
+    /// A checkbox bound to `sig` that cannot change while `enabled` is false.
+    #[track_caller]
+    pub fn checkbox_signal_enabled(
+        &mut self,
+        text: impl AsRef<str>,
+        sig: &Signal<bool>,
+        enabled: bool,
+    ) -> bool {
+        let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Checkbox);
-        let hit = self.activated(id);
+        let hit = enabled && (self.activated(id) | self.key_activated(id));
         if hit {
             sig.set(!sig.peek());
         }
-        self.push_node(
-            Kind::Checkbox,
-            text.as_ref(),
-            Style::default(),
-            0.0,
-            sig.peek(),
-        );
+        let mut s = Style::default();
+        if !enabled {
+            s = s
+                .bg(t.disabled_fill(t.control))
+                .border(t.disabled_fill(t.accent))
+                .fg(t.disabled_fill(t.text));
+        }
+        let idx = self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, sig.peek());
+        self.arena.get_mut(idx).set_disabled(!enabled);
         self.bindings.push((id, BoundValue::Bool(sig.clone())));
         hit
     }
@@ -1530,6 +1591,19 @@ impl<'a, M> Ui<'a, M> {
     pub fn text_editor(&mut self, ed: &mut TextEditor, ph: &str, s: Style) -> bool {
         self.edit_widget(ed, ph, s)
     }
+    /// A [`text_editor`](Self::text_editor) that cannot be edited while
+    /// `enabled` is false.
+    #[track_caller]
+    pub fn text_editor_enabled(
+        &mut self,
+        ed: &mut TextEditor,
+        ph: &str,
+        s: Style,
+        enabled: bool,
+    ) -> bool {
+        let (changed, moved) = self.edit_field(ed, ph, s, false, enabled);
+        changed || moved
+    }
     /// A multi-line editor over a rope buffer, for large documents.
     #[cfg(feature = "rope")]
     #[track_caller]
@@ -1544,7 +1618,19 @@ impl<'a, M> Ui<'a, M> {
     /// A multi-line text field over `buf`. Returns `true` when it changes.
     #[track_caller]
     pub fn text_area(&mut self, buf: &mut String, ph: &str, s: Style) -> bool {
-        self.edit_field(&mut Area(buf), ph, s).0
+        self.edit_field(&mut Area(buf), ph, s, false, true).0
+    }
+    /// A multi-line text field that cannot be edited while `enabled` is
+    /// false: greyed out, out of the Tab ring, exported as disabled.
+    #[track_caller]
+    pub fn text_area_enabled(
+        &mut self,
+        buf: &mut String,
+        ph: &str,
+        s: Style,
+        enabled: bool,
+    ) -> bool {
+        self.edit_field(&mut Area(buf), ph, s, false, enabled).0
     }
 
     /// Register a widget in the Tab focus ring without stealing initial focus
@@ -2260,28 +2346,70 @@ impl<'a, M> Ui<'a, M> {
     }
 
     /// Returns (changed, new_value 0..1).
+    ///
+    /// The slider joins the Tab ring without stealing initial focus; while
+    /// focused, Left/Down and Right/Up step by 0.05, PageUp/PageDown by
+    /// 0.25, and Home/End jump to the ends.
     #[track_caller]
     pub fn slider(&mut self, value: f64, style: Style) -> (bool, f64) {
+        self.slider_impl(value, style, true)
+    }
+    /// A slider that cannot move while `enabled` is false: its fill is
+    /// greyed out, it leaves the Tab ring, and it is exported as disabled.
+    #[track_caller]
+    pub fn slider_enabled(&mut self, value: f64, style: Style, enabled: bool) -> (bool, f64) {
+        self.slider_impl(value, style, enabled)
+    }
+    #[track_caller]
+    fn slider_impl(&mut self, value: f64, style: Style, enabled: bool) -> (bool, f64) {
+        let t = self.ext.theme;
         let (mut v, mut changed) = (value.clamp(0.0, 1.0), false);
-        if let Some((id, AccessValue::Number(nv))) = &self.input.access_value {
-            if *id == self.node_id_peek(Kind::Slider) && nv.is_finite() && !self.blocked_by_modal()
-            {
-                let nv = nv.clamp(0.0, 1.0);
-                changed = (nv - v).abs() > f64::EPSILON;
-                v = nv;
+        let id = self.node_id_peek(Kind::Slider);
+        let focused = enabled && self.focus_register_passive(id);
+        if enabled {
+            if self.focus_target == Some(id) && focused {
+                let target = match self.input.key {
+                    Some(KeyAction::Right | KeyAction::Up) => Some(v + 0.05),
+                    Some(KeyAction::Left | KeyAction::Down) => Some(v - 0.05),
+                    Some(KeyAction::PageUp) => Some(v + 0.25),
+                    Some(KeyAction::PageDown) => Some(v - 0.25),
+                    Some(KeyAction::Home) => Some(0.0),
+                    Some(KeyAction::End) => Some(1.0),
+                    _ => None,
+                };
+                if let Some(nv) = target {
+                    let nv = nv.clamp(0.0, 1.0);
+                    changed = (nv - v).abs() > f64::EPSILON;
+                    v = nv;
+                }
             }
-        } else if self.input.mouse_down {
-            let id = self.node_id_peek(Kind::Slider);
-            if let (Some(r), Some(m)) = (self.prev_rect(id), self.input.mouse) {
-                if r.inflate(6.0).contains(m) && !self.occluded(m) {
-                    let nv = ((m.x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
-                    if (nv - v).abs() > f64::EPSILON {
-                        (v, changed) = (nv, true);
+            if !changed {
+                if let Some((target, AccessValue::Number(nv))) = &self.input.access_value {
+                    if *target == id && nv.is_finite() && !self.blocked_by_modal() {
+                        let nv = nv.clamp(0.0, 1.0);
+                        changed = (nv - v).abs() > f64::EPSILON;
+                        v = nv;
+                    }
+                } else if self.input.mouse_down {
+                    if let (Some(r), Some(m)) = (self.prev_rect(id), self.input.mouse) {
+                        if r.inflate(6.0).contains(m) && !self.occluded(m) {
+                            let nv = ((m.x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                            if (nv - v).abs() > f64::EPSILON {
+                                (v, changed) = (nv, true);
+                            }
+                        }
                     }
                 }
             }
         }
-        self.push_node(Kind::Slider, "", style, v, false);
+        let style = if enabled {
+            style
+        } else {
+            let bg = t.disabled_fill(style.bg.unwrap_or(t.accent));
+            style.bg(bg)
+        };
+        let idx = self.push_node(Kind::Slider, "", style, v, false);
+        self.arena.get_mut(idx).set_disabled(!enabled);
         (changed, v)
     }
 
@@ -2290,12 +2418,52 @@ impl<'a, M> Ui<'a, M> {
     /// when the text changed.
     #[track_caller]
     pub fn text_input(&mut self, buf: &mut String, placeholder: &str, style: Style) -> bool {
-        self.edit_field(buf, placeholder, style).0
+        self.edit_field(buf, placeholder, style, false, true).0
+    }
+
+    /// A [`text_input`](Self::text_input) that cannot be edited while
+    /// `enabled` is false: greyed out, out of the Tab ring, exported as
+    /// disabled to assistive technology.
+    #[track_caller]
+    pub fn text_input_enabled(
+        &mut self,
+        buf: &mut String,
+        placeholder: &str,
+        style: Style,
+        enabled: bool,
+    ) -> bool {
+        self.edit_field(buf, placeholder, style, false, enabled).0
+    }
+
+    /// A single-line password field over a `String`: the text is drawn as
+    /// one bullet per character (including IME composition), so neither the
+    /// scene nor the accessibility tree ever contains the real text. Editing
+    /// (caret, selection, paste, undo) works on the real buffer. Returns
+    /// `true` when the text changed.
+    #[track_caller]
+    pub fn password_input(&mut self, buf: &mut String, placeholder: &str, style: Style) -> bool {
+        self.edit_field(buf, placeholder, style, true, true).0
+    }
+
+    /// A password field whose masking can be toggled, e.g. by your own
+    /// "show password" checkbox: `shown` draws the real text like
+    /// [`text_input`](Self::text_input). While `enabled` is false the field
+    /// cannot be edited.
+    #[track_caller]
+    pub fn password_input_shown(
+        &mut self,
+        buf: &mut String,
+        placeholder: &str,
+        style: Style,
+        shown: bool,
+        enabled: bool,
+    ) -> bool {
+        self.edit_field(buf, placeholder, style, !shown, enabled).0
     }
 
     #[track_caller]
     fn edit_widget<B: EditTarget>(&mut self, buf: &mut B, placeholder: &str, style: Style) -> bool {
-        let (changed, moved) = self.edit_field(buf, placeholder, style);
+        let (changed, moved) = self.edit_field(buf, placeholder, style, false, true);
         changed || moved
     }
 
@@ -2368,13 +2536,17 @@ impl<'a, M> Ui<'a, M> {
 
     /// The shared text-field engine: pointer, keys, shortcuts, typed text,
     /// paste and IME go through one [`EditState`]. Returns (text changed,
-    /// caret or selection moved).
+    /// caret or selection moved). `masked` draws one bullet per character
+    /// without touching the real buffer; `enabled == false` leaves the
+    /// field out of the Tab ring and ignores all editing input.
     #[track_caller]
     fn edit_field<B: EditTarget>(
         &mut self,
         buf: &mut B,
         placeholder: &str,
         style: Style,
+        masked: bool,
+        enabled: bool,
     ) -> (bool, bool) {
         struct FieldAdapter<'a, B>(&'a mut EditState, &'a mut B);
         impl<B: EditTarget> TextEditable for FieldAdapter<'_, B> {
@@ -2429,7 +2601,7 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         let id = self.node_id_peek(Kind::TextInput);
-        let focused = self.focus_register(id);
+        let focused = enabled && self.focus_register(id);
         let inp = self.input;
         let mut st = self.edit_states.remove(&id).unwrap_or_else(|| {
             let mut st = EditState::new(buf.caret().unwrap_or(usize::MAX));
@@ -2444,7 +2616,7 @@ impl<'a, M> Ui<'a, M> {
         let comp = inp.ime_composition.as_deref().filter(|s| !s.is_empty());
         let mut changed = false;
         if let Some((target, AccessValue::Text(value))) = &inp.access_value {
-            if *target == id && !self.blocked_by_modal() {
+            if enabled && *target == id && !self.blocked_by_modal() {
                 let value = sanitize(value, B::MULTILINE);
                 if buf.text() != value {
                     st.select_all(&buf.text());
@@ -2458,8 +2630,23 @@ impl<'a, M> Ui<'a, M> {
             if let (Some((m, dragging)), Some(r)) = (self.pointer_drag(id, prev), prev) {
                 let text = buf.text();
                 let measure = field_measure(self.text_cache, style.font_size);
-                let g = FieldGeom::new(r, &style, &text, Some(st.cursor()), &measure);
-                let at = g.hit(&text, m.x, m.y, &measure);
+                // Hit-test against what is drawn: bullets when masked. The
+                // hit is a char index in the drawing, mapped back to a byte
+                // offset in the real buffer for the EditState.
+                let drawn;
+                let (drawn_text, cursor_in_drawn) = if masked {
+                    drawn = mask_chars(&text);
+                    (drawn.as_str(), mask_byte(&text, st.cursor()))
+                } else {
+                    (text.as_ref(), st.cursor())
+                };
+                let g = FieldGeom::new(r, &style, drawn_text, Some(cursor_in_drawn), &measure);
+                let hit = g.hit(drawn_text, m.x, m.y, &measure);
+                let at = if masked {
+                    unmask_byte(&text, &drawn_text[..hit.min(drawn_text.len())])
+                } else {
+                    hit
+                };
                 if !dragging && inp.click_edge && inp.click_count >= 3 {
                     let range = if B::MULTILINE {
                         line_range(&text, at)
@@ -2502,18 +2689,55 @@ impl<'a, M> Ui<'a, M> {
             }
             (false, _) => (text, None),
         };
+        // The scene builder positions the caret in the drawn text, so a
+        // masked field's caret (and preedit range) must be converted into
+        // bullet coordinates; the real buffer keeps real offsets.
+        let (shown, caret) = if masked {
+            let drawn = mask_chars(&shown);
+            let caret = caret.map(|c| {
+                let conv = |byte: u32| mask_byte(&shown, byte as usize) as u32;
+                TextCaret {
+                    cursor: conv(c.cursor),
+                    anchor: conv(c.anchor),
+                    preedit_start: conv(c.preedit_start),
+                    preedit_end: conv(c.preedit_end),
+                    ..c
+                }
+            });
+            (std::borrow::Cow::Owned(drawn), caret)
+        } else {
+            (shown, caret)
+        };
         if let (Some(c), Some(r)) = (caret, prev) {
             let measure = field_measure(self.text_cache, style.font_size);
             let g = FieldGeom::new(r, &style, &shown, Some(c.cursor as usize), &measure);
             self.ime_area = Some(g.caret_rect(&shown, c.cursor as usize, &measure));
         }
-        let empty = shown.is_empty();
-        if empty {
-            let ph = style.fg(Color::from_hex(PLACEHOLDER_FG));
-            self.push_node(Kind::TextInput, placeholder, ph, 0.0, false);
+        let style = if enabled {
+            style
         } else {
-            self.push_node(Kind::TextInput, &shown, style, 0.0, false);
-        }
+            let t = self.ext.theme;
+            let bg = t.disabled_fill(style.bg.unwrap_or(t.field));
+            let border = t.disabled_fill(style.border.unwrap_or(t.border_strong));
+            let fg = t.disabled_fill(if style.fg == Style::DEFAULT_FG {
+                t.text_muted
+            } else {
+                style.fg
+            });
+            style.bg(bg).border(border).fg(fg)
+        };
+        let empty = shown.is_empty();
+        let idx = if empty {
+            let ph_fg = if enabled {
+                Color::from_hex(PLACEHOLDER_FG)
+            } else {
+                style.fg
+            };
+            self.push_node(Kind::TextInput, placeholder, style.fg(ph_fg), 0.0, false)
+        } else {
+            self.push_node(Kind::TextInput, &shown, style, 0.0, false)
+        };
+        self.arena.get_mut(idx).set_disabled(!enabled);
         self.set_caret(
             id,
             caret.map(|c| if empty { TextCaret::default() } else { c }),

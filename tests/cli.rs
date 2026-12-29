@@ -387,6 +387,7 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
         "irui_wait_for",
         "irui_tree",
         "irui_stats",
+        "irui_diagnostics",
         "irui_batch",
         "irui_diff",
         "irui_screenshot",

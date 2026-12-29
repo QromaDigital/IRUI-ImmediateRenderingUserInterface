@@ -301,6 +301,33 @@ impl Server {
                 });
             }
             "irui_stats" => "stats",
+            "irui_diagnostics" => {
+                let stats = self.automation(json!({"cmd": "stats"})).ok();
+                let tree = self.automation(json!({"cmd": "tree"})).ok();
+                let nodes = tree
+                    .as_ref()
+                    .and_then(|t| t["nodes"].as_array())
+                    .map_or(0, Vec::len);
+                let focused = tree
+                    .as_ref()
+                    .and_then(|t| t["nodes"].as_array())
+                    .and_then(|arr| arr.iter().find(|n| n["focused"] == true).cloned());
+                let bundle = json!({
+                    "version": irui::VERSION,
+                    "features": irui::compiled_features(),
+                    "target": self.target_name(),
+                    "nodeCount": nodes,
+                    "focused": focused,
+                    "stats": stats,
+                });
+                let summary = format!(
+                    "irui {} ({}, {} nodes)",
+                    irui::VERSION,
+                    self.target_name(),
+                    nodes
+                );
+                return Some(tool_result(summary, structured.then_some(bundle)));
+            }
             "irui_batch" => {
                 let Some(cmds) = args.get("commands").and_then(Value::as_array) else {
                     return Some(tool_error("irui_batch needs a \"commands\" array"));
@@ -870,6 +897,7 @@ fn tools() -> Value {
              "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
          }), &[]), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),
+        ("irui_diagnostics", "One-call diagnostic bundle: IRUI version, compiled features, target, node count, focused node, and frame stats.", empty.clone(), true),
         ("irui_batch", "Run up to 64 automation commands in order (click, drag, hover, paste, type, key, scroll, focus, resize, theme, stats, tree). Supports dry_run validation.",
          obj(json!({
              "commands": {"type": "array", "maxItems": 64, "items": {"type": "object"}},

@@ -21,6 +21,7 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   for live viewport and theme control.
 - MCP: added `irui_batch` tool to validate (`dry_run`) and execute up to 64
   automation steps in order.
+- MCP: added `irui_diagnostics` one-call diagnostic bundle tool.
 
 ### Added
 

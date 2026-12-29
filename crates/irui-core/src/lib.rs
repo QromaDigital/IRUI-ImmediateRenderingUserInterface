@@ -25,6 +25,7 @@ extern crate std;
 pub mod anim;
 pub mod backend;
 pub mod core;
+pub mod error;
 pub mod executor;
 pub mod fuzzy;
 pub mod geom;
@@ -46,6 +47,7 @@ pub use core::{
 };
 #[cfg(feature = "std")]
 pub use core::{deps_changed, register_wakeup, report_deps, signal_version, track, FileDialog};
+pub use error::IruiError;
 pub use executor::{Executor, TaskId};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,

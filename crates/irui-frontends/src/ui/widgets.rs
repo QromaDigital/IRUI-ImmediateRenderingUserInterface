@@ -1721,11 +1721,7 @@ impl<M> Ui<'_, M> {
                                 Some(sc) => format!("{prefix}{label}  [{sc}]"),
                                 None => format!("{prefix}{label}"),
                             };
-                            let fg = if *disabled {
-                                t.text_muted
-                            } else {
-                                t.text
-                            };
+                            let fg = if *disabled { t.text_muted } else { t.text };
                             if ui
                                 .add(
                                     Button::new(text).style(

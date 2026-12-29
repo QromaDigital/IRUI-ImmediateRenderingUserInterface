@@ -6,6 +6,7 @@
 use irui_core::core::*;
 use irui_core::render::{Batch, DisplayItem, GpuDevice};
 use std::fmt::Write as _;
+use unicode_width::UnicodeWidthChar;
 
 /// Terminal backend (Ratatui-style): renders the scene as ANSI escapes —
 /// rects become background-coloured cell runs, text is written as real
@@ -26,11 +27,37 @@ impl Default for TermCell {
     }
 }
 
+/// Marks the second cell of a double-width character.
+const WIDE_TAIL: char = '\0';
+
+/// Control characters would move the cursor or start an escape sequence.
 fn terminal_char(ch: char) -> char {
-    if ch == ' ' || ch.is_ascii_graphic() {
-        ch
-    } else {
+    if ch.is_control() {
         '?'
+    } else {
+        ch
+    }
+}
+
+/// Cells `ch` occupies: 0 for combining marks, 2 for wide characters.
+fn cell_width(ch: char) -> u16 {
+    ch.width().map_or(1, |w| w as u16)
+}
+
+/// Blanks halves of wide characters that something else was drawn over.
+fn repair_wide(row: &mut [TermCell]) {
+    let mut x = 0;
+    while x < row.len() {
+        if cell_width(row[x].ch) == 2 {
+            if row.get(x + 1).is_some_and(|next| next.ch == WIDE_TAIL) {
+                x += 2;
+                continue;
+            }
+            row[x].ch = ' ';
+        } else if row[x].ch == WIDE_TAIL {
+            row[x].ch = ' ';
+        }
+        x += 1;
     }
 }
 
@@ -128,7 +155,11 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                         let seg = &text[prev..end];
                         prev = end;
                         if col > x0 {
-                            let len = seg.chars().take(width + 1).count();
+                            let len: usize = seg
+                                .chars()
+                                .map(|c| cell_width(c) as usize)
+                                .take(width + 1)
+                                .sum();
                             if len > (cols - col) as usize && len <= width {
                                 (row, col) = (row + 1, x0);
                                 if row >= self.rows {
@@ -137,18 +168,32 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                             }
                         }
                         for ch in seg.chars() {
-                            if col == cols {
+                            if ch == '\n' {
                                 (row, col) = (row + 1, x0);
                                 if row >= self.rows {
                                     break 'outer;
                                 }
+                                continue;
                             }
-                            self.grid[idx(col, row)] = TermCell {
-                                ch: terminal_char(ch),
-                                fg: (t.color.r, t.color.g, t.color.b),
-                                bg: None,
-                            };
-                            col += 1;
+                            let w = cell_width(ch);
+                            if w == 0 || ch == '\r' {
+                                continue;
+                            }
+                            if col + w > cols {
+                                (row, col) = (row + 1, x0);
+                                if row >= self.rows || col + w > cols {
+                                    break 'outer;
+                                }
+                            }
+                            for (dx, ch) in [terminal_char(ch), WIDE_TAIL]
+                                .into_iter()
+                                .take(w as usize)
+                                .enumerate()
+                            {
+                                let cell = &mut self.grid[idx(col + dx as u16, row)];
+                                (cell.ch, cell.fg) = (ch, (t.color.r, t.color.g, t.color.b));
+                            }
+                            col += w;
                         }
                     }
                 }
@@ -169,24 +214,36 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                 | DisplayItem::PopClip => {}
             }
         }
+        if cols > 0 {
+            self.grid.chunks_mut(cols as usize).for_each(repair_wide);
+        }
         self.buf.clear();
         if !self.drawn_once {
             self.buf.push_str("\x1b[2J\x1b[H");
             self.drawn_once = true;
         }
+        let mut bg_set = false;
         for y in 0..self.rows {
             let mut style = None;
             for x in 0..cols {
                 let i = idx(x, y);
-                if self.grid[i] != self.prev[i] {
-                    let c = self.grid[i];
+                let c = self.grid[i];
+                // Written by the wide character before it.
+                if c.ch == WIDE_TAIL {
+                    continue;
+                }
+                let tail_changed = cell_width(c.ch) == 2 && self.grid[i + 1] != self.prev[i + 1];
+                if c != self.prev[i] || tail_changed {
                     let next = (c.bg, c.fg);
                     if style != Some(next) {
                         let _ = write!(self.buf, "\x1b[{};{}H", y + 1, x + 1);
-                        let _ = match c.bg {
-                            Some((r, g, b)) => write!(self.buf, "\x1b[48;2;{r};{g};{b}m"),
-                            None => write!(self.buf, "\x1b[38;2;{};{};{}m", c.fg.0, c.fg.1, c.fg.2),
-                        };
+                        if let Some((r, g, b)) = c.bg {
+                            let _ = write!(self.buf, "\x1b[48;2;{r};{g};{b}m");
+                        } else if bg_set {
+                            self.buf.push_str("\x1b[49m");
+                        }
+                        bg_set = c.bg.is_some();
+                        let _ = write!(self.buf, "\x1b[38;2;{};{};{}m", c.fg.0, c.fg.1, c.fg.2);
                         style = Some(next);
                     }
                     self.buf.push(c.ch);
@@ -196,9 +253,14 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
             }
         }
         self.buf.push_str("\x1b[0m");
-        let _ = self.out.write_all(self.buf.as_bytes());
-        let _ = self.out.flush();
-        std::mem::swap(&mut self.prev, &mut self.grid);
+        let written = self.out.write_all(self.buf.as_bytes());
+        if written.and_then(|_| self.out.flush()).is_ok() {
+            std::mem::swap(&mut self.prev, &mut self.grid);
+        } else {
+            // What reached the screen is unknown: clear and repaint next time.
+            self.drawn_once = false;
+            self.prev.fill(TermCell::default());
+        }
     }
 }
 
@@ -238,6 +300,34 @@ mod tests {
     }
 
     #[test]
+    fn wide_characters_take_two_cells_and_text_keeps_the_background() {
+        let mut names = Interner::new();
+        let mut terminal = TerminalDevice::new(Vec::new(), 6, 1);
+        let fill = DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 48.0, 16.0),
+            color: Color::rgb(10, 20, 30),
+            radius: 0.0,
+            border: None,
+        };
+        let text = text_item(&mut names, "é世x", 0.0);
+        terminal.draw(&[], &[fill.clone(), text], &names);
+        let out = String::from_utf8(terminal.out.clone()).unwrap();
+        assert!(out.contains("é世x"), "{out:?}");
+        assert!(
+            out.contains("48;2;10;20;30m\x1b[38;2;255;255;255mé"),
+            "{out:?}"
+        );
+
+        // Drawing over half of the wide character blanks the other half.
+        terminal.out.clear();
+        let text = text_item(&mut names, "é世x", 0.0);
+        let over = text_item(&mut names, "!", 16.0);
+        terminal.draw(&[], &[fill, text, over], &names);
+        let out = String::from_utf8(terminal.out).unwrap();
+        assert!(out.contains(" !") && !out.contains('世'), "{out:?}");
+    }
+
+    #[test]
     fn changed_runs_stop_at_gaps_and_style_changes() {
         let mut names = Interner::new();
         let mut terminal = TerminalDevice::new(Vec::new(), 6, 2);
@@ -256,12 +346,9 @@ mod tests {
     fn terminal_rendering_wrapping_and_backend_contract() {
         for b in 0..=255_u8 {
             let ch = char::from(b);
-            assert_eq!(
-                terminal_char(ch),
-                if (32..=126).contains(&b) { ch } else { '?' }
-            );
+            assert_eq!(terminal_char(ch), if ch.is_control() { '?' } else { ch });
         }
-        assert_eq!(terminal_char('世'), '?');
+        assert_eq!((terminal_char('世'), cell_width('世')), ('世', 2));
 
         let mut inr = Interner::new();
         let items = [

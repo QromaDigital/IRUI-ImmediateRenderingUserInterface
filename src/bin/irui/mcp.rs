@@ -513,7 +513,7 @@ fn tools() -> Value {
         ("irui_type", "Type text into the focused text input. Returns the updated tree.",
          obj(json!({"text": {"type": "string", "maxLength": 4096}}), &["text"]), false),
         ("irui_key", "Press a key in the app. Returns the updated tree.",
-         obj(json!({"key": {"enum": ["Tab", "BackTab", "Enter", "Space", "Left", "Right", "Home", "End", "Delete", "Backspace", "PageUp", "PageDown", "Escape"]}}), &["key"]), false),
+         obj(json!({"key": {"enum": ["Tab", "BackTab", "Enter", "Space", "Left", "Right", "Up", "Down", "Home", "End", "Delete", "Backspace", "PageUp", "PageDown", "Escape"]}}), &["key"]), false),
     ];
     #[allow(unused_mut)]
     let mut list: Vec<Value> = specs

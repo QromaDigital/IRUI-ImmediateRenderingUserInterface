@@ -243,26 +243,37 @@ pub(crate) fn request_surface(
     Ok((dev, q, cfg, name))
 }
 
+/// Draws and presents one frame. Returns `true` when nothing was presented
+/// because the surface had to be reconfigured, so the frame must be redrawn.
 pub(crate) fn present_surface(
     surface: &Surface<'static>,
     dev: &Device,
     q: &Queue,
     cfg: Option<&SurfaceConfiguration>,
     draw: impl FnOnce(&TextureView),
-) {
+) -> bool {
+    let reconfigure = || {
+        if let Some(c) = cfg {
+            surface.configure(dev, c);
+        }
+    };
+    let render = |frame: wgpu::SurfaceTexture| {
+        let view = tex_view(&frame.texture);
+        draw(&view);
+        drop(view);
+        q.present(frame);
+    };
     match surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(frame)
-        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
-            let view = tex_view(&frame.texture);
-            draw(&view);
-            drop(view);
-            q.present(frame);
+        wgpu::CurrentSurfaceTexture::Success(frame) => render(frame),
+        wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+            render(frame);
+            reconfigure();
         }
         wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-            if let Some(c) = cfg {
-                surface.configure(dev, c);
-            }
+            reconfigure();
+            return true;
         }
         _ => {}
     }
+    false
 }

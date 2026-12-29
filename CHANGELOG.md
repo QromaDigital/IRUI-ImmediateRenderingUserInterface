@@ -8,6 +8,14 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
   driver is installed. Before, they failed with "no suitable GPU adapter".
+- The terminal backend shows non-ASCII text instead of `?`, gives wide
+  characters two cells, keeps the background behind text, repaints after a
+  failed write, and handles Up/Down, function keys, Ctrl and Alt shortcuts,
+  selection with Shift, the wheel, and right and middle clicks.
+- Automation and MCP accept the `Up` and `Down` keys.
+- A window that loses focus no longer keeps a held mouse button or modifier,
+  a second `resumed` event no longer panics, and a GPU frame dropped by a
+  lost or outdated surface is drawn again without waiting for input.
 - Opening a GPU window on a machine with no graphics driver returns the new
   `GpuError::NoGraphicsDriver`, which says what to install, instead of an empty
   `CreateSurface` error.

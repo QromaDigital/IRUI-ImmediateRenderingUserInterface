@@ -223,6 +223,43 @@ impl Theme {
         c.lerp(self.disabled, 0.85)
     }
 
+    /// Linearly interpolate every color and metric token between `self` and
+    /// `other` by `t` (clamped to `0.0..=1.0`), switching `mode` at `0.5`.
+    pub fn lerp(&self, other: &Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let lf = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            mode: if t < 0.5 { self.mode } else { other.mode },
+            background: self.background.lerp(other.background, t),
+            surface: self.surface.lerp(other.surface, t),
+            surface_raised: self.surface_raised.lerp(other.surface_raised, t),
+            field: self.field.lerp(other.field, t),
+            control: self.control.lerp(other.control, t),
+            border: self.border.lerp(other.border, t),
+            border_strong: self.border_strong.lerp(other.border_strong, t),
+            text: self.text.lerp(other.text, t),
+            text_muted: self.text_muted.lerp(other.text_muted, t),
+            accent: self.accent.lerp(other.accent, t),
+            on_accent: self.on_accent.lerp(other.on_accent, t),
+            track: self.track.lerp(other.track, t),
+            focus: self.focus.lerp(other.focus, t),
+            disabled: self.disabled.lerp(other.disabled, t),
+            danger: self.danger.lerp(other.danger, t),
+            success: self.success.lerp(other.success, t),
+            warning: self.warning.lerp(other.warning, t),
+            scrim: self.scrim.lerp(other.scrim, t),
+            radius_sm: lf(self.radius_sm, other.radius_sm),
+            radius_md: lf(self.radius_md, other.radius_md),
+            radius_lg: lf(self.radius_lg, other.radius_lg),
+            space_sm: lf(self.space_sm, other.space_sm),
+            space_md: lf(self.space_md, other.space_md),
+            space_lg: lf(self.space_lg, other.space_lg),
+            font_size_sm: lf(self.font_size_sm, other.font_size_sm),
+            font_size: lf(self.font_size, other.font_size),
+            font_size_lg: lf(self.font_size_lg, other.font_size_lg),
+        }
+    }
+
     /// Fill in what `style` leaves unset for a widget of `kind`.
     ///
     /// Only "unset" values change: `bg`/`border` that are `None`, and an
@@ -334,5 +371,17 @@ mod tests {
         .toggled();
         assert_eq!((t.mode, t.accent), (ThemeMode::Light, purple));
         assert_eq!(Theme::light().toggled(), Theme::dark());
+    }
+
+    #[test]
+    fn theme_lerp_endpoints_and_midpoint() {
+        let d = Theme::dark();
+        let l = Theme::light();
+        assert_eq!(d.lerp(&l, 0.0), d);
+        assert_eq!(d.lerp(&l, 1.0), l);
+        let mid = d.lerp(&l, 0.5);
+        assert_eq!(mid.mode, ThemeMode::Light);
+        assert_ne!(mid.background, d.background);
+        assert_ne!(mid.background, l.background);
     }
 }

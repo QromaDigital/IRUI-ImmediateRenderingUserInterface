@@ -603,13 +603,21 @@ pub fn hash_subtree_tracked(
 const MAX_LAYOUT_CACHE_ENTRIES: usize = 65_536;
 
 /// Measured sizes keyed by subtree hash and available size, so unchanged subtrees skip measuring.
-#[derive(Default)]
 pub struct LayoutCache {
-    map: FastMap<(u64, u32, u32), Size>,
+    map: crate::core::BoundedCache<(u64, u32, u32), Size>,
     /// Lookups answered from the cache.
     pub hits: u64,
     /// Lookups that had to measure.
     pub misses: u64,
+}
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            map: crate::core::BoundedCache::new(MAX_LAYOUT_CACHE_ENTRIES),
+            hits: 0,
+            misses: 0,
+        }
+    }
 }
 impl LayoutCache {
     /// Forgets every measurement.
@@ -745,9 +753,6 @@ impl LayoutCtx<'_> {
                 nst.height.unwrap_or(inner.h + pad.vertical()),
             ))
         };
-        if self.cache.map.len() >= MAX_LAYOUT_CACHE_ENTRIES {
-            self.cache.map.clear();
-        }
         self.cache.map.insert(key, size);
         size
     }
@@ -1238,9 +1243,6 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                 raw
             }
         };
-        if self.cache.map.len() >= MAX_LAYOUT_CACHE_ENTRIES {
-            self.cache.map.clear();
-        }
         self.cache.map.insert(key, size);
         self.cur_measured[idx] = MeasuredSlot {
             hash: node.hash,

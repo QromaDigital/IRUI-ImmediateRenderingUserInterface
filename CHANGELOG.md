@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Changed
+
+- `irui-core`: `TextCache` and `LayoutCache` now use two-generation bounded
+  eviction instead of clearing every cached entry on overflow, keeping hot
+  strings and subtrees warm when a ticking label or clock fills the cache.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

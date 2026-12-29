@@ -389,6 +389,7 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
         "irui_stats",
         "irui_screenshot",
         "irui_click",
+        "irui_drag",
         "irui_hover",
         "irui_paste",
         "irui_focus",
@@ -413,6 +414,7 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
             "irui_attach"
                 | "irui_detach"
                 | "irui_click"
+                | "irui_drag"
                 | "irui_hover"
                 | "irui_paste"
                 | "irui_focus"

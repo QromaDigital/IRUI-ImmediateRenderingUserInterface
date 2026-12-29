@@ -397,6 +397,8 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
         "irui_scroll",
         "irui_type",
         "irui_key",
+        "irui_resize",
+        "irui_set_theme",
     ];
     #[cfg(feature = "autoupdate")]
     expected.push("irui_verify_feed");
@@ -422,6 +424,8 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
                 | "irui_scroll"
                 | "irui_type"
                 | "irui_key"
+                | "irui_resize"
+                | "irui_set_theme"
         );
         let schema = &t["inputSchema"]["properties"];
         if name == "irui_find" {

@@ -1666,6 +1666,307 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A segmented group of mutually exclusive toggle buttons. Returns `true`
+    /// when the user picks a different option.
+    #[track_caller]
+    pub fn toggle_group(&mut self, selected: &mut usize, labels: &[impl AsRef<str>]) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center),
+            |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    let active = i == *selected;
+                    let bg = if active { t.accent } else { t.surface_raised };
+                    let fg = if active { t.on_accent } else { t.text };
+                    let style = Style::default()
+                        .bg(bg)
+                        .fg(fg)
+                        .border(if active { t.accent } else { t.border })
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm));
+                    if ui
+                        .add(Button::new(label.as_ref()).style(style))
+                        .clicked()
+                        && !active
+                    {
+                        *selected = i;
+                        changed = true;
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// Dual-list shuttle control ("transfer list"). Clicking an item moves it
+    /// to the opposite column; `>>` and `<<` move all items at once. Returns
+    /// `true` when either list changed.
+    #[track_caller]
+    pub fn transfer_list(
+        &mut self,
+        left: &mut Vec<String>,
+        right: &mut Vec<String>,
+        left_title: &str,
+        right_title: &str,
+    ) -> bool {
+        let t = self.ext.theme;
+        let mut move_from_left: Option<usize> = None;
+        let mut move_from_right: Option<usize> = None;
+        let mut move_all_right = false;
+        let mut move_all_left = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_md)
+                .align(Align::Start),
+            |ui| {
+                ui.column(
+                    Style::default()
+                        .direction(Direction::Column)
+                        .gap(t.space_sm)
+                        .padding(Edges::all(t.space_sm))
+                        .bg(t.surface)
+                        .border(t.border)
+                        .radius(t.radius_md),
+                    |ui| {
+                        ui.label_styled(left_title, Style::default().fg(t.text_muted));
+                        for (i, item) in left.iter().enumerate() {
+                            if ui
+                                .add(
+                                    Button::new(item).style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(t.text)
+                                            .border(t.border)
+                                            .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                move_from_left = Some(i);
+                            }
+                        }
+                    },
+                );
+                ui.column(
+                    Style::default()
+                        .direction(Direction::Column)
+                        .gap(t.space_sm)
+                        .justify(Justify::Center),
+                    |ui| {
+                        if ui
+                            .add(
+                                Button::new(">>").style(
+                                    Style::default()
+                                        .bg(t.surface_raised)
+                                        .fg(t.text)
+                                        .border(t.border),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            move_all_right = true;
+                        }
+                        if ui
+                            .add(
+                                Button::new("<<").style(
+                                    Style::default()
+                                        .bg(t.surface_raised)
+                                        .fg(t.text)
+                                        .border(t.border),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            move_all_left = true;
+                        }
+                    },
+                );
+                ui.column(
+                    Style::default()
+                        .direction(Direction::Column)
+                        .gap(t.space_sm)
+                        .padding(Edges::all(t.space_sm))
+                        .bg(t.surface)
+                        .border(t.border)
+                        .radius(t.radius_md),
+                    |ui| {
+                        ui.label_styled(right_title, Style::default().fg(t.text_muted));
+                        for (i, item) in right.iter().enumerate() {
+                            if ui
+                                .add(
+                                    Button::new(item).style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(t.text)
+                                            .border(t.border)
+                                            .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                move_from_right = Some(i);
+                            }
+                        }
+                    },
+                );
+            },
+        );
+        let mut changed = false;
+        if move_all_right && !left.is_empty() {
+            right.append(left);
+            changed = true;
+        } else if move_all_left && !right.is_empty() {
+            left.append(right);
+            changed = true;
+        } else if let Some(i) = move_from_left {
+            right.push(left.remove(i));
+            changed = true;
+        } else if let Some(i) = move_from_right {
+            left.push(right.remove(i));
+            changed = true;
+        }
+        changed
+    }
+
+    /// Before/after comparison slider whose `split` stays in `0.0..=1.0`.
+    /// Returns `true` when the user moves the split.
+    #[track_caller]
+    pub fn before_after_slider(
+        &mut self,
+        split: &mut f64,
+        before_label: &str,
+        after_label: &str,
+    ) -> bool {
+        let t = self.ext.theme;
+        let clamped = split.clamp(0.0, 1.0);
+        *split = clamped;
+        let mut changed = false;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface)
+                .border(t.border)
+                .radius(t.radius_md),
+            |ui| {
+                ui.row(
+                    Style::default()
+                        .direction(Direction::Row)
+                        .justify(Justify::SpaceBetween),
+                    |ui| {
+                        ui.label_styled(
+                            format!("{before_label} ({}%)", (clamped * 100.0).round() as i32),
+                            Style::default().fg(t.text),
+                        );
+                        ui.label_styled(
+                            format!(
+                                "{after_label} ({}%)",
+                                ((1.0 - clamped) * 100.0).round() as i32
+                            ),
+                            Style::default().fg(t.text_muted),
+                        );
+                    },
+                );
+                let (moved, next) = ui.slider(*split, Style::default().width(200.0));
+                if moved {
+                    *split = next.clamp(0.0, 1.0);
+                    changed = true;
+                }
+            },
+        );
+        changed
+    }
+
+    /// Indented table-of-contents outline of `(depth, title)` headings.
+    /// Returns `true` when the user clicks a different heading.
+    #[track_caller]
+    pub fn toc_outline(
+        &mut self,
+        headings: &[(usize, impl AsRef<str>)],
+        active: &mut usize,
+    ) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm),
+            |ui| {
+                for (i, (depth, title)) in headings.iter().enumerate() {
+                    let is_active = i == *active;
+                    let indent = (*depth).min(6) as f32 * t.space_lg;
+                    let style = Style::default()
+                        .bg(if is_active {
+                            t.surface_raised
+                        } else {
+                            Color::rgba(0, 0, 0, 0)
+                        })
+                        .fg(if is_active { t.accent } else { t.text })
+                        .padding(Edges {
+                            top: t.space_sm,
+                            right: t.space_md,
+                            bottom: t.space_sm,
+                            left: t.space_md + indent,
+                        });
+                    if ui
+                        .add(Button::new(title.as_ref()).style(style))
+                        .clicked()
+                        && !is_active
+                    {
+                        *active = i;
+                        changed = true;
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// Lightweight bottom-of-list sentinel that shows a "load more" trigger
+    /// while `remaining_items > 0`. Returns `true` when activated.
+    #[track_caller]
+    pub fn infinite_scroll_sentinel(
+        &mut self,
+        remaining_items: usize,
+        trigger_label: &str,
+    ) -> bool {
+        if remaining_items == 0 {
+            return false;
+        }
+        let t = self.ext.theme;
+        let mut load_more = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center),
+            |ui| {
+                if ui
+                    .add(
+                        Button::new(format!("{trigger_label} ({remaining_items})")).style(
+                            Style::default()
+                                .bg(t.surface_raised)
+                                .fg(t.text)
+                                .border(t.border)
+                                .radius(t.radius_sm)
+                                .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    load_more = true;
+                }
+            },
+        );
+        load_more
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2733,68 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn widgets_pack_7_interactions() {
+        struct Pack7State {
+            mode: usize,
+            left: Vec<String>,
+            right: Vec<String>,
+            split: f64,
+            toc: usize,
+            remaining: usize,
+            loaded: usize,
+        }
+        struct Pack7App;
+        impl Program for Pack7App {
+            type Model = Pack7State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let _ = ui.toggle_group(&mut m.mode, &["Day", "Week"]);
+                let _ = ui.transfer_list(&mut m.left, &mut m.right, "Available", "Selected");
+                let _ = ui.before_after_slider(&mut m.split, "Before", "After");
+                let _ = ui.toc_outline(&[(0, "Intro"), (1, "Details")], &mut m.toc);
+                if ui.infinite_scroll_sentinel(m.remaining, "Load more") {
+                    m.remaining = 0;
+                    m.loaded += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<Pack7App>::new(
+            Pack7State {
+                mode: 0,
+                left: vec!["Alpha".into()],
+                right: vec!["Beta".into()],
+                split: 0.4,
+                toc: 0,
+                remaining: 5,
+                loaded: 0,
+            },
+            Size { w: 600.0, h: 600.0 },
+        );
+        let week = h.find_access(AccessRole::Button, "Week").unwrap().rect;
+        h.click_at(center(week));
+        assert_eq!(h.app.model.mode, 1);
+
+        let alpha = h.find_access(AccessRole::Button, "Alpha").unwrap().rect;
+        h.click_at(center(alpha));
+        assert!(h.app.model.left.is_empty());
+        assert_eq!(h.app.model.right, vec!["Beta", "Alpha"]);
+
+        let details = h.find_access(AccessRole::Button, "Details").unwrap().rect;
+        h.click_at(center(details));
+        assert_eq!(h.app.model.toc, 1);
+
+        let more = h
+            .find_access(AccessRole::Button, "Load more (5)")
+            .unwrap()
+            .rect;
+        h.click_at(center(more));
+        assert_eq!(h.app.model.remaining, 0);
+        assert_eq!(h.app.model.loaded, 1);
     }
 }

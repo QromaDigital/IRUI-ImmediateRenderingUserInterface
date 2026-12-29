@@ -239,7 +239,7 @@ pub use irui_frontends::panels::{CentralPanel, SidePanel, SplitPane, TopBottomPa
 pub use irui_frontends::table::{Column, RowUi, SortOrder, Table, TableResponse, TableState};
 pub use irui_frontends::ui::{
     required_error, AccessValue, App, BoundValue, Date, FlightRecord, FrameInput, FrameStats,
-    MemoCache, Program, ScrollAreaState, ScrollController, Stats, TestHarness, TextView, Ui,
+    MemoCache, Program, ScrollAreaState, ScrollController, Stats, TestHarness, TextView, Time, Ui,
     INTERNER_COMPACT_BYTES, ROOT_ID,
 };
 pub use irui_frontends::widget::{

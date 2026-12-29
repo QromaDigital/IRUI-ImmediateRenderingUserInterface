@@ -3,6 +3,7 @@
 use super::widgets::ChevronIcon;
 use super::*;
 use crate::widget::Button;
+use std::fmt;
 
 const MONTH_KEY: u64 = 0x4441_5445_4d4f;
 const HSV_KEY: u64 = 0x434f_4c48_5356;
@@ -25,6 +26,53 @@ const MONTHS: [&str; 12] = [
 const SWATCHES: [u32; 8] = [
     0x000000, 0xffffff, 0xe5484d, 0xf76b15, 0xffc53d, 0x30a46c, 0x0090ff, 0x8e4ec6,
 ];
+
+/// A wall-clock time (`00:00:00` to `23:59:59`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Time {
+    /// Hour (`0..=23`).
+    pub hour: u8,
+    /// Minute (`0..=59`).
+    pub minute: u8,
+    /// Second (`0..=59`).
+    pub second: u8,
+}
+
+impl Time {
+    /// A time, if every part is in range.
+    pub const fn new(hour: u8, minute: u8, second: u8) -> Option<Self> {
+        if hour < 24 && minute < 60 && second < 60 {
+            Some(Self {
+                hour,
+                minute,
+                second,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Seconds since midnight (`0..86400`).
+    pub const fn to_seconds(self) -> u32 {
+        (self.hour as u32) * 3600 + (self.minute as u32) * 60 + self.second as u32
+    }
+
+    /// Wraps a second count into `00:00:00..=23:59:59`.
+    pub const fn from_seconds(secs: u32) -> Self {
+        let s = secs % 86_400;
+        Self {
+            hour: (s / 3600) as u8,
+            minute: ((s % 3600) / 60) as u8,
+            second: (s % 60) as u8,
+        }
+    }
+}
+
+impl fmt::Display for Time {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:02}:{:02}:{:02}", self.hour, self.minute, self.second)
+    }
+}
 
 /// A calendar date from year 1 to 9999, shown as `YYYY-MM-DD`.
 ///
@@ -444,6 +492,28 @@ impl<'a, M> Ui<'a, M> {
             if moved {
                 to.a = (v * 255.0).round() as u8;
             }
+            // RGB numeric fields kept in sync with HSV and hex.
+            ui.row(Style::default().gap(6.0), |ui| {
+                for (idx, (ch_name, cur)) in [("R", to.r), ("G", to.g), ("B", to.b)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut val = cur as f64;
+                    ui.key(10 + idx as u64);
+                    ui.container(Style::default().gap(2.0).width(64.0), |ui| {
+                        ui.label(ch_name);
+                        if ui.number_input(&mut val, 0.0, 255.0, 1.0, "", Style::default()) {
+                            let byte = val.round().clamp(0.0, 255.0) as u8;
+                            match idx {
+                                0 => to.r = byte,
+                                1 => to.g = byte,
+                                _ => to.b = byte,
+                            }
+                            hsv = Hsv::of(to);
+                        }
+                    });
+                }
+            });
             // Keyed, so the id peeked here is the one `text_input` gets.
             ui.key(0);
             let entry = ui.node_id_peek(Kind::TextInput);
@@ -465,6 +535,89 @@ impl<'a, M> Ui<'a, M> {
             *color = to;
         });
         self.set_mem(hsv_key, hsv.pack());
+        changed
+    }
+
+    /// A field showing `time` as `HH:MM:SS` that opens an hour/minute/second
+    /// stepper popup. Returns `true` when the time changed.
+    #[track_caller]
+    pub fn time_picker(&mut self, time: &mut Time) -> bool {
+        let id = self.node_id_peek(Kind::Container);
+        let mut open = self.popup_state(id);
+        let display = time.to_string();
+        self.picker_field(id, &display, open, |_| {});
+        let mut changed = false;
+        self.popup_below(id, &mut open, 240.0, |ui, _| {
+            let mut h = time.hour as f64;
+            let mut m = time.minute as f64;
+            let mut s = time.second as f64;
+            ui.row(Style::default().gap(6.0), |ui| {
+                for (idx, (name, val, max)) in [
+                    ("Hour", &mut h, 23.0),
+                    ("Min", &mut m, 59.0),
+                    ("Sec", &mut s, 59.0),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    ui.key(idx as u64);
+                    ui.container(Style::default().gap(2.0).width(68.0), |ui| {
+                        ui.label(name);
+                        if ui.number_input(val, 0.0, max, 1.0, "", Style::default()) {
+                            changed = true;
+                        }
+                    });
+                }
+            });
+            if changed {
+                *time = Time::new(
+                    h.round().clamp(0.0, 23.0) as u8,
+                    m.round().clamp(0.0, 59.0) as u8,
+                    s.round().clamp(0.0, 59.0) as u8,
+                )
+                .unwrap_or(*time);
+            }
+        });
+        changed
+    }
+
+    /// A field showing a duration in seconds as `HH:MM:SS` that opens an
+    /// hour/minute/second stepper popup. Returns `true` when the duration changed.
+    #[track_caller]
+    pub fn duration_picker(&mut self, seconds: &mut u64) -> bool {
+        let id = self.node_id_peek(Kind::Container);
+        let mut open = self.popup_state(id);
+        let mut h = (*seconds / 3600) as f64;
+        let mut m = ((*seconds % 3600) / 60) as f64;
+        let mut s = (*seconds % 60) as f64;
+        let display = format!("{:02}:{:02}:{:02}", h as u64, m as u64, s as u64);
+        self.picker_field(id, &display, open, |_| {});
+        let mut changed = false;
+        self.popup_below(id, &mut open, 240.0, |ui, _| {
+            ui.row(Style::default().gap(6.0), |ui| {
+                for (idx, (name, val, max)) in [
+                    ("Hours", &mut h, 999.0),
+                    ("Min", &mut m, 59.0),
+                    ("Sec", &mut s, 59.0),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    ui.key(idx as u64);
+                    ui.container(Style::default().gap(2.0).width(68.0), |ui| {
+                        ui.label(name);
+                        if ui.number_input(val, 0.0, max, 1.0, "", Style::default()) {
+                            changed = true;
+                        }
+                    });
+                }
+            });
+            if changed {
+                *seconds = (h.round().max(0.0) as u64) * 3600
+                    + (m.round().clamp(0.0, 59.0) as u64) * 60
+                    + (s.round().clamp(0.0, 59.0) as u64);
+            }
+        });
         changed
     }
 }
@@ -505,5 +658,16 @@ mod tests {
         assert_eq!(parse_hex("0a0b0c0d", 9), Some(Color::rgba(10, 11, 12, 13)));
         assert_eq!(parse_hex("#12345", 9), None);
         assert_eq!(parse_hex("#1234é", 9), None);
+    }
+
+    #[test]
+    fn time_round_trips_and_validates_bounds() {
+        assert_eq!(Time::new(24, 0, 0), None);
+        assert_eq!(Time::new(12, 60, 0), None);
+        assert_eq!(Time::new(12, 0, 60), None);
+        let t = Time::new(9, 5, 7).unwrap();
+        assert_eq!(t.to_string(), "09:05:07");
+        assert_eq!(Time::from_seconds(t.to_seconds()), t);
+        assert_eq!(Time::from_seconds(86_400 + 61), Time::new(0, 1, 1).unwrap());
     }
 }

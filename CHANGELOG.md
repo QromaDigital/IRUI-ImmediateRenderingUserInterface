@@ -6,7 +6,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
-- `date_picker` with a `Date` type, and `color_picker`.
+- `date_picker` with a `Date` type, `time_picker` with a `Time` type,
+  `duration_picker`, and `color_picker` with RGB numeric fields.
 - Form widgets: password fields, number inputs, a form-field wrapper with help
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.

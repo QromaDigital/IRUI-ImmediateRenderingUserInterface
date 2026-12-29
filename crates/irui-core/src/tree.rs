@@ -3048,8 +3048,16 @@ mod tests {
             disabled: false,
             focusable: true,
         };
-        let prev = vec![mk(1, "Keep", false), mk(2, "Old", false), mk(3, "Gone", false)];
-        let next = vec![mk(1, "Keep", false), mk(2, "New", true), mk(4, "Added", false)];
+        let prev = vec![
+            mk(1, "Keep", false),
+            mk(2, "Old", false),
+            mk(3, "Gone", false),
+        ];
+        let next = vec![
+            mk(1, "Keep", false),
+            mk(2, "New", true),
+            mk(4, "Added", false),
+        ];
         let d = diff_access_trees(&prev, &next);
         assert!(!d.is_empty());
         assert_eq!(d.added.iter().map(|n| n.id).collect::<Vec<_>>(), [4]);

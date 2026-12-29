@@ -30,6 +30,7 @@ pub mod fuzzy;
 pub mod geom;
 pub mod history;
 pub mod i18n;
+pub mod key;
 pub mod render;
 pub mod text_doc;
 pub mod text_edit;
@@ -47,6 +48,7 @@ pub use core::{
 #[cfg(feature = "std")]
 pub use core::{deps_changed, register_wakeup, report_deps, signal_version, track, FileDialog};
 pub use executor::{Executor, TaskId};
+pub use key::WidgetKey;
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

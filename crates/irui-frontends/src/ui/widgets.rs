@@ -2572,7 +2572,9 @@ mod tests {
             },
             VP,
         );
-        assert!(h.find_access(AccessRole::Button, "Save File  [Ctrl+S]").is_some());
+        assert!(h
+            .find_access(AccessRole::Button, "Save File  [Ctrl+S]")
+            .is_some());
         let zoom = h
             .find_access(AccessRole::Button, "Zoom In  [Ctrl++]")
             .unwrap()
@@ -2582,6 +2584,8 @@ mod tests {
         // Filter excludes Save File.
         h.app.model.query = "zoom".into();
         h.frame(&FrameInput::default());
-        assert!(h.find_access(AccessRole::Button, "Save File  [Ctrl+S]").is_none());
+        assert!(h
+            .find_access(AccessRole::Button, "Save File  [Ctrl+S]")
+            .is_none());
     }
 }

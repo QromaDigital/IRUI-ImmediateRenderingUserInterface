@@ -109,6 +109,7 @@ const POPUP_KEY: u64 = 0x504f_5055_5000;
 const BODY_KEY: u64 = 0x424f_4459_0000;
 const TIP_KEY: u64 = 0x5449_5000;
 const CTX_MENU_KEY: u64 = 0x4354_584d_454e;
+const VALUE_KEY: u64 = 0x4e55_4d5f_5641;
 const GHOST_KEY: u64 = 0x4748_4f53_5400;
 
 struct ChevronIcon {
@@ -1437,14 +1438,20 @@ impl<M> Ui<'_, M> {
         let (lo, hi) = (min.min(max), min.max(max));
         let step = number_step(step);
         let id = self.node_id_peek(Kind::TextInput);
+        // The stored text holds only while the value is the one it was made
+        // for; a value the app has changed since is shown afresh.
+        let seen = mix_u64(id, VALUE_KEY);
+        let unchanged = self.mem(seen) == value.to_bits();
         let mut buf = self
             .ext
             .number_buffers
             .remove(&id)
+            .filter(|_| unchanged)
             .unwrap_or_else(|| format_number(snap_number(*value, lo, hi, step), step, ""));
         let mut changed = false;
         let mut text_changed = false;
         let mut stepped = false;
+        let mut input = None;
         let t = self.ext.theme;
         self.row(
             Style::default().row().gap(t.space_sm).align(Align::Center),
@@ -1459,6 +1466,8 @@ impl<M> Ui<'_, M> {
                     }
                 }
                 text_changed = ui.text_input(&mut buf, "", style);
+                // The field's own id, which is not `id`: it sits in this row.
+                input = ui.last_node_id();
                 if ui.add(Button::new("+").style(btn)).clicked() {
                     let nv = snap_number(*value + step, lo, hi, step);
                     if nv != *value {
@@ -1483,10 +1492,13 @@ impl<M> Ui<'_, M> {
                 }
             }
         }
-        if stepped || (!text_changed && *self.focus != Some(id)) {
+        // While the field has focus, leave a half-typed "-" or "1." alone.
+        let typing = input.is_some() && *self.focus == input;
+        if stepped || (!text_changed && !typing) {
             buf = format_number(snap_number(*value, lo, hi, step), step, "");
         }
         self.ext.number_buffers.insert(id, buf);
+        self.set_mem(seen, value.to_bits());
         changed
     }
 
@@ -2215,6 +2227,33 @@ mod tests {
         h.command(EditCommand::SelectAll);
         h.command(EditCommand::Copy);
         assert_eq!(h.app.take_copied_text().as_deref(), Some("s3cret!"));
+    }
+
+    #[test]
+    fn a_number_can_be_typed_across_redraws() {
+        #[derive(Default)]
+        struct Typed(f64);
+        struct TypedApp;
+        impl Program for TypedApp {
+            type Model = Typed;
+            type Msg = ();
+            fn update(_: &mut Typed, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Typed, ui: &mut Ui<'_, ()>) {
+                ui.number_input(&mut m.0, -10.0, 10.0, 0.5, "", Style::default());
+            }
+        }
+        let mut h = TestHarness::<TypedApp>::new(Typed(3.0), VP);
+        h.frame(&FrameInput::default());
+        assert!(h.click_text("3.0"));
+        h.command(EditCommand::SelectAll);
+        for part in ["-", "4", ".", "5"] {
+            h.type_text(part);
+            h.frame(&FrameInput::default());
+        }
+        assert_eq!(h.app.model.0, -4.5);
+        assert!(h.texts().contains(&"-4.5".to_owned()), "{:?}", h.texts());
     }
 
     #[test]

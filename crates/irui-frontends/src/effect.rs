@@ -110,7 +110,7 @@ enum Op<M> {
 /// [`Task::batch`].
 #[must_use = "a Task does nothing unless it is returned from update"]
 pub struct Task<M> {
-    ops: Vec<(Op<M>, Option<AbortHandle>)>,
+    ops: Vec<(Op<M>, Option<AbortHandle>, Option<AbortHandle>)>,
 }
 
 impl<M> Default for Task<M> {
@@ -160,6 +160,56 @@ impl<M> Task<M> {
             ops: tasks.into_iter().flat_map(|c| c.ops).collect(),
         }
     }
+    /// Send `msg` after `delay`, cancelling any prior pending task in `slot`.
+    pub fn debounce(delay: Duration, slot: &mut Option<AbortHandle>, msg: M) -> Self {
+        if let Some(prev) = slot.take() {
+            prev.abort();
+        }
+        let (task, handle) = Self::after(delay, msg).abortable();
+        *slot = Some(handle);
+        task
+    }
+    /// Run `job` on a background thread, retrying up to `attempts` times
+    /// (at least 1) on `Err`, and forward the final result through `f`.
+    pub fn retry_blocking<T: Send + 'static, E: Send + 'static>(
+        attempts: usize,
+        mut job: impl FnMut() -> Result<T, E> + Send + 'static,
+        f: impl FnOnce(Result<T, E>) -> M + 'static,
+    ) -> Self
+    where
+        M: 'static,
+    {
+        let tries = attempts.max(1);
+        Self::spawn_blocking(
+            move || {
+                let mut i = 1;
+                loop {
+                    match job() {
+                        Ok(v) => return Ok(v),
+                        Err(e) if i >= tries => return Err(e),
+                        Err(_) => i += 1,
+                    }
+                }
+            },
+            f,
+        )
+    }
+    /// Run `work` alongside a timer; whichever finishes first delivers its
+    /// message and cancels the other.
+    pub fn timeout(delay: Duration, mut work: Self, on_timeout: M) -> Self {
+        let work_abort = AbortHandle::default();
+        let timer_abort = AbortHandle::default();
+        for (_, abort, cancel_other) in &mut work.ops {
+            *abort = Some(work_abort.clone());
+            *cancel_other = Some(timer_abort.clone());
+        }
+        work.ops.push((
+            Op::After(delay, on_timeout),
+            Some(timer_abort),
+            Some(work_abort),
+        ));
+        work
+    }
     /// Make this task cancellable.
     ///
     /// Calling [`AbortHandle::abort`] drops whatever part of the task has
@@ -167,14 +217,14 @@ impl<M> Task<M> {
     /// running finishes on its thread, but its result is discarded.
     pub fn abortable(mut self) -> (Self, AbortHandle) {
         let handle = AbortHandle::default();
-        for (_, h) in &mut self.ops {
+        for (_, h, _) in &mut self.ops {
             *h = Some(handle.clone());
         }
         (self, handle)
     }
     fn one(op: Op<M>) -> Self {
         Self {
-            ops: vec![(op, None)],
+            ops: vec![(op, None, None)],
         }
     }
 }
@@ -210,14 +260,14 @@ impl<M: 'static> Task<M> {
             ops: self
                 .ops
                 .into_iter()
-                .map(|(op, h)| {
+                .map(|(op, h, c)| {
                     let f = Rc::clone(&f);
                     let op = match op {
                         Op::Msg(m) => Op::Msg(f(m)),
                         Op::After(d, m) => Op::After(d, f(m)),
                         Op::Future(fut) => Op::Future(Box::pin(async move { f(fut.await) })),
                     };
-                    (op, h)
+                    (op, h, c)
                 })
                 .collect(),
         }
@@ -407,12 +457,14 @@ impl Wake for TaskWaker {
 struct Job<M> {
     future: LocalFuture<M>,
     abort: Option<AbortHandle>,
+    cancel_on_fire: Option<AbortHandle>,
 }
 
 struct Timer<M> {
     at: Instant,
     msg: M,
     abort: Option<AbortHandle>,
+    cancel_on_fire: Option<AbortHandle>,
 }
 
 struct Running<M> {
@@ -452,19 +504,29 @@ impl<M: Clone> Runtime<M> {
 
     pub(crate) fn spawn(&mut self, cmd: Task<M>) {
         let now = Instant::now();
-        for (op, abort) in cmd.ops {
+        for (op, abort, cancel_on_fire) in cmd.ops {
             if is_aborted(&abort) {
                 continue;
             }
             match op {
-                Op::Msg(m) => self.queue.push_back(m),
+                Op::Msg(m) => {
+                    if let Some(c) = cancel_on_fire {
+                        c.abort();
+                    }
+                    self.queue.push_back(m);
+                }
                 Op::After(d, msg) => self.timers.push(Timer {
                     at: now + d,
                     msg,
                     abort,
+                    cancel_on_fire,
                 }),
                 Op::Future(future) => {
-                    let task = Some(Job { future, abort });
+                    let task = Some(Job {
+                        future,
+                        abort,
+                        cancel_on_fire,
+                    });
                     let id = match self.free.pop() {
                         Some(id) => {
                             self.tasks[id] = task;
@@ -519,7 +581,15 @@ impl<M: Clone> Runtime<M> {
                     .partition(|t| t.at <= now);
                 self.timers = keep;
                 due.sort_by_key(|t| t.at);
-                self.queue.extend(due.into_iter().map(|t| t.msg));
+                for t in due {
+                    if is_aborted(&t.abort) {
+                        continue;
+                    }
+                    if let Some(c) = t.cancel_on_fire {
+                        c.abort();
+                    }
+                    self.queue.push_back(t.msg);
+                }
             }
         }
         for s in &mut self.subs {
@@ -548,6 +618,9 @@ impl<M: Clone> Runtime<M> {
                 }));
                 match task.future.as_mut().poll(&mut Context::from_waker(&waker)) {
                     Poll::Ready(msg) => {
+                        if let Some(c) = task.cancel_on_fire.take() {
+                            c.abort();
+                        }
                         self.queue.push_back(msg);
                         true
                     }
@@ -711,5 +784,37 @@ mod tests {
         assert_eq!(rt.subscriptions(), 2);
         rt.subscribe(Subscription::none());
         assert_eq!((rt.subscriptions(), rt.deadline()), (0, None));
+    }
+
+    #[test]
+    fn debounce_cancels_previous_and_timeout_picks_winner() {
+        let mut rt = Runtime::default();
+        let mut slot = None;
+        rt.spawn(Task::debounce(Duration::from_secs(1), &mut slot, 1));
+        rt.spawn(Task::debounce(Duration::from_secs(1), &mut slot, 2));
+        rt.poll(Instant::now() + Duration::from_secs(2));
+        assert_eq!(std::iter::from_fn(|| rt.pop()).collect::<Vec<_>>(), [2]);
+
+        // Work wins before timeout.
+        let t0 = Instant::now();
+        rt.spawn(Task::timeout(
+            Duration::from_secs(5),
+            Task::after(Duration::from_millis(10), 10),
+            99,
+        ));
+        rt.poll(t0 + Duration::from_millis(50));
+        rt.poll(t0 + Duration::from_secs(10));
+        assert_eq!(std::iter::from_fn(|| rt.pop()).collect::<Vec<_>>(), [10]);
+
+        // Timeout wins before slow work.
+        let t1 = Instant::now();
+        rt.spawn(Task::timeout(
+            Duration::from_millis(10),
+            Task::after(Duration::from_secs(5), 20),
+            88,
+        ));
+        rt.poll(t1 + Duration::from_millis(50));
+        rt.poll(t1 + Duration::from_secs(10));
+        assert_eq!(std::iter::from_fn(|| rt.pop()).collect::<Vec<_>>(), [88]);
     }
 }

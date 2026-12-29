@@ -2737,6 +2737,47 @@ impl<'a, M> Ui<'a, M> {
 
 // ---------------------------------------------------------------- App
 
+/// Aggregated frame-profiler snapshot combining lifetime counters and ratios.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameProfile {
+    /// Total frames run.
+    pub frames: u64,
+    /// Frames skipped entirely (unchanged tree hash).
+    pub skipped_frames: u64,
+    /// Frames where paint was skipped.
+    pub paint_skipped_frames: u64,
+    /// Cumulative node count.
+    pub nodes: u64,
+    /// Cumulative display-item count.
+    pub items: u64,
+    /// Cumulative draw-batch count.
+    pub batches: u64,
+    /// Lifetime layout-cache hits.
+    pub layout_hits: u64,
+    /// Lifetime layout-cache misses.
+    pub layout_misses: u64,
+}
+
+impl FrameProfile {
+    /// Fraction of frames skipped while idle (`0.0..=1.0`).
+    pub fn skip_rate(&self) -> f32 {
+        if self.frames == 0 {
+            0.0
+        } else {
+            self.skipped_frames as f32 / self.frames as f32
+        }
+    }
+    /// Layout-cache hit ratio (`0.0..=1.0`).
+    pub fn layout_hit_rate(&self) -> f32 {
+        let total = self.layout_hits.saturating_add(self.layout_misses);
+        if total == 0 {
+            0.0
+        } else {
+            self.layout_hits as f32 / total as f32
+        }
+    }
+}
+
 /// What one frame did, returned by [`App::frame`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct FrameStats {
@@ -5558,5 +5599,22 @@ mod tests {
         assert_eq!(h.app.cursor_icon(), CursorIcon::Text);
         h.frame(&FrameInput::default()); // mouse: None (CursorLeft)
         assert_eq!(h.app.cursor_icon(), CursorIcon::Default);
+    }
+
+    #[test]
+    fn frame_profile_ratios() {
+        let empty = FrameProfile::default();
+        assert_eq!(empty.skip_rate(), 0.0);
+        assert_eq!(empty.layout_hit_rate(), 0.0);
+
+        let p = FrameProfile {
+            frames: 10,
+            skipped_frames: 8,
+            layout_hits: 3,
+            layout_misses: 1,
+            ..FrameProfile::default()
+        };
+        assert!((p.skip_rate() - 0.8).abs() < 1e-6);
+        assert!((p.layout_hit_rate() - 0.75).abs() < 1e-6);
     }
 }

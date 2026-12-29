@@ -64,6 +64,9 @@ use std::time::{Duration, Instant};
 pub const ENV_VAR: &str = "IRUI_AUTOMATION";
 /// When set, the runner writes the bound address to this file (useful with port 0).
 pub const ADDR_FILE_ENV_VAR: &str = "IRUI_AUTOMATION_ADDR_FILE";
+/// When set to a non-empty value, every automation request must carry a matching
+/// `"token"` field.
+pub const TOKEN_ENV_VAR: &str = "IRUI_AUTOMATION_TOKEN";
 /// Protocol version reported by `info`.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Longest accepted request line.
@@ -111,6 +114,31 @@ impl Automation {
         addr: impl ToSocketAddrs,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::bind_inner(addr, None, wake)
+    }
+
+    /// Listen on `addr` (loopback only) requiring every JSON request to carry
+    /// a matching `"token"` field (verified in constant time).
+    pub fn bind_with_token(
+        addr: impl ToSocketAddrs,
+        token: impl Into<String>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let token = token.into();
+        if token.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IRUI automation auth token must not be empty",
+            ));
+        }
+        Self::bind_inner(addr, Some(Arc::<str>::from(token)), wake)
+    }
+
+    fn bind_inner(
+        addr: impl ToSocketAddrs,
+        token: Option<Arc<str>>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         let addrs: Vec<_> = addr
             .to_socket_addrs()?
             .filter(|a| a.ip().is_loopback())
@@ -151,12 +179,12 @@ impl Automation {
                     }
                     open.fetch_add(1, Ordering::AcqRel);
                     let slot = Slot(Arc::clone(&open));
-                    let (tx, wake) = (tx.clone(), wake_jobs.clone());
+                    let (tx, wake, token) = (tx.clone(), wake_jobs.clone(), token.clone());
                     if let Err(error) = thread::Builder::new()
                         .name("irui-automation-conn".into())
                         .spawn(move || {
                             let _slot = slot;
-                            serve_connection(stream, &tx, &*wake);
+                            serve_connection(stream, &tx, &*wake, token.as_deref());
                         })
                     {
                         eprintln!("irui automation: could not serve connection: {error}");
@@ -180,7 +208,12 @@ impl Automation {
             .ok()
             .filter(|v| !v.is_empty() && v != "0")?;
         let addr = if v == "1" { "127.0.0.1:0" } else { v.as_str() };
-        Some(Self::bind(addr, wake).and_then(|a| {
+        let token = std::env::var(TOKEN_ENV_VAR).ok().filter(|t| !t.is_empty());
+        let bound = match token {
+            Some(tok) => Self::bind_with_token(addr, tok, wake),
+            None => Self::bind(addr, wake),
+        };
+        Some(bound.and_then(|a| {
             eprintln!("irui automation: listening on {}", a.addr);
             if let Some(path) = std::env::var_os(ADDR_FILE_ENV_VAR) {
                 std::fs::write(path, a.addr.to_string())?;
@@ -321,7 +354,24 @@ fn read_request(
     }
 }
 
-fn serve_connection(stream: TcpStream, tx: &Sender<Job>, wake: &(dyn Fn() + Send + Sync)) {
+/// Constant-time comparison for shared automation tokens.
+fn token_eq(expected: &str, provided: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), provided.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
+}
+
+fn serve_connection(
+    stream: TcpStream,
+    tx: &Sender<Job>,
+    wake: &(dyn Fn() + Send + Sync),
+    token: Option<&str>,
+) {
     let Ok(mut out) = stream.try_clone() else {
         return;
     };
@@ -346,8 +396,21 @@ fn serve_connection(stream: TcpStream, tx: &Sender<Job>, wake: &(dyn Fn() + Send
         } else {
             match serde_json::from_slice::<Value>(&line) {
                 Ok(req) if req.is_object() => {
-                    let (rtx, rrx) = mpsc::channel();
                     let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    if let Some(expected) = token {
+                        let ok = req
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .is_some_and(|got| token_eq(expected, got));
+                        if !ok {
+                            let reply = error_reply(&id, "unauthorized: missing or invalid token");
+                            let _ = serde_json::to_writer(&mut out, &reply);
+                            let _ = out.write_all(b"\n");
+                            let _ = out.flush();
+                            return;
+                        }
+                    }
+                    let (rtx, rrx) = mpsc::channel();
                     let claimed = Arc::new(AtomicBool::new(false));
                     let job = Job {
                         req,
@@ -1107,5 +1170,32 @@ mod tests {
     #[test]
     fn bind_refuses_non_loopback_addresses() {
         assert!(Automation::bind("0.0.0.0:0", || {}).is_err());
+    }
+
+    #[test]
+    fn auth_token_rejects_missing_or_wrong_and_accepts_match() {
+        assert!(Automation::bind_with_token("127.0.0.1:0", "", || {}).is_err());
+        let automation = Automation::bind_with_token("127.0.0.1:0", "s3cr3t", || {}).unwrap();
+        let addr = automation.local_addr();
+
+        // Wrong token is rejected before queuing.
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        s.write_all(b"{\"cmd\":\"stats\",\"token\":\"wrong\"}\n")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(s).read_line(&mut reply).unwrap();
+        assert!(reply.contains("unauthorized"), "{reply}");
+        assert!(automation.rx.try_recv().is_err());
+
+        // Matching token reaches the queue.
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(b"{\"cmd\":\"stats\",\"token\":\"s3cr3t\"}\n")
+            .unwrap();
+        let job = automation
+            .rx
+            .recv_timeout(IO_TIMEOUT)
+            .expect("authorized request");
+        assert_eq!(job.req["cmd"], "stats");
     }
 }

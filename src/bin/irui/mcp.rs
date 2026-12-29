@@ -15,11 +15,16 @@ use irui::App;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
+use std::time::{Duration, Instant};
 
 const PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const BATCH_PROTOCOL: &str = "2025-03-26";
 const MAX_BATCH_MESSAGES: usize = 64;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+/// `irui_wait_for` blocks the server, so it has a ceiling.
+const MAX_WAIT_MS: u64 = 30_000;
+const DEFAULT_WAIT_MS: u64 = 5_000;
+const WAIT_STATES: &[&str] = &["present", "absent", "focused", "enabled"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -90,6 +95,71 @@ impl Server {
                 .as_str()
                 .unwrap_or("request failed")
                 .to_owned())
+        }
+    }
+
+    /// Poll the tree until the widgets labelled `label` reach `state`.
+    fn wait_for(&mut self, args: &Map<String, Value>, structured: bool) -> Value {
+        const HELP: &str = "Provide an exact accessible label, and optionally role, state \
+                            (present, absent, focused or enabled) and timeout_ms (0 to 30000)";
+        let known = ["label", "role", "state", "timeout_ms"];
+        let (Some(label), true) = (
+            args.get("label").and_then(Value::as_str),
+            args.keys().all(|k| known.contains(&k.as_str())),
+        ) else {
+            return tool_error(HELP);
+        };
+        let role = match args.get("role") {
+            None => None,
+            Some(v) => match v.as_str().filter(|r| super::cli::ACCESS_ROLES.contains(r)) {
+                Some(r) => Some(r),
+                None => return tool_error(HELP),
+            },
+        };
+        let state = match args.get("state") {
+            None => Some("present"),
+            Some(v) => v.as_str().filter(|s| WAIT_STATES.contains(s)),
+        };
+        let timeout = match args.get("timeout_ms") {
+            None => Some(DEFAULT_WAIT_MS),
+            Some(v) => v.as_u64().filter(|&ms| ms <= MAX_WAIT_MS),
+        };
+        let (Some(state), Some(timeout)) = (state, timeout) else {
+            return tool_error(HELP);
+        };
+        let started = Instant::now();
+        loop {
+            let tree = match self.automation(json!({"cmd": "tree"})) {
+                Ok(t) => t,
+                Err(e) => return tool_error(&e),
+            };
+            let found = super::cli::find_widgets(&tree, label, role);
+            let nodes = found["nodes"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let met = match state {
+                "absent" => nodes.is_empty(),
+                "focused" => nodes.iter().any(|n| n["focused"] == true),
+                "enabled" => nodes.iter().any(|n| n["disabled"] != true),
+                _ => !nodes.is_empty(),
+            };
+            let waited = started.elapsed();
+            if met {
+                let text = format!(
+                    "\"{label}\" is {state} after {} ms\n{}",
+                    waited.as_millis(),
+                    tree_text(&tree["nodes"])
+                );
+                return tool_result(text, structured.then_some(found));
+            }
+            if waited >= Duration::from_millis(timeout) {
+                return tool_error(&format!(
+                    "\"{label}\" was not {state} within {timeout} ms\n{}",
+                    tree_text(&tree["nodes"])
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
     }
 
@@ -164,6 +234,7 @@ impl Server {
                     Err(e) => tool_error(&e),
                 });
             }
+            "irui_wait_for" => return Some(self.wait_for(args, structured)),
             "irui_tree" => "tree",
             "irui_stats" => "stats",
             "irui_screenshot" => "screenshot",
@@ -504,6 +575,12 @@ fn tools() -> Value {
         ("irui_detach", "Detach from the running app; app tools go back to the built-in demo.", empty.clone(), false),
         ("irui_find", "Find all widgets with an exact accessible label and optional role. Returns node ids, disabled state, ancestry, and row (labels beside the node, such as the invoice a Delete button belongs to) so you can choose the right node before acting.",
          obj(json!({"label": target["label"], "role": target["role"]}), &["label"]), true),
+        ("irui_wait_for", "Wait until widgets with an exact accessible label are present, absent, focused or enabled, then return the tree. Use timeout_ms 0 to check the current state without waiting. Fails on timeout.",
+         obj(json!({
+             "label": target["label"], "role": target["role"],
+             "state": {"enum": WAIT_STATES},
+             "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS}
+         }), &["label"]), true),
         ("irui_tree", "Read the app's accessibility tree: node ids, roles, labels, rects, focus and disabled state.", empty.clone(), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),
         ("irui_screenshot", "Take a PNG screenshot of the app's current scene.", empty, true),

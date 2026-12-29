@@ -1688,77 +1688,82 @@ impl<M> Ui<'_, M> {
     ) -> SplitButtonEvent {
         let t = self.ext.theme;
         let mut ev = SplitButtonEvent::None;
-        self.column(Style::default().direction(Direction::Column).gap(2.0), |ui| {
-            ui.row(Style::default().direction(Direction::Row).gap(1.0), |ui| {
-                if ui
-                    .add(
-                        Button::new(primary).style(
+        self.column(
+            Style::default().direction(Direction::Column).gap(2.0),
+            |ui| {
+                ui.row(Style::default().direction(Direction::Row).gap(1.0), |ui| {
+                    if ui
+                        .add(
+                            Button::new(primary).style(
+                                Style::default()
+                                    .bg(t.accent)
+                                    .fg(t.on_accent)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        ev = SplitButtonEvent::Primary;
+                        *open = false;
+                    }
+                    if ui
+                        .add(
+                            Button::new("v").style(
+                                Style::default()
+                                    .bg(t.accent)
+                                    .fg(t.on_accent)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_sm, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        *open = !*open;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, format!("{primary} options"));
+                    }
+                });
+                if *open {
+                    if ui.input.key == Some(KeyAction::Escape) {
+                        *open = false;
+                    } else {
+                        ui.column(
                             Style::default()
-                                .bg(t.accent)
-                                .fg(t.on_accent)
+                                .direction(Direction::Column)
+                                .gap(2.0)
+                                .padding(Edges::all(t.space_sm))
+                                .bg(t.surface_raised)
+                                .border(t.border)
                                 .radius(t.radius_sm)
-                                .padding(Edges::symmetric(t.space_md, t.space_sm)),
-                        ),
-                    )
-                    .clicked()
-                {
-                    ev = SplitButtonEvent::Primary;
-                    *open = false;
-                }
-                if ui
-                    .add(
-                        Button::new("v").style(
-                            Style::default()
-                                .bg(t.accent)
-                                .fg(t.on_accent)
-                                .radius(t.radius_sm)
-                                .padding(Edges::symmetric(t.space_sm, t.space_sm)),
-                        ),
-                    )
-                    .clicked()
-                {
-                    *open = !*open;
-                }
-                if let Some(id) = ui.last_node_id() {
-                    ui.set_access(id, AccessRole::Button, format!("{primary} options"));
-                }
-            });
-            if *open {
-                if ui.input.key == Some(KeyAction::Escape) {
-                    *open = false;
-                } else {
-                    ui.column(
-                        Style::default()
-                            .direction(Direction::Column)
-                            .gap(2.0)
-                            .padding(Edges::all(t.space_sm))
-                            .bg(t.surface_raised)
-                            .border(t.border)
-                            .radius(t.radius_sm)
-                            .shadow(Shadow::soft()),
-                        |ui| {
-                            for (i, opt) in options.iter().enumerate() {
-                                if ui
-                                    .add(
-                                        Button::new(opt.as_ref()).style(
-                                            Style::default()
-                                                .bg(t.surface_raised)
-                                                .fg(t.text)
-                                                .radius(t.radius_sm)
-                                                .padding(Edges::symmetric(t.space_md, t.space_sm)),
-                                        ),
-                                    )
-                                    .clicked()
-                                {
-                                    ev = SplitButtonEvent::Option(i);
-                                    *open = false;
+                                .shadow(Shadow::soft()),
+                            |ui| {
+                                for (i, opt) in options.iter().enumerate() {
+                                    if ui
+                                        .add(
+                                            Button::new(opt.as_ref()).style(
+                                                Style::default()
+                                                    .bg(t.surface_raised)
+                                                    .fg(t.text)
+                                                    .radius(t.radius_sm)
+                                                    .padding(Edges::symmetric(
+                                                        t.space_md, t.space_sm,
+                                                    )),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        ev = SplitButtonEvent::Option(i);
+                                        *open = false;
+                                    }
                                 }
-                            }
-                        },
-                    );
+                            },
+                        );
+                    }
                 }
-            }
-        });
+            },
+        );
         ev
     }
 

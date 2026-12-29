@@ -1669,13 +1669,7 @@ impl<M> Ui<'_, M> {
     /// A container whose height is derived from `width / ratio` (clamping
     /// invalid or non-positive ratios to `1.0`).
     #[track_caller]
-    pub fn aspect_box(
-        &mut self,
-        width: f32,
-        ratio: f32,
-        style: Style,
-        f: impl FnOnce(&mut Self),
-    ) {
+    pub fn aspect_box(&mut self, width: f32, ratio: f32, style: Style, f: impl FnOnce(&mut Self)) {
         let safe_ratio = if ratio.is_finite() && ratio > 0.0 {
             ratio
         } else {

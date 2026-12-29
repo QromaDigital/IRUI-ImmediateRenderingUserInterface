@@ -1105,7 +1105,9 @@ impl<'a, M> Ui<'a, M> {
                 || (self.input.click_edge
                     && self.input.mouse.is_some()
                     && self.prev_rect(id).is_some_and(|r| self.hovered_rect(r))
-                    && self.click_winner.is_none_or(|w| w == id)))
+                    && self
+                        .click_winner
+                        .is_none_or(|w| w == id || is_ancestor(self.prev_arena_nodes, w, id))))
     }
     /// True if the application shortcut `mods + key` (case-insensitive ASCII
     /// character) was pressed this frame.
@@ -4999,6 +5001,30 @@ fn materialize_built_regions(d: &mut AppInner, has_rects: bool) {
 /// every tree walk (hashing, painting, accessibility) sees them on top.
 /// Returns the root's last in-flow child and in-flow child count, which
 /// layout needs to lay the floating part out separately.
+fn is_ancestor(nodes: &[Node], ancestor: NodeId, target: NodeId) -> bool {
+    let Some(start) = nodes.iter().position(|n| n.id == ancestor) else {
+        return false;
+    };
+    let mut stack = Vec::new();
+    let mut child = nodes[start].first_child();
+    while let Some(ci) = child {
+        stack.push(ci);
+        child = nodes.get(ci).and_then(Node::next_sibling);
+    }
+    while let Some(idx) = stack.pop() {
+        let Some(n) = nodes.get(idx) else { continue };
+        if n.id == target {
+            return true;
+        }
+        let mut c = n.first_child();
+        while let Some(ci) = c {
+            stack.push(ci);
+            c = nodes.get(ci).and_then(Node::next_sibling);
+        }
+    }
+    false
+}
+
 /// Finds the topmost interactive control containing `pt` in reverse paint
 /// order, respecting container clips, floating layers, and an active modal.
 fn topmost_click_target(

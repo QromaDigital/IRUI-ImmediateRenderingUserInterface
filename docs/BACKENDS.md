@@ -25,17 +25,27 @@ which IRUI inherits by using its default features:
 | Linux | Vulkan | Best effort, OpenGL ES 3.0 or newer |
 | macOS | Metal | Only through ANGLE, which IRUI does not enable |
 
-Do not count on the OpenGL column for an IRUI window. IRUI has not tested it,
-and it creates wgpu without the display handle that wgpu's OpenGL path can
-need, on Wayland in particular. For a machine without Vulkan, Direct3D 12 or
-Metal, use the CPU window.
+What IRUI has tested of the OpenGL column:
+
+- **Linux: tested.** CI opens a window on X11 and on Wayland with Mesa's OpenGL
+  driver and no Vulkan driver, and checks the pixels on screen
+  ([window check](../scripts/linux_window_smoke.sh)). The driver is Mesa's
+  software renderer; OpenGL on a physical graphics card has not been tested.
+  Versions 0.2.3 and older cannot open an OpenGL window on Linux.
+- **Windows and macOS: not tested.** Use Vulkan, Direct3D 12 or Metal there, or
+  the CPU window.
 
 ## When there is no usable GPU
 
 Build with `softbuffer` and `irui::run` tries to create a GPU device before it
 opens the window. If that fails it uses the CPU window. If the device works but
 the window surface then fails, `run` returns an error instead of switching.
-Without `softbuffer` there is no fallback.
+Without `softbuffer` there is no fallback: with no graphics driver at all, the
+window fails to open with `GpuError::NoGraphicsDriver`, which says what to install.
+
+Minimal Linux systems and containers often have no driver. On Debian and Ubuntu,
+`mesa-vulkan-drivers` adds Vulkan, and `libegl1` with `libegl-mesa0` adds OpenGL.
+Both include a software renderer for machines without a graphics card.
 
 IRUI asks wgpu for the low-power adapter, so a laptop with two GPUs should use
 the integrated one.

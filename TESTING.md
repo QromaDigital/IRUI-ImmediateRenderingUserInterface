@@ -53,6 +53,10 @@ For native presentation, set `IRUI_SMOKE_SECONDS` to `8` and run
 In PowerShell, use `$env:IRUI_SMOKE_SECONDS = '8'`. Inspect the window
 before the runner exits.
 
+On Linux, [scripts/linux_window_smoke.sh](scripts/linux_window_smoke.sh) checks
+OpenGL windows on X11 and Wayland, and what happens without a graphics driver.
+CI runs it on every change; it needs a machine with no Vulkan driver installed.
+
 ## Inspect a frame in Perfetto
 
 Set `IRUI_TRACE_FILE=irui-trace.json` before running the `windowed` example.

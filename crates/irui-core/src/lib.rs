@@ -30,6 +30,7 @@ pub mod fuzzy;
 pub mod geom;
 pub mod history;
 pub mod i18n;
+pub mod prelude;
 pub mod render;
 pub mod text_doc;
 pub mod text_edit;

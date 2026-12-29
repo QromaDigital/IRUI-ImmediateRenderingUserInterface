@@ -6,6 +6,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- Testing-Library-style query and assertion helpers on `TestHarness`:
+  `get_by_role`, `try_get_by_role`, `get_by_label`, `try_get_by_label`,
+  `expect_text`, and `expect_absent` with explicit ambiguity and missing-node
+  error messages.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

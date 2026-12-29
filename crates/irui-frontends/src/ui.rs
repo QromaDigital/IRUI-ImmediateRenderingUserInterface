@@ -4639,6 +4639,80 @@ impl<P: Program> TestHarness<P> {
             .filter(|n| n.role == role)
             .collect()
     }
+    /// Finds exactly one access node matching `role` and `label`, returning a
+    /// descriptive error if none or more than one match.
+    pub fn try_get_by_role(&self, role: AccessRole, label: &str) -> Result<AccessNode, String> {
+        let mut matches: Vec<AccessNode> = self
+            .access_nodes()
+            .into_iter()
+            .filter(|n| n.role == role && n.label == label)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.pop().unwrap()),
+            0 => Err(format!(
+                "no {role:?} node with label {label:?} found ({} nodes in tree)",
+                self.access_nodes().len()
+            )),
+            n => Err(format!(
+                "ambiguous query: found {n} {role:?} nodes with label {label:?}: {:?}",
+                matches.iter().map(|m| (m.id, m.rect)).collect::<Vec<_>>()
+            )),
+        }
+    }
+    /// Like [`try_get_by_role`](Self::try_get_by_role), panicking with the
+    /// ambiguity or missing-node message on failure.
+    #[track_caller]
+    pub fn get_by_role(&self, role: AccessRole, label: &str) -> AccessNode {
+        self.try_get_by_role(role, label)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+    /// Finds exactly one access node matching `label` across all roles,
+    /// returning a descriptive error if none or more than one match.
+    pub fn try_get_by_label(&self, label: &str) -> Result<AccessNode, String> {
+        let mut matches: Vec<AccessNode> = self
+            .access_nodes()
+            .into_iter()
+            .filter(|n| n.label == label)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.pop().unwrap()),
+            0 => Err(format!(
+                "no node with label {label:?} found ({} nodes in tree)",
+                self.access_nodes().len()
+            )),
+            n => Err(format!(
+                "ambiguous query: found {n} nodes with label {label:?}: {:?}",
+                matches
+                    .iter()
+                    .map(|m| (m.role, m.id, m.rect))
+                    .collect::<Vec<_>>()
+            )),
+        }
+    }
+    /// Like [`try_get_by_label`](Self::try_get_by_label), panicking with the
+    /// ambiguity or missing-node message on failure.
+    #[track_caller]
+    pub fn get_by_label(&self, label: &str) -> AccessNode {
+        self.try_get_by_label(label)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+    /// Asserts that `text` is drawn in the current scene.
+    #[track_caller]
+    pub fn expect_text(&self, text: &str) {
+        let drawn = self.texts();
+        assert!(
+            drawn.iter().any(|t| t == text),
+            "expected text {text:?} in scene; found {drawn:?}"
+        );
+    }
+    /// Asserts that `text` is not drawn in the current scene.
+    #[track_caller]
+    pub fn expect_absent(&self, text: &str) {
+        assert!(
+            !self.texts().iter().any(|t| t == text),
+            "expected text {text:?} to be absent from scene"
+        );
+    }
     /// The access node currently holding focus, if any.
     pub fn focused_access(&self) -> Option<AccessNode> {
         self.access_nodes().into_iter().find(|n| n.focused)

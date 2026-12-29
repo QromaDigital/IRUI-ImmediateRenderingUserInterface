@@ -2548,7 +2548,9 @@ impl<'a, M> Ui<'a, M> {
         masked: bool,
         enabled: bool,
     ) -> (bool, bool) {
-        struct FieldAdapter<'a, B>(&'a mut EditState, &'a mut B);
+        /// The last field is true for a masked password, which never reaches the
+        /// clipboard.
+        struct FieldAdapter<'a, B>(&'a mut EditState, &'a mut B, bool);
         impl<B: EditTarget> TextEditable for FieldAdapter<'_, B> {
             const MULTILINE_TYPED: bool = B::MULTILINE;
             const MULTILINE_PASTE: bool = B::MULTILINE;
@@ -2556,9 +2558,15 @@ impl<'a, M> Ui<'a, M> {
                 self.0.select_all(&self.1.text());
             }
             fn copy(&self) -> Option<String> {
+                if self.2 {
+                    return None;
+                }
                 self.0.selected_text(&self.1.text()).map(Into::into)
             }
             fn cut(&mut self) -> Option<String> {
+                if self.2 {
+                    return None;
+                }
                 self.0.cut(self.1)
             }
             fn undo(&mut self) -> bool {
@@ -2661,7 +2669,7 @@ impl<'a, M> Ui<'a, M> {
                     st.set_cursor(&text, at, dragging || inp.mods.shift);
                 }
             }
-            changed |= self.handle_text_input(&mut FieldAdapter(&mut st, buf));
+            changed |= self.handle_text_input(&mut FieldAdapter(&mut st, buf, masked));
             buf.set_caret(st.cursor());
         }
         self.release_capture(id);

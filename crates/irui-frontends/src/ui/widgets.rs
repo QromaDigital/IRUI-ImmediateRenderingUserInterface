@@ -2193,6 +2193,31 @@ mod tests {
     }
 
     #[test]
+    fn a_masked_password_cannot_be_copied_or_cut() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                password: "s3cret!".into(),
+                ..Forms::default()
+            },
+            VP,
+        );
+        h.frame(&FrameInput::default());
+        h.click_text("•••••••");
+        h.command(EditCommand::SelectAll);
+        for command in [EditCommand::Copy, EditCommand::Cut] {
+            h.command(command);
+            assert_eq!(h.app.take_copied_text(), None, "{command:?}");
+        }
+        assert_eq!(h.app.model.password, "s3cret!");
+
+        assert!(h.click_text("Show password"));
+        h.click_text("s3cret!");
+        h.command(EditCommand::SelectAll);
+        h.command(EditCommand::Copy);
+        assert_eq!(h.app.take_copied_text().as_deref(), Some("s3cret!"));
+    }
+
+    #[test]
     fn form_field_shows_required_error_then_help() {
         let mut h = TestHarness::<FormsApp>::new(Forms::default(), VP);
         assert!(h.texts().contains(&"This field is required".to_owned()));

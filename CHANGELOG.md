@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Form widgets: password fields, number inputs, a form-field wrapper with help
+  and error text, a spinner, and disabled states. A masked password cannot be
+  copied or cut.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

@@ -111,9 +111,9 @@ const TIP_KEY: u64 = 0x5449_5000;
 const CTX_MENU_KEY: u64 = 0x4354_584d_454e;
 const GHOST_KEY: u64 = 0x4748_4f53_5400;
 
-struct ChevronIcon {
-    down: bool,
-    color: Color,
+pub(super) struct ChevronIcon {
+    pub(super) down: bool,
+    pub(super) color: Color,
 }
 
 impl CustomWidget for ChevronIcon {
@@ -322,11 +322,11 @@ impl<M> Ui<'_, M> {
                 && self.ext.prev_floating.iter().any(|r| r.contains(p)))
     }
 
-    fn mem(&self, id: NodeId) -> u64 {
+    pub(super) fn mem(&self, id: NodeId) -> u64 {
         self.ext.mem.get(&id).copied().unwrap_or(0)
     }
 
-    fn set_mem(&mut self, id: NodeId, v: u64) {
+    pub(super) fn set_mem(&mut self, id: NodeId, v: u64) {
         self.ext.mem.insert(id, v);
     }
 
@@ -1062,7 +1062,7 @@ impl<M> Ui<'_, M> {
     /// Shared logic for widgets that open a popup under a trigger.
     /// Returns whether it is open after handling clicks on the trigger and
     /// clicks outside the popup.
-    fn popup_state(&mut self, id: NodeId) -> bool {
+    pub(super) fn popup_state(&mut self, id: NodeId) -> bool {
         // The popup's node id, saved when it was last built.
         let popup = self.mem(mix_u64(id, POPUP_KEY));
         let mut open = self.mem(id) == 1;
@@ -1090,7 +1090,7 @@ impl<M> Ui<'_, M> {
             .gap(2.0)
     }
 
-    fn item_style(&self, highlighted: bool) -> Style {
+    pub(super) fn item_style(&self, highlighted: bool) -> Style {
         let t = self.ext.theme;
         let s = Style::default()
             .padding(Edges::symmetric(10.0, 6.0))
@@ -1103,7 +1103,7 @@ impl<M> Ui<'_, M> {
         }
     }
 
-    fn popup_below(
+    pub(super) fn popup_below(
         &mut self,
         id: NodeId,
         open: &mut bool,

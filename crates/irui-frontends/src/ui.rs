@@ -20,6 +20,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod inspect;
+mod pickers;
 mod signal_column;
 use signal_column::SignalColumn;
 mod updates;
@@ -32,6 +33,7 @@ pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 
 mod widgets;
 use irui_core::theme::Theme;
+pub use pickers::Date;
 pub use widgets::required_error;
 pub use widgets::ScrollAreaState;
 

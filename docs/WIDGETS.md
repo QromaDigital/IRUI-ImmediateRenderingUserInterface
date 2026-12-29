@@ -24,6 +24,8 @@ and `target/widgets-light.ppm` headlessly.
 | Window panel | Stable | `window` | Titled surface |
 | Tooltip | New | `tooltip` | Shows under the widget made just before it |
 | Combo box | New | `combo_box` | Floating list; closes on outside click |
+| Date picker | New | `date_picker`, `Date` | Month calendar; arrows and Page keys on the field; English names, Monday first |
+| Colour picker | New | `color_picker` | Preset swatches, hue/saturation/brightness/opacity sliders, hex entry |
 | Menu | New | `menu_button`, `menu_item` | Item click closes the menu |
 | Tabs | New | `tabs` | Segmented bar |
 | Radio button | New | `radio`, `radio_value` | |

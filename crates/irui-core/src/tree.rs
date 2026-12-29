@@ -354,6 +354,21 @@ pub struct AccessNode {
     pub focusable: bool,
 }
 
+/// Return every accessibility node whose bounds contain `point`, ordered from
+/// smallest area to largest (so the deepest/most specific widget comes first).
+pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode> {
+    let mut hits: Vec<&AccessNode> = nodes
+        .iter()
+        .filter(|n| n.rect.contains(point))
+        .collect();
+    hits.sort_by(|a, b| {
+        let aa = a.rect.w * a.rect.h;
+        let ab = b.rect.w * b.rect.h;
+        aa.partial_cmp(&ab).unwrap_or(core::cmp::Ordering::Equal)
+    });
+    hits
+}
+
 /// Appends `child` to `parent`'s intrusive child list in `arena`.
 #[inline(always)]
 pub fn link_child(arena: &mut Arena<Node>, styles: &StyleTable, parent: usize, child: usize) {
@@ -2986,6 +3001,33 @@ pub fn build_scene_ex_vp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspect_access_at_orders_innermost_first() {
+        let outer = AccessNode {
+            id: 1,
+            parent: None,
+            role: AccessRole::Generic,
+            label: String::from("Outer"),
+            rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+            focused: false,
+            disabled: false,
+            focusable: false,
+        };
+        let inner = AccessNode {
+            id: 2,
+            parent: Some(1),
+            role: AccessRole::Button,
+            label: String::from("Inner"),
+            rect: Rect::new(20.0, 20.0, 60.0, 30.0),
+            focused: false,
+            disabled: false,
+            focusable: true,
+        };
+        let nodes = [outer, inner];
+        let hits = inspect_access_at(&nodes, Point::new(40.0, 30.0));
+        assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
+    }
 
     #[test]
     fn flat_diff_detects_moved_and_changed_lazy_regions() {

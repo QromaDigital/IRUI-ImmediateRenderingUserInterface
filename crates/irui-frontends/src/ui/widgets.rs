@@ -60,17 +60,19 @@ pub(crate) struct WidgetState {
     pub(crate) panel_sizes: FastMap<NodeId, f32>,
     /// Auto-persisted table states keyed by table id.
     pub(crate) table_states: FastMap<NodeId, crate::table::TableState>,
-    /// Floating subtrees built this frame: arena index and requested origin.
-    pub(crate) floating: Vec<(usize, Point)>,
-    /// Where last frame's floating subtrees ended up; clicks inside them
-    /// don't reach the widgets below.
-    pub(crate) prev_floating: Vec<Rect>,
+    /// Floating subtrees built this frame: arena index, requested origin and
+    /// whether clicks pass through (tooltips and drag ghosts).
+    pub(crate) floating: Vec<(usize, Point, bool)>,
+    /// Where last frame's floating subtrees ended up, bottom first; a click
+    /// inside one doesn't reach the widgets below it.
+    pub(crate) prev_floating: Vec<(NodeId, Rect)>,
     /// Active clip bounds from enclosing `scroll_area` containers so clipped-out
     /// children cannot receive hover or clicks outside their viewport.
     clip_stack: Vec<Rect>,
     /// Tab-focusable widgets that do not steal text-input focus when clicked.
     pub(crate) passive_focusables: Vec<NodeId>,
-    floating_depth: u32,
+    /// The floating subtrees being built, outermost first.
+    floating_layers: Vec<NodeId>,
     pub(super) previous_modal: Option<NodeId>,
     pub(super) modal: Option<NodeId>,
     pub(super) modal_focus: Option<std::ops::Range<usize>>,
@@ -184,9 +186,20 @@ impl<M> Ui<'_, M> {
     }
 
     pub(super) fn occluded(&self, p: Point) -> bool {
+        // Only layers painted above the one being built can cover it. A layer
+        // that is new this frame is on top of everything.
+        let above = self.ext.floating_layers.last().map_or(0, |layer| {
+            let at = self
+                .ext
+                .prev_floating
+                .iter()
+                .position(|(id, _)| id == layer);
+            at.map_or(self.ext.prev_floating.len(), |i| i + 1)
+        });
         self.blocked_by_modal()
-            || (self.ext.floating_depth == 0
-                && self.ext.prev_floating.iter().any(|r| r.contains(p)))
+            || self.ext.prev_floating[above..]
+                .iter()
+                .any(|(_, r)| r.contains(p))
     }
 
     fn mem(&self, id: NodeId) -> u64 {
@@ -557,11 +570,11 @@ impl<M> Ui<'_, M> {
         let mut node = Node::new(id, Kind::Container);
         node.style = self.styles.intern(resolved);
         let idx = self.arena.alloc(node);
-        self.ext.floating.push((idx, pos));
+        self.ext.floating.push((idx, pos, false));
         self.push_frame(idx);
-        self.ext.floating_depth += 1;
+        self.ext.floating_layers.push(id);
         f(self);
-        self.ext.floating_depth -= 1;
+        self.ext.floating_layers.pop();
         self.stack.pop();
         id
     }
@@ -602,9 +615,11 @@ impl<M> Ui<'_, M> {
             .shadow(Shadow::soft())
             .padding(Edges::symmetric(8.0, 4.0));
         let at = Point::new(r.x, r.bottom() + t.space_sm);
+        let layer = self.ext.floating.len();
         self.floating_keyed(mix_u64(id, TIP_KEY), at, style, |ui| {
             ui.label_styled(text, Style::default().font_size(t.font_size_sm));
         });
+        self.ext.floating[layer].2 = true;
     }
 
     /// Show `text` in a tooltip while the pointer rests on the widget made
@@ -1105,7 +1120,9 @@ impl<M> Ui<'_, M> {
                 .bg(t.accent.with_alpha(70))
                 .border(t.accent);
             let at = Point::new(m.x - d.grab.x, m.y - d.grab.y);
+            let layer = self.ext.floating.len();
             self.floating_keyed(mix_u64(id, GHOST_KEY), at, ghost, |_| {});
+            self.ext.floating[layer].2 = true;
         }
         dragging
     }

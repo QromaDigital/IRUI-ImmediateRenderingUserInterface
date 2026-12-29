@@ -1575,7 +1575,7 @@ impl<'a, M> Ui<'a, M> {
             && self
                 .input
                 .mouse
-                .is_some_and(|point| !self.inside_clip(point))
+                .is_some_and(|point| !self.inside_clip(point) || self.occluded(point))
         {
             self.focus_target = *self.focus;
             self.focusables.push(id);
@@ -4752,7 +4752,7 @@ fn attach_floating(d: &mut AppInner, root: usize) -> (Option<usize>, u32) {
     }
     let r = d.arena.get(root);
     let flow = (r.last_child(), r.child_count);
-    for &(idx, _) in &d.ext.floating {
+    for &(idx, _, _) in &d.ext.floating {
         irui_core::tree::link_child(&mut d.arena, &d.styles, root, idx);
     }
     flow
@@ -4912,7 +4912,7 @@ fn arrange_with_floating_flat(
     }
     let mut placed = Vec::with_capacity(d.ext.floating.len());
     for i in 0..d.ext.floating.len() {
-        let (idx, at) = d.ext.floating[i];
+        let (idx, at, passthrough) = d.ext.floating[i];
         let size = measure_ex(
             &d.arena,
             &d.styles,
@@ -4931,7 +4931,9 @@ fn arrange_with_floating_flat(
             h,
         );
         arrange_sub(d, idx, rect, false);
-        placed.push(rect);
+        if !passthrough {
+            placed.push((d.arena.get(idx).id, rect));
+        }
     }
     d.ext.prev_floating = placed;
     // Re-attach for painting, hit testing and accessibility.
@@ -4939,7 +4941,7 @@ fn arrange_with_floating_flat(
     r.set_first_child(full.0);
     r.set_last_child(full.1);
     r.child_count = full.2;
-    if let (Some(l), Some(&(first, _))) = (flow_last, d.ext.floating.first()) {
+    if let (Some(l), Some(&(first, _, _))) = (flow_last, d.ext.floating.first()) {
         d.arena.get_mut(l).set_next_sibling(Some(first));
     }
 }

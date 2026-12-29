@@ -6,6 +6,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Fixed
 
+- A click on a drop-down or popup that covers part of a dialog or another
+  floating panel no longer also presses the control underneath, or moves the
+  keyboard to a text field under it.
+
+### Fixed
+
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
   driver is installed. Before, they failed with "no suitable GPU adapter".
 - Opening a GPU window on a machine with no graphics driver returns the new

@@ -6,6 +6,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Fixed
 
+- A deeply nested view no longer overflows the stack and closes the app.
+  Containers past 100 levels are laid out flat in the 100th.
+
+### Fixed
+
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
   driver is installed. Before, they failed with "no suitable GPU adapter".
 - Opening a GPU window on a machine with no graphics driver returns the new

@@ -372,6 +372,9 @@ impl UiFrame {
     }
 }
 
+/// Containers nested deeper than this are laid out flat.
+const MAX_NESTING: usize = 100;
+
 /// Reusable frame stack that avoids zeroing the 256-byte `inline` slot array on
 /// every container push once capacity is warm.
 #[derive(Default)]
@@ -1207,7 +1210,16 @@ impl<'a, M> Ui<'a, M> {
     #[inline]
     pub fn container(&mut self, style: Style, f: impl FnOnce(&mut Self)) {
         let idx = self.push_node(Kind::Container, "", style, 0.0, false);
-        self.push_frame(idx);
+        if self.stack.len < MAX_NESTING {
+            self.push_frame(idx);
+        } else {
+            // Layout, painting and hit testing recurse once per level, so
+            // anything deeper joins the deepest container instead of
+            // overflowing the stack. Its own id still keys its children.
+            let parent = self.stack.last().expect("ui has a root").arena_idx;
+            let id = self.arena.get(idx).id;
+            self.stack.push_frame(parent, id);
+        }
         f(self);
         self.stack.pop();
     }

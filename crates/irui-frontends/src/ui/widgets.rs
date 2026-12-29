@@ -1727,28 +1727,33 @@ impl<M> Ui<'_, M> {
             t.border_strong
         };
         let mut next = value.clone();
-        self.column(Style::default().direction(Direction::Column).gap(t.space_sm), |ui| {
-            let input_changed = ui.text_input(
-                &mut next,
-                placeholder,
-                Style::default()
-                    .bg(t.field)
-                    .fg(t.text)
-                    .border(border)
-                    .radius(t.radius_sm)
-                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
-            );
-            if input_changed {
-                let sanitized = filter.sanitize(&next, max_chars);
-                if sanitized != *value {
-                    *value = sanitized;
-                    changed = true;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm),
+            |ui| {
+                let input_changed = ui.text_input(
+                    &mut next,
+                    placeholder,
+                    Style::default()
+                        .bg(t.field)
+                        .fg(t.text)
+                        .border(border)
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                );
+                if input_changed {
+                    let sanitized = filter.sanitize(&next, max_chars);
+                    if sanitized != *value {
+                        *value = sanitized;
+                        changed = true;
+                    }
                 }
-            }
-            if let Some(msg) = error {
-                ui.label_styled(msg, Style::default().fg(t.danger));
-            }
-        });
+                if let Some(msg) = error {
+                    ui.label_styled(msg, Style::default().fg(t.danger));
+                }
+            },
+        );
         changed
     }
 

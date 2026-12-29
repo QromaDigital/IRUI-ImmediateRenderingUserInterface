@@ -62,3 +62,41 @@ operate the width buttons, select a cell, or page through the grid.
 The example keeps selection by record ID across sorts and builds only 10 rows
 at a time. For a headless preview, run it with `--no-default-features` to write
 `target/data-grid.ppm`.
+
+## Complete examples index
+
+| Example | Features | Description |
+|---|---|---|
+| [`animation.rs`](animation.rs) | default | Spring animation driven headlessly. |
+| [`app_kit.rs`](app_kit.rs) | default | File tree, command palette, toasts, undo/redo, and translated text working together. |
+| [`autoupdate_demo.rs`](autoupdate_demo.rs) | `autoupdate` | Headless-testable auto-update demo (`UpdateController`, `update_banner`). |
+| [`bench.rs`](bench.rs) | default | Headless frame-cost benchmark (~250-node tree). |
+| [`bench_document.rs`](bench_document.rs) | default | Input latency in a virtualized 100,000-line document. |
+| [`bench_files.rs`](bench_files.rs) | default | Replay a newline-delimited file inventory (see `PERF.md`). |
+| [`bench_large.rs`](bench_large.rs) | default | Large-tree ceiling measurement (10,000 flat labels). |
+| [`bench_native.rs`](bench_native.rs) | `window` (+ `softbuffer`) | Unpaced start-to-start frame cadence through the native winit runner. |
+| [`bench_reactive.rs`](bench_reactive.rs) | default | Fine-grained signals benchmark (`Ui::reactive` savings on large lists). |
+| [`bench_table.rs`](bench_table.rs) | `--no-default-features` | Headless `Table` scrolling at three dataset sizes. |
+| [`bench_text_view.rs`](bench_text_view.rs) | default | Shaped editor replay benchmark. |
+| [`bench_workloads.rs`](bench_workloads.rs) | default | Headless dashboard, input, resize, animation, and churn workloads. |
+| [`counter.rs`](counter.rs) | default | Elm counter rendered headlessly to `target/counter.ppm`. |
+| [`dashboard.rs`](dashboard.rs) | default | Flex rows/columns, sidebar, cards, slider, checkboxes, text input. |
+| [`data_grid.rs`](data_grid.rs) | `window,clipboard` | Read-only 100k-row inventory grid with multi-sort and TSV copy. |
+| [`editor.rs`](editor.rs) | default (+ `shaped-text`) | Text-editor app. |
+| [`effects.rs`](effects.rs) | default | Side effects from `update`: background file load, async task, toast, stopwatch. |
+| [`from_egui.rs`](from_egui.rs) | default | egui's `hello_world` ported line for line (see `docs/migrating/from-egui.md`). |
+| [`from_iced.rs`](from_iced.rs) | default | Iced's counter in both `irui::application` and `Program` styles. |
+| [`gallery.rs`](gallery.rs) | `window,clipboard` | Native component workbench with copyable Rust snippets. |
+| [`gpu_smoke.rs`](gpu_smoke.rs) | `window` | Offscreen wgpu proof comparing GPU readback against CPU renderer. |
+| [`happy_path.rs`](happy_path.rs) | `window` | Minimal windowed app via `irui::run`. |
+| [`liveview_counter/`](liveview_counter/) | see subfolder | Browser LiveView counter demo. |
+| [`panels.rs`](panels.rs) | `window` | Two-pane layout demo with persistent layout save/reload. |
+| [`quickstart.rs`](quickstart.rs) | `window` | Minimal README quickstart window with a clickable button. |
+| [`saved_note.rs`](saved_note.rs) | `window` (optional) | Edit and save a local UTF-8 note without blocking the UI. |
+| [`studio.rs`](studio.rs) | default | Desktop developer tool with 10k-row table, panes, context menus, inspector. |
+| [`todo.rs`](todo.rs) | default | To-do app persisting to a Markdown task list on a background thread. |
+| [`tui_counter.rs`](tui_counter.rs) | `tui` | Terminal counter over crossterm + ANSI cells. |
+| [`widgets.rs`](widgets.rs) | default | Widget gallery in light and dark themes. |
+| [`win32_native.rs`](win32_native.rs) | `win32` | Quickstart counter on real Win32 controls (Windows only). |
+| [`windowed.rs`](windowed.rs) | `window` | Real GPU window (winit + wgpu). |
+| [`windowed_cpu.rs`](windowed_cpu.rs) | `window,softbuffer` | Zero-GPU window via softbuffer. |

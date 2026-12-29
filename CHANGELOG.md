@@ -6,6 +6,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- Layout and accessibility lints: `App::audit_ui` and `TestHarness::audit_ui`
+  (`AuditIssue`, `AuditKind`, `AuditSeverity`) report missing labels, duplicate
+  interactive labels, tiny targets (< 24×24), zero-size controls, and viewport
+  overflow.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

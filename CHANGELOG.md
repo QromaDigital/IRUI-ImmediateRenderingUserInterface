@@ -6,6 +6,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Security
 
+- The automation port closes a connection whose first line is not JSON, so a
+  web page can no longer send commands to an app with automation turned on.
 - HTML nested deeper than 256 elements is an error instead of a stack
   overflow, and a failing CSS descendant selector no longer takes exponential
   time.

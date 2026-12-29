@@ -45,7 +45,8 @@
 //! The endpoint only binds loopback addresses. While it is on, any local
 //! process can drive the app, so enable it only for tests and agent sessions.
 //! It serves 16 connections at a time, and one that stalls for 10 s in the
-//! middle of a request or reply is closed.
+//! middle of a request or reply is closed. A connection whose first line is
+//! not a JSON object is closed too, so a web page cannot post commands to it.
 
 use crate::ui::{App, FrameInput, Program};
 use irui_core::core::{KeyAction, NodeId, Point};
@@ -329,14 +330,19 @@ fn serve_connection(stream: TcpStream, tx: &Sender<Job>, wake: &(dyn Fn() + Send
     }
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
+    // A web page can post to a loopback port, but its first line is always an
+    // HTTP request line, never JSON. Close such a connection before its body.
+    let mut first = true;
     loop {
         let Ok(Some(oversized)) = read_request(&mut reader, &mut line, IO_TIMEOUT) else {
             return;
         };
-        let reply = if oversized {
-            error_reply(&Value::Null, "request exceeds 64 KiB")
-        } else if line.iter().all(u8::is_ascii_whitespace) {
+        let mut close = false;
+        let reply = if !oversized && line.iter().all(u8::is_ascii_whitespace) {
             continue;
+        } else if oversized {
+            close = first;
+            error_reply(&Value::Null, "request exceeds 64 KiB")
         } else {
             match serde_json::from_slice::<Value>(&line) {
                 Ok(req) if req.is_object() => {
@@ -368,13 +374,20 @@ fn serve_connection(stream: TcpStream, tx: &Sender<Job>, wake: &(dyn Fn() + Send
                         }
                     }
                 }
-                Ok(_) => error_reply(&Value::Null, "expected a JSON object"),
-                Err(e) => error_reply(&Value::Null, &format!("invalid JSON: {e}")),
+                Ok(_) => {
+                    close = first;
+                    error_reply(&Value::Null, "expected a JSON object")
+                }
+                Err(e) => {
+                    close = first;
+                    error_reply(&Value::Null, &format!("invalid JSON: {e}"))
+                }
             }
         };
+        first = false;
         let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
         bytes.push(b'\n');
-        if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
+        if out.write_all(&bytes).and_then(|_| out.flush()).is_err() || close {
             return;
         }
     }
@@ -1050,6 +1063,30 @@ mod tests {
         );
         assert_eq!(line, b"{}\n");
         assert!(read_request(&mut reader, &mut line, limit).is_err());
+    }
+
+    #[test]
+    fn a_web_page_post_is_closed_before_its_body_runs() {
+        let automation = Automation::bind("127.0.0.1:0", || {}).unwrap();
+        let mut client = TcpStream::connect(automation.local_addr()).unwrap();
+        client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: app\r\n\r\n{\"cmd\":\"info\"}\n")
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        assert!(reply.contains("invalid JSON"), "{reply}");
+        // Closed: end of stream, or a reset because the body was left unread.
+        reply.clear();
+        assert!(
+            matches!(reader.read_line(&mut reply), Ok(0) | Err(_)),
+            "{reply}"
+        );
+        assert!(
+            automation.rx.try_recv().is_err(),
+            "the body became a request"
+        );
     }
 
     #[test]

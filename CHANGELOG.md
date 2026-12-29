@@ -4,6 +4,16 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Changed
+
+- `Theme::toggled` keeps custom corner radii, spacing, font sizes and text on
+  accent, not only a custom accent.
+- Cached `Ui::memo` regions rerun after a theme change, when they make a
+  floating subtree, and a key used twice gives two node ids.
+- A NaN slider or progress value draws as zero instead of repainting every
+  frame, and a number field with a reversed range no longer panics.
+- A panic inside `track` no longer leaves dependency recording on.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

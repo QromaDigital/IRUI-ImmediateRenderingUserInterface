@@ -104,7 +104,8 @@ impl AppInner {
             let id = node.id;
             let focusable = node.is_keyboard_button()
                 || node.kind == Kind::TextInput
-                || (node.kind == Kind::Container && in_focus_ring(id))
+                || (matches!(node.kind, Kind::Container | Kind::Checkbox | Kind::Slider)
+                    && in_focus_ring(id))
                 || self
                     .customs
                     .get(&id)

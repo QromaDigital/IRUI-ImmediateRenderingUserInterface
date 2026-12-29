@@ -11,11 +11,15 @@ and `target/widgets-light.ppm` headlessly.
 | Widget | Status | `Ui` method | Notes |
 | --- | --- | --- | --- |
 | Label | Stable | `label`, `label_styled`, `label_fmt` | Wraps to its box |
-| Button | Stable | `button`, `ui.add(Button::new(..).enabled(..).focusable(..).on_press(..))` | Keyboard focus, disabled state |
-| Checkbox | Stable | `checkbox`, `checkbox_signal` | |
-| Text input / area | Stable | `text_input`, `text_area`, `text_editor` | IME preview |
-| Slider | Stable | `slider`, `slider_signal` | |
+| Button | Stable | `button`, `ui.add(Button::new(..).enabled(..).focusable(..).on_press(..))` | Keyboard focus, disabled state (every input widget has an `*_enabled` variant) |
+| Checkbox | Stable | `checkbox`, `checkbox_signal` | Keyboard Space/Enter; `*_enabled` variants disable |
+| Text input / area | Stable | `text_input`, `text_area`, `text_editor` | IME preview; `*_enabled` variants disable |
+| Password field | New | `password_input`, `password_input_shown` | Bullets in scene and a11y tree; reveal is your call |
+| Form field | New | `form_field`, `required_error` | Label, required `*`, help/error text |
+| Number input / drag value | New | `number_input`, `drag_value` | Stepper + typing, or scrub/arrows; snapped to step grid |
+| Slider | Stable | `slider`, `slider_signal` | Arrow/Home/End/Page keys when focused; `slider_enabled` |
 | Progress bar | Stable | `progress` | |
+| Spinner / indeterminate progress | New | `spinner`, `progress_indeterminate` | Caller advances `phase`; idle still sleeps |
 | Virtual list | Stable | `virtual_list`, `virtual_scroll` | 100k+ keyed rows |
 | Window panel | Stable | `window` | Titled surface |
 | Tooltip | New | `tooltip` | Shows under the widget made just before it |

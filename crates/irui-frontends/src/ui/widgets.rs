@@ -60,6 +60,10 @@ pub(crate) struct WidgetState {
     pub(crate) panel_sizes: FastMap<NodeId, f32>,
     /// Auto-persisted table states keyed by table id.
     pub(crate) table_states: FastMap<NodeId, crate::table::TableState>,
+    /// In-progress text of `number_input` fields, keyed by field id.
+    pub(crate) number_buffers: FastMap<NodeId, String>,
+    /// Drag start (pointer x, value) for `drag_value`, keyed by widget id.
+    pub(crate) drag_values: FastMap<NodeId, (f32, f64)>,
     /// Floating subtrees built this frame: arena index, requested origin and
     /// whether clicks pass through (tooltips and drag ghosts).
     pub(crate) floating: Vec<(usize, Point, bool)>,
@@ -107,6 +111,7 @@ const POPUP_KEY: u64 = 0x504f_5055_5000;
 const BODY_KEY: u64 = 0x424f_4459_0000;
 const TIP_KEY: u64 = 0x5449_5000;
 const CTX_MENU_KEY: u64 = 0x4354_584d_454e;
+const VALUE_KEY: u64 = 0x4e55_4d5f_5641;
 const GHOST_KEY: u64 = 0x4748_4f53_5400;
 
 struct ChevronIcon {
@@ -160,6 +165,135 @@ impl CustomWidget for ChevronIcon {
             });
         }
     }
+}
+
+/// Spinning arc for [`Ui::spinner`]: `phase` 0..1 is one full turn. The
+/// phase is in the damage key, so the arc only repaints when it advances.
+struct SpinnerIcon {
+    phase: f32,
+    color: Color,
+}
+
+impl CustomWidget for SpinnerIcon {
+    fn measure(&self, _: Size) -> Size {
+        Size::new(16.0, 16.0)
+    }
+    fn damage_key(&self) -> u64 {
+        mix_u64(
+            self.color.to_argb() as u64,
+            (self.phase.to_bits() as u64) << 32,
+        )
+    }
+    fn paint(&self, rect: Rect, out: &mut Vec<DisplayItem>) {
+        let cx = rect.x + rect.w * 0.5;
+        let cy = rect.y + rect.h * 0.5;
+        let r = (rect.w.min(rect.h) * 0.5 - 2.0).max(2.0);
+        let start = self.phase * std::f32::consts::TAU;
+        let span = std::f32::consts::TAU * 0.75;
+        let segments = 12;
+        let mut prev: Option<Point> = None;
+        for i in 0..=segments {
+            let a = start + span * (i as f32 / segments as f32);
+            let (sin, cos) = a.sin_cos();
+            let p = Point::new(cx + cos * r, cy + sin * r);
+            if let Some(prev) = prev {
+                out.push(DisplayItem::Line {
+                    a: prev,
+                    b: p,
+                    width: 2.5,
+                    color: self.color,
+                });
+            }
+            prev = Some(p);
+        }
+    }
+}
+
+/// Moving segment for [`Ui::progress_indeterminate`].
+struct IndeterminateBar {
+    phase: f32,
+    fill: Color,
+    track: Color,
+}
+
+impl CustomWidget for IndeterminateBar {
+    fn measure(&self, avail: Size) -> Size {
+        Size::new(if avail.w > 0.0 { avail.w } else { 160.0 }, 8.0)
+    }
+    fn damage_key(&self) -> u64 {
+        mix_u64(
+            self.fill.to_argb() as u64,
+            ((self.phase.to_bits() as u64) << 32) | (self.track.to_argb() as u64).rotate_left(20),
+        )
+    }
+    fn paint(&self, rect: Rect, out: &mut Vec<DisplayItem>) {
+        let radius = rect.h * 0.5;
+        out.push(DisplayItem::Rect {
+            rect,
+            color: self.track,
+            radius,
+            border: None,
+        });
+        let seg_w = rect.w * 0.35;
+        let travel = (rect.w + seg_w).max(1.0);
+        let x = rect.x - seg_w + self.phase.rem_euclid(1.0) * travel;
+        // Clamp the segment to the track so it is clipped at both ends.
+        let x0 = x.max(rect.x);
+        let x1 = (x + seg_w).min(rect.right());
+        if x1 > x0 {
+            out.push(DisplayItem::Rect {
+                rect: Rect::new(x0, rect.y, x1 - x0, rect.h),
+                color: self.fill,
+                radius,
+                border: None,
+            });
+        }
+    }
+}
+
+/// `Some("This field is required")` when `value` is empty or all whitespace,
+/// for use with [`Ui::form_field`]'s `error` argument.
+pub fn required_error(value: &str) -> Option<&'static str> {
+    if value.trim().is_empty() {
+        Some("This field is required")
+    } else {
+        None
+    }
+}
+
+fn number_step(step: f64) -> f64 {
+    if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        1.0
+    }
+}
+
+/// `value` snapped to the `step` grid anchored at `lo`, clamped to `lo..=hi`.
+fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
+    if !value.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
+    snapped.clamp(lo, hi)
+}
+
+/// Decimal places needed to write `step` exactly (capped at 10), so values
+/// print as `0.25` / `2.5` / `3` rather than `0.30000000000000004`.
+fn number_decimals(step: f64) -> u32 {
+    let step = number_step(step);
+    (0..=10u32)
+        .find(|&d| ((step * 10f64.powi(d as i32)).fract()).abs() < 1e-9)
+        .unwrap_or(10)
+}
+
+fn format_number(value: f64, step: f64, suffix: &str) -> String {
+    format!(
+        "{:.*}{suffix}",
+        number_decimals(step) as usize,
+        value,
+        suffix = suffix
+    )
 }
 
 impl<M> Ui<'_, M> {
@@ -726,15 +860,24 @@ impl<M> Ui<'_, M> {
     /// decides what "selected" means.
     #[track_caller]
     pub fn radio(&mut self, text: impl AsRef<str>, selected: bool) -> bool {
+        self.radio_enabled(text.as_ref(), selected, true)
+    }
+
+    /// A radio button that cannot be clicked while `enabled` is false:
+    /// greyed out and exported as disabled.
+    #[track_caller]
+    pub fn radio_enabled(&mut self, text: impl AsRef<str>, selected: bool, enabled: bool) -> bool {
+        let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Checkbox);
-        let hit = self.activated(id);
-        self.push_node(
-            Kind::Checkbox,
-            text.as_ref(),
-            Style::default().radius(9.0),
-            0.0,
-            selected,
-        );
+        let hit = enabled && self.activated(id);
+        let mut s = Style::default().radius(9.0);
+        if !enabled {
+            s = s
+                .border(t.disabled_fill(t.accent))
+                .fg(t.disabled_fill(t.text));
+        }
+        let idx = self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, selected);
+        self.arena.get_mut(idx).set_disabled(!enabled);
         hit
     }
 
@@ -747,7 +890,20 @@ impl<M> Ui<'_, M> {
         value: T,
         text: impl AsRef<str>,
     ) -> bool {
-        let hit = self.radio(text.as_ref(), *current == value);
+        self.radio_value_enabled(current, value, text.as_ref(), true)
+    }
+
+    /// A bound radio button that cannot change `current` while `enabled`
+    /// is false.
+    #[track_caller]
+    pub fn radio_value_enabled<T: PartialEq>(
+        &mut self,
+        current: &mut T,
+        value: T,
+        text: impl AsRef<str>,
+        enabled: bool,
+    ) -> bool {
+        let hit = self.radio_enabled(text.as_ref(), *current == value, enabled);
         if hit && *current != value {
             *current = value;
             return true;
@@ -759,24 +915,40 @@ impl<M> Ui<'_, M> {
     /// or Enter. Returns true when it flipped.
     #[track_caller]
     pub fn toggle(&mut self, on: &mut bool, text: impl AsRef<str>) -> bool {
+        self.toggle_enabled(on, text.as_ref(), true)
+    }
+
+    /// A switch that cannot flip while `enabled` is false: greyed out, out
+    /// of the Tab ring, exported as disabled.
+    #[track_caller]
+    pub fn toggle_enabled(&mut self, on: &mut bool, text: impl AsRef<str>, enabled: bool) -> bool {
         let text = text.as_ref();
         let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Container);
-        let hit = self.activated(id) | self.key_activated(id);
+        let hit = enabled && (self.activated(id) | self.key_activated(id));
         if hit {
             *on = !*on;
         }
         let (state, focused) = (*on, *self.focus == Some(id));
         let row = Style::default().row().gap(t.space_md).align(Align::Center);
         self.container(row, |ui| {
+            // The row container is this switch's node: mark it disabled so
+            // the accessibility tree reports the state.
+            let outer = ui.stack.last().expect("ui has a root").arena_idx;
+            ui.arena.get_mut(outer).set_disabled(!enabled);
+            let track_fill = if state { t.accent } else { t.track };
             let mut track = Style::default()
                 .row()
                 .size(36.0, 20.0)
                 .radius(10.0)
                 .padding_all(2.0)
-                .bg(if state { t.accent } else { t.track })
+                .bg(if enabled {
+                    track_fill
+                } else {
+                    t.disabled_fill(track_fill)
+                })
                 .justify(if state { Justify::End } else { Justify::Start });
-            if focused {
+            if focused && enabled {
                 track = track.border(t.focus).border_width(1.5);
             }
             ui.container(track, |ui| {
@@ -787,7 +959,11 @@ impl<M> Ui<'_, M> {
                         .bg(Color::WHITE),
                 );
             });
-            ui.label(text);
+            if enabled {
+                ui.label(text);
+            } else {
+                ui.label_styled(text, Style::default().fg(t.disabled_fill(t.text)));
+            }
         });
         self.set_access(
             id,
@@ -801,6 +977,17 @@ impl<M> Ui<'_, M> {
     /// another tab changes it. Returns true when the selection changed.
     #[track_caller]
     pub fn tabs(&mut self, selected: &mut usize, labels: &[impl AsRef<str>]) -> bool {
+        self.tabs_enabled(selected, labels, true)
+    }
+
+    /// Tabs that cannot change `selected` while `enabled` is false.
+    #[track_caller]
+    pub fn tabs_enabled(
+        &mut self,
+        selected: &mut usize,
+        labels: &[impl AsRef<str>],
+        enabled: bool,
+    ) -> bool {
         let t = self.ext.theme;
         let mut changed = false;
         let bar = Style::default()
@@ -818,7 +1005,11 @@ impl<M> Ui<'_, M> {
                     Style::default().bg(Color::TRANSPARENT).fg(t.text)
                 };
                 ui.key(i as u64);
-                if ui.add(Button::new(label.as_ref()).style(s)).clicked() && *selected != i {
+                if ui
+                    .add(Button::new(label.as_ref()).style(s).enabled(enabled))
+                    .clicked()
+                    && *selected != i
+                {
                     *selected = i;
                     changed = true;
                 }
@@ -954,9 +1145,26 @@ impl<M> Ui<'_, M> {
     /// changed.
     #[track_caller]
     pub fn combo_box(&mut self, selected: &mut usize, options: &[impl AsRef<str>]) -> bool {
+        self.combo_box_enabled(selected, options, true)
+    }
+
+    /// A drop-down list that cannot open while `enabled` is false.
+    #[track_caller]
+    pub fn combo_box_enabled(
+        &mut self,
+        selected: &mut usize,
+        options: &[impl AsRef<str>],
+        enabled: bool,
+    ) -> bool {
         let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Container);
-        let mut open = self.popup_state(id);
+        let mut open = enabled && self.popup_state(id);
+        if !enabled {
+            // Forget any open state so re-enabling starts closed, and do
+            // not register the trigger in the Tab ring.
+            self.set_mem(id, 0);
+            open = false;
+        }
         let current = options.get(*selected).map_or("", AsRef::as_ref);
         let trigger = Style::default()
             .row()
@@ -964,14 +1172,29 @@ impl<M> Ui<'_, M> {
             .gap(t.space_md)
             .padding(Edges::symmetric(10.0, 6.0))
             .radius(t.radius_md)
-            .bg(t.field)
-            .border(if open || *self.focus == Some(id) {
+            .bg(if enabled {
+                t.field
+            } else {
+                t.disabled_fill(t.field)
+            })
+            .border(if !enabled {
+                t.disabled_fill(t.border_strong)
+            } else if open || *self.focus == Some(id) {
                 t.focus.lerp(t.accent, 0.5)
             } else {
                 t.border_strong
             });
         self.container(trigger, |ui| {
-            ui.label_styled(current, Style::default().grow(1.0));
+            let outer = ui.stack.last().expect("ui has a root").arena_idx;
+            ui.arena.get_mut(outer).set_disabled(!enabled);
+            ui.label_styled(
+                current,
+                Style::default().grow(1.0).fg(if enabled {
+                    t.text
+                } else {
+                    t.disabled_fill(t.text)
+                }),
+            );
             ui.custom(
                 Box::new(ChevronIcon {
                     down: true,
@@ -1033,8 +1256,21 @@ impl<M> Ui<'_, M> {
     /// true when clicked, and closes the menu.
     #[track_caller]
     pub fn menu_item(&mut self, text: impl AsRef<str>) -> bool {
-        let s = self.item_style(false);
-        let hit = self.add(Button::new(text.as_ref()).style(s)).clicked();
+        self.menu_item_enabled(text.as_ref(), true)
+    }
+
+    /// A menu entry that cannot be picked while `enabled` is false (and so
+    /// does not close the menu).
+    #[track_caller]
+    pub fn menu_item_enabled(&mut self, text: impl AsRef<str>, enabled: bool) -> bool {
+        let t = self.ext.theme;
+        let mut s = self.item_style(false);
+        if !enabled {
+            s = s.fg(t.disabled_fill(t.text));
+        }
+        let hit = self
+            .add(Button::new(text.as_ref()).style(s).enabled(enabled))
+            .clicked();
         if hit {
             self.ext.close_popup = true;
         }
@@ -1150,6 +1386,301 @@ impl<M> Ui<'_, M> {
     /// The payload key of the drag in progress, if any.
     pub fn dragging(&self) -> Option<u64> {
         self.ext.drag.filter(|d| d.active).map(|d| d.key)
+    }
+
+    /// A labelled form field: `label` (with a danger `*` when `required`),
+    /// then your control built by `f`, then `error` in the danger color or,
+    /// failing that, `help` in muted text. Pass
+    /// `Some(required_error(&value).unwrap_or(""))` filtering as needed, or
+    /// any `Option<&str>` you computed from your validation. It is read
+    /// before `f` runs, so on the frame a value changes it still shows the
+    /// previous frame's verdict and clears on the next frame.
+    ///
+    /// ```ignore
+    /// ui.form_field("Email", Some("We never share it"), email_error, true, |ui| {
+    ///     ui.text_input(&mut m.email, "you@example.com", Style::default());
+    /// });
+    /// ```
+    #[track_caller]
+    pub fn form_field(
+        &mut self,
+        label: impl AsRef<str>,
+        help: Option<&str>,
+        error: Option<&str>,
+        required: bool,
+        f: impl FnOnce(&mut Self),
+    ) {
+        let t = self.ext.theme;
+        let label = label.as_ref();
+        let col = Style::default().gap(t.space_sm);
+        self.column(col, |ui| {
+            ui.row(Style::default().gap(2.0).align(Align::Center), |ui| {
+                let fg = if error.is_some() { t.danger } else { t.text };
+                ui.label_styled(label, Style::default().fg(fg));
+                if required {
+                    ui.label_styled("*", Style::default().fg(t.danger));
+                }
+            });
+            f(ui);
+            if let Some(error) = error {
+                ui.label_styled(
+                    error,
+                    Style::default().fg(t.danger).font_size(t.font_size_sm),
+                );
+            } else if let Some(help) = help {
+                ui.label_styled(
+                    help,
+                    Style::default().fg(t.text_muted).font_size(t.font_size_sm),
+                );
+            }
+        });
+    }
+
+    /// A numeric text field over `*value` with `[-]`/`[+]` stepper buttons:
+    /// typing parses on change (invalid intermediate text like `""` or
+    /// `"-"` is kept while focused and never assigned), button clicks and
+    /// external changes reformat the field to the `step` grid clamped to
+    /// `min..=max`. `suffix` (e.g. `"kg"`) is drawn after the field.
+    /// Returns `true` when `*value` changed.
+    #[track_caller]
+    pub fn number_input(
+        &mut self,
+        value: &mut f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        suffix: &str,
+        style: Style,
+    ) -> bool {
+        let (lo, hi) = (min.min(max), min.max(max));
+        let step = number_step(step);
+        let id = self.node_id_peek(Kind::TextInput);
+        // The stored text holds only while the value is the one it was made
+        // for; a value the app has changed since is shown afresh.
+        let seen = mix_u64(id, VALUE_KEY);
+        let unchanged = self.mem(seen) == value.to_bits();
+        let mut buf = self
+            .ext
+            .number_buffers
+            .remove(&id)
+            .filter(|_| unchanged)
+            .unwrap_or_else(|| format_number(snap_number(*value, lo, hi, step), step, ""));
+        let mut changed = false;
+        let mut text_changed = false;
+        let mut stepped = false;
+        let mut input = None;
+        let t = self.ext.theme;
+        self.row(
+            Style::default().row().gap(t.space_sm).align(Align::Center),
+            |ui| {
+                let btn = Style::default().padding(Edges::symmetric(10.0, 4.0));
+                if ui.add(Button::new("-").style(btn.clone())).clicked() {
+                    let nv = snap_number(*value - step, lo, hi, step);
+                    if nv != *value {
+                        *value = nv;
+                        changed = true;
+                        stepped = true;
+                    }
+                }
+                text_changed = ui.text_input(&mut buf, "", style);
+                // The field's own id, which is not `id`: it sits in this row.
+                input = ui.last_node_id();
+                if ui.add(Button::new("+").style(btn)).clicked() {
+                    let nv = snap_number(*value + step, lo, hi, step);
+                    if nv != *value {
+                        *value = nv;
+                        changed = true;
+                        stepped = true;
+                    }
+                }
+                if !suffix.is_empty() {
+                    ui.label(suffix);
+                }
+            },
+        );
+        if text_changed {
+            if let Ok(parsed) = buf.trim().parse::<f64>() {
+                if parsed.is_finite() {
+                    let nv = snap_number(parsed, lo, hi, step);
+                    if nv != *value {
+                        *value = nv;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        // While the field has focus, leave a half-typed "-" or "1." alone.
+        let typing = input.is_some() && *self.focus == input;
+        if stepped || (!text_changed && !typing) {
+            buf = format_number(snap_number(*value, lo, hi, step), step, "");
+        }
+        self.ext.number_buffers.insert(id, buf);
+        self.set_mem(seen, value.to_bits());
+        changed
+    }
+
+    /// A scrub-to-change numeric readout: drag horizontally (4 px per
+    /// `step`), or focus it (Tab) and use arrow keys (`Home`/`End` jump to
+    /// the ends). Values snap to the `step` grid clamped to `min..=max`.
+    /// Returns `true` when `*value` changed.
+    #[track_caller]
+    pub fn drag_value(
+        &mut self,
+        value: &mut f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        suffix: &str,
+        style: Style,
+    ) -> bool {
+        self.drag_value_enabled(value, min, max, step, suffix, style, true)
+    }
+
+    /// A [`drag_value`](Self::drag_value) that cannot change while
+    /// `enabled` is false.
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    pub fn drag_value_enabled(
+        &mut self,
+        value: &mut f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        suffix: &str,
+        style: Style,
+        enabled: bool,
+    ) -> bool {
+        let (lo, hi) = (min.min(max), min.max(max));
+        let step = number_step(step);
+        let t = self.ext.theme;
+        let id = self.node_id_peek(Kind::Container);
+        let focused = enabled && self.focus_register_passive(id);
+        let mut changed = false;
+        if enabled {
+            if self.focus_target == Some(id) && focused {
+                let target = match self.input.key {
+                    Some(KeyAction::Right | KeyAction::Up) => Some(*value + step),
+                    Some(KeyAction::Left | KeyAction::Down) => Some(*value - step),
+                    Some(KeyAction::Home) => Some(lo),
+                    Some(KeyAction::End) => Some(hi),
+                    _ => None,
+                };
+                if let Some(nv) = target.map(|v| snap_number(v, lo, hi, step)) {
+                    if nv != *value {
+                        *value = nv;
+                        changed = true;
+                    }
+                }
+            }
+            match self.pointer_drag(id, self.prev_rect(id)) {
+                Some((m, false)) => {
+                    self.ext.drag_values.insert(id, (m.x, *value));
+                }
+                Some((m, true)) => {
+                    if let Some(&(start_x, start_value)) = self.ext.drag_values.get(&id) {
+                        let steps = f64::from(((m.x - start_x) / 4.0).round());
+                        let nv = snap_number(start_value + steps * step, lo, hi, step);
+                        if nv != *value {
+                            *value = nv;
+                            changed = true;
+                        }
+                    }
+                }
+                None => {}
+            }
+            self.release_capture(id);
+        }
+        let text = format_number(snap_number(*value, lo, hi, step), step, suffix);
+        let mut field = Style::default()
+            .row()
+            .align(Align::Center)
+            .padding(Edges::symmetric(10.0, 6.0))
+            .radius(t.radius_md)
+            .bg(if enabled {
+                style.bg.unwrap_or(t.field)
+            } else {
+                t.disabled_fill(style.bg.unwrap_or(t.field))
+            })
+            .border(if enabled {
+                if focused {
+                    t.focus
+                } else {
+                    style.border.unwrap_or(t.border_strong)
+                }
+            } else {
+                t.disabled_fill(style.border.unwrap_or(t.border_strong))
+            });
+        if enabled {
+            field = field.cursor(CursorIcon::EwResize);
+        }
+        self.container(field, |ui| {
+            let outer = ui.stack.last().expect("ui has a root").arena_idx;
+            ui.arena.get_mut(outer).set_disabled(!enabled);
+            ui.label_styled(
+                text.as_str(),
+                Style::default().fg(if enabled {
+                    if style.fg == Style::DEFAULT_FG {
+                        t.text
+                    } else {
+                        style.fg
+                    }
+                } else {
+                    t.disabled_fill(t.text)
+                }),
+            );
+        });
+        self.set_access(id, AccessRole::Slider, text);
+        changed
+    }
+
+    /// A spinning arc showing unbounded work. `phase` is 0..1 for one full
+    /// turn; advance it from your own timer/signal and wake the app at frame
+    /// rate while it runs (a static phase draws a static arc and the app
+    /// still sleeps when idle). `style.fg` picks the arc color (theme accent
+    /// by default); `style` width/height size it, defaulting to 16x16.
+    #[track_caller]
+    pub fn spinner(&mut self, phase: f64, style: Style) {
+        let t = self.ext.theme;
+        let color = if style.fg == Style::DEFAULT_FG {
+            t.accent
+        } else {
+            style.fg
+        };
+        let phase = if phase.is_finite() {
+            phase.rem_euclid(1.0) as f32
+        } else {
+            0.0
+        };
+        self.custom(Box::new(SpinnerIcon { phase, color }), style);
+        self.set_access(
+            self.last_node_id().expect("spinner node"),
+            AccessRole::ProgressBar,
+            "Working",
+        );
+    }
+
+    /// An indeterminate progress bar: a segment sweeps the track as `phase`
+    /// advances 0..1 (advance it from your own timer/signal; see
+    /// [`spinner`](Self::spinner)). Width comes from `style` (default 160),
+    /// height is 8.
+    #[track_caller]
+    pub fn progress_indeterminate(&mut self, phase: f64, style: Style) {
+        let t = self.ext.theme;
+        let fill = style.bg.unwrap_or(t.accent);
+        let track = style.border.unwrap_or(t.track);
+        let phase = if phase.is_finite() {
+            phase.rem_euclid(1.0) as f32
+        } else {
+            0.0
+        };
+        let width = style.width.unwrap_or(160.0);
+        let style = style.width(width);
+        self.custom(Box::new(IndeterminateBar { phase, fill, track }), style);
+        self.set_access(
+            self.last_node_id().expect("progress node"),
+            AccessRole::ProgressBar,
+            "Working",
+        );
     }
 
     /// True when the widget made just before this call has keyboard focus.
@@ -1605,5 +2136,318 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(h.app.model.scroll.offset_y, 0.0);
+    }
+
+    #[derive(Default)]
+    struct Forms {
+        name: String,
+        password: String,
+        show_password: bool,
+        amount: f64,
+        qty: f64,
+        agree: bool,
+        wifi: bool,
+        locked_text: String,
+        tab: usize,
+        fruit: usize,
+        phase: f64,
+        slider: f64,
+    }
+    struct FormsApp;
+    impl Program for FormsApp {
+        type Model = Forms;
+        type Msg = ();
+        fn update(_: &mut Forms, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(m: &mut Forms, ui: &mut Ui<'_, ()>) {
+            ui.form_field(
+                "Email",
+                Some("We never share it"),
+                required_error(&m.name),
+                true,
+                |ui| {
+                    ui.text_input(&mut m.name, "you@example.com", Style::default());
+                },
+            );
+            ui.password_input_shown(
+                &mut m.password,
+                "Secret",
+                Style::default(),
+                m.show_password,
+                true,
+            );
+            ui.checkbox(&mut m.show_password, "Show password");
+            ui.checkbox_enabled(&mut m.agree, "Locked agree", false);
+            ui.text_input_enabled(&mut m.locked_text, "Locked", Style::default(), false);
+            ui.toggle_enabled(&mut m.wifi, "Locked Wi-Fi", false);
+            ui.tabs_enabled(&mut m.tab, &["One", "Two"], false);
+            ui.combo_box_enabled(&mut m.fruit, &["Apple", "Banana"], false);
+            ui.number_input(&mut m.amount, 0.0, 100.0, 0.5, "kg", Style::default());
+            ui.drag_value(&mut m.qty, 0.0, 10.0, 1.0, "", Style::default());
+            let (_, v) = ui.slider(m.slider, Style::default());
+            m.slider = v;
+            ui.spinner(m.phase, Style::default());
+            ui.progress_indeterminate(m.phase, Style::default());
+        }
+    }
+
+    #[test]
+    fn password_is_masked_in_scene_and_a11y_until_shown() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                password: "s3cret!".into(),
+                ..Forms::default()
+            },
+            VP,
+        );
+        h.frame(&FrameInput::default());
+        assert!(h.texts().contains(&"•••••••".to_owned()), "masked bullets");
+        assert!(!h.texts().contains(&"s3cret!".to_owned()));
+        let pw = h
+            .app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.role == AccessRole::TextInput && n.label == "•••••••")
+            .expect("password node in a11y tree");
+        assert!(!pw.disabled);
+        assert!(h.click_text("Show password"));
+        assert!(h.texts().contains(&"s3cret!".to_owned()), "revealed text");
+        // Typing into the masked field edits the real buffer at the caret.
+        assert!(h.click_text("Show password"));
+        h.click_text("•••••••");
+        h.type_text("x");
+        assert_eq!(h.app.model.password.len(), 8);
+        assert!(!h.texts().contains(&"s3cret!x".to_owned()));
+    }
+
+    #[test]
+    fn a_masked_password_cannot_be_copied_or_cut() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                password: "s3cret!".into(),
+                ..Forms::default()
+            },
+            VP,
+        );
+        h.frame(&FrameInput::default());
+        h.click_text("•••••••");
+        h.command(EditCommand::SelectAll);
+        for command in [EditCommand::Copy, EditCommand::Cut] {
+            h.command(command);
+            assert_eq!(h.app.take_copied_text(), None, "{command:?}");
+        }
+        assert_eq!(h.app.model.password, "s3cret!");
+
+        assert!(h.click_text("Show password"));
+        h.click_text("s3cret!");
+        h.command(EditCommand::SelectAll);
+        h.command(EditCommand::Copy);
+        assert_eq!(h.app.take_copied_text().as_deref(), Some("s3cret!"));
+    }
+
+    #[test]
+    fn a_number_can_be_typed_across_redraws() {
+        #[derive(Default)]
+        struct Typed(f64);
+        struct TypedApp;
+        impl Program for TypedApp {
+            type Model = Typed;
+            type Msg = ();
+            fn update(_: &mut Typed, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Typed, ui: &mut Ui<'_, ()>) {
+                ui.number_input(&mut m.0, -10.0, 10.0, 0.5, "", Style::default());
+            }
+        }
+        let mut h = TestHarness::<TypedApp>::new(Typed(3.0), VP);
+        h.frame(&FrameInput::default());
+        assert!(h.click_text("3.0"));
+        h.command(EditCommand::SelectAll);
+        for part in ["-", "4", ".", "5"] {
+            h.type_text(part);
+            h.frame(&FrameInput::default());
+        }
+        assert_eq!(h.app.model.0, -4.5);
+        assert!(h.texts().contains(&"-4.5".to_owned()), "{:?}", h.texts());
+    }
+
+    #[test]
+    fn form_field_shows_required_error_then_help() {
+        let mut h = TestHarness::<FormsApp>::new(Forms::default(), VP);
+        assert!(h.texts().contains(&"This field is required".to_owned()));
+        assert!(h.texts().contains(&"*".to_owned()));
+        assert!(!h.texts().contains(&"We never share it".to_owned()));
+        h.click_text("you@example.com");
+        h.type_text("a@b.c");
+        // The error was computed before the field ran this frame; the next
+        // frame sees the typed value and clears it.
+        h.frame(&FrameInput::default());
+        assert!(!h.texts().contains(&"This field is required".to_owned()));
+        assert!(h.texts().contains(&"We never share it".to_owned()));
+    }
+
+    #[test]
+    fn number_input_steppers_snap_and_keep_invalid_text() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                amount: 1.0,
+                ..Forms::default()
+            },
+            VP,
+        );
+        assert!(h.texts().contains(&"1.0".to_owned()));
+        assert!(h.texts().contains(&"kg".to_owned()));
+        assert!(h.click_text("+"));
+        assert_eq!(h.app.model.amount, 1.5);
+        assert!(h.click_text("-"));
+        assert_eq!(h.app.model.amount, 1.0);
+        // Typing a value snaps it to the 0.5 grid.
+        h.click_text("1.0");
+        h.command(EditCommand::SelectAll);
+        h.type_text("2.25");
+        assert_eq!(h.app.model.amount, 2.5);
+        // Invalid intermediate text is kept, never assigned.
+        h.command(EditCommand::SelectAll);
+        h.type_text("-");
+        assert_eq!(h.app.model.amount, 2.5);
+        // External change reformats the field once unfocused.
+        h.app.model.amount = 7.0;
+        h.click_text("Show password");
+        h.frame(&FrameInput::default());
+        assert!(h.texts().contains(&"7.0".to_owned()));
+    }
+
+    #[test]
+    fn drag_value_drags_and_takes_arrow_keys() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                qty: 2.0,
+                ..Forms::default()
+            },
+            VP,
+        );
+        let r = h.app.find_rect("2").expect("drag value readout");
+        let from = center(r);
+        h.drag(from, Point::new(from.x + 12.0, from.y));
+        assert_eq!(h.app.model.qty, 5.0, "12px at 4px per step of 1");
+        // Keyboard: tab to the slider-role node, then arrows/Home.
+        let node = h
+            .app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.role == AccessRole::Slider && n.label == "5")
+            .expect("drag value in a11y tree");
+        for _ in 0..24 {
+            if h.focused_access().is_some_and(|n| n.id == node.id) {
+                break;
+            }
+            h.press(KeyAction::Tab);
+        }
+        assert_eq!(h.focused_access().map(|n| n.id), Some(node.id));
+        h.press(KeyAction::Right);
+        assert_eq!(h.app.model.qty, 6.0);
+        h.press(KeyAction::Home);
+        assert_eq!(h.app.model.qty, 0.0);
+    }
+
+    #[test]
+    fn disabled_form_widgets_neither_change_nor_enable() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                agree: true,
+                wifi: true,
+                ..Forms::default()
+            },
+            VP,
+        );
+        h.click_text("Locked agree");
+        assert!(h.app.model.agree, "disabled checkbox did not flip");
+        let node = h.find_access(AccessRole::Button, "Locked agree").unwrap();
+        assert!(node.disabled, "checkbox exported as disabled");
+        h.click_text("Locked Wi-Fi");
+        assert!(h.app.model.wifi, "disabled toggle did not flip");
+        h.click_text("Two");
+        assert_eq!(h.app.model.tab, 0, "disabled tabs did not change");
+        h.click_text("Apple");
+        assert_eq!(h.app.model.fruit, 0);
+        assert!(
+            !h.texts().contains(&"Banana".to_owned()),
+            "disabled combo stayed closed"
+        );
+        h.click_text("Locked");
+        h.type_text("z");
+        assert_eq!(h.app.model.locked_text, "", "disabled field took no text");
+    }
+
+    #[test]
+    fn spinner_and_indeterminate_progress_repaint_only_when_phase_moves() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                phase: 0.25,
+                ..Forms::default()
+            },
+            VP,
+        );
+        assert!(
+            h.frame(&FrameInput::default()).skipped,
+            "static phase: idle frame is skipped"
+        );
+        h.app.model.phase = 0.5;
+        let stats = h.frame(&FrameInput::default());
+        assert!(!stats.skipped, "advanced phase repaints");
+        assert!(
+            h.app
+                .scene()
+                .iter()
+                .any(|i| matches!(i, DisplayItem::Line { .. })),
+            "spinner arc is painted"
+        );
+    }
+
+    #[test]
+    fn slider_and_checkbox_take_keyboard_input() {
+        let mut h = TestHarness::<FormsApp>::new(
+            Forms {
+                slider: 0.5,
+                ..Forms::default()
+            },
+            VP,
+        );
+        let slider_id = h
+            .app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.role == AccessRole::Slider && n.label.is_empty())
+            .expect("slider in a11y tree")
+            .id;
+        let check_id = h
+            .find_access(AccessRole::Button, "Show password")
+            .unwrap()
+            .id;
+        for _ in 0..32 {
+            if h.focused_access().is_some_and(|n| n.id == slider_id) {
+                break;
+            }
+            h.press(KeyAction::Tab);
+        }
+        assert_eq!(h.focused_access().map(|n| n.id), Some(slider_id));
+        h.press(KeyAction::Right);
+        assert!((h.app.model.slider - 0.55).abs() < 1e-9);
+        h.press(KeyAction::End);
+        assert_eq!(h.app.model.slider, 1.0);
+        h.press(KeyAction::Left);
+        assert!((h.app.model.slider - 0.95).abs() < 1e-9);
+        // Checkbox flips on Space once focused.
+        for _ in 0..32 {
+            if h.focused_access().is_some_and(|n| n.id == check_id) {
+                break;
+            }
+            h.press(KeyAction::Tab);
+        }
+        assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
+        h.press(KeyAction::Space);
+        assert!(h.app.model.show_password);
     }
 }

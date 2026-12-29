@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Form widgets: password fields, number inputs, a form-field wrapper with help
+  and error text, a spinner, and disabled states. A masked password cannot be
+  copied or cut.
+
 ### Fixed
 
 - A click on a drop-down or popup that covers part of a dialog or another

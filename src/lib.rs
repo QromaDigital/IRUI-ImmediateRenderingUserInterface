@@ -238,9 +238,9 @@ pub use irui_frontends::input::UiEventsInput;
 pub use irui_frontends::panels::{CentralPanel, SidePanel, SplitPane, TopBottomPanel};
 pub use irui_frontends::table::{Column, RowUi, SortOrder, Table, TableResponse, TableState};
 pub use irui_frontends::ui::{
-    required_error, AccessValue, App, BoundValue, FlightRecord, FrameInput, FrameStats, MemoCache,
-    Program, ScrollAreaState, ScrollController, Stats, TestHarness, TextView, Ui,
-    INTERNER_COMPACT_BYTES, ROOT_ID,
+    required_error, AccessValue, App, BoundValue, ButtonVariant, CheckState, FlightRecord,
+    FrameInput, FrameStats, MemoCache, Program, ScrollAreaState, ScrollController, Stats,
+    TestHarness, TextView, Ui, INTERNER_COMPACT_BYTES, ROOT_ID,
 };
 pub use irui_frontends::widget::{
     Button, Checkbox, Label, Response, ScrollArea, ScrollAreaOutput, Slider, TextEdit, Widget,

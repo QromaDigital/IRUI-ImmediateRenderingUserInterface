@@ -1688,11 +1688,7 @@ impl<M> Ui<'_, M> {
                         .border(if active { t.accent } else { t.border })
                         .radius(t.radius_sm)
                         .padding(Edges::symmetric(t.space_md, t.space_sm));
-                    if ui
-                        .add(Button::new(label.as_ref()).style(style))
-                        .clicked()
-                        && !active
-                    {
+                    if ui.add(Button::new(label.as_ref()).style(style)).clicked() && !active {
                         *selected = i;
                         changed = true;
                     }
@@ -1914,11 +1910,7 @@ impl<M> Ui<'_, M> {
                             bottom: t.space_sm,
                             left: t.space_md + indent,
                         });
-                    if ui
-                        .add(Button::new(title.as_ref()).style(style))
-                        .clicked()
-                        && !is_active
-                    {
+                    if ui.add(Button::new(title.as_ref()).style(style)).clicked() && !is_active {
                         *active = i;
                         changed = true;
                     }

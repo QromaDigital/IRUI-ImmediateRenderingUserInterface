@@ -1666,6 +1666,196 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A searchable drop-down selector. Opens a popup containing a filter
+    /// input and the options matching `filter` (case-insensitive substring).
+    /// Returns `true` when `*selected` changed.
+    #[track_caller]
+    pub fn searchable_combo_box(
+        &mut self,
+        selected: &mut usize,
+        filter: &mut String,
+        options: &[impl AsRef<str>],
+    ) -> bool {
+        let t = self.ext.theme;
+        let id = self.node_id_peek(Kind::Container);
+        let mut open = self.popup_state(id);
+        let current = options.get(*selected).map_or("", AsRef::as_ref);
+        let trigger = Style::default()
+            .row()
+            .gap(t.space_sm)
+            .align(Align::Center)
+            .padding(Edges::symmetric(10.0, 6.0))
+            .radius(t.radius_md)
+            .bg(t.surface)
+            .border(if open || *self.focus == Some(id) {
+                t.focus
+            } else {
+                t.border
+            });
+        self.container(trigger, |ui| {
+            ui.label(current);
+            ui.custom(
+                Box::new(ChevronIcon {
+                    down: true,
+                    color: t.text_muted,
+                }),
+                Style::default(),
+            );
+        });
+        self.set_access(id, AccessRole::Button, current);
+        let mut changed = false;
+        self.popup_below(id, &mut open, 180.0, |ui, open| {
+            ui.text_input(filter, "Filter…", Style::default().width(160.0));
+            let needle = filter.trim().to_lowercase();
+            for (i, opt) in options.iter().enumerate() {
+                let text = opt.as_ref();
+                if !needle.is_empty() && !text.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                ui.key(i as u64);
+                let s = ui.item_style(i == *selected);
+                if ui.add(Button::new(text).style(s)).clicked() {
+                    changed |= *selected != i;
+                    *selected = i;
+                    *open = false;
+                }
+            }
+        });
+        changed
+    }
+
+    /// A multi-select drop-down using checkboxes. `selected` has one entry per
+    /// option; returns `true` when any selection changed.
+    #[track_caller]
+    pub fn multi_select(
+        &mut self,
+        selected: &mut [bool],
+        options: &[impl AsRef<str>],
+        placeholder: impl AsRef<str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let id = self.node_id_peek(Kind::Container);
+        let mut open = self.popup_state(id);
+        let count = selected.iter().filter(|&&v| v).count();
+        let summary = if count == 0 {
+            placeholder.as_ref().to_owned()
+        } else {
+            format!("{count} selected")
+        };
+        let trigger = Style::default()
+            .row()
+            .gap(t.space_sm)
+            .align(Align::Center)
+            .padding(Edges::symmetric(10.0, 6.0))
+            .radius(t.radius_md)
+            .bg(t.surface)
+            .border(if open || *self.focus == Some(id) {
+                t.focus
+            } else {
+                t.border
+            });
+        self.container(trigger, |ui| {
+            ui.label(&summary);
+            ui.custom(
+                Box::new(ChevronIcon {
+                    down: true,
+                    color: t.text_muted,
+                }),
+                Style::default(),
+            );
+        });
+        self.set_access(id, AccessRole::Button, summary);
+        let mut changed = false;
+        self.popup_below(id, &mut open, 180.0, |ui, _open| {
+            for (i, (opt, flag)) in options.iter().zip(selected.iter_mut()).enumerate() {
+                ui.key(i as u64);
+                let prev = *flag;
+                ui.checkbox(flag, opt.as_ref());
+                changed |= *flag != prev;
+            }
+        });
+        changed
+    }
+
+    /// A slider over `min..=max` snapped to `step` with a live value label.
+    /// Returns `true` when `*value` changed.
+    #[track_caller]
+    pub fn slider_stepped(
+        &mut self,
+        value: &mut f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        label: impl AsRef<str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let span = (hi - lo).max(f64::EPSILON);
+        let step = number_step(step);
+        let cur = value.clamp(lo, hi);
+        let norm = ((cur - lo) / span).clamp(0.0, 1.0);
+        let mut changed = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let lbl = label.as_ref();
+            if !lbl.is_empty() {
+                ui.label(lbl);
+            }
+            let (moved, next_norm) = ui.slider(norm, Style::default().size(140.0, 20.0));
+            if moved {
+                let raw = lo + next_norm * span;
+                let snapped = (lo + ((raw - lo) / step).round() * step).clamp(lo, hi);
+                if (snapped - *value).abs() > 1e-12 {
+                    *value = snapped;
+                    changed = true;
+                }
+            }
+            ui.label_styled(
+                format!("{:.2}", value.clamp(lo, hi)),
+                Style::default().fg(t.text_muted),
+            );
+        });
+        changed
+    }
+
+    /// A modal confirmation dialog. Returns `Some(true)` on confirm,
+    /// `Some(false)` on cancel or Escape, and `None` while still open.
+    #[track_caller]
+    pub fn confirm_dialog(
+        &mut self,
+        title: impl AsRef<str>,
+        message: impl AsRef<str>,
+        confirm_label: impl AsRef<str>,
+        destructive: bool,
+    ) -> Option<bool> {
+        let t = self.ext.theme;
+        let mut decision = None;
+        if self.escape_pressed() {
+            decision = Some(false);
+        }
+        self.modal(title, |ui| {
+            ui.label(message.as_ref());
+            let actions = Style::default().row().gap(t.space_sm).justify(Justify::End);
+            ui.container(actions, |ui| {
+                if ui.add(Button::new("Cancel")).clicked() {
+                    decision = Some(false);
+                }
+                let style = if destructive {
+                    Style::default().bg(t.danger).fg(Color::WHITE)
+                } else {
+                    Style::default().bg(t.accent).fg(t.on_accent)
+                };
+                if ui
+                    .add(Button::new(confirm_label.as_ref()).style(style))
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+            });
+        });
+        decision
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2622,72 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn searchable_combo_multi_select_slider_stepped_and_confirm_dialog() {
+        #[derive(Default)]
+        struct M {
+            choice: usize,
+            filter: String,
+            multi: [bool; 3],
+            vol: f64,
+            confirm_open: bool,
+            decision: Option<bool>,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.searchable_combo_box(
+                        &mut m.choice,
+                        &mut m.filter,
+                        &["Apple", "Banana", "Cherry"],
+                    );
+                    ui.multi_select(&mut m.multi, &["A", "B", "C"], "Pick tags");
+                    ui.slider_stepped(&mut m.vol, 0.0, 10.0, 2.5, "Volume");
+                });
+                if m.confirm_open {
+                    if let Some(d) = ui.confirm_dialog("Delete?", "Cannot undo.", "Delete", true) {
+                        m.decision = Some(d);
+                        m.confirm_open = false;
+                    }
+                }
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(
+            M {
+                vol: 5.0,
+                confirm_open: true,
+                ..M::default()
+            },
+            VP,
+        );
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "5.00"));
+        assert!(h.texts().iter().any(|t| t == "Delete?"));
+        h.press(KeyAction::Escape);
+        assert_eq!(h.app.model.decision, Some(false));
+        assert!(!h.app.model.confirm_open);
+        h.frame(&FrameInput::default()); // settle modal close
+
+        // Open searchable combo and pick Cherry via filtering.
+        assert!(h.click_text("Apple"));
+        h.frame(&FrameInput::default());
+        h.type_text("che");
+        assert!(h.click_text("Cherry"));
+        assert_eq!(h.app.model.choice, 2);
+
+        // Open multi-select and toggle two items.
+        assert!(h.click_text("Pick tags"));
+        h.frame(&FrameInput::default());
+        assert!(h.click_text("A"));
+        assert!(h.click_text("C"));
+        assert_eq!(h.app.model.multi, [true, false, true]);
     }
 }

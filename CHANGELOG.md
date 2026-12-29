@@ -9,6 +9,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Form widgets: password fields, number inputs, a form-field wrapper with help
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.
+- Added `Ui::searchable_combo_box` (filterable dropdown), `Ui::multi_select`
+  (checkbox dropdown), `Ui::slider_stepped` (step snapping + value label), and
+  `Ui::confirm_dialog` (modal confirm/cancel with Escape support and
+  destructive styling).
 
 ### Fixed
 

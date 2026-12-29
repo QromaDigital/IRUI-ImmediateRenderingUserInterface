@@ -251,7 +251,12 @@ mod tests {
         reg.register("file.save", save.clone(), "Save", "").unwrap();
         // Global conflict.
         let err = reg
-            .register("other.save", KeyBinding::parse("ctrl+s").unwrap(), "Dup", "editor")
+            .register(
+                "other.save",
+                KeyBinding::parse("ctrl+s").unwrap(),
+                "Dup",
+                "editor",
+            )
             .unwrap_err();
         assert_eq!(err.existing_id, "file.save");
         assert_eq!(err.new_id, "other.save");

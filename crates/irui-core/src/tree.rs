@@ -357,10 +357,7 @@ pub struct AccessNode {
 /// Return every accessibility node whose bounds contain `point`, ordered from
 /// smallest area to largest (so the deepest/most specific widget comes first).
 pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode> {
-    let mut hits: Vec<&AccessNode> = nodes
-        .iter()
-        .filter(|n| n.rect.contains(point))
-        .collect();
+    let mut hits: Vec<&AccessNode> = nodes.iter().filter(|n| n.rect.contains(point)).collect();
     hits.sort_by(|a, b| {
         let aa = a.rect.w * a.rect.h;
         let ab = b.rect.w * b.rect.h;

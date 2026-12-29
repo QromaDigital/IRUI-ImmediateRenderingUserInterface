@@ -9,6 +9,7 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Form widgets: password fields, number inputs, a form-field wrapper with help
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.
+- Added `Ui::battery_indicator`, `Ui::signal_strength`, and `Ui::sparkline`.
 
 ### Fixed
 

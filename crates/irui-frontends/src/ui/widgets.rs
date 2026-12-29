@@ -1666,6 +1666,112 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A compact battery level indicator (`level` clamped to `0.0..=1.0`).
+    #[track_caller]
+    pub fn battery_indicator(&mut self, level: f32, charging: bool) {
+        let t = self.ext.theme;
+        let lvl = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill_color = if lvl < 0.2 && !charging {
+            t.danger
+        } else {
+            t.accent
+        };
+        let row = Style::default().row().gap(2.0).align(Align::Center);
+        self.container(row, |ui| {
+            let body = Style::default()
+                .size(28.0, 14.0)
+                .radius(2.0)
+                .border(t.border)
+                .padding_all(2.0)
+                .justify(Justify::Start);
+            ui.container(body, |ui| {
+                ui.container(
+                    Style::default()
+                        .size((24.0 * lvl).max(0.0), 10.0)
+                        .bg(fill_color)
+                        .radius(1.0),
+                    |_| {},
+                );
+            });
+            ui.container(
+                Style::default().size(3.0, 6.0).bg(t.border).radius(1.0),
+                |_| {},
+            );
+            let pct = (lvl * 100.0).round() as u32;
+            let txt = if charging {
+                format!("{pct}%+")
+            } else {
+                format!("{pct}%")
+            };
+            ui.label_styled(txt, Style::default().fg(t.text_muted).font_size(12.0));
+        });
+    }
+
+    /// A compact signal-strength bar indicator (`bars` filled out of `max_bars`).
+    #[track_caller]
+    pub fn signal_strength(&mut self, bars: usize, max_bars: usize) {
+        let t = self.ext.theme;
+        let max = max_bars.clamp(1, 8);
+        let filled = bars.min(max);
+        let row = Style::default().row().gap(2.0).align(Align::End);
+        self.container(row, |ui| {
+            for i in 0..max {
+                let h = 4.0 + (i as f32) * 3.0;
+                ui.container(
+                    Style::default().size(4.0, h).radius(1.0).bg(if i < filled {
+                        t.accent
+                    } else {
+                        t.track
+                    }),
+                    |_| {},
+                );
+            }
+        });
+    }
+
+    /// A compact bar sparkline over `values` (non-finite entries treated as 0).
+    #[track_caller]
+    pub fn sparkline(&mut self, values: &[f32], height: f32) {
+        let t = self.ext.theme;
+        let max_h = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            24.0
+        };
+        let peak = values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, f32::max);
+        let row = Style::default()
+            .row()
+            .gap(2.0)
+            .height(max_h)
+            .align(Align::End);
+        self.container(row, |ui| {
+            for &raw in values {
+                let v = if raw.is_finite() && raw > 0.0 {
+                    raw
+                } else {
+                    0.0
+                };
+                let bar_h = if peak > 0.0 {
+                    (v / peak * max_h).max(1.0)
+                } else {
+                    1.0
+                };
+                ui.container(
+                    Style::default().size(4.0, bar_h).radius(1.0).bg(t.accent),
+                    |_| {},
+                );
+            }
+        });
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2538,30 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn widgets_pack_6_battery_signal_and_sparkline() {
+        struct AppM;
+        impl Program for AppM {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.battery_indicator(0.75, true);
+                    ui.battery_indicator(f32::NAN, false);
+                    ui.signal_strength(3, 5);
+                    ui.sparkline(&[1.0, 4.0, f32::NAN, 2.0], 24.0);
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new((), Size::new(320.0, 240.0));
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "75%+"));
+        assert!(h.texts().iter().any(|t| t == "0%"));
+        assert!(h.frame(&FrameInput::default()).skipped);
     }
 }

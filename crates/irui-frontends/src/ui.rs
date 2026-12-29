@@ -4490,7 +4490,81 @@ pub struct TestHarness<P: Program> {
     /// The app under test.
     pub app: App<P>,
 }
+
+/// One configuration in a [`TestHarness::snapshot_matrix`] sweep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotCase {
+    /// Human-readable label for this matrix cell (e.g. `"desktop-dark-2x"`).
+    pub name: String,
+    /// Logical viewport size.
+    pub viewport: Size,
+    /// Light or dark theme mode.
+    pub theme: irui_core::theme::ThemeMode,
+    /// HiDPI scale factor (`> 0.0`).
+    pub scale: f32,
+}
+
+impl SnapshotCase {
+    /// Create a snapshot matrix case.
+    pub fn new(
+        name: impl Into<String>,
+        viewport: Size,
+        theme: irui_core::theme::ThemeMode,
+        scale: f32,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            viewport,
+            theme,
+            scale,
+        }
+    }
+}
+
+/// Summary recorded for one cell of [`TestHarness::snapshot_matrix`].
+#[derive(Debug, Clone)]
+pub struct SnapshotMatrixResult {
+    /// Case label.
+    pub name: String,
+    /// Frame stats returned when rendering this cell.
+    pub stats: FrameStats,
+    /// Number of nodes in the accessibility tree for this cell.
+    pub nodes: usize,
+}
+
 impl<P: Program> TestHarness<P> {
+    /// Render the app across every `case` (viewport × theme × scale), invoke
+    /// `check` for each rendered state, and restore the harness's original
+    /// viewport, theme, and scale factor afterward.
+    pub fn snapshot_matrix(
+        &mut self,
+        cases: &[SnapshotCase],
+        mut check: impl FnMut(&SnapshotCase, &TestHarness<P>),
+    ) -> Vec<SnapshotMatrixResult> {
+        let orig_vp = self.app.viewport;
+        let orig_theme = *self.app.theme();
+        let orig_scale = self.app.scale_factor();
+        let mut results = Vec::with_capacity(cases.len());
+        for case in cases {
+            self.app.set_theme(Theme::for_mode(case.theme));
+            self.app.set_scale_factor(case.scale);
+            self.app.resize(case.viewport);
+            let stats = self.app.frame(&FrameInput::default());
+            let nodes = self.app.accessibility_tree().len();
+            check(case, self);
+            results.push(SnapshotMatrixResult {
+                name: case.name.clone(),
+                stats,
+                nodes,
+            });
+        }
+        self.app.set_theme(orig_theme);
+        self.app.set_scale_factor(orig_scale);
+        self.app.resize(orig_vp);
+        self.app.frame(&FrameInput::default());
+        results
+    }
+
     /// A harness over a new app, with one idle frame already run.
     pub fn new(model: P::Model, viewport: Size) -> Self {
         let mut h = Self {
@@ -5067,6 +5141,53 @@ mod tests {
             app.set_scale_factor(bad);
             assert_eq!((app.scale_factor(), app.renderer.w), (1.0, 100));
         }
+    }
+
+    #[test]
+    fn snapshot_matrix_sweeps_and_restores_state() {
+        struct MatrixApp;
+        impl Program for MatrixApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.label("Matrix");
+            }
+        }
+        let mut h = TestHarness::<MatrixApp>::new((), Size::new(400.0, 300.0));
+        let cases = vec![
+            SnapshotCase::new(
+                "narrow-light-1x",
+                Size::new(320.0, 240.0),
+                irui_core::theme::ThemeMode::Light,
+                1.0,
+            ),
+            SnapshotCase::new(
+                "wide-dark-2x",
+                Size::new(640.0, 480.0),
+                irui_core::theme::ThemeMode::Dark,
+                2.0,
+            ),
+        ];
+        let mut seen = Vec::new();
+        let results = h.snapshot_matrix(&cases, |case, harness| {
+            seen.push((
+                case.name.clone(),
+                harness.app.viewport,
+                harness.app.theme().mode,
+                harness.app.scale_factor(),
+            ));
+        });
+        assert_eq!(results.len(), 2);
+        assert_eq!(seen[0].1, Size::new(320.0, 240.0));
+        assert_eq!(seen[0].2, irui_core::theme::ThemeMode::Light);
+        assert_eq!(seen[1].3, 2.0);
+        // Original state restored.
+        assert_eq!(h.app.viewport, Size::new(400.0, 300.0));
+        assert_eq!(h.app.theme().mode, irui_core::theme::ThemeMode::Dark);
+        assert_eq!(h.app.scale_factor(), 1.0);
     }
 
     #[cfg(feature = "taffy-layout")]

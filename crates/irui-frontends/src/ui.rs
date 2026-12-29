@@ -726,6 +726,8 @@ pub struct Ui<'a, M> {
     pub(crate) focus_target: Option<NodeId>,
     pub(crate) focusables: &'a mut Vec<NodeId>,
     focused_button: Option<usize>,
+    /// A focused checkbox, radio or slider, to be highlighted.
+    focused_control: Option<usize>,
     memo: &'a mut MemoCache,
     lazy_slots: Vec<u32>,
     built_regions: Vec<u32>,
@@ -1003,6 +1005,7 @@ impl<'a, M> Ui<'a, M> {
             focus_target,
             focusables,
             focused_button: None,
+            focused_control: None,
             memo,
             lazy_slots: Vec::new(),
             built_regions: Vec::new(),
@@ -1500,6 +1503,9 @@ impl<'a, M> Ui<'a, M> {
         };
         let idx = self.push_node(Kind::Checkbox, text, s, 0.0, *v);
         self.arena.get_mut(idx).set_disabled(!enabled);
+        if enabled && *self.focus == Some(id) {
+            self.focused_control = Some(idx);
+        }
         hit
     }
     /// A label bound to `sig`: when the signal changes, only this label repaints.
@@ -2410,6 +2416,9 @@ impl<'a, M> Ui<'a, M> {
         };
         let idx = self.push_node(Kind::Slider, "", style, v, false);
         self.arena.get_mut(idx).set_disabled(!enabled);
+        if enabled && *self.focus == Some(id) {
+            self.focused_control = Some(idx);
+        }
         (changed, v)
     }
 
@@ -4126,6 +4135,29 @@ impl<P: Program> App<P> {
                     n.style = new_sid;
                     n.own_hash = 0;
                 }
+            }
+            // Keyboard focus only: clicks do not focus these controls. The
+            // box, or the filled part of a slider, takes the focus colour.
+            if let Some(idx) = ui.focused_control {
+                let (kind, checked, sid) = {
+                    let n = ui.arena.get(idx);
+                    (n.kind, n.checked, n.style)
+                };
+                let t = ui.ext.theme;
+                let mut st = ui.styles.get(sid).clone();
+                if kind == Kind::Slider {
+                    // A slider's `bg` is its fill and `border` its track.
+                    st.bg = Some(t.focus);
+                } else {
+                    st.border = Some(t.focus);
+                    if !checked {
+                        st.bg = Some(st.bg.unwrap_or(t.control).lerp(t.focus, 0.45));
+                    }
+                }
+                let new_sid = ui.styles.intern(st);
+                let n = ui.arena.get_mut(idx);
+                n.style = new_sid;
+                n.own_hash = 0;
             }
             if ui.focus.is_some_and(|id| !ui.focusables.contains(&id)) {
                 *ui.focus = None;

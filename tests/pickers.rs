@@ -92,8 +92,7 @@ fn a_colour_is_picked_from_a_swatch_or_typed() {
         .app
         .accessibility_tree()
         .into_iter()
-        .filter(|n| n.role == AccessRole::TextInput)
-        .last()
+        .rfind(|n| n.role == AccessRole::TextInput)
         .expect("hex entry");
     assert_eq!(entry.label, "#30A46C");
     let at = Point::new(

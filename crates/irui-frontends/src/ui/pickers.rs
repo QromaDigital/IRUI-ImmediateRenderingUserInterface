@@ -353,7 +353,7 @@ impl<'a, M> Ui<'a, M> {
                             .size(CELL_W, CELL_H)
                             .padding(Edges::all(2.0))
                             .justify(Justify::Center);
-                        if ui.add(Button::new(&day.to_string()).style(style)).clicked() {
+                        if ui.add(Button::new(day.to_string()).style(style)).clicked() {
                             changed |= *date != this;
                             *date = this;
                             *open = false;

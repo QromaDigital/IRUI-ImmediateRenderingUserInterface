@@ -38,6 +38,62 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Optional per-interaction style overrides for a widget.
+///
+/// Precedence in [`Self::resolve`] is: `disabled` > `pressed` > `hover` >
+/// `focused` > `normal`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WidgetStateStyle {
+    /// Resting style.
+    pub normal: Style,
+    /// Override used when hovered.
+    pub hover: Option<Style>,
+    /// Override used when pressed / active.
+    pub pressed: Option<Style>,
+    /// Override used when keyboard-focused.
+    pub focused: Option<Style>,
+    /// Override used when disabled.
+    pub disabled: Option<Style>,
+}
+
+impl WidgetStateStyle {
+    /// Create a state style set with `normal` and no overrides.
+    pub const fn new(normal: Style) -> Self {
+        Self {
+            normal,
+            hover: None,
+            pressed: None,
+            focused: None,
+            disabled: None,
+        }
+    }
+
+    /// Resolve the active [`Style`] for the given interaction flags.
+    pub fn resolve(&self, hovered: bool, pressed: bool, focused: bool, disabled: bool) -> &Style {
+        if disabled {
+            if let Some(ref s) = self.disabled {
+                return s;
+            }
+        }
+        if pressed {
+            if let Some(ref s) = self.pressed {
+                return s;
+            }
+        }
+        if hovered {
+            if let Some(ref s) = self.hover {
+                return s;
+            }
+        }
+        if focused {
+            if let Some(ref s) = self.focused {
+                return s;
+            }
+        }
+        &self.normal
+    }
+}
+
 /// Design tokens for colors, corner radii, spacing and type sizes.
 ///
 /// Every field is public so an app can start from [`Theme::dark`] or
@@ -334,5 +390,26 @@ mod tests {
         .toggled();
         assert_eq!((t.mode, t.accent), (ThemeMode::Light, purple));
         assert_eq!(Theme::light().toggled(), Theme::dark());
+    }
+
+    #[test]
+    fn widget_state_style_precedence() {
+        let normal = Style::default().bg(Color::from_hex(0x111111));
+        let hover = Style::default().bg(Color::from_hex(0x222222));
+        let pressed = Style::default().bg(Color::from_hex(0x333333));
+        let focused = Style::default().bg(Color::from_hex(0x444444));
+        let disabled = Style::default().bg(Color::from_hex(0x555555));
+        let s = WidgetStateStyle {
+            normal: normal.clone(),
+            hover: Some(hover.clone()),
+            pressed: Some(pressed.clone()),
+            focused: Some(focused.clone()),
+            disabled: Some(disabled.clone()),
+        };
+        assert_eq!(s.resolve(false, false, false, false), &normal);
+        assert_eq!(s.resolve(false, false, true, false), &focused);
+        assert_eq!(s.resolve(true, false, true, false), &hover);
+        assert_eq!(s.resolve(true, true, true, false), &pressed);
+        assert_eq!(s.resolve(true, true, true, true), &disabled);
     }
 }

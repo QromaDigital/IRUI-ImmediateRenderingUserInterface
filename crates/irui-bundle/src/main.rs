@@ -637,11 +637,7 @@ fn format_check_report(pkg: &metadata::PackageInfo, json: bool) -> String {
         .as_ref()
         .and_then(|u| u.sparkle_pubkey.as_deref())
         .is_some();
-    let product = pkg
-        .config
-        .product_name
-        .as_deref()
-        .unwrap_or(&pkg.name);
+    let product = pkg.config.product_name.as_deref().unwrap_or(&pkg.name);
     if json {
         let escaped_name = pkg.name.replace('\\', "\\\\").replace('"', "\\\"");
         let escaped_product = product.replace('\\', "\\\\").replace('"', "\\\"");

@@ -27,6 +27,7 @@ const USAGE: &str = "usage: irui <command>
   replay <trace.json> <new-image> Replay the built-in counter; print its accessibility tree as JSON
   mcp [--attach <addr>]       Run the MCP server over stdio; --attach drives a running
                               app started with IRUI_AUTOMATION=1 (prints its address)
+  completions <shell>         Print shell completions (bash, zsh, fish, powershell)
   -h, --help                  Show this help
   -V, --version               Alias for version
 
@@ -516,6 +517,64 @@ fn run_screenshot(args: &[OsString]) -> Result<(), (u8, String)> {
     }
 }
 
+fn shell_completions(shell: &str) -> Result<&'static str, (u8, String)> {
+    match shell {
+        "bash" => Ok(r#"_irui_completions() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  if [[ ${COMP_CWORD} -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "new doctor version features inspect tree screenshot render replay mcp completions help" -- "$cur") )
+  elif [[ "${COMP_WORDS[1]}" == "completions" ]]; then
+    COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
+  fi
+}
+complete -F _irui_completions irui"#),
+        "zsh" => Ok(r#"#compdef irui
+_irui() {
+  local -a cmds
+  cmds=(
+    'new:Scaffold a new IRUI project'
+    'doctor:Check toolchain, features, and GPU readiness'
+    'version:Print the IRUI version'
+    'features:List compiled features'
+    'inspect:Inspect counter scene, trace, or running app'
+    'tree:Print the accessibility tree'
+    'screenshot:Capture a screenshot from a running app'
+    'render:Write the counter scene to an image'
+    'replay:Replay a trace and render an image'
+    'mcp:Run the MCP server over stdio'
+    'completions:Print shell completions'
+    'help:Show help'
+  )
+  if (( CURRENT == 2 )); then
+    _describe 'command' cmds
+  elif [[ $words[2] == completions ]]; then
+    compadd bash zsh fish powershell
+  fi
+}
+_irui"#),
+        "fish" => Ok(
+            r#"complete -c irui -f -n '__fish_use_subcommand' -a 'new doctor version features inspect tree screenshot render replay mcp completions help'
+complete -c irui -f -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'"#,
+        ),
+        "powershell" | "pwsh" => Ok(
+            r#"Register-ArgumentCompleter -Native -CommandName irui -ScriptBlock {
+  param($wordToComplete, $commandAst, $cursorPosition)
+  $cmds = @('new','doctor','version','features','inspect','tree','screenshot','render','replay','mcp','completions','help')
+  $elems = $commandAst.CommandElements
+  if ($elems.Count -le 2) {
+    $cmds | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+  } elseif ($elems[1].Value -eq 'completions') {
+    @('bash','zsh','fish','powershell') | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
+  }
+}"#,
+        ),
+        other => Err((
+            2,
+            format!("unknown shell {other:?}; expected bash, zsh, fish, or powershell"),
+        )),
+    }
+}
+
 fn dispatch(args: &[OsString]) -> Result<(), (u8, String)> {
     let Some((cmd, args)) = args.split_first() else {
         return Err((2, "a command is required".into()));
@@ -525,6 +584,15 @@ fn dispatch(args: &[OsString]) -> Result<(), (u8, String)> {
         .ok_or_else(|| (2, "command name must be valid UTF-8".into()))?;
     match cmd {
         "help" | "-h" | "--help" if args.is_empty() => output(USAGE),
+        "completions" => match args {
+            [shell] => {
+                let s = shell
+                    .to_str()
+                    .ok_or_else(|| (2, "shell name must be valid UTF-8".into()))?;
+                output(shell_completions(s)?)
+            }
+            _ => Err((2, "usage: irui completions <bash|zsh|fish|powershell>".into())),
+        },
         "new" => scaffold::run(args),
         "doctor" => doctor::run(args),
         "version" | "-V" | "--version" => {

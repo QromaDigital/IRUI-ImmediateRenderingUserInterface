@@ -4,8 +4,10 @@
 //! `Signal`s, whose change then wakes/redraws through the normal pipeline.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 /// Handle to a task spawned on an [`Executor`], used to cancel it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -68,6 +70,53 @@ impl Executor {
     }
 }
 
+/// Cooperative cancellation flag with optional parent propagation (`no_std + alloc`).
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    cancelled: Rc<Cell<bool>>,
+    parent: Option<Box<CancelToken>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    /// Create a fresh, uncancelled token.
+    pub fn new() -> Self {
+        Self {
+            cancelled: Rc::new(Cell::new(false)),
+            parent: None,
+        }
+    }
+
+    /// Create a child token that observes cancellation of `self` without
+    /// cancelling `self` when the child is cancelled.
+    pub fn child(&self) -> Self {
+        Self {
+            cancelled: Rc::new(Cell::new(false)),
+            parent: Some(Box::new(self.clone())),
+        }
+    }
+
+    /// Signal cancellation to this token and any children derived from it.
+    pub fn cancel(&self) {
+        self.cancelled.set(true);
+    }
+
+    /// Return `true` if this token or any ancestor has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        if self.cancelled.get() {
+            return true;
+        }
+        self.parent
+            .as_deref()
+            .is_some_and(CancelToken::is_cancelled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +137,24 @@ mod tests {
         assert_eq!((n.get(), ex.cancel(id)), (3, false));
         let id2 = ex.spawn("never", || false);
         assert!(ex.cancel(id2) && ex.step_all() == 0);
+    }
+
+    #[test]
+    fn cancel_token_propagates_down_only() {
+        let root = CancelToken::new();
+        let child = root.child();
+        let grandchild = child.child();
+        assert!(!root.is_cancelled());
+        assert!(!grandchild.is_cancelled());
+
+        child.cancel();
+        assert!(!root.is_cancelled());
+        assert!(child.is_cancelled());
+        assert!(grandchild.is_cancelled());
+
+        let sibling = root.child();
+        assert!(!sibling.is_cancelled());
+        root.cancel();
+        assert!(sibling.is_cancelled());
     }
 }

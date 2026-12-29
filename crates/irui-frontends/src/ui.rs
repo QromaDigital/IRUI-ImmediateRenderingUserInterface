@@ -4053,25 +4053,26 @@ impl<P: Program> App<P> {
             damage.add(vp_rect);
         }
         d.add_requested_damage(forced, &mut damage);
-        if hover_changed {
+        // This frame highlights from its own layout, which can put another
+        // button under a still pointer than the last layout had there.
+        let painted = Self::hover_in_flat(
+            input.mouse,
+            &d.cur_order,
+            d.arena.as_slice(),
+            &d.cur_rects,
+            &d.cur_lazy,
+            &d.memo.entries,
+        );
+        let painted_id = painted.map(|(id, _)| id);
+        if hover_changed || painted_id != d.last_hover {
             if let Some(r) = d.last_hover.and_then(|id| d.rect_of_id(id)) {
                 damage.add(r);
             }
-            let nh = Self::hover_in_flat(
-                input.mouse,
-                &d.cur_order,
-                d.arena.as_slice(),
-                &d.cur_rects,
-                &d.cur_lazy,
-                &d.memo.entries,
-            );
-            if let Some((_, r)) = nh {
+            if let Some((_, r)) = painted {
                 damage.add(r);
             }
-            d.last_hover = hover_now.or_else(|| nh.map(|(id, _)| id));
-        } else {
-            d.last_hover = hover_now;
         }
+        d.last_hover = painted_id;
 
         let mut stats = FrameStats {
             nodes: n_nodes + lazy_node_delta,

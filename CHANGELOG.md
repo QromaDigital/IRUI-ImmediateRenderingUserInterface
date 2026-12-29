@@ -6,6 +6,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Fixed
 
+- A button no longer stays highlighted after the pointer leaves, when a layout
+  change had moved it under a still pointer.
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
   driver is installed. Before, they failed with "no suitable GPU adapter".
 - Opening a GPU window on a machine with no graphics driver returns the new

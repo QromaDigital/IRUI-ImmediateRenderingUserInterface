@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-IRUI is pre-1.0 (`0.1.x`). Only the latest commit on the default
+IRUI is pre-1.0 (`0.2.x`). Only the latest commit on the default
 branch receives fixes; older milestone snapshots do not.
 
 ## Reporting a vulnerability
@@ -18,5 +18,8 @@ count as security-relevant reports here.
 
 ## Scope notes
 
-- `FrameInput` and interner inputs are treated as untrusted: no
-  length-prefixed parsing of external data exists in the core today.
+- `FrameInput` and interner inputs are treated as untrusted.
+- The optional crates parse data that may come from outside the program:
+  HTML and CSS, PNG images, LiveView messages, update feeds, manifests and
+  patches, and requests on the automation socket. A crash, hang or unbounded
+  memory use from crafted input in any of them is in scope.

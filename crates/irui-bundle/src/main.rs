@@ -61,6 +61,9 @@ USAGE:
   irui-bundle verify --feed <feed.json> --artifact <file> --channel <stable|beta|nightly>
                      [--pubkey <base64-pubkey>]
       Verifies a feed JSON and artifact offline against a minisign public key.
+
+  irui-bundle check [--package <name>] [--json true|false]
+      Validates [package.metadata.irui-bundle] and reports packaging readiness.
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -617,6 +620,46 @@ fn verify_command(args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn check_command(args: &Args) -> Result<(), CliError> {
+    let meta = cargo_metadata()?;
+    let pkg = metadata::select_package(&meta, args.get("package"))?;
+    let json = matches!(args.get("json"), Some("true") | Some("1"));
+    let report = format_check_report(&pkg, json);
+    println!("{report}");
+    Ok(())
+}
+
+fn format_check_report(pkg: &metadata::PackageInfo, json: bool) -> String {
+    let has_update = pkg.config.update.is_some();
+    let has_sparkle = pkg
+        .config
+        .update
+        .as_ref()
+        .and_then(|u| u.sparkle_pubkey.as_deref())
+        .is_some();
+    let product = pkg
+        .config
+        .product_name
+        .as_deref()
+        .unwrap_or(&pkg.name);
+    if json {
+        let escaped_name = pkg.name.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped_product = product.replace('\\', "\\\\").replace('"', "\\\"");
+        format!(
+            "{{\"package\":\"{escaped_name}\",\"version\":\"{}\",\"product_name\":\"{escaped_product}\",\"has_update_pubkey\":{has_update},\"has_sparkle_pubkey\":{has_sparkle}}}",
+            pkg.version
+        )
+    } else {
+        format!(
+            "OK: {} v{} (product: {product})\n  update pubkey: {}\n  sparkle pubkey: {}",
+            pkg.name,
+            pkg.version,
+            if has_update { "configured" } else { "missing" },
+            if has_sparkle { "configured" } else { "missing" },
+        )
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let raw = match raw.first().map(String::as_str) {
@@ -633,6 +676,7 @@ fn main() -> ExitCode {
             "sign" => sign_command(&args),
             "appcast" => appcast_command(&args),
             "verify" => verify_command(&args),
+            "check" => check_command(&args),
             "help" | "--help" | "-h" => {
                 print!("{HELP}");
                 Ok(())

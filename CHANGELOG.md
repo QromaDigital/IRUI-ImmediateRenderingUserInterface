@@ -10,6 +10,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.
   See [Packaging and auto-updates](docs/AUTOUPDATE.md).
+- `irui_core::keymap` adds `KeyBinding`, `ShortcutRegistry`, `ShortcutEntry`,
+  and `ShortcutConflict` with scope-aware conflict detection and hint formatting.
 - The new `irui-bundle` CLI packages installers, creates delta patches and
   signs update feeds. `irui new my-app --updatable` scaffolds an updatable app.
 - `irui::kit::update_banner` shows update progress with Install, Restart and

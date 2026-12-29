@@ -2265,6 +2265,32 @@ impl SpatialIndex {
             .filter(|id| rects.get(id).is_some_and(|r| r.contains(p)))
             .collect()
     }
+
+    /// Deduplicated node ids whose rects intersect `area`, topmost (latest
+    /// paint order) first. Useful for damage intersection and viewport culling.
+    pub fn query_rect(&self, area: Rect, rects: &FastMap<NodeId, Rect>) -> Vec<NodeId> {
+        if area.is_empty() {
+            return Vec::new();
+        }
+        let x0 = floorf(area.x / self.cell) as i32;
+        let x1 = floorf((area.right() - 0.01) / self.cell) as i32;
+        let y0 = floorf(area.y / self.cell) as i32;
+        let y1 = floorf((area.bottom() - 0.01) / self.cell) as i32;
+        let mut cand: Vec<(usize, NodeId)> = self.large.clone();
+        for cx in x0..=x1 {
+            for cy in y0..=y1 {
+                if let Some(bucket) = self.map.get(&(cx, cy)) {
+                    cand.extend_from_slice(bucket);
+                }
+            }
+        }
+        cand.sort_by_key(|e| core::cmp::Reverse(e.0));
+        cand.dedup_by_key(|e| e.0);
+        cand.into_iter()
+            .map(|(_, id)| id)
+            .filter(|id| rects.get(id).is_some_and(|r| !r.intersect(area).is_empty()))
+            .collect()
+    }
 }
 
 /// Reusable, zero-allocation-query uniform-grid spatial index over flat arena
@@ -2986,6 +3012,20 @@ pub fn build_scene_ex_vp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_index_query_rect_intersects_and_dedups() {
+        let mut rects = FastMap::default();
+        rects.insert(1, Rect::new(0.0, 0.0, 200.0, 200.0)); // spans multiple cells
+        rects.insert(2, Rect::new(100.0, 100.0, 80.0, 80.0));
+        rects.insert(3, Rect::new(500.0, 500.0, 40.0, 40.0));
+        let ix = SpatialIndex::build(&rects, &[1, 2, 3]);
+        let hits = ix.query_rect(Rect::new(50.0, 50.0, 100.0, 100.0), &rects);
+        assert_eq!(hits, [2, 1]);
+        assert!(ix
+            .query_rect(Rect::new(0.0, 0.0, 0.0, 10.0), &rects)
+            .is_empty());
+    }
 
     #[test]
     fn flat_diff_detects_moved_and_changed_lazy_regions() {

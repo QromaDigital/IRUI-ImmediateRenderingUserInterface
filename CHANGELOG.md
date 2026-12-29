@@ -10,6 +10,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - With a tab focused, Left, Right, Home and End move between tabs. With a
   drop-down focused, Up, Down, Home and End change the choice.
 - A focused checkbox, radio button or slider is drawn in the focus colour.
+- Open menu buttons support Up, Down, Home and End navigation across enabled
+  menu items, and focused tabs and drop-downs support case-insensitive
+  typeahead.
 
 ### Added
 

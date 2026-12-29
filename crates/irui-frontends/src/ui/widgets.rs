@@ -29,6 +29,17 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Interaction returned by [`Ui::tree_item`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeItemEvent {
+    /// No interaction this frame.
+    None,
+    /// User toggled the expand/collapse chevron.
+    Toggled,
+    /// User selected the row label.
+    Selected,
+}
+
 impl ScrollAreaState {
     /// Maximum horizontal scroll offset based on last measured sizes.
     pub fn max_offset_x(&self) -> f32 {
@@ -1666,6 +1677,75 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// Render a single indented tree row with an optional disclosure toggle
+    /// (`has_children`) and selection highlight.
+    #[track_caller]
+    pub fn tree_item(
+        &mut self,
+        depth: usize,
+        label: &str,
+        expanded: &mut bool,
+        selected: bool,
+        has_children: bool,
+    ) -> TreeItemEvent {
+        let t = self.ext.theme;
+        let indent = (depth.min(8) as f32) * t.space_lg;
+        let mut ev = TreeItemEvent::None;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center)
+                .padding(Edges {
+                    top: 2.0,
+                    right: t.space_sm,
+                    bottom: 2.0,
+                    left: t.space_sm + indent,
+                })
+                .bg(if selected {
+                    t.surface_raised
+                } else {
+                    Color::rgba(0, 0, 0, 0)
+                }),
+            |ui| {
+                if has_children {
+                    let glyph = if *expanded { "v" } else { ">" };
+                    if ui
+                        .add(
+                            Button::new(glyph).style(
+                                Style::default()
+                                    .bg(Color::rgba(0, 0, 0, 0))
+                                    .fg(t.text_muted)
+                                    .padding(Edges::symmetric(4.0, 2.0)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        *expanded = !*expanded;
+                        ev = TreeItemEvent::Toggled;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, format!("Toggle {label}"));
+                    }
+                }
+                if ui
+                    .add(
+                        Button::new(label).style(
+                            Style::default()
+                                .bg(Color::rgba(0, 0, 0, 0))
+                                .fg(if selected { t.accent } else { t.text })
+                                .padding(Edges::symmetric(4.0, 2.0)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    ev = TreeItemEvent::Selected;
+                }
+            },
+        );
+        ev
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2512,45 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn tree_item_toggles_and_selects() {
+        struct State {
+            expanded: bool,
+            selected: bool,
+        }
+        struct TreeApp;
+        impl Program for TreeApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.tree_item(1, "src", &mut m.expanded, m.selected, true)
+                    == TreeItemEvent::Selected
+                {
+                    m.selected = true;
+                }
+            }
+        }
+        let mut h = TestHarness::<TreeApp>::new(
+            State {
+                expanded: false,
+                selected: false,
+            },
+            VP,
+        );
+        let toggle = h
+            .find_access(AccessRole::Button, "Toggle src")
+            .unwrap()
+            .rect;
+        h.click_at(center(toggle));
+        assert!(h.app.model.expanded);
+
+        let row = h.find_access(AccessRole::Button, "src").unwrap().rect;
+        h.click_at(center(row));
+        assert!(h.app.model.selected);
     }
 }

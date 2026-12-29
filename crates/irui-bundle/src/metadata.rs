@@ -189,6 +189,31 @@ pub fn select_package(
     }
 }
 
+impl BundleConfig {
+    /// Validate bundle metadata beyond schema parsing (identifier format,
+    /// update endpoint placeholders, and format-specific prerequisites).
+    pub fn validate(&self) -> Result<(), String> {
+        let id = self.identifier.trim();
+        if id.is_empty() || id.chars().any(char::is_whitespace) {
+            return Err("identifier must be non-empty and contain no whitespace".into());
+        }
+        if let Some(u) = &self.update {
+            if !u.endpoint.starts_with("https://") {
+                return Err("update.endpoint must use https://".into());
+            }
+            if !u.endpoint.contains("{channel}") || !u.endpoint.contains("{target}") {
+                return Err(
+                    "update.endpoint must contain both {channel} and {target} placeholders".into(),
+                );
+            }
+            if u.channels.is_empty() {
+                return Err("update.channels must list at least one channel".into());
+            }
+        }
+        check_formats(self, &self.formats)
+    }
+}
+
 /// Pre-flight checks that catch configuration mistakes before running a release build.
 pub fn check_formats(config: &BundleConfig, formats: &[String]) -> Result<(), String> {
     if config.icons.is_empty() && formats.iter().any(|f| f == "appimage") {
@@ -241,5 +266,58 @@ mod tests {
             select_package(&typo, None),
             Err(MetadataError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn validate_catches_bad_identifier_and_endpoint() {
+        let good = cargo_meta(serde_json::json!({
+            "identifier": "com.example.app",
+            "formats": ["nsis"],
+            "update": {
+                "pubkey": "RWQ",
+                "endpoint": "https://updates.example/{channel}/{target}.json",
+                "channels": ["stable"]
+            }
+        }));
+        assert!(select_package(&good, None)
+            .unwrap()
+            .config
+            .validate()
+            .is_ok());
+
+        let bad_id = cargo_meta(serde_json::json!({ "identifier": "has space" }));
+        assert!(select_package(&bad_id, None)
+            .unwrap()
+            .config
+            .validate()
+            .is_err());
+
+        let bad_http = cargo_meta(serde_json::json!({
+            "identifier": "com.example.app",
+            "update": {
+                "pubkey": "RWQ",
+                "endpoint": "http://insecure.example/{channel}/{target}.json",
+                "channels": ["stable"]
+            }
+        }));
+        assert!(select_package(&bad_http, None)
+            .unwrap()
+            .config
+            .validate()
+            .is_err());
+
+        let missing_ph = cargo_meta(serde_json::json!({
+            "identifier": "com.example.app",
+            "update": {
+                "pubkey": "RWQ",
+                "endpoint": "https://updates.example/latest.json",
+                "channels": ["stable"]
+            }
+        }));
+        assert!(select_package(&missing_ph, None)
+            .unwrap()
+            .config
+            .validate()
+            .is_err());
     }
 }

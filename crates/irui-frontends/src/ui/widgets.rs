@@ -29,6 +29,41 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Character class filter for [`Ui::validated_text_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFilter {
+    /// Allow all characters.
+    Any,
+    /// Allow only ASCII digits (`'0'..='9'`).
+    Digits,
+    /// Allow ASCII letters and digits.
+    AsciiAlphanumeric,
+    /// Allow ASCII letters, digits, `'_'`, `'-'`, and `'.'`.
+    Identifier,
+}
+
+impl InputFilter {
+    /// Return `true` if `ch` is permitted by this filter.
+    pub fn allows(self, ch: char) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Digits => ch.is_ascii_digit(),
+            Self::AsciiAlphanumeric => ch.is_ascii_alphanumeric(),
+            Self::Identifier => ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'),
+        }
+    }
+
+    /// Filter `raw` to characters allowed by this filter, truncated to
+    /// `max_chars` Unicode scalar values if provided.
+    pub fn sanitize(self, raw: &str, max_chars: Option<usize>) -> String {
+        let iter = raw.chars().filter(|&c| self.allows(c));
+        match max_chars {
+            Some(limit) => iter.take(limit).collect(),
+            None => iter.collect(),
+        }
+    }
+}
+
 impl ScrollAreaState {
     /// Maximum horizontal scroll offset based on last measured sizes.
     pub fn max_offset_x(&self) -> f32 {
@@ -1666,6 +1701,57 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A text input enforcing a character-class [`InputFilter`], optional
+    /// maximum length (in characters), and an inline validator hook returning
+    /// `Err(message)` when invalid. Returns `true` if `value` changed.
+    #[track_caller]
+    pub fn validated_text_input(
+        &mut self,
+        value: &mut String,
+        placeholder: &str,
+        filter: InputFilter,
+        max_chars: Option<usize>,
+        validate: impl FnOnce(&str) -> Result<(), &'static str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let sanitized_before = filter.sanitize(value, max_chars);
+        let mut changed = false;
+        if sanitized_before != *value {
+            *value = sanitized_before;
+            changed = true;
+        }
+        let error = validate(value).err();
+        let border = if error.is_some() {
+            t.danger
+        } else {
+            t.border_strong
+        };
+        let mut next = value.clone();
+        self.column(Style::default().direction(Direction::Column).gap(t.space_sm), |ui| {
+            let input_changed = ui.text_input(
+                &mut next,
+                placeholder,
+                Style::default()
+                    .bg(t.field)
+                    .fg(t.text)
+                    .border(border)
+                    .radius(t.radius_sm)
+                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+            );
+            if input_changed {
+                let sanitized = filter.sanitize(&next, max_chars);
+                if sanitized != *value {
+                    *value = sanitized;
+                    changed = true;
+                }
+            }
+            if let Some(msg) = error {
+                ui.label_styled(msg, Style::default().fg(t.danger));
+            }
+        });
+        changed
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2518,52 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn input_filter_and_validated_text_input() {
+        assert_eq!(InputFilter::Digits.sanitize("a1b2c3d4", Some(3)), "123");
+        assert_eq!(
+            InputFilter::AsciiAlphanumeric.sanitize("hi_there! 42", None),
+            "hithere42"
+        );
+        assert_eq!(
+            InputFilter::Identifier.sanitize("my-app_1.0!", None),
+            "my-app_1.0"
+        );
+
+        struct State {
+            code: String,
+        }
+        struct ValidApp;
+        impl Program for ValidApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let _ = ui.validated_text_input(
+                    &mut m.code,
+                    "PIN",
+                    InputFilter::Digits,
+                    Some(4),
+                    |s| {
+                        if s.len() == 4 {
+                            Ok(())
+                        } else {
+                            Err("Enter 4 digits")
+                        }
+                    },
+                );
+            }
+        }
+        let h = TestHarness::<ValidApp>::new(
+            State {
+                code: "12ab345".into(),
+            },
+            VP,
+        );
+        assert_eq!(h.app.model.code, "1234");
     }
 }

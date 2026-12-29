@@ -4,8 +4,19 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-autoupdate`: `HttpFetchConfig` and `HttpFetch::with_config` let callers
+  set request timeouts, extra headers (e.g. `Authorization`), and an HTTP/HTTPS
+  proxy. Appcast parsing now reads optional `sparkle:expiresAt`/`irui:expiresAt`,
+  `sparkle:rolloutPercent`/`irui:rolloutPercent`, and `irui:minVersion`.
+
 ### Fixed
 
+- `irui-autoupdate`: feed and appcast URLs whose file name is empty, `.`, `..`,
+  or contains path separators/control characters are now rejected with
+  `ManifestError::InvalidFileName`. Resumed HTTP 206 downloads verify that
+  `Content-Range` starts at the existing partial length before appending.
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
   driver is installed. Before, they failed with "no suitable GPU adapter".
 - Opening a GPU window on a machine with no graphics driver returns the new

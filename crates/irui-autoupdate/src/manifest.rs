@@ -180,6 +180,26 @@ fn file_name_of_url(url: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
+/// Ensures the file name derived from a feed URL cannot escape its staging
+/// directory or introduce invalid path characters on any OS.
+pub(crate) fn validate_file_name(url: &str) -> Result<(), ManifestError> {
+    let name = file_name_of_url(url);
+    let lower = name.to_ascii_lowercase();
+    let bad = name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || name
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b':'))
+        || lower.contains("%2f")
+        || lower.contains("%5c");
+    if bad {
+        return Err(ManifestError::InvalidFileName(name.to_owned()));
+    }
+    Ok(())
+}
+
 /// Errors produced while parsing or validating an update feed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -216,6 +236,9 @@ pub enum ManifestError {
     /// A SHA-256 digest was not 64 hex characters.
     #[error("invalid SHA-256 hex digest {0:?}")]
     InvalidSha256(String),
+    /// The file name extracted from a release or delta URL is empty or unsafe.
+    #[error("the update URL yields an unsafe file name {0:?}")]
+    InvalidFileName(String),
 }
 
 #[derive(Deserialize)]
@@ -334,6 +357,7 @@ pub fn parse_release(json: &str, requested: Channel) -> Result<Release, Manifest
     if !raw.url.starts_with("https://") {
         return Err(ManifestError::InsecureUrl(raw.url));
     }
+    validate_file_name(&raw.url)?;
     if raw.signature.trim().is_empty() {
         return Err(ManifestError::MissingSignature);
     }
@@ -356,6 +380,7 @@ pub fn parse_release(json: &str, requested: Channel) -> Result<Release, Manifest
         if !d.url.starts_with("https://") {
             return Err(ManifestError::InsecureUrl(d.url));
         }
+        validate_file_name(&d.url)?;
         if d.signature.trim().is_empty() {
             return Err(ManifestError::MissingSignature);
         }
@@ -460,5 +485,25 @@ mod tests {
             parse_release(&feed("stable", URL, "  ", "1.4.0"), Channel::Stable),
             Err(ManifestError::MissingSignature)
         );
+    }
+
+    #[test]
+    fn rejects_unsafe_file_names_in_urls() {
+        for bad in [
+            "https://x/dl/",
+            "https://x/dl/..",
+            "https://x/dl/.",
+            "https://x/dl/a%2fb.exe",
+            "https://x/dl/a%5Cb.exe",
+            "https://x/dl/C:evil.exe",
+            "https://x/dl/sub\\evil.exe",
+        ] {
+            let err =
+                parse_release(&feed("stable", bad, "sig", "1.4.0"), Channel::Stable).unwrap_err();
+            assert!(
+                matches!(err, ManifestError::InvalidFileName(_)),
+                "expected InvalidFileName for {bad}, got {err:?}"
+            );
+        }
     }
 }

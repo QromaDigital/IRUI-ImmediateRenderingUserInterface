@@ -12,7 +12,9 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use semver::Version;
 
-use crate::manifest::{Channel, Format, ManifestError, Release};
+use crate::manifest::{
+    parse_rfc3339_utc, validate_file_name, Channel, Format, ManifestError, Release,
+};
 use crate::verify::VerifyError;
 
 fn text_of(reader: &mut Reader<&[u8]>, end: &str) -> Result<String, ManifestError> {
@@ -52,6 +54,9 @@ struct Item {
     minimum_os: Option<String>,
     maximum_os: Option<String>,
     os: Option<String>,
+    expires_at: Option<String>,
+    rollout_percent: Option<String>,
+    min_version: Option<String>,
 }
 
 impl Item {
@@ -92,10 +97,34 @@ impl Item {
         if !url.starts_with("https://") {
             return Err(ManifestError::InsecureUrl(url));
         }
+        validate_file_name(&url)?;
         let signature = self
             .signature
             .filter(|s| !s.trim().is_empty())
             .ok_or(ManifestError::MissingSignature)?;
+        if let Some(ts) = &self.expires_at {
+            let _ = parse_rfc3339_utc(ts)?;
+        }
+        let rollout_percent = match self.rollout_percent {
+            Some(raw) => {
+                let pct: u8 = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| ManifestError::Json(format!("appcast rollout_percent: {raw}")))?;
+                if !(1..=100).contains(&pct) {
+                    return Err(ManifestError::InvalidRolloutPercent(pct));
+                }
+                Some(pct)
+            }
+            None => None,
+        };
+        let min_version = match self.min_version {
+            Some(raw) => Some(
+                Version::parse(raw.strip_prefix('v').unwrap_or(&raw))
+                    .map_err(|_| ManifestError::Version(raw))?,
+            ),
+            None => None,
+        };
         Ok(Release {
             version,
             channel,
@@ -105,9 +134,9 @@ impl Item {
             sha256: None,
             notes: self.notes,
             pub_date: self.pub_date,
-            expires_at: None,
-            min_version: None,
-            rollout_percent: None,
+            expires_at: self.expires_at,
+            min_version,
+            rollout_percent,
             yanked: false,
             revoked_versions: vec![],
             deltas: vec![],
@@ -186,6 +215,9 @@ fn parse_for_os(xml: &str, os_version: Option<&str>) -> Result<Vec<Release>, Man
                     "pubDate" => &mut it.pub_date,
                     "sparkle:minimumSystemVersion" => &mut it.minimum_os,
                     "sparkle:maximumSystemVersion" => &mut it.maximum_os,
+                    "sparkle:expiresAt" | "irui:expiresAt" => &mut it.expires_at,
+                    "sparkle:rolloutPercent" | "irui:rolloutPercent" => &mut it.rollout_percent,
+                    "irui:minVersion" => &mut it.min_version,
                     _ => continue,
                 };
                 if is_start {
@@ -296,5 +328,29 @@ mod tests {
             <key>CFBundleShortVersionString</key><string>1.2.0</string>
         </dict></plist>"#;
         assert_eq!(bundle_short_version(plist).as_deref(), Some("1.2.0"));
+    }
+
+    #[test]
+    fn parses_expiry_rollout_and_min_version() {
+        let cast = CAST.replace(
+            "<sparkle:version>1.2.0</sparkle:version>",
+            "<sparkle:version>1.2.0</sparkle:version>\
+             <irui:expiresAt>2027-06-01T00:00:00Z</irui:expiresAt>\
+             <irui:rolloutPercent>40</irui:rolloutPercent>\
+             <irui:minVersion>1.0.0</irui:minVersion>",
+        );
+        let rs = parse_appcast(&cast).unwrap();
+        assert_eq!(rs[0].expires_at.as_deref(), Some("2027-06-01T00:00:00Z"));
+        assert_eq!(rs[0].rollout_percent, Some(40));
+        assert_eq!(rs[0].min_version, Some(Version::new(1, 0, 0)));
+
+        let bad_rollout = CAST.replace(
+            "<sparkle:version>1.2.0</sparkle:version>",
+            "<sparkle:version>1.2.0</sparkle:version><irui:rolloutPercent>0</irui:rolloutPercent>",
+        );
+        assert_eq!(
+            parse_appcast(&bad_rollout),
+            Err(ManifestError::InvalidRolloutPercent(0))
+        );
     }
 }

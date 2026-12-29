@@ -38,6 +38,90 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Responsive width class derived from the logical viewport width.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Breakpoint {
+    /// Phone / narrow pane (`< 600` logical pixels).
+    Compact,
+    /// Tablet / split pane (`600..960`).
+    Medium,
+    /// Standard desktop window (`960..1440`).
+    Expanded,
+    /// Wide desktop / ultrawide (`>= 1440`).
+    Large,
+}
+
+impl Breakpoint {
+    /// Classify a logical viewport `width` into a responsive breakpoint.
+    pub const fn from_width(width: f32) -> Self {
+        if width < 600.0 {
+            Self::Compact
+        } else if width < 960.0 {
+            Self::Medium
+        } else if width < 1440.0 {
+            Self::Expanded
+        } else {
+            Self::Large
+        }
+    }
+}
+
+/// Spacing density preset for compact toolbars vs touch-friendly layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Density {
+    /// Tighter spacing and padding (`0.75x`).
+    Compact,
+    /// Default spacing (`1.0x`).
+    #[default]
+    Regular,
+    /// Roomier touch-friendly spacing (`1.25x`).
+    Comfortable,
+}
+
+impl Density {
+    /// Multiplier applied to spacing tokens.
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.75,
+            Self::Regular => 1.0,
+            Self::Comfortable => 1.25,
+        }
+    }
+}
+
+/// Hardware safe-area insets (notches, rounded corners, home indicators).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SafeAreaInsets {
+    /// Top inset in logical pixels.
+    pub top: f32,
+    /// Right inset in logical pixels.
+    pub right: f32,
+    /// Bottom inset in logical pixels.
+    pub bottom: f32,
+    /// Left inset in logical pixels.
+    pub left: f32,
+}
+
+impl SafeAreaInsets {
+    /// No insets on any edge.
+    pub const ZERO: Self = Self {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+
+    /// Convert to layout [`Edges`](crate::geom::Edges).
+    pub const fn to_edges(self) -> crate::geom::Edges {
+        crate::geom::Edges {
+            top: self.top,
+            right: self.right,
+            bottom: self.bottom,
+            left: self.left,
+        }
+    }
+}
+
 /// Design tokens for colors, corner radii, spacing and type sizes.
 ///
 /// Every field is public so an app can start from [`Theme::dark`] or
@@ -196,6 +280,17 @@ impl Theme {
         self.mode == ThemeMode::Dark
     }
 
+    /// Return a copy of this theme with spacing tokens scaled by `density`.
+    pub fn with_density(&self, density: Density) -> Self {
+        let f = density.factor();
+        Self {
+            space_sm: self.space_sm * f,
+            space_md: self.space_md * f,
+            space_lg: self.space_lg * f,
+            ..*self
+        }
+    }
+
     /// The same theme in the other mode, keeping a custom accent.
     /// Handy for a light/dark toggle.
     pub fn toggled(&self) -> Self {
@@ -334,5 +429,28 @@ mod tests {
         .toggled();
         assert_eq!((t.mode, t.accent), (ThemeMode::Light, purple));
         assert_eq!(Theme::light().toggled(), Theme::dark());
+    }
+
+    #[test]
+    fn breakpoints_density_and_safe_area() {
+        assert_eq!(Breakpoint::from_width(400.0), Breakpoint::Compact);
+        assert_eq!(Breakpoint::from_width(720.0), Breakpoint::Medium);
+        assert_eq!(Breakpoint::from_width(1280.0), Breakpoint::Expanded);
+        assert_eq!(Breakpoint::from_width(1920.0), Breakpoint::Large);
+
+        let base = Theme::dark();
+        let compact = base.with_density(Density::Compact);
+        let comfy = base.with_density(Density::Comfortable);
+        assert!(compact.space_md < base.space_md);
+        assert!(comfy.space_md > base.space_md);
+
+        let insets = SafeAreaInsets {
+            top: 24.0,
+            right: 0.0,
+            bottom: 34.0,
+            left: 0.0,
+        };
+        let e = insets.to_edges();
+        assert_eq!((e.top, e.bottom), (24.0, 34.0));
     }
 }

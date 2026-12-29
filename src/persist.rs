@@ -248,7 +248,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = {
         const ERROR_ACCESS_DENIED: i32 = 5;
         const ERROR_SHARING_VIOLATION: i32 = 32;
-        const RETRY_DELAYS_MS: [u64; 5] = [5, 10, 20, 40, 80];
+        const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 160];
 
         let mut temp = temp;
         for delay in RETRY_DELAYS_MS {

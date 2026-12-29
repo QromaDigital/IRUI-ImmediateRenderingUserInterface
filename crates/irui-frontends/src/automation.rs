@@ -383,19 +383,17 @@ fn run<P: Program>(
             Target::Node(n) if n.disabled => {
                 Err(format!("node {} ({:?}) is disabled", n.id, n.label))
             }
-            Target::Node(n) if n.role == AccessRole::Button && !app.is_custom_widget(n.id) => {
-                send_frames(
-                    app,
-                    frame,
-                    &[
-                        FrameInput {
-                            access_click: Some(n.id),
-                            ..Default::default()
-                        },
-                        idle,
-                    ],
-                )
-            }
+            Target::Node(n) if n.role.is_clickable() && !app.is_custom_widget(n.id) => send_frames(
+                app,
+                frame,
+                &[
+                    FrameInput {
+                        access_click: Some(n.id),
+                        ..Default::default()
+                    },
+                    idle,
+                ],
+            ),
             t => {
                 let p = t.point();
                 send_frames(
@@ -642,6 +640,19 @@ fn parse_node_id(v: &Value) -> Option<NodeId> {
 pub fn role_name(role: AccessRole) -> &'static str {
     match role {
         AccessRole::Button => "button",
+        AccessRole::CheckBox => "checkBox",
+        AccessRole::RadioButton => "radioButton",
+        AccessRole::Switch => "switch",
+        AccessRole::ComboBox => "comboBox",
+        AccessRole::Tab => "tab",
+        AccessRole::Menu => "menu",
+        AccessRole::MenuItem => "menuItem",
+        AccessRole::Dialog => "dialog",
+        AccessRole::Heading => "heading",
+        AccessRole::Link => "link",
+        AccessRole::List => "list",
+        AccessRole::Tree => "tree",
+        AccessRole::Table => "table",
         AccessRole::Slider => "slider",
         AccessRole::TextInput => "textInput",
         AccessRole::ProgressBar => "progressBar",
@@ -652,6 +663,19 @@ pub fn role_name(role: AccessRole) -> &'static str {
 fn parse_role(s: &str) -> Option<AccessRole> {
     [
         AccessRole::Button,
+        AccessRole::CheckBox,
+        AccessRole::RadioButton,
+        AccessRole::Switch,
+        AccessRole::ComboBox,
+        AccessRole::Tab,
+        AccessRole::Menu,
+        AccessRole::MenuItem,
+        AccessRole::Dialog,
+        AccessRole::Heading,
+        AccessRole::Link,
+        AccessRole::List,
+        AccessRole::Tree,
+        AccessRole::Table,
         AccessRole::Slider,
         AccessRole::TextInput,
         AccessRole::ProgressBar,
@@ -701,6 +725,23 @@ pub fn tree_json(nodes: &[AccessNode]) -> Value {
             }
             if let Some(value) = n.value {
                 node["value"] = value.into();
+            }
+            if let Some(expanded) = n.expanded {
+                node["expanded"] = expanded.into();
+            }
+            if let Some(selected) = n.selected {
+                node["selected"] = selected.into();
+            }
+            if n.invalid {
+                node["invalid"] = true.into();
+            }
+            if n.required {
+                node["required"] = true.into();
+            }
+            match n.live {
+                irui_core::tree::AccessLive::Off => {}
+                irui_core::tree::AccessLive::Polite => node["live"] = "polite".into(),
+                irui_core::tree::AccessLive::Assertive => node["live"] = "assertive".into(),
             }
             node
         })

@@ -951,7 +951,7 @@ impl<M> Ui<'_, M> {
         });
         self.set_access(
             id,
-            AccessRole::Button,
+            AccessRole::Switch,
             format!("{text}: {}", if state { "on" } else { "off" }),
         );
         hit
@@ -996,6 +996,10 @@ impl<M> Ui<'_, M> {
                 {
                     *selected = i;
                     changed = true;
+                }
+                if let Some(tid) = ui.last_node_id() {
+                    ui.set_access(tid, AccessRole::Tab, label.as_ref());
+                    ui.set_access_selected(tid, i == *selected);
                 }
             }
         });
@@ -1048,6 +1052,7 @@ impl<M> Ui<'_, M> {
             AccessRole::Button,
             format!("{title} ({})", if open { "expanded" } else { "collapsed" }),
         );
+        self.set_access_expanded(id, open);
         if open {
             self.next_key = Some(mix_u64(id, BODY_KEY));
             let body = Style::default().gap(t.space_md).padding(Edges {
@@ -1187,7 +1192,8 @@ impl<M> Ui<'_, M> {
                 Style::default(),
             );
         });
-        self.set_access(id, AccessRole::Button, current);
+        self.set_access(id, AccessRole::ComboBox, current);
+        self.set_access_expanded(id, open);
         let mut changed = false;
         self.popup_below(id, &mut open, 0.0, |ui, open| {
             for (i, opt) in options.iter().enumerate() {
@@ -1225,7 +1231,8 @@ impl<M> Ui<'_, M> {
                 Color::TRANSPARENT
             });
         self.container(trigger, |ui| ui.label(text));
-        self.set_access(id, AccessRole::Button, text);
+        self.set_access(id, AccessRole::Menu, text);
+        self.set_access_expanded(id, open);
         self.popup_below(id, &mut open, 160.0, |ui, open| {
             let outer = ui.ext.close_popup;
             ui.ext.close_popup = false;
@@ -1255,6 +1262,9 @@ impl<M> Ui<'_, M> {
         let hit = self
             .add(Button::new(text.as_ref()).style(s).enabled(enabled))
             .clicked();
+        if let Some(mid) = self.last_node_id() {
+            self.set_access(mid, AccessRole::MenuItem, text.as_ref());
+        }
         if hit {
             self.ext.close_popup = true;
         }
@@ -1837,7 +1847,7 @@ mod tests {
         assert_eq!(h.app.model.radio, 1);
         h.click_text("Wi-Fi");
         assert!(h.app.model.on);
-        assert!(h.find_access(AccessRole::Button, "Wi-Fi: on").is_some());
+        assert!(h.find_access(AccessRole::Switch, "Wi-Fi: on").is_some());
         h.click_text("Two");
         assert_eq!(h.app.model.tab, 1);
         assert!(!h.texts().contains(&"Hidden body".to_owned()));
@@ -1853,7 +1863,7 @@ mod tests {
     #[test]
     fn toggle_works_from_the_keyboard() {
         let mut h = TestHarness::<KitApp>::new(Kit::default(), VP);
-        let sw = h.find_access(AccessRole::Button, "Wi-Fi: off").unwrap();
+        let sw = h.find_access(AccessRole::Switch, "Wi-Fi: off").unwrap();
         // Tab until the switch has focus, then press Space.
         for _ in 0..8 {
             if h.focused_access().is_some_and(|n| n.id == sw.id) {
@@ -1943,9 +1953,9 @@ mod tests {
     #[test]
     fn opening_a_popup_does_not_shift_later_widget_ids() {
         let mut h = TestHarness::<KitApp>::new(Kit::default(), VP);
-        let before = h.find_access(AccessRole::Button, "Wi-Fi: off").unwrap().id;
+        let before = h.find_access(AccessRole::Switch, "Wi-Fi: off").unwrap().id;
         h.click_text("Apple");
-        let after = h.find_access(AccessRole::Button, "Wi-Fi: off").unwrap().id;
+        let after = h.find_access(AccessRole::Switch, "Wi-Fi: off").unwrap().id;
         assert_eq!(before, after);
     }
 
@@ -2308,7 +2318,7 @@ mod tests {
         );
         h.click_text("Locked agree");
         assert!(h.app.model.agree, "disabled checkbox did not flip");
-        let node = h.find_access(AccessRole::Button, "Locked agree").unwrap();
+        let node = h.find_access(AccessRole::CheckBox, "Locked agree").unwrap();
         assert!(node.disabled, "checkbox exported as disabled");
         h.click_text("Locked Wi-Fi");
         assert!(h.app.model.wifi, "disabled toggle did not flip");
@@ -2367,7 +2377,7 @@ mod tests {
             .expect("slider in a11y tree")
             .id;
         let check_id = h
-            .find_access(AccessRole::Button, "Show password")
+            .find_access(AccessRole::CheckBox, "Show password")
             .unwrap()
             .id;
         for _ in 0..32 {

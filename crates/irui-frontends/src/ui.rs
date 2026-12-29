@@ -704,6 +704,16 @@ impl PrevRects<'_> {
     }
 }
 
+/// Extra accessibility state exported alongside a node's role and label.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AccessState {
+    expanded: Option<bool>,
+    selected: Option<bool>,
+    invalid: bool,
+    required: bool,
+    live: irui_core::tree::AccessLive,
+}
+
 /// The view builder passed to [`Program::view`]: call widget methods in order to build this frame's tree.
 pub struct Ui<'a, M> {
     arena: &'a mut Arena<Node>,
@@ -717,6 +727,7 @@ pub struct Ui<'a, M> {
     viewport: Option<Size>,
     customs: &'a mut WidgetRegistry,
     access: &'a mut FastMap<NodeId, AccessInfo>,
+    access_state: FastMap<NodeId, AccessState>,
     pub(crate) capture: &'a mut Option<NodeId>,
     bindings: &'a mut Vec<(NodeId, BoundValue)>,
     signal_column: SignalColumn,
@@ -994,6 +1005,7 @@ impl<'a, M> Ui<'a, M> {
             viewport: None,
             customs,
             access,
+            access_state: FastMap::default(),
             capture,
             bindings,
             signal_column: SignalColumn::default(),
@@ -1174,6 +1186,44 @@ impl<'a, M> Ui<'a, M> {
                 label: label.into(),
             },
         );
+    }
+    /// Export the expanded/collapsed state of a node to assistive tech and agents.
+    pub fn set_access_expanded(&mut self, id: NodeId, expanded: bool) {
+        self.access_state.entry(id).or_default().expanded = Some(expanded);
+    }
+    /// Export the selected state of a tab, radio button or row to assistive tech and agents.
+    pub fn set_access_selected(&mut self, id: NodeId, selected: bool) {
+        self.access_state.entry(id).or_default().selected = Some(selected);
+    }
+    /// Export the validation error state of a form control.
+    pub fn set_access_invalid(&mut self, id: NodeId, invalid: bool) {
+        self.access_state.entry(id).or_default().invalid = invalid;
+    }
+    /// Export whether a form control requires a value.
+    pub fn set_access_required(&mut self, id: NodeId, required: bool) {
+        self.access_state.entry(id).or_default().required = required;
+    }
+    /// Mark a node as a live region for screen-reader announcements.
+    pub fn set_access_live(&mut self, id: NodeId, live: irui_core::tree::AccessLive) {
+        self.access_state.entry(id).or_default().live = live;
+    }
+    /// Mark the node built just before this call as invalid (validation error).
+    pub fn set_invalid_last(&mut self, invalid: bool) {
+        if let Some(id) = self.last_node_id() {
+            self.set_access_invalid(id, invalid);
+        }
+    }
+    /// Mark the node built just before this call as required.
+    pub fn set_required_last(&mut self, required: bool) {
+        if let Some(id) = self.last_node_id() {
+            self.set_access_required(id, required);
+        }
+    }
+    /// Mark the node built just before this call as a live region.
+    pub fn announce_last(&mut self, live: irui_core::tree::AccessLive) {
+        if let Some(id) = self.last_node_id() {
+            self.set_access_live(id, live);
+        }
     }
     #[inline]
     fn set_caret(&mut self, id: NodeId, caret: Option<TextCaret>) {
@@ -3091,6 +3141,7 @@ struct AppInner {
     scene_has_clips: bool,
     customs: WidgetRegistry,
     access_info: FastMap<NodeId, AccessInfo>,
+    access_state: FastMap<NodeId, AccessState>,
     hit_index: FlatSpatialIndex,
     hit_index_valid: bool,
     cpu_render: bool,
@@ -4012,6 +4063,7 @@ impl<P: Program> App<P> {
         d.scroll_offsets.clear();
         d.customs.clear();
         d.access_info.clear();
+        d.access_state.clear();
         d.bindings.clear();
         d.motion.pending.clear();
         d.last_damage.clear();
@@ -4113,6 +4165,7 @@ impl<P: Program> App<P> {
             ui.signal_column = std::mem::take(&mut d.signal_column);
             P::view(&mut self.model, &mut ui);
             d.signal_column = ui.signal_column;
+            d.access_state = std::mem::take(&mut ui.access_state);
             if let Some(idx) = ui.focused_button {
                 let (id, sid) = {
                     let n = ui.arena.get(idx);
@@ -4889,9 +4942,7 @@ impl<P: Program> TestHarness<P> {
     pub fn click_access(&mut self, id: NodeId) -> bool {
         match self.access_nodes().into_iter().find(|n| n.id == id) {
             Some(n) if n.disabled => return false,
-            Some(n)
-                if n.role == AccessRole::Button && !self.app.inner.customs.contains_key(&id) =>
-            {
+            Some(n) if n.role.is_clickable() && !self.app.inner.customs.contains_key(&id) => {
                 self.app.frame(&FrameInput {
                     access_click: Some(id),
                     ..Default::default()

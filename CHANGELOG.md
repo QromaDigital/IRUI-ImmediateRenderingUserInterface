@@ -10,6 +10,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   how far a slider or progress bar is filled, for screen readers and for agents
   using the automation port. `AccessNode` has two new fields, `checked` and
   `value`, so code that builds one by hand needs them.
+- Expanded accessibility roles (`CheckBox`, `RadioButton`, `Switch`,
+  `ComboBox`, `Tab`, `Menu`, `MenuItem`, `Dialog`, `Heading`, `Link`, `List`,
+  `Tree`, `Table`) and state export (`expanded`, `selected`, `invalid`,
+  `required`, `live`) to AccessKit and automation JSON.
 
 ### Added
 

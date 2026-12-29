@@ -71,7 +71,8 @@ impl AppInner {
         }
         let text = || self.interner.resolve(node.text).to_owned();
         Some(match node.kind {
-            Kind::Button | Kind::Checkbox => (AccessRole::Button, text()),
+            Kind::Button => (AccessRole::Button, text()),
+            Kind::Checkbox => (AccessRole::CheckBox, text()),
             Kind::Slider => (AccessRole::Slider, text()),
             Kind::Progress => (
                 AccessRole::ProgressBar,
@@ -110,6 +111,7 @@ impl AppInner {
                     .customs
                     .get(&id)
                     .is_some_and(|widget| widget.focusable());
+            let st = self.access_state.get(&id).copied().unwrap_or_default();
             emit(
                 AccessNode {
                     id,
@@ -123,6 +125,11 @@ impl AppInner {
                     checked: (node.kind == Kind::Checkbox).then_some(node.checked),
                     value: matches!(node.kind, Kind::Slider | Kind::Progress)
                         .then(|| node.value.clamp(0.0, 1.0)),
+                    expanded: st.expanded,
+                    selected: st.selected,
+                    invalid: st.invalid,
+                    required: st.required,
+                    live: st.live,
                 },
                 depth,
             );

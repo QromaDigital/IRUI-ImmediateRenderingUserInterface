@@ -241,7 +241,7 @@ fn widgets_harness_snapshot_and_button_accessibility() {
         (1, 1)
     );
     assert!(
-        h.find_access(AccessRole::Button, "agree").is_some()
+        h.find_access(AccessRole::CheckBox, "agree").is_some()
             && h.layout_snapshot().contains("agree")
     );
     let sr = kind_rect(&h.app, Kind::Slider);

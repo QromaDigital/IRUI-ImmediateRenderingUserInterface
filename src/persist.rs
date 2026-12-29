@@ -206,6 +206,72 @@ impl Store {
         Ok(true)
     }
 
+    /// Save `value` wrapped in a `$schema_version` envelope so future loads can
+    /// migrate older formats cleanly.
+    pub fn save_versioned<T: Serialize + ?Sized>(
+        &mut self,
+        key: &str,
+        version: u32,
+        value: &T,
+    ) -> Result<bool, PersistError> {
+        #[derive(Serialize)]
+        struct Envelope<'a, V: ?Sized> {
+            #[serde(rename = "$schema_version")]
+            version: u32,
+            data: &'a V,
+        }
+        self.save(
+            key,
+            &Envelope {
+                version,
+                data: value,
+            },
+        )
+    }
+
+    /// Load a schema-versioned document saved with [`save_versioned`](Self::save_versioned).
+    ///
+    /// - Returns `Ok(None)` when the file does not exist.
+    /// - Deserializes `data` directly when `$schema_version == current_version`.
+    /// - Calls `migrate(found_version, raw_value)` for older versions (passing `0`
+    ///   for unversioned legacy JSON files).
+    /// - Returns an error when the file has a newer version than `current_version`.
+    pub fn load_versioned<T: DeserializeOwned>(
+        &mut self,
+        key: &str,
+        current_version: u32,
+        migrate: impl FnOnce(u32, serde_json::Value) -> Result<T, PersistError>,
+    ) -> Result<Option<T>, PersistError> {
+        let Some(raw) = self.load::<serde_json::Value>(key)? else {
+            return Ok(None);
+        };
+        let path = self.path(key);
+        let found = raw
+            .get("$schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        match found {
+            Some(v) if v > current_version => Err(PersistError::Io(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("schema version {v} is newer than supported version {current_version}"),
+                ),
+            )),
+            Some(v) if v == current_version => {
+                let data = raw.get("data").cloned().unwrap_or(serde_json::Value::Null);
+                serde_json::from_value(data)
+                    .map(Some)
+                    .map_err(|e| PersistError::Format(path, e))
+            }
+            Some(v) => {
+                let data = raw.get("data").cloned().unwrap_or(raw);
+                migrate(v, data).map(Some)
+            }
+            None => migrate(0, raw).map(Some),
+        }
+    }
+
     /// Delete `key`'s file. Returns whether it existed.
     pub fn remove(&mut self, key: &str) -> Result<bool, PersistError> {
         let path = self.path(key);
@@ -445,5 +511,57 @@ mod tests {
         if let Some(d) = config_dir("irui-test") {
             assert_eq!(d.file_name().unwrap(), "irui-test");
         }
+    }
+
+    #[test]
+    fn versioned_store_round_trips_migrates_and_rejects_future_schema() {
+        #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+        struct V2 {
+            name: String,
+            count: u32,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path());
+        assert_eq!(
+            store
+                .load_versioned::<V2>("cfg", 2, |_, _| panic!("no file"))
+                .unwrap(),
+            None
+        );
+        // Save v1 and migrate to v2.
+        store
+            .save_versioned("cfg", 1, &serde_json::json!({"name": "irui"}))
+            .unwrap();
+        let migrated = store
+            .load_versioned("cfg", 2, |v, val| {
+                assert_eq!(v, 1);
+                Ok(V2 {
+                    name: val["name"].as_str().unwrap().to_owned(),
+                    count: 10,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            migrated,
+            V2 {
+                name: "irui".into(),
+                count: 10,
+            }
+        );
+        // Save v2 and load directly without calling migrate.
+        store.save_versioned("cfg", 2, &migrated).unwrap();
+        let loaded = store
+            .load_versioned::<V2>("cfg", 2, |_, _| panic!("should not migrate"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, migrated);
+        // Future version (v3) is rejected.
+        store
+            .save_versioned("cfg", 3, &serde_json::json!({}))
+            .unwrap();
+        assert!(store
+            .load_versioned::<V2>("cfg", 2, |_, _| panic!("should reject"))
+            .is_err());
     }
 }

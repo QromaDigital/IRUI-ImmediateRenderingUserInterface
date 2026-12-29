@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `persist::Store::save_versioned` and `Store::load_versioned` for JSON schema
+  versioning, legacy/older migration hooks, and rejecting newer schemas.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

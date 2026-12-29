@@ -120,6 +120,9 @@ impl AppInner {
                     focused: self.focus == Some(id),
                     disabled: node.is_disabled(),
                     focusable,
+                    checked: (node.kind == Kind::Checkbox).then_some(node.checked),
+                    value: matches!(node.kind, Kind::Slider | Kind::Progress)
+                        .then(|| node.value.clamp(0.0, 1.0)),
                 },
                 depth,
             );

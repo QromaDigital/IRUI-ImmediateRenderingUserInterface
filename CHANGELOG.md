@@ -4,6 +4,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Changed
+
+- The accessibility tree says whether a checkbox or radio button is ticked and
+  how far a slider or progress bar is filled, for screen readers and for agents
+  using the automation port. `AccessNode` has two new fields, `checked` and
+  `value`, so code that builds one by hand needs them.
+
 ### Added
 
 - Form widgets: password fields, number inputs, a form-field wrapper with help

@@ -685,7 +685,7 @@ pub fn tree_json(nodes: &[AccessNode]) -> Value {
         .iter()
         .zip(rows(nodes))
         .map(|(n, row)| {
-            json!({
+            let mut node = json!({
                 "row": row,
                 "id": n.id.to_string(),
                 "parent": n.parent.map(|p| p.to_string()),
@@ -695,7 +695,14 @@ pub fn tree_json(nodes: &[AccessNode]) -> Value {
                 "focused": n.focused,
                 "disabled": n.disabled,
                 "focusable": n.focusable,
-            })
+            });
+            if let Some(checked) = n.checked {
+                node["checked"] = checked.into();
+            }
+            if let Some(value) = n.value {
+                node["value"] = value.into();
+            }
+            node
         })
         .collect()
 }

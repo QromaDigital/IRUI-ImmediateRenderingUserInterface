@@ -53,6 +53,18 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
         R::Generic => accesskit::Role::GenericContainer,
     });
     node.set_label(n.label.clone());
+    if let Some(checked) = n.checked {
+        node.set_toggled(if checked {
+            accesskit::Toggled::True
+        } else {
+            accesskit::Toggled::False
+        });
+    }
+    if let Some(value) = n.value {
+        node.set_numeric_value(value);
+        node.set_min_numeric_value(0.0);
+        node.set_max_numeric_value(1.0);
+    }
     node.set_bounds(accesskit::Rect {
         x0: n.rect.x as f64,
         y0: n.rect.y as f64,

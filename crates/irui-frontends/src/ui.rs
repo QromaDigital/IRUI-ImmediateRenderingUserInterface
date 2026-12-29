@@ -178,6 +178,8 @@ pub struct FrameInput {
     pub ime_commit: Option<String>,
     /// Discrete key for this frame.
     pub key: Option<KeyAction>,
+    /// True when `key` came from an OS auto-repeat event (held key).
+    pub key_repeat: bool,
     /// Shift and word modifiers held with `key`, `backspace` or a click.
     pub mods: KeyMods,
     /// Full modifier state for application keyboard shortcuts.
@@ -1144,7 +1146,7 @@ impl<'a, M> Ui<'a, M> {
     /// True if the widget made just before this call has keyboard focus and
     /// Enter was pressed this frame.
     pub fn last_submitted(&self) -> bool {
-        self.last_focused() && self.input.key == Some(KeyAction::Enter)
+        self.last_focused() && !self.input.key_repeat && self.input.key == Some(KeyAction::Enter)
     }
     pub(crate) fn set_access(&mut self, id: NodeId, role: AccessRole, label: impl Into<String>) {
         self.access.insert(
@@ -2250,6 +2252,7 @@ impl<'a, M> Ui<'a, M> {
                 let focused = self.focus_register(id);
                 target
                     && focused
+                    && !self.input.key_repeat
                     && matches!(self.input.key, Some(KeyAction::Enter | KeyAction::Space))
             }
         };
@@ -5558,5 +5561,76 @@ mod tests {
         assert_eq!(h.app.cursor_icon(), CursorIcon::Text);
         h.frame(&FrameInput::default()); // mouse: None (CursorLeft)
         assert_eq!(h.app.cursor_icon(), CursorIcon::Default);
+    }
+
+    #[test]
+    fn held_enter_repeat_inserts_newline_but_does_not_activate_button() {
+        struct M {
+            clicks: usize,
+            submitted: usize,
+            text: String,
+        }
+        struct P;
+        impl Program for P {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default(), |ui| {
+                    if ui
+                        .add(crate::widget::Button::new("Go").focusable(true))
+                        .clicked()
+                    {
+                        m.clicks += 1;
+                    }
+                    ui.text_area(&mut m.text, "", Style::default());
+                    if ui.last_submitted() {
+                        m.submitted += 1;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<P>::new(
+            M {
+                clicks: 0,
+                submitted: 0,
+                text: "a".into(),
+            },
+            Size::new(320.0, 200.0),
+        );
+        // The button starts focused: initial Enter activates, repeated Enter is ignored.
+        h.press(KeyAction::Enter);
+        assert_eq!(h.app.model.clicks, 1);
+        h.frame(&FrameInput {
+            key: Some(KeyAction::Enter),
+            key_repeat: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            h.app.model.clicks, 1,
+            "repeated Enter must not re-click button"
+        );
+
+        // Focus the text area and send initial + repeated Enter.
+        h.press(KeyAction::Tab);
+        h.press(KeyAction::Enter);
+        assert_eq!(h.app.model.submitted, 1);
+        let len_after_first = h.app.model.text.len();
+        h.frame(&FrameInput {
+            key: Some(KeyAction::Enter),
+            key_repeat: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            h.app.model.submitted, 1,
+            "repeated Enter must not re-fire last_submitted"
+        );
+        assert_eq!(
+            h.app.model.text.len(),
+            len_after_first + 1,
+            "repeated Enter inserts a newline in text_area"
+        );
     }
 }

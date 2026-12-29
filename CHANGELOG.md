@@ -16,6 +16,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - A window that loses focus no longer keeps a held mouse button or modifier,
   a second `resumed` event no longer panics, and a GPU frame dropped by a
   lost or outdated surface is drawn again without waiting for input.
+- Held `Enter` key repeat now inserts newlines in multiline text fields while
+  still ignoring auto-repeat for button activation and form submission
+  (`FrameInput::key_repeat`).
 - Opening a GPU window on a machine with no graphics driver returns the new
   `GpuError::NoGraphicsDriver`, which says what to install, instead of an empty
   `CreateSurface` error.

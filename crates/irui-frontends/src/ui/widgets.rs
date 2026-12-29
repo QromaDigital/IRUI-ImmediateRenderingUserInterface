@@ -217,7 +217,10 @@ impl<M> Ui<'_, M> {
     pub(super) fn key_activated(&mut self, id: NodeId) -> bool {
         let target = self.focus_target == Some(id);
         let focused = self.focus_register_passive(id);
-        target && focused && matches!(self.input.key, Some(KeyAction::Enter | KeyAction::Space))
+        target
+            && focused
+            && !self.input.key_repeat
+            && matches!(self.input.key, Some(KeyAction::Enter | KeyAction::Space))
     }
 
     /// A smooth, pixel-level scrollable container for arbitrary content.

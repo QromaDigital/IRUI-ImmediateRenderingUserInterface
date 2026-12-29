@@ -56,6 +56,7 @@ pub use text_edit::{EditCommand, EditState, KeyMods, Motion, Segmenter, TextBuff
 pub use theme::{Theme, ThemeMode};
 pub use tree::{
     arrange_ex, build_scene_ex, build_scene_ex_vp, capture_subtree, diff, hash_subtree, measure,
-    measure_ex, AccessInfo, AccessNode, AccessRole, CustomWidget, Damage, Kind, LayoutCache, Node,
-    Retained, SpatialIndex, TextCaret, WidgetEvent, WidgetRegistry,
+    measure_ex, AccessDiff, AccessInfo, AccessNode, AccessRole, CustomWidget, Damage, Kind,
+    LayoutCache, Node, Retained, SpatialIndex, TextCaret, WidgetEvent, WidgetRegistry,
+    diff_access_trees,
 };

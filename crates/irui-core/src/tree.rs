@@ -354,6 +354,55 @@ pub struct AccessNode {
     pub focusable: bool,
 }
 
+/// Incremental delta between two accessibility tree snapshots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AccessDiff {
+    /// Nodes present in `next` that were not in `prev`.
+    pub added: Vec<AccessNode>,
+    /// Ids present in `prev` that are no longer in `next`.
+    pub removed: Vec<NodeId>,
+    /// Nodes present in both snapshots whose role, label, rect, parent, or
+    /// state flags changed.
+    pub updated: Vec<AccessNode>,
+}
+
+impl AccessDiff {
+    /// True when the accessibility tree is unchanged between snapshots.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.updated.is_empty()
+    }
+}
+
+/// Compute an O(n) incremental diff from `prev` to `next`.
+pub fn diff_access_trees(prev: &[AccessNode], next: &[AccessNode]) -> AccessDiff {
+    let mut old_by_id: FastMap<NodeId, &AccessNode> = FastMap::default();
+    for n in prev {
+        old_by_id.insert(n.id, n);
+    }
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    for n in next {
+        match old_by_id.remove(&n.id) {
+            None => added.push(n.clone()),
+            Some(old) => {
+                if old != n {
+                    updated.push(n.clone());
+                }
+            }
+        }
+    }
+    let removed = prev
+        .iter()
+        .filter(|n| old_by_id.contains_key(&n.id))
+        .map(|n| n.id)
+        .collect();
+    AccessDiff {
+        added,
+        removed,
+        updated,
+    }
+}
+
 /// Appends `child` to `parent`'s intrusive child list in `arena`.
 #[inline(always)]
 pub fn link_child(arena: &mut Arena<Node>, styles: &StyleTable, parent: usize, child: usize) {
@@ -2986,6 +3035,28 @@ pub fn build_scene_ex_vp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_access_trees_reports_added_removed_updated() {
+        let mk = |id, label: &str, focused| AccessNode {
+            id,
+            parent: None,
+            role: AccessRole::Button,
+            label: String::from(label),
+            rect: Rect::new(0.0, 0.0, 40.0, 20.0),
+            focused,
+            disabled: false,
+            focusable: true,
+        };
+        let prev = vec![mk(1, "Keep", false), mk(2, "Old", false), mk(3, "Gone", false)];
+        let next = vec![mk(1, "Keep", false), mk(2, "New", true), mk(4, "Added", false)];
+        let d = diff_access_trees(&prev, &next);
+        assert!(!d.is_empty());
+        assert_eq!(d.added.iter().map(|n| n.id).collect::<Vec<_>>(), [4]);
+        assert_eq!(d.removed, [3]);
+        assert_eq!(d.updated.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
+        assert!(diff_access_trees(&next, &next).is_empty());
+    }
 
     #[test]
     fn flat_diff_detects_moved_and_changed_lazy_regions() {

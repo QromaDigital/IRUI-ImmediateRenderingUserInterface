@@ -6,6 +6,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- Metamorphic A -> B -> A round-trip tests in `tests/metamorphic.rs` verifying
+  pixel and accessibility-tree identity across theme, resize, and state changes.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

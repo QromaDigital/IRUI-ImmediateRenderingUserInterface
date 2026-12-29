@@ -703,6 +703,40 @@ impl PrevRects<'_> {
     }
 }
 
+/// User accessibility and display preferences (OS dark/contrast/motion/text scale).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct A11yPrefs {
+    /// Prefer instant snaps over springs/transitions.
+    pub reduced_motion: bool,
+    /// Prefer higher-contrast borders and foreground colors.
+    pub high_contrast: bool,
+    /// User text scaling multiplier (`1.0` = default).
+    pub text_scale: f32,
+}
+
+impl Default for A11yPrefs {
+    fn default() -> Self {
+        Self {
+            reduced_motion: false,
+            high_contrast: false,
+            text_scale: 1.0,
+        }
+    }
+}
+
+impl A11yPrefs {
+    /// Scales `base` font size by `text_scale` (clamped to finite `0.5..=4.0`).
+    #[inline]
+    pub fn scaled_font_size(self, base: f32) -> f32 {
+        let scale = if self.text_scale.is_finite() {
+            self.text_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        base * scale
+    }
+}
+
 /// The view builder passed to [`Program::view`]: call widget methods in order to build this frame's tree.
 pub struct Ui<'a, M> {
     arena: &'a mut Arena<Node>,
@@ -1140,6 +1174,18 @@ impl<'a, M> Ui<'a, M> {
         let has_focus = !self.blocked_by_modal() && self.focus_target == Some(id);
         let had_focus = self.prev_focus == Some(id);
         (has_focus, has_focus && !had_focus, !has_focus && had_focus)
+    }
+    /// Moves keyboard focus to the widget created immediately before this call.
+    pub fn request_focus_last(&mut self) {
+        if let Some(id) = self.last_node_id() {
+            *self.focus = Some(id);
+            self.focus_target = Some(id);
+        }
+    }
+    /// Clears keyboard focus for this window.
+    pub fn focus_clear(&mut self) {
+        *self.focus = None;
+        self.focus_target = None;
     }
     /// True if the widget made just before this call has keyboard focus and
     /// Enter was pressed this frame.
@@ -5558,5 +5604,48 @@ mod tests {
         assert_eq!(h.app.cursor_icon(), CursorIcon::Text);
         h.frame(&FrameInput::default()); // mouse: None (CursorLeft)
         assert_eq!(h.app.cursor_icon(), CursorIcon::Default);
+    }
+
+    #[test]
+    fn a11y_prefs_and_focus_helpers() {
+        let prefs = A11yPrefs {
+            reduced_motion: true,
+            high_contrast: true,
+            text_scale: 1.5,
+        };
+        assert_eq!(prefs.scaled_font_size(14.0), 21.0);
+        let bad = A11yPrefs {
+            text_scale: f32::NAN,
+            ..A11yPrefs::default()
+        };
+        assert_eq!(bad.scaled_font_size(14.0), 14.0);
+
+        struct FocusApp;
+        impl Program for FocusApp {
+            type Model = (bool, bool, String, String);
+            type Msg = ();
+            fn update(_: &mut Self::Model, (): ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.text_input(&mut m.2, "First", Style::default());
+                if m.1 {
+                    ui.focus_clear();
+                }
+                ui.text_input(&mut m.3, "Second", Style::default());
+                if m.0 {
+                    ui.request_focus_last();
+                }
+            }
+        }
+        let mut h = TestHarness::<FocusApp>::new(
+            (true, false, String::new(), String::new()),
+            Size::new(320.0, 200.0),
+        );
+        h.frame(&FrameInput::default());
+        assert_eq!(
+            h.focused_access().map(|n| n.label),
+            Some("Second".to_owned())
+        );
     }
 }

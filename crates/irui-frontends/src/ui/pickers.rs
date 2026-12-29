@@ -400,7 +400,9 @@ impl<'a, M> Ui<'a, M> {
         };
         // Sliders do not stretch by themselves; give them the popup's width.
         let outer = self.prev_rect(id).map_or(240.0, |r| r.w.max(240.0));
-        let track = Style::default().width(outer - 2.0 * t.space_sm);
+        // A handle reaches past the end of its track, so inset the tracks.
+        let inset = Style::default().padding(Edges::symmetric(8.0, 0.0));
+        let track = Style::default().width(outer - 2.0 * t.space_sm - 16.0);
         self.popup_below(id, &mut open, 240.0, |ui, _| {
             let mut to = *color;
             ui.row(Style::default().gap(4.0), |ui| {
@@ -424,7 +426,10 @@ impl<'a, M> Ui<'a, M> {
             for (i, name) in ["Hue", "Saturation", "Brightness"].into_iter().enumerate() {
                 ui.label(name);
                 ui.key(i as u64);
-                let (moved, v) = ui.slider(hsv.part(i), track.clone());
+                let (mut moved, mut v) = (false, 0.0);
+                ui.container(inset.clone(), |ui| {
+                    (moved, v) = ui.slider(hsv.part(i), track.clone());
+                });
                 if moved {
                     hsv.0[i] = Hsv::store(v as f32);
                     to = hsv.color(to.a);
@@ -432,7 +437,10 @@ impl<'a, M> Ui<'a, M> {
             }
             ui.label("Opacity");
             ui.key(3);
-            let (moved, v) = ui.slider(to.a as f64 / 255.0, track.clone());
+            let (mut moved, mut v) = (false, 0.0);
+            ui.container(inset.clone(), |ui| {
+                (moved, v) = ui.slider(to.a as f64 / 255.0, track.clone());
+            });
             if moved {
                 to.a = (v * 255.0).round() as u8;
             }

@@ -42,6 +42,8 @@ struct Server {
     local: Option<App<CounterApp>>,
     /// Label and row of every node in the last tree the agent was shown, by id.
     seen: HashMap<String, Value>,
+    /// Previous full tree snapshot for `irui_diff`.
+    last_tree: Option<Vec<Value>>,
 }
 
 impl Server {
@@ -53,6 +55,7 @@ impl Server {
             remote,
             local: None,
             seen: HashMap::new(),
+            last_tree: None,
         }
     }
 
@@ -298,6 +301,24 @@ impl Server {
                 });
             }
             "irui_stats" => "stats",
+            "irui_diff" => {
+                let prev = self.last_tree.clone().unwrap_or_default();
+                return Some(match self.automation(json!({"cmd": "tree"})) {
+                    Ok(tree) => {
+                        let cur = tree["nodes"].as_array().cloned().unwrap_or_default();
+                        let diff = diff_trees(&prev, &cur);
+                        self.last_tree = Some(cur);
+                        let summary = format!(
+                            "diff: +{} added, -{} removed, ~{} changed",
+                            diff["added"].as_array().map_or(0, Vec::len),
+                            diff["removed"].as_array().map_or(0, Vec::len),
+                            diff["changed"].as_array().map_or(0, Vec::len),
+                        );
+                        tool_result(summary, structured.then_some(diff))
+                    }
+                    Err(e) => tool_error(&e),
+                });
+            }
             "irui_screenshot" => "screenshot",
             "irui_click" => "click",
             "irui_drag" => "drag",
@@ -316,20 +337,29 @@ impl Server {
             Err(e) => return Some(tool_error(&e)),
         };
         Some(match cmd {
-            "screenshot" => match screenshot_png(&reply) {
-                Ok(png) => {
-                    let mut r = json!({"content": [
-                        {"type": "image", "data": automation::base64_encode(&png), "mimeType": "image/png"},
-                        {"type": "text", "text": format!("{}x{} screenshot of the {}", reply["width"], reply["height"], self.target_name())}
-                    ], "isError": false});
-                    if structured {
-                        r["structuredContent"] =
-                            json!({"width": reply["width"], "height": reply["height"]});
+            "screenshot" => {
+                let crop = args
+                    .get("rect")
+                    .and_then(Value::as_array)
+                    .filter(|a| a.len() == 4)
+                    .map(|a| {
+                        let n = |i: usize| a[i].as_f64().unwrap_or(0.0);
+                        [n(0), n(1), n(2), n(3)]
+                    });
+                match screenshot_png(&reply, crop) {
+                    Ok((png, w, h)) => {
+                        let mut r = json!({"content": [
+                            {"type": "image", "data": automation::base64_encode(&png), "mimeType": "image/png"},
+                            {"type": "text", "text": format!("{w}x{h} screenshot of the {}", self.target_name())}
+                        ], "isError": false});
+                        if structured {
+                            r["structuredContent"] = json!({"width": w, "height": h});
+                        }
+                        r
                     }
-                    r
+                    Err(e) => tool_error(&e),
                 }
-                Err(e) => tool_error(&e),
-            },
+            }
             "stats" => tool_result(reply.to_string(), structured.then_some(reply)),
             "tree" => tool_result(tree_text(&reply["nodes"]), structured.then_some(reply)),
             _ => {
@@ -639,7 +669,52 @@ fn tree_text(nodes: &Value) -> String {
     out
 }
 
-fn screenshot_png(reply: &Value) -> Result<Vec<u8>, String> {
+fn diff_trees(before: &[Value], after: &[Value]) -> Value {
+    let before_map: HashMap<&str, &Value> = before
+        .iter()
+        .filter_map(|n| n["id"].as_str().map(|id| (id, n)))
+        .collect();
+    let after_map: HashMap<&str, &Value> = after
+        .iter()
+        .filter_map(|n| n["id"].as_str().map(|id| (id, n)))
+        .collect();
+    let added: Vec<Value> = after
+        .iter()
+        .filter(|n| {
+            n["id"]
+                .as_str()
+                .is_some_and(|id| !before_map.contains_key(id))
+        })
+        .cloned()
+        .collect();
+    let removed: Vec<Value> = before
+        .iter()
+        .filter(|n| {
+            n["id"]
+                .as_str()
+                .is_some_and(|id| !after_map.contains_key(id))
+        })
+        .cloned()
+        .collect();
+    let mut changed = Vec::new();
+    for n in after {
+        let Some(id) = n["id"].as_str() else { continue };
+        let Some(&prev) = before_map.get(id) else {
+            continue;
+        };
+        if prev["label"] != n["label"]
+            || prev["rect"] != n["rect"]
+            || prev["focused"] != n["focused"]
+            || prev["disabled"] != n["disabled"]
+            || prev["role"] != n["role"]
+        {
+            changed.push(json!({"id": id, "before": prev, "after": n}));
+        }
+    }
+    json!({"added": added, "removed": removed, "changed": changed})
+}
+
+fn screenshot_png(reply: &Value, crop: Option<[f64; 4]>) -> Result<(Vec<u8>, u32, u32), String> {
     let (Some(w), Some(h)) = (reply["width"].as_u64(), reply["height"].as_u64()) else {
         return Err("screenshot reply has no size".into());
     };
@@ -647,20 +722,46 @@ fn screenshot_png(reply: &Value) -> Result<Vec<u8>, String> {
         .as_str()
         .and_then(automation::base64_decode)
         .ok_or("screenshot reply has no pixels")?;
-    let (w, h) = (
+    let (mut w, mut h) = (
         u32::try_from(w).map_err(|e| e.to_string())?,
         u32::try_from(h).map_err(|e| e.to_string())?,
     );
     if w == 0 || h == 0 || rgb.len() as u64 != u64::from(w) * u64::from(h) * 3 {
         return Err("screenshot reply has the wrong number of pixels".into());
     }
+    let pixels = if let Some([rx, ry, rw, rh]) = crop {
+        if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+            return Err("crop rect must be finite".into());
+        }
+        let x0 = (rx.max(0.0) as u32).min(w);
+        let y0 = (ry.max(0.0) as u32).min(h);
+        let x1 = ((rx + rw).max(0.0) as u32).min(w);
+        let y1 = ((ry + rh).max(0.0) as u32).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            return Err("crop rect is empty or outside screenshot bounds".into());
+        }
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        let mut out_rgb = Vec::with_capacity((cw * ch * 3) as usize);
+        for y in y0..y1 {
+            let start = ((y * w + x0) * 3) as usize;
+            let len = (cw * 3) as usize;
+            out_rgb.extend_from_slice(&rgb[start..start + len]);
+        }
+        w = cw;
+        h = ch;
+        out_rgb
+    } else {
+        rgb
+    };
     let mut out = Vec::new();
     let mut enc = png::Encoder::new(&mut out, w, h);
     enc.set_color(png::ColorType::Rgb);
     let mut writer = enc.write_header().map_err(|e| e.to_string())?;
-    writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
+    writer
+        .write_image_data(&pixels)
+        .map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok((out, w, h))
 }
 
 fn tools() -> Value {
@@ -714,7 +815,16 @@ fn tools() -> Value {
              "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
          }), &[]), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),
-        ("irui_screenshot", "Take a PNG screenshot of the app's current scene.", empty, true),
+        ("irui_diff", "Diff the current accessibility tree against the previous snapshot taken by irui_diff (added, removed, changed nodes).", empty, true),
+        ("irui_screenshot", "Take a PNG screenshot of the app's current scene. Optionally crop to rect [x, y, w, h] in pixels.",
+         obj(json!({
+             "rect": {
+                 "type": "array",
+                 "minItems": 4,
+                 "maxItems": 4,
+                 "items": {"type": "number"}
+             }
+         }), &[]), true),
         ("irui_click", "Click a node (by node id or label) or a point. Supports button (left/right/middle), count (1-3 for double/triple click), and shift/word modifiers. Returns the updated tree.",
          with_target(json!({
              "button": {"enum": ["left", "right", "middle"]},

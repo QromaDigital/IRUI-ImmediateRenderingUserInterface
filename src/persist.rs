@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// A load or save failure, with the file it concerns.
 #[derive(Debug)]
@@ -80,15 +81,26 @@ pub fn config_dir(app: &str) -> Option<PathBuf> {
     base.map(|b| b.join(app))
 }
 
-fn hash(bytes: &[u8]) -> u64 {
-    irui_core::core::fnv1a(0xcbf2_9ce4_8422_2325, bytes)
+/// Size and modification time, to notice a file changed behind the store.
+type Stamp = (u64, SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// What the store knows is on disk for one key.
+#[derive(Debug, Clone)]
+struct Saved {
+    bytes: Vec<u8>,
+    stamp: Option<Stamp>,
 }
 
 /// A folder of JSON documents, one per key.
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
-    saved: HashMap<String, u64>,
+    saved: HashMap<String, Saved>,
 }
 
 impl Store {
@@ -135,6 +147,8 @@ impl Store {
         recover: bool,
     ) -> Result<Option<T>, PersistError> {
         let path = self.path(key);
+        // Before the read, so a write in between shows up as a change.
+        let stamp = stamp(&path);
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -145,7 +159,7 @@ impl Store {
         };
         match serde_json::from_slice(&bytes) {
             Ok(value) => {
-                self.saved.insert(key.to_owned(), hash(&bytes));
+                self.saved.insert(key.to_owned(), Saved { bytes, stamp });
                 Ok(Some(value))
             }
             Err(_) if recover => {
@@ -168,8 +182,9 @@ impl Store {
         self.load_inner(key, true).map(Option::unwrap_or_default)
     }
 
-    /// Save `value` under `key`. Returns `Ok(false)` without touching the
-    /// disk when the JSON equals what was last loaded or saved for `key`.
+    /// Save `value` under `key`. Returns `Ok(false)` without writing when the
+    /// JSON equals what was last loaded or saved for `key` and the file has
+    /// not been changed or deleted since.
     pub fn save<T: Serialize + ?Sized>(
         &mut self,
         key: &str,
@@ -179,12 +194,15 @@ impl Store {
         let mut bytes =
             serde_json::to_vec_pretty(value).map_err(|e| PersistError::Format(path.clone(), e))?;
         bytes.push(b'\n');
-        let h = hash(&bytes);
-        if self.saved.get(key) == Some(&h) {
+        let unchanged = self.saved.get(key).is_some_and(|saved| {
+            saved.bytes == bytes && saved.stamp.is_some() && saved.stamp == stamp(&path)
+        });
+        if unchanged {
             return Ok(false);
         }
-        write_atomic(&path, &bytes).map_err(|e| PersistError::Io(path, e))?;
-        self.saved.insert(key.to_owned(), h);
+        write_atomic(&path, &bytes).map_err(|e| PersistError::Io(path.clone(), e))?;
+        let stamp = stamp(&path);
+        self.saved.insert(key.to_owned(), Saved { bytes, stamp });
         Ok(true)
     }
 
@@ -314,6 +332,18 @@ mod tests {
             .unwrap()
             .all(|e| { !e.unwrap().file_name().to_string_lossy().contains(".tmp") }));
         assert!(s2.remove("settings").unwrap() && !s2.remove("settings").unwrap());
+    }
+
+    #[test]
+    fn save_restores_a_file_changed_or_deleted_behind_the_store() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut s = Store::at(scratch.path());
+        assert!(s.save("k", "value").unwrap());
+        std::fs::remove_file(s.path("k")).unwrap();
+        assert!(s.save("k", "value").unwrap(), "deleted: write again");
+        std::fs::write(s.path("k"), "\"someone else\"\n").unwrap();
+        assert!(s.save("k", "value").unwrap(), "edited: write again");
+        assert_eq!(s.load::<String>("k").unwrap().as_deref(), Some("value"));
     }
 
     #[test]

@@ -11,6 +11,18 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Opening a GPU window on a machine with no graphics driver returns the new
   `GpuError::NoGraphicsDriver`, which says what to install, instead of an empty
   `CreateSurface` error.
+- Updates: a delta patch that writes past its declared size is refused before
+  it is applied. An older copy of the app left open can no longer mark a new
+  version healthy, so `current_version` must match the version in the feed.
+  Start-up recovery and rollback survive being interrupted, and two copies
+  starting at once take turns. Feed items for another operating system or an
+  unsupported OS version are skipped.
+- `irui-bundle` refuses to pack symlinks to folders or outside the app, and
+  file names that are not UTF-8.
+- A second check or install while one is running is ignored, and a panic
+  inside one is reported as a failed update.
+- Saving persisted state restores a file that was changed or deleted behind
+  the app's back.
 
 ## [0.2.3] — 2026-12-26
 

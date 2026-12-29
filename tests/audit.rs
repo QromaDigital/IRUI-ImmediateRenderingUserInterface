@@ -48,4 +48,8 @@ fn clean_ui_has_no_audit_errors() {
     h.frame(&FrameInput::default());
     let issues = h.audit_ui();
     assert!(issues.is_empty(), "expected no issues, got {issues:?}");
+    h.assert_a11y_clean();
+    h.resize(480.0, 320.0);
+    h.set_theme(Theme::light());
+    h.assert_a11y_clean();
 }

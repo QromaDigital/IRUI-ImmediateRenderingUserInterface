@@ -10,6 +10,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   (`AuditIssue`, `AuditKind`, `AuditSeverity`) report missing labels, duplicate
   interactive labels, tiny targets (< 24×24), zero-size controls, and viewport
   overflow.
+- `TestHarness` helpers: `double_click`, `right_click`, `middle_click`,
+  `scroll`, `resize`, `set_theme`, and `assert_a11y_clean`.
 
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release

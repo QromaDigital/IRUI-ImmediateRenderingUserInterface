@@ -67,6 +67,8 @@ fn update_mode() -> bool {
 fn check_name(name: &str) {
     assert!(
         !name.is_empty()
+            // `Path::join` replaces the whole directory with a rooted name.
+            && !name.starts_with('/')
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
@@ -95,10 +97,13 @@ fn normalize(s: &str) -> String {
 /// context around each change, capped at 200 lines.
 pub fn line_diff(expected: &str, actual: &str) -> String {
     let (a, b): (Vec<&str>, Vec<&str>) = (expected.lines().collect(), actual.lines().collect());
-    // LCS table; snapshots are small (hundreds of lines).
+    // LCS table; snapshots are small (hundreds of lines). A table this large
+    // is not worth building, so past it the two sides are listed in full.
+    const MAX_CELLS: usize = 4_000_000;
     let (n, m) = (a.len(), b.len());
-    let mut l = vec![0u32; (n + 1) * (m + 1)];
-    for i in (0..n).rev() {
+    let small = (n + 1).saturating_mul(m + 1) <= MAX_CELLS;
+    let mut l = vec![0u32; if small { (n + 1) * (m + 1) } else { 0 }];
+    for i in (0..if small { n } else { 0 }).rev() {
         for j in (0..m).rev() {
             l[i * (m + 1) + j] = if a[i] == b[j] {
                 l[(i + 1) * (m + 1) + j + 1] + 1
@@ -114,7 +119,8 @@ pub fn line_diff(expected: &str, actual: &str) -> String {
             ops.push((' ', a[i]));
             i += 1;
             j += 1;
-        } else if j < m && (i == n || l[i * (m + 1) + j + 1] >= l[(i + 1) * (m + 1) + j]) {
+        } else if j < m && (i == n || (small && l[i * (m + 1) + j + 1] >= l[(i + 1) * (m + 1) + j]))
+        {
             ops.push(('+', b[j]));
             j += 1;
         } else {
@@ -599,8 +605,12 @@ mod png {
         }
     }
 
-    /// Inflate stored and fixed-Huffman blocks (what snapshot files use).
-    fn inflate(z: &[u8]) -> Result<Vec<u8>, String> {
+    /// Largest decoded image accepted: 16384 x 4096 RGBA.
+    const MAX_RAW_BYTES: usize = 256 * 1024 * 1024 + 4096;
+
+    /// Inflate stored and fixed-Huffman blocks (what snapshot files use),
+    /// refusing to produce more than `limit` bytes.
+    fn inflate(z: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         let mut r = BitReader { data: z, pos: 0 };
         let mut out = Vec::new();
         loop {
@@ -613,6 +623,9 @@ mod png {
                     let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
                     out.extend_from_slice(z.get(p + 4..p + 4 + len).ok_or("truncated deflate")?);
                     r.pos = (p + 4 + len) * 8;
+                    if out.len() > limit {
+                        return Err("more data than the image size".into());
+                    }
                 }
                 1 => loop {
                     let sym = r.fixed_lit()?;
@@ -627,6 +640,9 @@ mod png {
                             let dist = base as usize + r.bits(extra as u32)? as usize;
                             if dist > out.len() {
                                 return Err("bad distance".into());
+                            }
+                            if out.len() + len > limit {
+                                return Err("more data than the image size".into());
                             }
                             for _ in 0..len {
                                 out.push(out[out.len() - dist]);
@@ -655,6 +671,12 @@ mod png {
             let data = rest
                 .get(pos + 8..pos + 8 + len)
                 .ok_or_else(|| bad("truncated chunk"))?;
+            let stored = rest
+                .get(pos + 8 + len..pos + 12 + len)
+                .ok_or_else(|| bad("truncated chunk"))?;
+            if stored != crc32(&[ty, data]).to_be_bytes() {
+                return Err(bad("chunk checksum mismatch"));
+            }
             match ty {
                 b"IHDR" => {
                     if data.len() != 13 || data[8..] != [8, 6, 0, 0, 0] {
@@ -674,9 +696,15 @@ mod png {
         if z.len() < 6 {
             return Err(bad("no image data"));
         }
-        let raw = inflate(&z[2..]).map_err(|e| bad(&e))?;
-        let stride = w as usize * 4;
-        if raw.len() != (stride + 1) * h as usize {
+        let stride = (w as usize)
+            .checked_mul(4)
+            .ok_or_else(|| bad("image size"))?;
+        let expected = (stride + 1)
+            .checked_mul(h as usize)
+            .filter(|&n| n <= MAX_RAW_BYTES)
+            .ok_or_else(|| bad("image too large"))?;
+        let raw = inflate(&z[2..], expected).map_err(|e| bad(&e))?;
+        if raw.len() != expected {
             return Err(bad("image data size"));
         }
         let mut rgba: Vec<u8> = Vec::with_capacity(stride * h as usize);
@@ -698,6 +726,18 @@ mod png {
             height: h,
             rgba,
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_huge_header_is_refused_before_allocating() {
+        let mut png = SIG.to_vec();
+        let mut ihdr = [0xff; 8].to_vec();
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &[0x78, 0x01, 1, 0, 0, 0xff, 0xff]);
+        let error = decode(&png).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
     }
 }
 
@@ -814,6 +854,15 @@ mod tests {
         assert_eq!(Image::from_png(&empty.to_png()).unwrap(), empty);
         assert!(Image::from_png(b"nope").is_err());
         assert_eq!(img.diff_count(&big, 0), None);
+    }
+
+    #[test]
+    fn png_with_a_bad_checksum_or_size_is_refused() {
+        let good = Image::from_argb(1, 1, &[0xff10_2030]).to_png();
+        let mut bad = good.clone();
+        // The last byte of IHDR's CRC: signature 8, length 4, type 4, data 13.
+        bad[32] ^= 1;
+        assert!(Image::from_png(&bad).is_err());
     }
 
     #[test]

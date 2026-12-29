@@ -168,9 +168,14 @@ impl std::fmt::Display for HtmlError {
 
 impl std::error::Error for HtmlError {}
 
+/// Deepest element nesting [`parse`] accepts: rendering walks the tree
+/// recursively, so unbounded input would overflow the stack.
+pub const MAX_DEPTH: usize = 256;
+
 /// Parse HTML (subset above) into nodes. Whitespace-only text between
 /// elements is dropped; other text is trimmed. Mismatched or unclosed
-/// tags are errors naming the byte offset.
+/// tags, and elements nested deeper than [`MAX_DEPTH`], are errors naming
+/// the byte offset.
 pub fn parse(html: &str) -> Result<Vec<HtmlNode>, HtmlError> {
     let mut scan = Scanner { src: html, pos: 0 };
     let mut stack = vec![Element {
@@ -289,6 +294,12 @@ pub fn parse(html: &str) -> Result<Vec<HtmlNode>, HtmlError> {
                         el.children.push(HtmlNode::Text(css.to_owned()));
                     }
                     scan.pos += end;
+                }
+                if stack.len() > MAX_DEPTH {
+                    return Err(HtmlError::new(
+                        scan.pos,
+                        format!("elements nested deeper than {MAX_DEPTH}"),
+                    ));
                 }
                 stack.push(el);
             }
@@ -611,12 +622,25 @@ struct ElementPosition<'a> {
     prev_siblings: &'a [HtmlNode],
 }
 
+/// Why a partial selector match failed, so combinators do not retry work
+/// that cannot succeed. Without it `div div div p` backtracks exponentially
+/// in the nesting depth.
+#[derive(Clone, Copy, PartialEq)]
+enum Match {
+    Yes,
+    No,
+    /// Ran out of earlier siblings.
+    NoSibling,
+    /// Ran out of ancestors: no other starting point can do better.
+    NoAncestor,
+}
+
 fn matches_from(
     parts: &[(Combinator, Vec<SimpleSelector>)],
     idx: usize,
     pos: ElementPosition<'_>,
     anc: &[ElementPosition<'_>],
-) -> bool {
+) -> Match {
     let ok = parts[idx].1.iter().all(|s| match s {
         SimpleSelector::Universal => true,
         SimpleSelector::Tag(t) => pos.element.tag == *t,
@@ -627,26 +651,30 @@ fn matches_from(
         SimpleSelector::Id(id) => pos.element.attr("id") == Some(id.as_str()),
     });
     if !ok {
-        return false;
+        return Match::No;
     }
     if idx == 0 {
-        return true;
+        return Match::Yes;
     }
     match parts[idx].0 {
-        Combinator::Child => anc
-            .split_last()
-            .is_some_and(|(p, a)| matches_from(parts, idx - 1, *p, a)),
-        Combinator::Descendant => anc
-            .iter()
-            .enumerate()
-            .rev()
-            .any(|(i, a)| matches_from(parts, idx - 1, *a, &anc[..i])),
+        Combinator::Child => anc.split_last().map_or(Match::NoAncestor, |(p, a)| {
+            matches_from(parts, idx - 1, *p, a)
+        }),
+        Combinator::Descendant => {
+            for (i, a) in anc.iter().enumerate().rev() {
+                let found = matches_from(parts, idx - 1, *a, &anc[..i]);
+                if matches!(found, Match::Yes | Match::NoAncestor) {
+                    return found;
+                }
+            }
+            Match::NoAncestor
+        }
         Combinator::AdjacentSibling | Combinator::GeneralSibling => {
             for (i, sib) in pos.prev_siblings.iter().enumerate().rev() {
                 let HtmlNode::Element(element) = sib else {
                     continue;
                 };
-                if matches_from(
+                let found = matches_from(
                     parts,
                     idx - 1,
                     ElementPosition {
@@ -654,16 +682,14 @@ fn matches_from(
                         prev_siblings: &pos.prev_siblings[..i],
                     },
                     anc,
-                ) {
-                    return true;
-                }
-                if parts[idx].0 == Combinator::AdjacentSibling {
-                    break;
+                );
+                if parts[idx].0 == Combinator::AdjacentSibling || found != Match::No {
+                    return found;
                 }
             }
-            false
+            Match::NoSibling
         }
-        Combinator::Root => true,
+        Combinator::Root => Match::Yes,
     }
 }
 
@@ -750,7 +776,8 @@ fn style_from(
             rule.selector.parts.len() - 1,
             pos,
             anc,
-        ) {
+        ) == Match::Yes
+        {
             let (fg, font) = apply_decls(&mut style, &rule.decls);
             fg_set |= fg;
             font_set |= font;
@@ -988,6 +1015,26 @@ mod tests {
     }
     fn harness(html: &str) -> TestHarness<Page> {
         run(html, None)
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_an_error() {
+        let nested = |n| "<div>".repeat(n) + &"</div>".repeat(n);
+        assert!(parse(&nested(MAX_DEPTH)).is_ok());
+        let error = parse(&nested(100_000)).unwrap_err();
+        assert!(error.message().contains("nested deeper"), "{error}");
+    }
+
+    /// Every descendant combinator used to retry every ancestor, so a
+    /// selector that fails at its far end took exponential time.
+    #[test]
+    fn a_failing_descendant_selector_finishes() {
+        let selector = "p ".to_owned() + &"div ".repeat(40);
+        let html = format!("<style>{selector}b {{ color: red }}</style>")
+            + &"<div>".repeat(80)
+            + "<b>deep</b>"
+            + &"</div>".repeat(80);
+        harness(&html);
     }
     fn node_of(app: &TestHarness<Page>, text: &str) -> NodeSnapshot {
         app.app

@@ -44,18 +44,20 @@
 //!
 //! The endpoint only binds loopback addresses. While it is on, any local
 //! process can drive the app, so enable it only for tests and agent sessions.
+//! It serves 16 connections at a time, and one that stalls for 10 s in the
+//! middle of a request or reply is closed.
 
 use crate::ui::{App, FrameInput, Program};
 use irui_core::core::{KeyAction, NodeId, Point};
 use irui_core::tree::{AccessNode, AccessRole};
 use serde_json::{json, Map, Value};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Environment variable that turns the endpoint on in the built-in runners.
 pub const ENV_VAR: &str = "IRUI_AUTOMATION";
@@ -67,6 +69,10 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// How long a connection waits for the app's event loop to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take over one request line, or block one reply.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections served at once; also the most requests answered per poll.
+const MAX_CONNECTIONS: usize = 16;
 
 struct Job {
     req: Value,
@@ -94,6 +100,7 @@ pub struct Automation {
     addr: SocketAddr,
     stopping: Arc<AtomicBool>,
     listener: Option<thread::JoinHandle<()>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Automation {
@@ -119,6 +126,8 @@ impl Automation {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let stopping = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::clone(&stopping);
+        let wake_jobs = Arc::clone(&wake);
+        let open = Arc::new(AtomicUsize::new(0));
         let listener = thread::Builder::new()
             .name("irui-automation".into())
             .spawn(move || {
@@ -134,10 +143,20 @@ impl Automation {
                             break;
                         }
                     };
-                    let (tx, wake) = (tx.clone(), wake.clone());
+                    // Only this thread adds, so the check cannot race.
+                    if open.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                        refuse(stream);
+                        continue;
+                    }
+                    open.fetch_add(1, Ordering::AcqRel);
+                    let slot = Slot(Arc::clone(&open));
+                    let (tx, wake) = (tx.clone(), wake_jobs.clone());
                     if let Err(error) = thread::Builder::new()
                         .name("irui-automation-conn".into())
-                        .spawn(move || serve_connection(stream, &tx, &*wake))
+                        .spawn(move || {
+                            let _slot = slot;
+                            serve_connection(stream, &tx, &*wake);
+                        })
                     {
                         eprintln!("irui automation: could not serve connection: {error}");
                     }
@@ -148,6 +167,7 @@ impl Automation {
             addr,
             stopping,
             listener: Some(listener),
+            wake,
         })
     }
 
@@ -173,29 +193,34 @@ impl Automation {
         self.addr
     }
 
-    /// Answer every pending request, rendering frames with [`App::frame`].
+    /// Answer pending requests, rendering frames with [`App::frame`].
     pub fn poll<P: Program>(&self, app: &mut App<P>) -> usize {
         self.poll_with(app, |a, i| {
             a.frame(i);
         })
     }
 
-    /// Answer every pending request. `frame` must render one frame of `app`
+    /// Answer pending requests. `frame` must render one frame of `app`
     /// with the given input on the host's real device, so the window shows
-    /// what the agent did.
+    /// what the agent did. A busy client cannot hold the event loop: after
+    /// a batch of requests this calls `wake` again and returns.
     pub fn poll_with<P: Program>(
         &self,
         app: &mut App<P>,
         mut frame: impl FnMut(&mut App<P>, &FrameInput),
     ) -> usize {
         let mut n = 0;
-        while let Ok(job) = self.rx.try_recv() {
+        for _ in 0..MAX_CONNECTIONS {
+            let Ok(job) = self.rx.try_recv() else {
+                return n;
+            };
             n += job.answer(app, &mut frame);
         }
+        (self.wake)();
         n
     }
 
-    /// Wait up to `timeout` for a request, then answer it and any others
+    /// Wait up to `timeout` for a request, then answer it and others
     /// already queued. For headless hosts that have nothing else to do.
     pub fn wait_with<P: Program>(
         &self,
@@ -232,26 +257,83 @@ impl Drop for Automation {
     }
 }
 
+/// One of the [`MAX_CONNECTIONS`] places, freed when dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn refuse(mut stream: TcpStream) {
+    let mut bytes =
+        serde_json::to_vec(&error_reply(&Value::Null, "too many connections")).unwrap_or_default();
+    bytes.push(b'\n');
+    // Best effort: the connection is dropped either way.
+    let _ = stream
+        .set_write_timeout(Some(Duration::from_millis(250)))
+        .and_then(|_| stream.write_all(&bytes));
+}
+
+/// Read the next request into `line`; `Some(true)` means it was longer than
+/// [`MAX_REQUEST_BYTES`] and was dropped, `None` that the client hung up.
+/// Waiting for a line to start is unbounded, but once it has, the rest must
+/// arrive within `limit`.
+fn read_request(
+    reader: &mut BufReader<TcpStream>,
+    line: &mut Vec<u8>,
+    limit: Duration,
+) -> io::Result<Option<bool>> {
+    line.clear();
+    let mut deadline: Option<Instant> = None;
+    let mut oversized = false;
+    loop {
+        let left = match deadline {
+            None => None,
+            Some(at) => Some(
+                at.checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or(io::ErrorKind::TimedOut)?,
+            ),
+        };
+        reader.get_ref().set_read_timeout(left)?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok((oversized || !line.is_empty()).then_some(oversized));
+        }
+        deadline.get_or_insert_with(|| Instant::now() + limit);
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let take = end.map_or(chunk.len(), |i| i + 1);
+        oversized |= line.len() + end.unwrap_or(chunk.len()) > MAX_REQUEST_BYTES;
+        if !oversized {
+            line.extend_from_slice(&chunk[..take]);
+        }
+        reader.consume(take);
+        if end.is_some() {
+            return Ok(Some(oversized));
+        }
+    }
+}
+
 fn serve_connection(stream: TcpStream, tx: &Sender<Job>, wake: &(dyn Fn() + Send + Sync)) {
     let Ok(mut out) = stream.try_clone() else {
         return;
     };
+    if out.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
+        return;
+    }
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     loop {
-        line.clear();
-        match (&mut reader)
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-        {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        let reply = if line.len() > MAX_REQUEST_BYTES && line.last() != Some(&b'\n') {
-            // Drop the rest of the oversized line, then report it.
-            if reader.skip_until(b'\n').is_err() {
-                return;
-            }
+        let Ok(Some(oversized)) = read_request(&mut reader, &mut line, IO_TIMEOUT) else {
+            return;
+        };
+        let reply = if oversized {
             error_reply(&Value::Null, "request exceeds 64 KiB")
         } else if line.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -834,6 +916,7 @@ mod tests {
             addr: "127.0.0.1:0".parse().unwrap(),
             stopping: Arc::new(AtomicBool::new(false)),
             listener: None,
+            wake: Arc::new(|| {}),
         };
         let mut app = App::<Counter>::new(0, Size::new(100.0, 100.0));
         app.frame(&FrameInput::default());
@@ -951,6 +1034,37 @@ mod tests {
         let addr = automation.local_addr();
         drop(automation);
         assert!(Automation::bind(addr, || {}).is_ok());
+    }
+
+    #[test]
+    fn a_request_that_stalls_midway_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut reader = BufReader::new(listener.accept().unwrap().0);
+        let mut line = Vec::new();
+        let limit = Duration::from_millis(200);
+        client.write_all(b"{}\n{\"cmd\"").unwrap();
+        assert_eq!(
+            read_request(&mut reader, &mut line, limit).unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"{}\n");
+        assert!(read_request(&mut reader, &mut line, limit).is_err());
+    }
+
+    #[test]
+    fn connections_past_the_cap_are_refused() {
+        let automation = Automation::bind("127.0.0.1:0", || {}).unwrap();
+        let addr = automation.local_addr();
+        let held: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        let mut reply = String::new();
+        let extra = TcpStream::connect(addr).unwrap();
+        extra.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        BufReader::new(extra).read_line(&mut reply).unwrap();
+        assert!(reply.contains("too many connections"), "{reply}");
+        drop(held);
     }
 
     #[test]

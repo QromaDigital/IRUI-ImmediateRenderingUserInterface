@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Changed
+
+- CI: expanded the `feature-combinations` job to check per-crate
+  `--no-default-features` and individual optional feature sets across `irui`,
+  `irui-core`, `irui-layout`, and `irui-autoupdate`.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

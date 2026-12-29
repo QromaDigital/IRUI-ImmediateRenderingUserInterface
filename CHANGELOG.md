@@ -6,6 +6,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- `irui-core` (`no_std`, zero `unsafe`): added `Rect::checked_pixel_area`,
+  `Rect::sanitized`, `Style::fill_portion`, `zeroize_bytes`, `zeroize_string`,
+  and `Lens<S, T>`.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

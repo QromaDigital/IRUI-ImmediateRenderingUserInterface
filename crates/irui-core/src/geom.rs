@@ -139,6 +139,28 @@ methods! {
         }
         /// Width times height, treating negative sizes as zero.
         #[inline(always)] pub fn area(&self) -> f32 { self.w.max(0.0) * self.h.max(0.0) }
+        /// Overflow-safe pixel area rounded up, or `None` if non-finite or overflowing `u64`.
+        #[inline]
+        pub fn checked_pixel_area(&self) -> Option<u64> {
+            if !(self.w.is_finite() && self.h.is_finite()) {
+                return None;
+            }
+            if self.w <= 0.0 || self.h <= 0.0 {
+                return Some(0);
+            }
+            let w = ceilf(self.w);
+            let h = ceilf(self.h);
+            if w > u64::MAX as f32 || h > u64::MAX as f32 {
+                return None;
+            }
+            (w as u64).checked_mul(h as u64)
+        }
+        /// Returns a finite rectangle with non-negative dimensions (`NaN`/`Inf` become `0.0`).
+        #[inline]
+        pub fn sanitized(self) -> Rect {
+            let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+            Rect::new(fin(self.x), fin(self.y), fin(self.w).max(0.0), fin(self.h).max(0.0))
+        }
         /// The smallest rectangle covering both. An empty side is ignored.
         #[inline(always)] pub fn union(&self, o: Rect) -> Rect {
             if self.is_empty() { return o; }
@@ -643,6 +665,11 @@ impl Style {
         self.gap = v;
         self
     }
+    /// Iced-style proportional fill weight (mapped to `grow`).
+    pub fn fill_portion(mut self, weight: u16) -> Self {
+        self.grow = weight.max(1) as f32;
+        self
+    }
     /// Sets the main axis for children.
     pub fn direction(mut self, v: Direction) -> Self {
         self.direction = v;
@@ -842,6 +869,55 @@ pub fn mix_u64(mut h: u64, v: u64) -> u64 {
 /// Stable node identity within a frame's structure (path + kind + text).
 pub type NodeId = u64;
 
+/// Overwrites `bytes` with zeroes, using a compiler fence and `black_box` to
+/// discourage dead-store elimination (safe under `#![forbid(unsafe_code)]`).
+#[inline]
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        *b = 0;
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(bytes);
+}
+
+/// Overwrites a secret `String`'s UTF-8 buffer with zeroes and clears it.
+#[inline]
+pub fn zeroize_string(s: &mut alloc::string::String) {
+    let mut owned = core::mem::take(s).into_bytes();
+    zeroize_bytes(&mut owned);
+    owned.clear();
+    *s = alloc::string::String::from_utf8(owned).unwrap_or_default();
+}
+
+/// A bidirectional optic (`get` / `get_mut`) for editing nested model fields.
+pub struct Lens<S, T> {
+    get: alloc::boxed::Box<dyn Fn(&S) -> &T>,
+    get_mut: alloc::boxed::Box<dyn Fn(&mut S) -> &mut T>,
+}
+
+impl<S, T> Lens<S, T> {
+    /// Creates a new lens from immutable and mutable field accessors.
+    pub fn new(
+        get: impl Fn(&S) -> &T + 'static,
+        get_mut: impl Fn(&mut S) -> &mut T + 'static,
+    ) -> Self {
+        Self {
+            get: alloc::boxed::Box::new(get),
+            get_mut: alloc::boxed::Box::new(get_mut),
+        }
+    }
+    /// Projects an immutable reference to the focused field.
+    #[inline]
+    pub fn get<'a>(&self, source: &'a S) -> &'a T {
+        (self.get)(source)
+    }
+    /// Projects a mutable reference to the focused field.
+    #[inline]
+    pub fn get_mut<'a>(&self, source: &'a mut S) -> &'a mut T {
+        (self.get_mut)(source)
+    }
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
@@ -913,5 +989,35 @@ mod tests {
         assert_eq!(Color::from([1, 2, 3]), Color::rgb(1, 2, 3));
         assert_eq!(Color::from((1, 2, 3)), Color::rgb(1, 2, 3));
         assert_eq!(<[u8; 4]>::from(Color::rgba(1, 2, 3, 4)), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn rect_safety_zeroize_and_lens_helpers() {
+        let bad = Rect::new(f32::NAN, f32::INFINITY, -5.0, f32::NAN).sanitized();
+        assert_eq!(bad, Rect::EMPTY);
+        assert_eq!(
+            Rect::new(0.0, 0.0, 10.2, 5.0).checked_pixel_area(),
+            Some(55)
+        );
+        assert_eq!(
+            Rect::new(0.0, 0.0, f32::INFINITY, 1.0).checked_pixel_area(),
+            None
+        );
+        assert_eq!(Style::default().fill_portion(3).grow, 3.0);
+
+        let mut secret = alloc::string::String::from("hunter2");
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
+
+        struct Model {
+            name: alloc::string::String,
+        }
+        let lens = Lens::new(|m: &Model| &m.name, |m: &mut Model| &mut m.name);
+        let mut m = Model {
+            name: "irui".into(),
+        };
+        assert_eq!(lens.get(&m), "irui");
+        lens.get_mut(&mut m).push('!');
+        assert_eq!(m.name, "irui!");
     }
 }

@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- The `irui` package now has `html`, `web`, `baremetal`, `appkit`, `gtk` and
+  `uikit` features, so those parts no longer need their own crates listed. With
+  all features on Linux, linking needs libgtk-4.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

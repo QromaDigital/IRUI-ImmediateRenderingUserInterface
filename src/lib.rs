@@ -120,6 +120,24 @@ pub use irui_backend_os::windows_host;
 pub use irui_backend_os::windows_host::run as run_native;
 #[cfg(all(feature = "win32", target_os = "windows"))]
 pub use irui_backend_os::HostError;
+/// The native AppKit host (feature `appkit`, macOS only).
+#[cfg(all(feature = "appkit", target_os = "macos"))]
+pub use irui_backend_os::apple_host;
+/// The native GTK4 host (feature `gtk`, Linux only).
+#[cfg(all(feature = "gtk", target_os = "linux"))]
+pub use irui_backend_os::gtk_host;
+/// The native UIKit host (feature `uikit`, iOS and tvOS only).
+#[cfg(all(feature = "uikit", any(target_os = "ios", target_os = "tvos")))]
+pub use irui_backend_os::uikit_host;
+/// The strip renderer for microcontrollers (feature `baremetal`).
+#[cfg(feature = "baremetal")]
+pub use irui_backend_baremetal as baremetal;
+/// The browser patch protocol and LiveView projection (feature `web`).
+#[cfg(feature = "web")]
+pub use irui_backend_web as web;
+/// Build a view from a subset of HTML (feature `html`).
+#[cfg(feature = "html")]
+pub use irui_frontends::html;
 
 #[cfg(feature = "autoupdate")]
 pub mod autoupdate;

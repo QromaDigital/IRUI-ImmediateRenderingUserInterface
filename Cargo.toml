@@ -115,6 +115,17 @@ file-dialog = ["dep:rfd"]
 # UI Automation through the controls (`irui::run_native`). Windows only;
 # a no-op on other targets.
 win32 = ["dep:irui-backend-os", "irui-backend-os/windows"]
+# The other native hosts, each a no-op off its own system: AppKit (macOS),
+# GTK4 (Linux, links libgtk-4) and UIKit (iOS, tvOS).
+appkit = ["dep:irui-backend-os", "irui-backend-os/appkit"]
+gtk = ["dep:irui-backend-os", "irui-backend-os/gtk"]
+uikit = ["dep:irui-backend-os", "irui-backend-os/uikit"]
+# HTML-subset front end (`irui::html`).
+html = ["irui-frontends/html"]
+# Browser patch protocol and LiveView projection (`irui::web`).
+web = ["dep:irui-backend-web"]
+# Strip renderer for microcontrollers (`irui::baremetal`).
+baremetal = ["dep:irui-backend-baremetal"]
 # Save/load app state as JSON in the platform config folder (persist.rs).
 persist = ["dep:serde", "dep:serde_json", "dep:tempfile"]
 # Opt-in signed auto-updates (channels, staged rollouts, revocation, offline
@@ -139,6 +150,9 @@ irui-backend-cpu = { path = "crates/irui-backend-cpu", version = "0.2.3" }
 irui-backend-tui = { path = "crates/irui-backend-tui", version = "0.2.3" }
 # Layer 4 native OS hosts, see crates/irui-backend-os (feature `win32`).
 irui-backend-os = { path = "crates/irui-backend-os", version = "0.2.3", optional = true }
+# Layer 4 web and bare-metal targets (features `web`, `baremetal`).
+irui-backend-web = { path = "crates/irui-backend-web", version = "0.2.3", optional = true }
+irui-backend-baremetal = { path = "crates/irui-backend-baremetal", version = "0.2.3", optional = true }
 # Opt-in auto-updater (features `autoupdate`, `autoupdate-http`, `autoupdate-delta`).
 irui-autoupdate = { path = "crates/irui-autoupdate", version = "0.2.3", optional = true }
 serde_json = { version = "1.0.157", optional = true }

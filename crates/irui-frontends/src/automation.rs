@@ -379,44 +379,118 @@ fn run<P: Program>(
                 "wakePending": app.wake_deadline().is_some(),
             }))
         }
-        "click" => match target(app, obj)? {
-            Target::Node(n) if n.disabled => {
-                Err(format!("node {} ({:?}) is disabled", n.id, n.label))
-            }
-            Target::Node(n) if n.role == AccessRole::Button && !app.is_custom_widget(n.id) => {
-                send_frames(
-                    app,
-                    frame,
-                    &[
-                        FrameInput {
-                            access_click: Some(n.id),
-                            ..Default::default()
-                        },
-                        idle,
-                    ],
-                )
-            }
-            t => {
-                let p = t.point();
-                send_frames(
-                    app,
-                    frame,
-                    &[
-                        FrameInput {
+        "click" => {
+            let button = obj.get("button").and_then(Value::as_str).unwrap_or("left");
+            let count = obj
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 3) as u8;
+            let mods = irui_core::text_edit::KeyMods {
+                shift: obj.get("shift").and_then(Value::as_bool).unwrap_or(false),
+                word: obj.get("word").and_then(Value::as_bool).unwrap_or(false),
+            };
+            let plain_left = button == "left" && count == 1 && !mods.shift && !mods.word;
+            match target(app, obj)? {
+                Target::Node(n) if n.disabled => {
+                    Err(format!("node {} ({:?}) is disabled", n.id, n.label))
+                }
+                Target::Node(n)
+                    if plain_left
+                        && n.role == AccessRole::Button
+                        && !app.is_custom_widget(n.id) =>
+                {
+                    send_frames(
+                        app,
+                        frame,
+                        &[
+                            FrameInput {
+                                access_click: Some(n.id),
+                                ..Default::default()
+                            },
+                            idle,
+                        ],
+                    )
+                }
+                t => {
+                    let p = t.point();
+                    let press = match button {
+                        "left" => FrameInput {
                             mouse: Some(p),
                             click_edge: true,
+                            click_count: count,
                             mouse_down: true,
+                            mods,
                             ..Default::default()
                         },
-                        FrameInput {
+                        "right" => FrameInput {
                             mouse: Some(p),
+                            right_click: true,
+                            mods,
                             ..Default::default()
                         },
-                        idle,
-                    ],
-                )
+                        "middle" => FrameInput {
+                            mouse: Some(p),
+                            middle_click: true,
+                            mods,
+                            ..Default::default()
+                        },
+                        other => return Err(format!("unknown mouse button {other:?}")),
+                    };
+                    send_frames(
+                        app,
+                        frame,
+                        &[
+                            press,
+                            FrameInput {
+                                mouse: Some(p),
+                                mods,
+                                ..Default::default()
+                            },
+                            idle,
+                        ],
+                    )
+                }
             }
-        },
+        }
+        "drag" => {
+            let coord = |k: &str| {
+                obj.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+                    .ok_or_else(|| format!("drag needs a finite {k:?} coordinate"))
+            };
+            let from = Point::new(coord("from_x")?, coord("from_y")?);
+            let to = Point::new(coord("to_x")?, coord("to_y")?);
+            let steps = obj
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(4)
+                .clamp(1, 64) as usize;
+            let mut frames = Vec::with_capacity(steps + 3);
+            frames.push(FrameInput {
+                mouse: Some(from),
+                click_edge: true,
+                mouse_down: true,
+                ..Default::default()
+            });
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let p = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                frames.push(FrameInput {
+                    mouse: Some(p),
+                    mouse_down: true,
+                    ..Default::default()
+                });
+            }
+            frames.push(FrameInput {
+                mouse: Some(to),
+                ..Default::default()
+            });
+            frames.push(idle);
+            send_frames(app, frame, &frames)
+        }
         "hover" => {
             let p = target(app, obj)?.point();
             send_frames(
@@ -475,14 +549,20 @@ fn run<P: Program>(
         }
         "key" => {
             let name = str_arg(obj, "key")?;
+            let mods = irui_core::text_edit::KeyMods {
+                shift: obj.get("shift").and_then(Value::as_bool).unwrap_or(false),
+                word: obj.get("word").and_then(Value::as_bool).unwrap_or(false),
+            };
             let input = if name == "Backspace" {
                 FrameInput {
                     backspace: true,
+                    mods,
                     ..Default::default()
                 }
             } else {
                 FrameInput {
                     key: Some(parse_key(name).ok_or_else(|| format!("unknown key {name:?}"))?),
+                    mods,
                     ..Default::default()
                 }
             };
@@ -665,6 +745,8 @@ fn parse_key(s: &str) -> Option<KeyAction> {
     Some(match s {
         "Left" => KeyAction::Left,
         "Right" => KeyAction::Right,
+        "Up" => KeyAction::Up,
+        "Down" => KeyAction::Down,
         "Home" => KeyAction::Home,
         "End" => KeyAction::End,
         "Delete" => KeyAction::Delete,
@@ -956,5 +1038,83 @@ mod tests {
     #[test]
     fn bind_refuses_non_loopback_addresses() {
         assert!(Automation::bind("0.0.0.0:0", || {}).is_err());
+    }
+
+    #[test]
+    fn click_variants_drag_and_key_modifiers() {
+        use crate::effect::Task;
+        use crate::ui::Ui;
+        use irui_core::core::{Size, Style};
+
+        #[derive(Default)]
+        struct InputLog {
+            right: u32,
+            middle: u32,
+            double: u32,
+            shift_left: bool,
+            text: String,
+        }
+        struct LogApp;
+        impl Program for LogApp {
+            type Model = InputLog;
+            type Msg = ();
+            fn update(_: &mut InputLog, (): ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut InputLog, ui: &mut Ui<'_, ()>) {
+                ui.button("Target");
+                if ui.right_clicked_last() {
+                    m.right += 1;
+                }
+                if ui.middle_clicked_last() {
+                    m.middle += 1;
+                }
+                if ui.double_clicked_last() {
+                    m.double += 1;
+                }
+                if ui.input().key == Some(KeyAction::Left) && ui.input().mods.shift {
+                    m.shift_left = true;
+                }
+                ui.text_input(&mut m.text, "Field", Style::default());
+            }
+        }
+        let mut app = App::<LogApp>::new(InputLog::default(), Size::new(320.0, 200.0));
+        app.frame(&FrameInput::default());
+        let mut run = |v: Value| {
+            handle_request(&mut app, &v, &mut |a, f| {
+                a.frame(f);
+            })
+        };
+
+        assert_eq!(
+            run(json!({"cmd": "click", "label": "Target", "button": "right"}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(json!({"cmd": "click", "label": "Target", "button": "middle"}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(json!({"cmd": "click", "label": "Target", "count": 2}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(json!({"cmd": "key", "key": "Left", "shift": true}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(
+                json!({"cmd": "drag", "from_x": 10.0, "from_y": 10.0, "to_x": 80.0, "to_y": 10.0, "steps": 3})
+            )["ok"],
+            true
+        );
+        assert!(
+            run(json!({"cmd": "click", "label": "Target", "button": "bogus"}))["error"].is_string()
+        );
+
+        assert_eq!(app.model.right, 1);
+        assert_eq!(app.model.middle, 1);
+        assert_eq!(app.model.double, 1);
+        assert!(app.model.shift_left);
     }
 }

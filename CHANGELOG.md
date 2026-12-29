@@ -11,6 +11,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `match: "fuzzy"` (scored via `irui_core::fuzzy`) to `irui_find` and
   `irui_wait_for`, added `state: "idle"` to `irui_wait_for`, and added
   `max_depth`/`offset`/`limit` filtering to `irui_tree`.
+- Automation and MCP: added `button` (`left`/`right`/`middle`), `count`
+  (`1..=3`), and `shift`/`word` modifiers to `click`/`irui_click`, `shift`/`word`
+  modifiers (plus `Up`/`Down`) to `key`/`irui_key`, and the `drag`/`irui_drag`
+  command/tool.
 
 ### Added
 

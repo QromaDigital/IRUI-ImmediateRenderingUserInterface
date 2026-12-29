@@ -6,6 +6,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- `WindowOptions` builder (`min_size`, `max_size`, `position`, `resizable`,
+  `decorations`, `maximized`, `always_on_top`, `fullscreen`, `apply_to`) in
+  `irui_frontends::winit_input`.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

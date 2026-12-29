@@ -9,6 +9,121 @@ use std::time::{Duration, Instant};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+/// Configuration options for a native desktop window (min/max size,
+/// position, decorations, always-on-top, maximized, fullscreen).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOptions {
+    /// Minimum logical inner size, if any.
+    pub min_size: Option<Size>,
+    /// Maximum logical inner size, if any.
+    pub max_size: Option<Size>,
+    /// Initial outer position in logical pixels, if any.
+    pub position: Option<Point>,
+    /// Whether the user can resize the window (default `true`).
+    pub resizable: bool,
+    /// Whether the window has OS titlebar and borders (default `true`).
+    pub decorations: bool,
+    /// Start maximized (default `false`).
+    pub maximized: bool,
+    /// Keep the window above normal windows (default `false`).
+    pub always_on_top: bool,
+    /// Start in borderless fullscreen on the current monitor (default `false`).
+    pub fullscreen: bool,
+}
+
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            min_size: None,
+            max_size: None,
+            position: None,
+            resizable: true,
+            decorations: true,
+            maximized: false,
+            always_on_top: false,
+            fullscreen: false,
+        }
+    }
+}
+
+impl WindowOptions {
+    /// Sets the minimum logical inner size.
+    pub fn min_size(mut self, w: f32, h: f32) -> Self {
+        self.min_size = Some(Size::new(w, h));
+        self
+    }
+    /// Sets the maximum logical inner size.
+    pub fn max_size(mut self, w: f32, h: f32) -> Self {
+        self.max_size = Some(Size::new(w, h));
+        self
+    }
+    /// Sets the initial logical window position.
+    pub fn position(mut self, x: f32, y: f32) -> Self {
+        self.position = Some(Point::new(x, y));
+        self
+    }
+    /// Sets whether the window is resizable.
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+    /// Sets whether the window has OS decorations.
+    pub fn decorations(mut self, decorations: bool) -> Self {
+        self.decorations = decorations;
+        self
+    }
+    /// Sets whether the window starts maximized.
+    pub fn maximized(mut self, maximized: bool) -> Self {
+        self.maximized = maximized;
+        self
+    }
+    /// Sets whether the window stays above normal windows.
+    pub fn always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = always_on_top;
+        self
+    }
+    /// Sets whether the window starts in borderless fullscreen.
+    pub fn fullscreen(mut self, fullscreen: bool) -> Self {
+        self.fullscreen = fullscreen;
+        self
+    }
+    /// Applies these options to a winit [`WindowAttributes`] builder.
+    pub fn apply_to(
+        &self,
+        mut attrs: winit::window::WindowAttributes,
+    ) -> winit::window::WindowAttributes {
+        if let Some(s) = self.min_size {
+            if s.w.is_finite() && s.h.is_finite() && s.w > 0.0 && s.h > 0.0 {
+                attrs =
+                    attrs.with_min_inner_size(winit::dpi::LogicalSize::new(s.w as f64, s.h as f64));
+            }
+        }
+        if let Some(s) = self.max_size {
+            if s.w.is_finite() && s.h.is_finite() && s.w > 0.0 && s.h > 0.0 {
+                attrs =
+                    attrs.with_max_inner_size(winit::dpi::LogicalSize::new(s.w as f64, s.h as f64));
+            }
+        }
+        if let Some(p) = self.position {
+            if p.x.is_finite() && p.y.is_finite() {
+                attrs =
+                    attrs.with_position(winit::dpi::LogicalPosition::new(p.x as f64, p.y as f64));
+            }
+        }
+        attrs = attrs
+            .with_resizable(self.resizable)
+            .with_decorations(self.decorations)
+            .with_maximized(self.maximized);
+        if self.always_on_top {
+            attrs = attrs.with_window_level(winit::window::WindowLevel::AlwaysOnTop);
+        }
+        if self.fullscreen {
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+        attrs
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputResponse {
     NoRedraw,
@@ -564,7 +679,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
 ) -> Result<(), Box<dyn std::error::Error>> {
     use winit::application::ApplicationHandler;
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-    use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+    use winit::window::{Window, WindowAttributes, WindowId};
 
     struct Loop<P: Program, E: 'static, B> {
         model: Option<P::Model>,
@@ -703,7 +818,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                     self.size.h as f64,
                 ));
             if self.deadline.is_some() {
-                attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
+                attrs = attrs.with_window_level(winit::window::WindowLevel::AlwaysOnTop);
             }
             if self.backend.hide_until_ready() {
                 attrs = attrs.with_visible(false);
@@ -1221,5 +1336,27 @@ mod tests {
             );
             assert_eq!(inp.take_frame(None, None).click_count, expected_count);
         }
+    }
+
+    #[test]
+    fn window_options_builder_applies_constraints_and_flags() {
+        let opts = WindowOptions::default()
+            .min_size(320.0, 200.0)
+            .max_size(1280.0, 720.0)
+            .position(100.0, 50.0)
+            .resizable(false)
+            .decorations(false)
+            .maximized(true)
+            .always_on_top(true)
+            .fullscreen(true);
+        let attrs = opts.apply_to(winit::window::WindowAttributes::default());
+        assert!(attrs.min_inner_size.is_some());
+        assert!(attrs.max_inner_size.is_some());
+        assert!(attrs.position.is_some());
+        assert!(!attrs.resizable);
+        assert!(!attrs.decorations);
+        assert!(attrs.maximized);
+        assert_eq!(attrs.window_level, winit::window::WindowLevel::AlwaysOnTop);
+        assert!(attrs.fullscreen.is_some());
     }
 }

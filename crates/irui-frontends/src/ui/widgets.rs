@@ -1677,17 +1677,20 @@ impl<M> Ui<'_, M> {
     ) {
         let cols = columns.max(1);
         let mut idx = 0;
-        self.column(Style::default().direction(Direction::Column).gap(gap), |ui| {
-            while idx < count {
-                let end = (idx + cols).min(count);
-                ui.row(Style::default().direction(Direction::Row).gap(gap), |ui| {
-                    while idx < end {
-                        cell(ui, idx);
-                        idx += 1;
-                    }
-                });
-            }
-        });
+        self.column(
+            Style::default().direction(Direction::Column).gap(gap),
+            |ui| {
+                while idx < count {
+                    let end = (idx + cols).min(count);
+                    ui.row(Style::default().direction(Direction::Row).gap(gap), |ui| {
+                        while idx < end {
+                            cell(ui, idx);
+                            idx += 1;
+                        }
+                    });
+                }
+            },
+        );
     }
 
     /// True when the widget made just before this call has keyboard focus.

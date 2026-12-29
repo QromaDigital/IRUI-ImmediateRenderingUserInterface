@@ -150,6 +150,8 @@ enum DrawCmd {
 struct GpuImage {
     source: ImageData,
     bind_group: Option<BindGroup>,
+    /// Came from an [`ImageStore`], so it goes when the store drops it.
+    synced: bool,
 }
 
 /// One instanced quad (Glacex-style): a shared unit-quad vertex buffer plus
@@ -1151,8 +1153,12 @@ impl WgpuRenderer {
         self.upload_image_key(image_key(path), image);
     }
 
-    /// Upload new or replaced images from an [`ImageStore`] to GPU textures.
+    /// Upload new or replaced images from an [`ImageStore`] to GPU textures,
+    /// and free the textures of images it no longer holds. Images given to
+    /// [`register_image`](Self::register_image) stay.
     pub fn sync_images(&mut self, images: &ImageStore) {
+        self.image_textures
+            .retain(|key, image| !image.synced || images.contains_key(key));
         for (&key, img) in images {
             let up_to_date = self
                 .image_textures
@@ -1160,6 +1166,9 @@ impl WgpuRenderer {
                 .is_some_and(|g| g.source.shares_pixels(img));
             if !up_to_date {
                 self.upload_image_key(key, img);
+            }
+            if let Some(texture) = self.image_textures.get_mut(&key) {
+                texture.synced = true;
             }
         }
     }
@@ -1174,6 +1183,7 @@ impl WgpuRenderer {
                 GpuImage {
                     source: img.clone(),
                     bind_group: None,
+                    synced: false,
                 },
             );
             return;
@@ -1221,6 +1231,7 @@ impl WgpuRenderer {
             GpuImage {
                 source: img.clone(),
                 bind_group: Some(bind_group),
+                synced: false,
             },
         );
     }
@@ -1753,6 +1764,23 @@ mod tests {
         };
         assert_eq!(span(-50.0), (40..60).collect::<Vec<_>>());
         assert_eq!(span(50.0), (140..160).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn textures_of_removed_images_are_freed() {
+        let Some(mut gpu) = test_offscreen(8, 8) else {
+            return;
+        };
+        let img = ImageData::new(1, 1, vec![255; 4]).unwrap();
+        gpu.register_image("mine.png", &img);
+        let mut store = ImageStore::default();
+        store.insert(image_key("app.png"), img);
+        gpu.sync_images(&store);
+        assert_eq!(gpu.image_textures.len(), 2);
+        store.clear();
+        gpu.sync_images(&store);
+        assert_eq!(gpu.image_textures.len(), 1);
+        assert!(gpu.image_textures.contains_key(&image_key("mine.png")));
     }
 
     #[test]

@@ -235,7 +235,7 @@ fn widgets_harness_snapshot_and_button_accessibility() {
     let mut h = TestHarness::<WidgetApp>::new(new_w(), Size::new(300.0, 240.0));
     assert_eq!(
         (
-            h.find_all_access(AccessRole::Button).len(),
+            h.find_all_access(AccessRole::CheckBox).len(),
             h.find_all_access(AccessRole::Slider).len()
         ),
         (1, 1)

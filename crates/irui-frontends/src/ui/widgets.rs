@@ -29,6 +29,24 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Entry rendered by [`Ui::rich_menu`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RichMenuEntry<'a> {
+    /// Clickable command item with optional shortcut hint, checkmark, and disabled flag.
+    Item {
+        /// Display label.
+        label: &'a str,
+        /// Optional shortcut hint (e.g. `"Ctrl+S"`).
+        shortcut: Option<&'a str>,
+        /// Optional check state (`Some(true)` shows `[x]`, `Some(false)` shows `[ ]`).
+        checked: Option<bool>,
+        /// When true, renders muted and ignores clicks.
+        disabled: bool,
+    },
+    /// Visual divider between menu sections.
+    Separator,
+}
+
 impl ScrollAreaState {
     /// Maximum horizontal scroll offset based on last measured sizes.
     pub fn max_offset_x(&self) -> f32 {
@@ -1666,6 +1684,71 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// Render a vertical menu supporting checkable items, shortcut hints,
+    /// disabled items, and separators. Returns the index of the activated
+    /// entry in `entries`, if any.
+    #[track_caller]
+    pub fn rich_menu(&mut self, entries: &[RichMenuEntry<'_>]) -> Option<usize> {
+        let t = self.ext.theme;
+        let mut clicked = None;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(2.0)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface_raised)
+                .border(t.border_strong)
+                .radius(t.radius_md)
+                .shadow(Shadow::elevated()),
+            |ui| {
+                for (i, entry) in entries.iter().enumerate() {
+                    match entry {
+                        RichMenuEntry::Separator => {
+                            ui.separator();
+                        }
+                        RichMenuEntry::Item {
+                            label,
+                            shortcut,
+                            checked,
+                            disabled,
+                        } => {
+                            let prefix = match checked {
+                                Some(true) => "[x] ",
+                                Some(false) => "[ ] ",
+                                None => "",
+                            };
+                            let text = match shortcut {
+                                Some(sc) => format!("{prefix}{label}  [{sc}]"),
+                                None => format!("{prefix}{label}"),
+                            };
+                            let fg = if *disabled {
+                                t.text_muted
+                            } else {
+                                t.text
+                            };
+                            if ui
+                                .add(
+                                    Button::new(text).style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(fg)
+                                            .radius(t.radius_sm)
+                                            .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                                && !*disabled
+                            {
+                                clicked = Some(i);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        clicked
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2515,54 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn rich_menu_handles_checked_shortcut_and_disabled() {
+        struct State {
+            picked: Option<usize>,
+        }
+        struct MenuApp;
+        impl Program for MenuApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let entries = [
+                    RichMenuEntry::Item {
+                        label: "Save",
+                        shortcut: Some("Ctrl+S"),
+                        checked: None,
+                        disabled: false,
+                    },
+                    RichMenuEntry::Separator,
+                    RichMenuEntry::Item {
+                        label: "Wrap",
+                        shortcut: None,
+                        checked: Some(true),
+                        disabled: false,
+                    },
+                    RichMenuEntry::Item {
+                        label: "Delete",
+                        shortcut: None,
+                        checked: None,
+                        disabled: true,
+                    },
+                ];
+                if let Some(i) = ui.rich_menu(&entries) {
+                    m.picked = Some(i);
+                }
+            }
+        }
+        let mut h = TestHarness::<MenuApp>::new(State { picked: None }, VP);
+        let del = h.find_access(AccessRole::Button, "Delete").unwrap().rect;
+        h.click_at(center(del));
+        assert_eq!(h.app.model.picked, None);
+
+        let wrap = h.find_access(AccessRole::Button, "[x] Wrap").unwrap().rect;
+        h.click_at(center(wrap));
+        assert_eq!(h.app.model.picked, Some(2));
     }
 }

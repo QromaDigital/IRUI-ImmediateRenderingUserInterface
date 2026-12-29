@@ -43,10 +43,7 @@ fn theme_resize_and_state_round_trips_are_pixel_identical() {
     assert_ne!(h.app.renderer.fb, baseline_pixels);
     h.app.set_theme(Theme::dark());
     h.frame(&FrameInput::default());
-    assert_eq!(
-        h.app.renderer.fb, baseline_pixels,
-        "theme A->B->A pixels"
-    );
+    assert_eq!(h.app.renderer.fb, baseline_pixels, "theme A->B->A pixels");
     assert_eq!(h.a11y_snapshot(), baseline_a11y, "theme A->B->A a11y");
     assert!(
         h.frame(&FrameInput::default()).skipped,
@@ -58,10 +55,7 @@ fn theme_resize_and_state_round_trips_are_pixel_identical() {
     h.frame(&FrameInput::default());
     h.app.viewport = Size::new(320.0, 240.0);
     h.frame(&FrameInput::default());
-    assert_eq!(
-        h.app.renderer.fb, baseline_pixels,
-        "resize A->B->A pixels"
-    );
+    assert_eq!(h.app.renderer.fb, baseline_pixels, "resize A->B->A pixels");
     assert_eq!(h.a11y_snapshot(), baseline_a11y, "resize A->B->A a11y");
     assert!(
         h.frame(&FrameInput::default()).skipped,
@@ -78,10 +72,7 @@ fn theme_resize_and_state_round_trips_are_pixel_identical() {
     h.app.model.checked = false;
     h.app.model.on = false;
     h.frame(&FrameInput::default());
-    assert_eq!(
-        h.app.renderer.fb, baseline_pixels,
-        "state A->B->A pixels"
-    );
+    assert_eq!(h.app.renderer.fb, baseline_pixels, "state A->B->A pixels");
     assert_eq!(h.a11y_snapshot(), baseline_a11y, "state A->B->A a11y");
     assert!(
         h.frame(&FrameInput::default()).skipped,

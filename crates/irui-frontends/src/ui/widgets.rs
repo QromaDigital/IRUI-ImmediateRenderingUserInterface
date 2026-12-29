@@ -1666,6 +1666,208 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A rounded placeholder block for loading states.
+    #[track_caller]
+    pub fn skeleton(&mut self, width: f32, height: f32, radius: f32) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .size(width.max(0.0), height.max(0.0))
+            .radius(radius.max(0.0))
+            .bg(t.track);
+        self.container(s, |_| {});
+    }
+
+    /// A compact rounded status badge.
+    #[track_caller]
+    pub fn badge(&mut self, text: impl AsRef<str>) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .padding(Edges::symmetric(8.0, 2.0))
+            .radius(999.0)
+            .bg(t.accent)
+            .align(Align::Center)
+            .justify(Justify::Center);
+        self.container(s, |ui| {
+            ui.label_styled(
+                text.as_ref(),
+                Style::default().fg(t.on_accent).font_size(12.0),
+            );
+        });
+    }
+
+    /// A selectable, optionally removable chip/tag. Returns `(clicked, removed)`.
+    #[track_caller]
+    pub fn chip(&mut self, text: impl AsRef<str>, selected: bool, removable: bool) -> (bool, bool) {
+        let t = self.ext.theme;
+        let mut clicked = false;
+        let mut removed = false;
+        let s = Style::default()
+            .row()
+            .gap(4.0)
+            .padding(Edges::symmetric(8.0, 3.0))
+            .radius(999.0)
+            .align(Align::Center)
+            .bg(if selected { t.accent } else { t.surface_raised })
+            .border(if selected { t.accent } else { t.border });
+        let fg = if selected { t.on_accent } else { t.text };
+        self.container(s, |ui| {
+            clicked = ui
+                .add(
+                    Button::new(text.as_ref()).style(
+                        Style::default()
+                            .bg(Color::TRANSPARENT)
+                            .fg(fg)
+                            .padding(Edges::symmetric(2.0, 0.0)),
+                    ),
+                )
+                .clicked();
+            if removable {
+                removed = ui
+                    .add(
+                        Button::new("×")
+                            .accessibility_label(format!("Remove {}", text.as_ref()))
+                            .style(
+                                Style::default()
+                                    .bg(Color::TRANSPARENT)
+                                    .fg(fg)
+                                    .padding(Edges::symmetric(2.0, 0.0)),
+                            ),
+                    )
+                    .clicked();
+            }
+        });
+        (clicked, removed)
+    }
+
+    /// A breadcrumb trail. Returns the index of the clicked segment, if any.
+    #[track_caller]
+    pub fn breadcrumb(&mut self, items: &[impl AsRef<str>]) -> Option<usize> {
+        let t = self.ext.theme;
+        let mut clicked = None;
+        let row = Style::default().row().gap(4.0).align(Align::Center);
+        self.container(row, |ui| {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    ui.label_styled("/", Style::default().fg(t.text_muted));
+                }
+                ui.key(i as u64);
+                let is_last = i + 1 == items.len();
+                let s = Style::default()
+                    .bg(Color::TRANSPARENT)
+                    .fg(if is_last { t.text } else { t.text_muted })
+                    .padding(Edges::symmetric(4.0, 2.0));
+                if ui.add(Button::new(item.as_ref()).style(s)).clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        clicked
+    }
+
+    /// A pagination bar over `0..total_pages`. Returns `true` when `*page` changed.
+    #[track_caller]
+    pub fn pagination(&mut self, page: &mut usize, total_pages: usize) -> bool {
+        let t = self.ext.theme;
+        let total = total_pages.max(1);
+        *page = (*page).min(total - 1);
+        let mut changed = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            if ui.add(Button::new("Prev").enabled(*page > 0)).clicked() {
+                *page = page.saturating_sub(1);
+                changed = true;
+            }
+            ui.label_styled(
+                format!("{} / {total}", *page + 1),
+                Style::default().fg(t.text_muted),
+            );
+            if ui
+                .add(Button::new("Next").enabled(*page + 1 < total))
+                .clicked()
+            {
+                *page = (*page + 1).min(total - 1);
+                changed = true;
+            }
+        });
+        changed
+    }
+
+    /// A discrete star rating picker (`0..=max`). Returns `true` when `*value` changed.
+    #[track_caller]
+    pub fn rating(&mut self, value: &mut usize, max: usize) -> bool {
+        let t = self.ext.theme;
+        let max = max.max(1);
+        *value = (*value).min(max);
+        let mut changed = false;
+        let row = Style::default().row().gap(2.0).align(Align::Center);
+        self.container(row, |ui| {
+            for i in 1..=max {
+                ui.key(i as u64);
+                let filled = i <= *value;
+                let s = Style::default()
+                    .bg(Color::TRANSPARENT)
+                    .fg(if filled { t.accent } else { t.text_muted })
+                    .padding(Edges::symmetric(2.0, 2.0));
+                if ui
+                    .add(
+                        Button::new(if filled { "★" } else { "☆" })
+                            .accessibility_label(format!("{i} of {max} stars"))
+                            .style(s),
+                    )
+                    .clicked()
+                    && *value != i
+                {
+                    *value = i;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    /// A bordered raised-surface card container.
+    #[track_caller]
+    pub fn card(&mut self, f: impl FnOnce(&mut Self)) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .bg(t.surface_raised)
+            .border(t.border)
+            .radius(t.radius_lg)
+            .padding_all(t.space_md)
+            .gap(t.space_sm);
+        self.container(s, f);
+    }
+
+    /// A titled group-box container.
+    #[track_caller]
+    pub fn labeled_frame(&mut self, title: impl AsRef<str>, f: impl FnOnce(&mut Self)) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .bg(t.surface)
+            .border(t.border)
+            .radius(t.radius_md)
+            .padding_all(t.space_md)
+            .gap(t.space_sm);
+        self.container(s, |ui| {
+            ui.label_styled(title.as_ref(), Style::default().fg(t.text_muted));
+            f(ui);
+        });
+    }
+
+    /// A slim horizontal status bar container.
+    #[track_caller]
+    pub fn status_bar(&mut self, f: impl FnOnce(&mut Self)) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .row()
+            .gap(t.space_md)
+            .align(Align::Center)
+            .padding(Edges::symmetric(t.space_md, 4.0))
+            .bg(t.surface)
+            .border(t.border);
+        self.container(s, f);
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2634,67 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn widgets_pack_3_badge_chip_breadcrumb_pagination_rating_containers() {
+        #[derive(Default)]
+        struct M {
+            chip_clicked: bool,
+            chip_removed: bool,
+            crumb: Option<usize>,
+            page: usize,
+            stars: usize,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.card(|ui| {
+                        ui.badge("NEW");
+                        ui.skeleton(80.0, 12.0, 4.0);
+                        let (c, r) = ui.chip("rust", true, true);
+                        m.chip_clicked |= c;
+                        m.chip_removed |= r;
+                    });
+                    ui.labeled_frame("Nav", |ui| {
+                        if let Some(i) = ui.breadcrumb(&["Home", "Docs", "Widgets"]) {
+                            m.crumb = Some(i);
+                        }
+                        ui.pagination(&mut m.page, 3);
+                        ui.rating(&mut m.stars, 5);
+                    });
+                    ui.status_bar(|ui| {
+                        ui.label("Ready");
+                    });
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(M::default(), Size::new(400.0, 400.0));
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "NEW"));
+        assert!(h.texts().iter().any(|t| t == "1 / 3"));
+        assert!(h.texts().iter().any(|t| t == "Ready"));
+
+        assert!(h.click_text("rust"));
+        assert!(h.app.model.chip_clicked);
+        let rm = h.find_access(AccessRole::Button, "Remove rust").unwrap();
+        assert!(h.click_access(rm.id));
+        assert!(h.app.model.chip_removed);
+
+        assert!(h.click_text("Docs"));
+        assert_eq!(h.app.model.crumb, Some(1));
+
+        assert!(h.click_text("Next"));
+        assert_eq!(h.app.model.page, 1);
+
+        let star = h.find_access(AccessRole::Button, "4 of 5 stars").unwrap();
+        assert!(h.click_access(star.id));
+        assert_eq!(h.app.model.stars, 4);
     }
 }

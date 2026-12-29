@@ -29,6 +29,30 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Visual severity level for [`Ui::toast_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    /// Neutral informational notice.
+    Info,
+    /// Positive completion notice.
+    Success,
+    /// Caution notice.
+    Warning,
+    /// Error or failure notice.
+    Error,
+}
+
+/// Outcome returned by [`Ui::toast_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastResponse {
+    /// User did not interact with the toast this frame.
+    None,
+    /// User clicked the optional action button (e.g. `"Undo"`).
+    Action,
+    /// User clicked dismiss.
+    Dismissed,
+}
+
 impl ScrollAreaState {
     /// Maximum horizontal scroll offset based on last measured sizes.
     pub fn max_offset_x(&self) -> f32 {
@@ -1666,6 +1690,169 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A single-action alert modal dialog with Escape dismissal.
+    ///
+    /// Renders only while `*open` is true. Clicking `ok_label` or pressing
+    /// Escape sets `*open = false` and returns `true`.
+    #[track_caller]
+    pub fn alert_dialog(
+        &mut self,
+        open: &mut bool,
+        title: &str,
+        message: &str,
+        ok_label: &str,
+    ) -> bool {
+        if !*open {
+            return false;
+        }
+        let t = self.ext.theme;
+        let mut acknowledged = false;
+        if self.input.key == Some(KeyAction::Escape) {
+            acknowledged = true;
+        }
+        self.modal(title, |ui| {
+            ui.column(
+                Style::default()
+                    .direction(Direction::Column)
+                    .gap(t.space_md)
+                    .padding(Edges::all(t.space_md)),
+                |ui| {
+                    ui.label_styled(message, Style::default().fg(t.text));
+                    ui.row(
+                        Style::default()
+                            .direction(Direction::Row)
+                            .justify(Justify::End),
+                        |ui| {
+                            if ui
+                                .add(
+                                    Button::new(ok_label).style(
+                                        Style::default()
+                                            .bg(t.accent)
+                                            .fg(t.on_accent)
+                                            .radius(t.radius_sm)
+                                            .padding(Edges::symmetric(t.space_lg, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                acknowledged = true;
+                            }
+                        },
+                    );
+                },
+            );
+        });
+        if acknowledged {
+            *open = false;
+        }
+        acknowledged
+    }
+
+    /// A toast notification with a countdown progress bar, optional action
+    /// button (e.g. `"Undo"`), and dismiss button.
+    #[track_caller]
+    pub fn toast_with_progress(
+        &mut self,
+        message: &str,
+        level: ToastLevel,
+        remaining_secs: f32,
+        total_secs: f32,
+        action_label: Option<&str>,
+    ) -> ToastResponse {
+        let t = self.ext.theme;
+        let accent = match level {
+            ToastLevel::Info => t.accent,
+            ToastLevel::Success => t.success,
+            ToastLevel::Warning => t.warning,
+            ToastLevel::Error => t.danger,
+        };
+        let ratio = if total_secs.is_finite() && total_secs > 0.0 && remaining_secs.is_finite() {
+            (remaining_secs / total_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut response = ToastResponse::None;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_md))
+                .bg(t.surface_raised)
+                .border(accent)
+                .radius(t.radius_md)
+                .shadow(Shadow::soft()),
+            |ui| {
+                ui.row(
+                    Style::default()
+                        .direction(Direction::Row)
+                        .gap(t.space_md)
+                        .align(Align::Center)
+                        .justify(Justify::SpaceBetween),
+                    |ui| {
+                        ui.label_styled(message, Style::default().fg(t.text));
+                        ui.row(
+                            Style::default()
+                                .direction(Direction::Row)
+                                .gap(t.space_sm)
+                                .align(Align::Center),
+                            |ui| {
+                                if let Some(label) = action_label {
+                                    if ui
+                                        .add(
+                                            Button::new(label).style(
+                                                Style::default()
+                                                    .bg(accent)
+                                                    .fg(t.on_accent)
+                                                    .radius(t.radius_sm)
+                                                    .padding(Edges::symmetric(
+                                                        t.space_md,
+                                                        t.space_sm,
+                                                    )),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        response = ToastResponse::Action;
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        Button::new("Dismiss").style(
+                                            Style::default()
+                                                .bg(t.surface)
+                                                .fg(t.text_muted)
+                                                .border(t.border)
+                                                .radius(t.radius_sm)
+                                                .padding(Edges::symmetric(
+                                                    t.space_sm,
+                                                    t.space_sm,
+                                                )),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    response = ToastResponse::Dismissed;
+                                }
+                            },
+                        );
+                    },
+                );
+                ui.progress(
+                    ratio as f64,
+                    Style::default()
+                        .width(240.0)
+                        .height(4.0)
+                        .bg(accent)
+                        .border(t.track),
+                );
+                if let Some(id) = ui.last_node_id() {
+                    ui.set_access(id, AccessRole::ProgressBar, "Time remaining");
+                }
+            },
+        );
+        response
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2432,5 +2619,62 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn alert_dialog_and_toast_countdown_interact() {
+        struct State {
+            alert_open: bool,
+            acked: usize,
+            toast_action: usize,
+            toast_dismissed: usize,
+        }
+        struct AlertToastApp;
+        impl Program for AlertToastApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                match ui.toast_with_progress(
+                    "Deleted item",
+                    ToastLevel::Warning,
+                    2.5,
+                    5.0,
+                    Some("Undo"),
+                ) {
+                    ToastResponse::Action => m.toast_action += 1,
+                    ToastResponse::Dismissed => m.toast_dismissed += 1,
+                    ToastResponse::None => {}
+                }
+                if ui.alert_dialog(&mut m.alert_open, "Notice", "Saved locally.", "OK") {
+                    m.acked += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<AlertToastApp>::new(
+            State {
+                alert_open: true,
+                acked: 0,
+                toast_action: 0,
+                toast_dismissed: 0,
+            },
+            VP,
+        );
+        assert!(h
+            .find_access(AccessRole::ProgressBar, "Time remaining")
+            .is_some());
+        h.press(KeyAction::Escape);
+        assert!(!h.app.model.alert_open);
+        assert_eq!(h.app.model.acked, 1);
+        // Settle frame so modal clears before clicking toast buttons.
+        h.frame(&FrameInput::default());
+        let undo = h.find_access(AccessRole::Button, "Undo").unwrap().rect;
+        h.click_at(center(undo));
+        assert_eq!(h.app.model.toast_action, 1);
+        let dismiss = h.find_access(AccessRole::Button, "Dismiss").unwrap().rect;
+        h.click_at(center(dismiss));
+        assert_eq!(h.app.model.toast_dismissed, 1);
     }
 }

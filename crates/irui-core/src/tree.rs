@@ -354,15 +354,16 @@ pub struct AccessNode {
     pub focusable: bool,
 }
 
-/// Return every accessibility node whose bounds contain `point`, ordered from
-/// smallest area to largest (so the deepest/most specific widget comes first).
+/// Return every accessibility node whose bounds contain `point`, from smallest
+/// area to largest. Equal-area nodes use reverse input order, so a child listed
+/// after its parent takes precedence when their bounds are identical.
 pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode> {
-    let mut hits: Vec<&AccessNode> = nodes.iter().filter(|n| n.rect.contains(point)).collect();
-    hits.sort_by(|a, b| {
-        let aa = a.rect.w * a.rect.h;
-        let ab = b.rect.w * b.rect.h;
-        aa.partial_cmp(&ab).unwrap_or(core::cmp::Ordering::Equal)
-    });
+    let mut hits: Vec<&AccessNode> = nodes
+        .iter()
+        .rev()
+        .filter(|n| n.rect.contains(point))
+        .collect();
+    hits.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
     hits
 }
 
@@ -3021,6 +3022,12 @@ mod tests {
             disabled: false,
             focusable: true,
         };
+        let mut equal_bounds = inner.clone();
+        equal_bounds.rect = outer.rect;
+        let equal = [outer.clone(), equal_bounds];
+        let hits = inspect_access_at(&equal, Point::new(40.0, 30.0));
+        assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
+
         let nodes = [outer, inner];
         let hits = inspect_access_at(&nodes, Point::new(40.0, 30.0));
         assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);

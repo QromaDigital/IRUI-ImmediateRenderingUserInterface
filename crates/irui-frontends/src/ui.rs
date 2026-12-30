@@ -5419,7 +5419,6 @@ mod tests {
         assert_eq!(app.wake_deadline(), None);
     }
 
-    #[cfg(feature = "grapheme")]
     #[test]
     fn memo_reruns_for_a_new_theme_and_a_repeated_key_or_floating_child() {
         struct Regions(bool, u32);
@@ -5481,6 +5480,7 @@ mod tests {
         assert_eq!(h.app.model.0, 0.0);
     }
 
+    #[cfg(feature = "grapheme")]
     #[test]
     fn single_line_backspace_pops_whole_grapheme_cluster() {
         struct Field(String);

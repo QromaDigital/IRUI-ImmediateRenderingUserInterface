@@ -11,6 +11,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `irui-core`, `irui-layout`, and `irui-autoupdate`.
 - `deny.toml`: removed the stale `RUSTSEC-2026-0724` advisory ignore entry.
 
+### Added
+
+- MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
+  enabled, or check it without waiting (`timeout_ms: 0`).
+
 ### Fixed
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

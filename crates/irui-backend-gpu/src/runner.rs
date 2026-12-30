@@ -35,17 +35,26 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
     }
     fn on_init(
         &mut self,
-        _el: &ActiveEventLoop,
+        el: &ActiveEventLoop,
         _proxy: &EventLoopProxy<RunnerEvent>,
         window: &Arc<Window>,
         _app: &mut App<P>,
         smoke: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let phys = window.inner_size();
-        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surf = inst
-            .create_surface(window.clone())
-            .map_err(GpuError::CreateSurface)?;
+        // Without the display handle, EGL opens a display that cannot present
+        // to X11 or Wayland windows, so OpenGL finds no compatible adapter.
+        let inst = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(
+            Box::new(el.owned_display_handle()),
+        ));
+        let surf = inst.create_surface(window.clone()).map_err(|error| {
+            let adapters = pollster::block_on(inst.enumerate_adapters(wgpu::Backends::all()));
+            if adapters.is_empty() {
+                GpuError::no_graphics_driver()
+            } else {
+                GpuError::CreateSurface(error)
+            }
+        })?;
         let mut r = WgpuRenderer::for_surface(&inst, surf, phys.width, phys.height)?;
         _app.set_cpu_render(false);
         #[cfg(feature = "shaped-text")]
@@ -61,7 +70,7 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
             let _ = _app.frame_with(&irui_frontends::ui::FrameInput::default(), &mut r);
             _app.set_hidden_init(false);
             self.extras
-                .install_a11y(_el, window, _proxy, _app, "windowed");
+                .install_a11y(el, window, _proxy, _app, "windowed");
             // That frame ran only to build the accessibility tree while the
             // window is hidden; forget it so the first visible frame paints.
             _app.resize(_app.viewport);

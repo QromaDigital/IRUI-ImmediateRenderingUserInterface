@@ -194,17 +194,37 @@ impl BundleConfig {
     /// update endpoint placeholders, and format-specific prerequisites).
     pub fn validate(&self) -> Result<(), String> {
         let id = &self.identifier;
-        if id.is_empty() || id.chars().any(char::is_whitespace) {
-            return Err("identifier must be non-empty and contain no whitespace".into());
+        if id.is_empty()
+            || id.starts_with('.')
+            || id.ends_with('.')
+            || id.contains("..")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(
+                "identifier must be non-empty and contain only ASCII letters, digits, '.', '-', or '_'"
+                    .into(),
+            );
         }
         if let Some(u) = &self.update {
-            if !u.endpoint.starts_with("https://") {
+            let Some(after_scheme) = u.endpoint.strip_prefix("https://") else {
                 return Err("update.endpoint must use https://".into());
+            };
+            let host = after_scheme.split('/').next().unwrap_or("");
+            if host.is_empty()
+                || host.starts_with('{')
+                || u.endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err("update.endpoint must have a valid https:// host without whitespace or control characters".into());
             }
             if !u.endpoint.contains("{channel}") || !u.endpoint.contains("{target}") {
                 return Err(
                     "update.endpoint must contain both {channel} and {target} placeholders".into(),
                 );
+            }
+            if u.pubkey.trim().is_empty() {
+                return Err("update.pubkey must not be empty".into());
             }
             if u.channels.is_empty() {
                 return Err("update.channels must list at least one channel".into());

@@ -1839,7 +1839,11 @@ impl<M> Ui<'_, M> {
         after_label: &str,
     ) -> bool {
         let t = self.ext.theme;
-        let clamped = split.clamp(0.0, 1.0);
+        let clamped = if split.is_finite() {
+            split.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         *split = clamped;
         let mut changed = false;
         self.column(

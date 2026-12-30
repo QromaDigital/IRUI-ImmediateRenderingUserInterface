@@ -1,4 +1,4 @@
-# IRUI
+<h1><img src="docs/images/banner.png" alt="IRUI, immediate-mode UI for Rust"></h1>
 
 [![Rust checks](https://github.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/actions/workflows/check.yml/badge.svg)](https://github.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/actions/workflows/check.yml)
 [![crates.io](https://img.shields.io/crates/v/irui.svg)](https://crates.io/crates/irui)

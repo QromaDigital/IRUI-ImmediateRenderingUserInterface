@@ -1700,7 +1700,7 @@ impl<M> Ui<'_, M> {
                 Justify::Start,
                 Align::Stretch,
                 Style::default()
-                    .width(size.min(vp.w))
+                    .width(size.max(0.0).min(vp.w))
                     .height(vp.h)
                     .bg(t.surface)
                     .border(t.border)
@@ -1710,7 +1710,7 @@ impl<M> Ui<'_, M> {
                 Justify::End,
                 Align::Stretch,
                 Style::default()
-                    .width(size.min(vp.w))
+                    .width(size.max(0.0).min(vp.w))
                     .height(vp.h)
                     .bg(t.surface)
                     .border(t.border)
@@ -1721,7 +1721,7 @@ impl<M> Ui<'_, M> {
                 Align::Stretch,
                 Style::default()
                     .width(vp.w)
-                    .height(size.min(vp.h))
+                    .height(size.max(0.0).min(vp.h))
                     .bg(t.surface)
                     .border(t.border)
                     .shadow(Shadow::elevated()),

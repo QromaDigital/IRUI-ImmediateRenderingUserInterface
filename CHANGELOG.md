@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `docs/adr/0005-text-engine-strategy.md`: documents keeping `cosmic-text` as
+  default and evaluating `parley` + `fontique` behind an optional feature.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

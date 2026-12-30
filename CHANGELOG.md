@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Integration test `crates/irui-backend-web/tests/wire_compat.rs`: frozen v1
+  compatibility, full `Kind`/`Align`/`Justify`/`Direction` round-trips,
+  every-prefix truncation sweep, and all `ClientKey` variants.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

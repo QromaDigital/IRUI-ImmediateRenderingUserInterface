@@ -109,6 +109,7 @@ const POPUP_KEY: u64 = 0x504f_5055_5000;
 const BODY_KEY: u64 = 0x424f_4459_0000;
 const TIP_KEY: u64 = 0x5449_5000;
 const CTX_MENU_KEY: u64 = 0x4354_584d_454e;
+const VALUE_KEY: u64 = 0x4e55_4d5f_5641;
 const GHOST_KEY: u64 = 0x4748_4f53_5400;
 
 struct ChevronIcon {
@@ -271,27 +272,31 @@ fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
     if !value.is_finite() {
         return if lo.is_finite() { lo } else { 0.0 };
     }
+    if value <= lo || value >= hi {
+        return value.max(lo).min(hi);
+    }
     let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
     // Not `clamp`, which panics on a reversed or NaN range.
     snapped.max(lo).min(hi)
 }
 
-/// Decimal places needed to write `step` exactly (capped at 10), so values
+/// Decimal places needed to write a grid component (capped at 10), so values
 /// print as `0.25` / `2.5` / `3` rather than `0.30000000000000004`.
-fn number_decimals(step: f64) -> u32 {
-    let step = number_step(step);
+fn number_decimals(value: f64) -> u32 {
+    let value = value.abs();
     (0..=10u32)
-        .find(|&d| ((step * 10f64.powi(d as i32)).fract()).abs() < 1e-9)
+        .find(|&d| {
+            let scaled = value * 10f64.powi(d as i32);
+            (scaled - scaled.round()).abs() < 1e-9
+        })
         .unwrap_or(10)
 }
 
-fn format_number(value: f64, step: f64, suffix: &str) -> String {
-    format!(
-        "{:.*}{suffix}",
-        number_decimals(step) as usize,
-        value,
-        suffix = suffix
-    )
+fn format_number(value: f64, lo: f64, hi: f64, step: f64, suffix: &str) -> String {
+    let value = snap_number(value, lo, hi, step);
+    let anchor = if value == hi { hi } else { lo };
+    let decimals = number_decimals(step).max(number_decimals(anchor)) as usize;
+    format!("{value:.decimals$}{suffix}")
 }
 
 impl<M> Ui<'_, M> {
@@ -1422,7 +1427,8 @@ impl<M> Ui<'_, M> {
     /// typing parses on change (invalid intermediate text like `""` or
     /// `"-"` is kept while focused and never assigned), button clicks and
     /// external changes reformat the field to the `step` grid clamped to
-    /// `min..=max`. `suffix` (e.g. `"kg"`) is drawn after the field.
+    /// `min..=max`, including bounds that fall between steps. `suffix`
+    /// (e.g. `"kg"`) is drawn after the field.
     /// Returns `true` when `*value` changed.
     #[track_caller]
     pub fn number_input(
@@ -1437,14 +1443,20 @@ impl<M> Ui<'_, M> {
         let (lo, hi) = (min.min(max), min.max(max));
         let step = number_step(step);
         let id = self.node_id_peek(Kind::TextInput);
+        // The stored text holds only while the value is the one it was made
+        // for; a value the app has changed since is shown afresh.
+        let seen = mix_u64(id, VALUE_KEY);
+        let unchanged = self.mem(seen) == value.to_bits();
         let mut buf = self
             .ext
             .number_buffers
             .remove(&id)
-            .unwrap_or_else(|| format_number(snap_number(*value, lo, hi, step), step, ""));
+            .filter(|_| unchanged)
+            .unwrap_or_else(|| format_number(*value, lo, hi, step, ""));
         let mut changed = false;
         let mut text_changed = false;
         let mut stepped = false;
+        let mut input = None;
         let t = self.ext.theme;
         self.row(
             Style::default().row().gap(t.space_sm).align(Align::Center),
@@ -1459,6 +1471,8 @@ impl<M> Ui<'_, M> {
                     }
                 }
                 text_changed = ui.text_input(&mut buf, "", style);
+                // The field's own id, which is not `id`: it sits in this row.
+                input = ui.last_node_id();
                 if ui.add(Button::new("+").style(btn)).clicked() {
                     let nv = snap_number(*value + step, lo, hi, step);
                     if nv != *value {
@@ -1483,10 +1497,13 @@ impl<M> Ui<'_, M> {
                 }
             }
         }
-        if stepped || (!text_changed && *self.focus != Some(id)) {
-            buf = format_number(snap_number(*value, lo, hi, step), step, "");
+        // While the field has focus, leave a half-typed "-" or "1." alone.
+        let typing = input.is_some() && *self.focus == input;
+        if stepped || (!text_changed && !typing) {
+            buf = format_number(*value, lo, hi, step, "");
         }
         self.ext.number_buffers.insert(id, buf);
+        self.set_mem(seen, value.to_bits());
         changed
     }
 
@@ -1561,7 +1578,7 @@ impl<M> Ui<'_, M> {
             }
             self.release_capture(id);
         }
-        let text = format_number(snap_number(*value, lo, hi, step), step, suffix);
+        let text = format_number(*value, lo, hi, step, suffix);
         let mut field = Style::default()
             .row()
             .align(Align::Center)
@@ -2155,7 +2172,7 @@ mod tests {
             ui.tabs_enabled(&mut m.tab, &["One", "Two"], false);
             ui.combo_box_enabled(&mut m.fruit, &["Apple", "Banana"], false);
             ui.number_input(&mut m.amount, 0.0, 100.0, 0.5, "kg", Style::default());
-            ui.drag_value(&mut m.qty, 0.0, 10.0, 1.0, "", Style::default());
+            ui.drag_value(&mut m.qty, 0.0, 10.25, 1.0, "", Style::default());
             let (_, v) = ui.slider(m.slider, Style::default());
             m.slider = v;
             ui.spinner(m.phase, Style::default());
@@ -2215,6 +2232,33 @@ mod tests {
         h.command(EditCommand::SelectAll);
         h.command(EditCommand::Copy);
         assert_eq!(h.app.take_copied_text().as_deref(), Some("s3cret!"));
+    }
+
+    #[test]
+    fn a_number_can_be_typed_across_redraws() {
+        #[derive(Default)]
+        struct Typed(f64);
+        struct TypedApp;
+        impl Program for TypedApp {
+            type Model = Typed;
+            type Msg = ();
+            fn update(_: &mut Typed, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Typed, ui: &mut Ui<'_, ()>) {
+                ui.number_input(&mut m.0, -10.0, 10.0, 0.5, "", Style::default());
+            }
+        }
+        let mut h = TestHarness::<TypedApp>::new(Typed(3.0), VP);
+        h.frame(&FrameInput::default());
+        assert!(h.click_text("3.0"));
+        h.command(EditCommand::SelectAll);
+        for part in ["-", "4", ".", "5"] {
+            h.type_text(part);
+            h.frame(&FrameInput::default());
+        }
+        assert_eq!(h.app.model.0, -4.5);
+        assert!(h.texts().contains(&"-4.5".to_owned()), "{:?}", h.texts());
     }
 
     #[test]
@@ -2294,6 +2338,9 @@ mod tests {
         assert_eq!(h.app.model.qty, 6.0);
         h.press(KeyAction::Home);
         assert_eq!(h.app.model.qty, 0.0);
+        h.press(KeyAction::End);
+        assert_eq!(h.app.model.qty, 10.25);
+        assert!(h.texts().iter().any(|text| text == "10.25"));
     }
 
     #[test]

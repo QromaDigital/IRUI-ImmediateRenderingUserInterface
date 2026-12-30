@@ -26,7 +26,7 @@ impl<M> Ui<'_, M> {
                 }
                 if let Some(url) = &span.style.link {
                     if ui
-                        .add(crate::widget::Button::new(span.text.clone()))
+                        .add(crate::widget::Button::new(span.text.clone()).style(style))
                         .clicked()
                     {
                         clicked_url = Some(url.clone());

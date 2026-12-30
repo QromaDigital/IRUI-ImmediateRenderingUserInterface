@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::window` (`no_std`): canonical multi-window API shape
+  (`WindowId`, `WindowConfig`, `WindowEntry`, `CloseDecision`, `WindowManager`)
+  (`D70`, `P20`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

@@ -35,6 +35,7 @@ pub mod text_doc;
 pub mod text_edit;
 pub mod theme;
 pub mod tree;
+pub mod window;
 
 pub use anim::{Easing, Keyframes, Spring};
 pub use backend::{Frame, IRUIBackend};
@@ -59,3 +60,4 @@ pub use tree::{
     measure_ex, AccessInfo, AccessNode, AccessRole, CustomWidget, Damage, Kind, LayoutCache, Node,
     Retained, SpatialIndex, TextCaret, WidgetEvent, WidgetRegistry,
 };
+pub use window::{CloseDecision, WindowConfig, WindowEntry, WindowId, WindowManager};

@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Integration test `crates/irui-core/tests/ime_and_layout_corpus.rs` covering
+  IME preedit/commit/cancel and multi-script UTF-8 wrap safety.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

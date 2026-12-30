@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::data_view` (`no_std`): `TableSelection` (single/toggle/range/all,
+  `W36`), Fenwick-tree `VariableHeightIndex` (`W40`), `PlotBounds` + `nice_ticks`
+  (N29), and `simulate_cvd` colour-vision deficiency preview.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

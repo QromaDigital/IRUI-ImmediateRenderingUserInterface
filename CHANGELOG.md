@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `examples/flagship_workbench.rs` (`D51`): headless workbench example with
+  tabs, search filter, task checklist, progress bar, dark/light theme PPM
+  output, and idle-frame assertion.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

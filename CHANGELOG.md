@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::dnd_schema` (`no_std`): typed `DragPayload` / `DragSession` with
+  insertion indicators (`W41`), plus schema-driven `FieldRule` /
+  `validate_field` validation (List 4 #59 / `W9`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

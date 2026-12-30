@@ -567,7 +567,7 @@ fn node_depth(nodes: &[Value], node: &Value) -> usize {
             .iter()
             .find(|m| m["id"] == p)
             .and_then(|m| m["parent"].as_str());
-        if depth > 64 {
+        if depth >= 100 {
             break;
         }
     }

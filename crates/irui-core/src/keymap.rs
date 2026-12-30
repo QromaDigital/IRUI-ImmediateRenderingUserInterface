@@ -20,7 +20,7 @@ pub struct KeyBinding {
 }
 
 impl KeyBinding {
-    /// Create a new binding, normalizing single ASCII letters to uppercase.
+    /// Create a new binding, normalizing ASCII letters and common named keys.
     pub fn new(key: impl Into<String>, mods: KeyModifiers) -> Self {
         Self {
             key: normalize_key(&key.into()),
@@ -39,7 +39,10 @@ impl KeyBinding {
             }
             if p.eq_ignore_ascii_case("ctrl") || p.eq_ignore_ascii_case("control") {
                 mods.ctrl = true;
-            } else if p.eq_ignore_ascii_case("alt") || p.eq_ignore_ascii_case("option") {
+            } else if p.eq_ignore_ascii_case("alt")
+                || p.eq_ignore_ascii_case("option")
+                || p.eq_ignore_ascii_case("opt")
+            {
                 mods.alt = true;
             } else if p.eq_ignore_ascii_case("shift") {
                 mods.shift = true;
@@ -83,11 +86,38 @@ impl KeyBinding {
 
 fn normalize_key(raw: &str) -> String {
     let t = raw.trim();
-    if t.len() == 1 && t.is_ascii() {
-        t.to_ascii_uppercase()
-    } else {
-        t.to_string()
+    if (t.len() == 1 && t.is_ascii())
+        || t.strip_prefix(['f', 'F']).is_some_and(|suffix| {
+            suffix
+                .parse::<u8>()
+                .is_ok_and(|number| (1..=24).contains(&number))
+        })
+    {
+        return t.to_ascii_uppercase();
     }
+    const NAMED_KEYS: &[&str] = &[
+        "Backspace",
+        "Delete",
+        "Down",
+        "End",
+        "Enter",
+        "Escape",
+        "Home",
+        "Insert",
+        "Left",
+        "PageDown",
+        "PageUp",
+        "Right",
+        "Space",
+        "Tab",
+        "Up",
+    ];
+    NAMED_KEYS
+        .iter()
+        .copied()
+        .find(|key| key.eq_ignore_ascii_case(t))
+        .unwrap_or(t)
+        .to_string()
 }
 
 /// A single registered shortcut entry.
@@ -239,7 +269,9 @@ mod tests {
         assert_eq!(b.format(false), "Ctrl+Shift+S");
         let m = KeyBinding::parse("cmd+alt+k").unwrap();
         assert_eq!(m.format(true), "Opt+Cmd+K");
+        assert_eq!(KeyBinding::parse(&m.format(true)), Some(m.clone()));
         assert_eq!(m.format(false), "Alt+Super+K");
+        assert_eq!(KeyBinding::parse("Ctrl+f12"), KeyBinding::parse("ctrl+F12"));
         assert!(KeyBinding::parse("").is_none());
         assert!(KeyBinding::parse("Ctrl+A+B").is_none());
     }
@@ -267,6 +299,10 @@ mod tests {
             .unwrap();
         reg.register("canvas.delete", del.clone(), "Delete node", "canvas")
             .unwrap();
+        let duplicate = KeyBinding::parse("delete").unwrap();
+        assert!(reg
+            .register("duplicate", duplicate, "Duplicate", "canvas")
+            .is_err());
         assert_eq!(reg.lookup(&del, "list").unwrap().id, "list.delete");
         assert_eq!(reg.lookup(&del, "canvas").unwrap().id, "canvas.delete");
         assert!(reg.lookup(&del, "other").is_none());

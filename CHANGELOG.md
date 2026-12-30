@@ -13,6 +13,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   constant-time auth & coalescing backpressure queue (`P10`), and
   `StringDictionary` interning (`P12`).
 
+- MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
+  enabled, or check it without waiting (`timeout_ms: 0`).
+
 ### Fixed
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

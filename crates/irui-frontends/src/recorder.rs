@@ -107,6 +107,7 @@ impl SessionRecorder {
             }
             match step {
                 RecordedStep::Click { x, y, .. } => {
+                    let (x, y) = (fin(*x), fin(*y));
                     let _ = write!(out, r#"{{"click":[{x},{y}]}}"#);
                 }
                 RecordedStep::Type { text } => {
@@ -120,6 +121,7 @@ impl SessionRecorder {
                     out.push_str(r#""}"#);
                 }
                 RecordedStep::Scroll { dx, dy } => {
+                    let (dx, dy) = (fin(*dx), fin(*dy));
                     let _ = write!(out, r#"{{"scroll":[{dx},{dy}]}}"#);
                 }
                 RecordedStep::Focus { label } => {
@@ -128,6 +130,7 @@ impl SessionRecorder {
                     out.push_str(r#""}"#);
                 }
                 RecordedStep::Hover { x, y } => {
+                    let (x, y) = (fin(*x), fin(*y));
                     let _ = write!(out, r#"{{"hover":[{x},{y}]}}"#);
                 }
                 RecordedStep::Paste { text } => {
@@ -146,7 +149,7 @@ impl SessionRecorder {
 
     /// Export as a Rust `#[test]` skeleton driving `TestHarness`.
     pub fn to_rust_test(&self, fn_name: &str) -> String {
-        let name: String = fn_name
+        let sanitized: String = fn_name
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '_' {
@@ -156,10 +159,12 @@ impl SessionRecorder {
                 }
             })
             .collect();
-        let name = if name.is_empty() {
-            "recorded_flow"
+        let name = if sanitized.is_empty() {
+            String::from("recorded_flow")
+        } else if sanitized.as_bytes()[0].is_ascii_digit() {
+            format!("flow_{sanitized}")
         } else {
-            name.as_str()
+            sanitized
         };
         let mut out = String::new();
         let _ = writeln!(out, "#[test]");
@@ -168,6 +173,7 @@ impl SessionRecorder {
         for step in &self.steps {
             match step {
                 RecordedStep::Click { x, y, label } => {
+                    let (x, y) = (fin(*x), fin(*y));
                     if let Some(l) = label {
                         let _ = writeln!(out, "    // click {l:?}");
                     }
@@ -180,12 +186,14 @@ impl SessionRecorder {
                     let _ = writeln!(out, "    harness.press_key({key:?});");
                 }
                 RecordedStep::Scroll { dx, dy } => {
+                    let (dx, dy) = (fin(*dx), fin(*dy));
                     let _ = writeln!(out, "    harness.scroll({dx:?}, {dy:?});");
                 }
                 RecordedStep::Focus { label } => {
                     let _ = writeln!(out, "    harness.focus_label({label:?});");
                 }
                 RecordedStep::Hover { x, y } => {
+                    let (x, y) = (fin(*x), fin(*y));
                     let _ = writeln!(out, "    harness.hover({x:?}, {y:?});");
                 }
                 RecordedStep::Paste { text } => {
@@ -236,6 +244,15 @@ impl SessionRecorder {
             }
         }
         out
+    }
+}
+
+#[inline]
+fn fin(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        0.0
     }
 }
 
@@ -296,5 +313,13 @@ mod tests {
         rec.clear();
         assert!(rec.is_empty());
         assert_eq!(rec.to_trace_json(), "[]");
+
+        rec.record(RecordedStep::Click {
+            x: f32::NAN,
+            y: f32::INFINITY,
+            label: None,
+        });
+        assert_eq!(rec.to_trace_json(), r#"[{"click":[0,0]}]"#);
+        assert!(rec.to_rust_test("123flow").contains("fn flow_123flow()"));
     }
 }

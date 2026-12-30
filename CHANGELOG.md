@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-frontends::devtools`: toggleable `InspectorState` box-model overlay
+  (`D1`), `SignalGraph` dependency DOT exporter (`D3`), and zero-dep
+  `ReloadTracker` mtime watcher (`D4`, `D5`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

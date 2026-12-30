@@ -670,4 +670,39 @@ mod tests {
         assert_eq!(Time::from_seconds(t.to_seconds()), t);
         assert_eq!(Time::from_seconds(86_400 + 61), Time::new(0, 1, 1).unwrap());
     }
+
+    #[test]
+    fn pickers_render_color_time_and_duration() {
+        use crate::effect::Task;
+        use crate::ui::{Program, TestHarness};
+        struct State {
+            color: Color,
+            time: Time,
+            duration: u64,
+        }
+        struct Demo;
+        impl Program for Demo {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut State, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut State, ui: &mut Ui<'_, ()>) {
+                ui.color_picker(&mut m.color);
+                ui.time_picker(&mut m.time);
+                ui.duration_picker(&mut m.duration);
+            }
+        }
+        let mut h = TestHarness::<Demo>::new(
+            State {
+                color: Color::rgb(0x11, 0x22, 0x33),
+                time: Time::new(14, 30, 0).unwrap(),
+                duration: 3665,
+            },
+            Size::new(400.0, 300.0),
+        );
+        let texts = h.texts();
+        assert!(texts.iter().any(|t| t.contains("14:30:00")));
+        assert!(texts.iter().any(|t| t.contains("01:01:05")));
+    }
 }

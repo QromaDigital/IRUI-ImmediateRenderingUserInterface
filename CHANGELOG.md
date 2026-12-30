@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Interactive `irui` CLI parity subcommands (`D9`): `click`, `focus`, `hover`,
+  `scroll`, `type`, `paste`, and `key` with `--attach <addr>`.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

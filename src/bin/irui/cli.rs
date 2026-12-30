@@ -23,6 +23,13 @@ const USAGE: &str = "usage: irui <command>
   tree [--attach <addr>] [--json] Print the accessibility tree (built-in demo or running app)
     [--label <text> [--role <role>]] List exact matches with their ancestry
   screenshot --attach <addr> <out.png|out.ppm> [--json] Capture a screenshot from a running app
+  click --attach <addr> (<x> <y> | --label <text> | --node <id>) Send a click
+  focus --attach <addr> (--label <text> | --node <id>) Move focus
+  hover --attach <addr> <x> <y> Hover a point
+  scroll --attach <addr> <dy> [<x> <y>] Scroll by dy pixels
+  type --attach <addr> <text> Type text into the focused input
+  paste --attach <addr> <text> Paste text into the focused input
+  key --attach <addr> <key>   Press a named key
   render [--json] [--] [path] Write the counter scene (default: irui.ppm)
   replay <trace.json> <new-image> Replay the built-in counter; print its accessibility tree as JSON
   mcp [--attach <addr>]       Run the MCP server over stdio; --attach drives a running
@@ -516,6 +523,87 @@ fn run_screenshot(args: &[OsString]) -> Result<(), (u8, String)> {
     }
 }
 
+fn parse_attach(args: &[OsString]) -> Result<(&str, &[OsString]), (u8, String)> {
+    match args {
+        [flag, addr, rest @ ..] if flag == "--attach" => {
+            let a = addr
+                .to_str()
+                .ok_or_else(|| (2, "the attach address must be valid UTF-8".into()))?;
+            Ok((a, rest))
+        }
+        _ => Err((2, "expected --attach <addr>".into())),
+    }
+}
+
+fn build_remote_request(cmd: &str, rest: &[OsString]) -> Result<Value, (u8, String)> {
+    fn to_str(s: &OsString) -> Result<&str, (u8, String)> {
+        s.to_str()
+            .ok_or_else(|| (2, "arguments must be valid UTF-8".into()))
+    }
+    let to_f64 = |s: &OsString| -> Result<f64, (u8, String)> {
+        to_str(s)?
+            .parse::<f64>()
+            .map_err(|_| (2, format!("expected number, got {s:?}")))
+    };
+    match cmd {
+        "click" => match rest {
+            [flag, val] if flag == "--label" => Ok(json!({"cmd": "click", "label": to_str(val)?})),
+            [flag, val] if flag == "--node" => Ok(json!({"cmd": "click", "node": to_str(val)?})),
+            [x, y] => Ok(json!({"cmd": "click", "x": to_f64(x)?, "y": to_f64(y)?})),
+            _ => Err((
+                2,
+                "expected click --attach <addr> (<x> <y> | --label <text> | --node <id>)".into(),
+            )),
+        },
+        "focus" => match rest {
+            [flag, val] if flag == "--label" => Ok(json!({"cmd": "focus", "label": to_str(val)?})),
+            [flag, val] if flag == "--node" => Ok(json!({"cmd": "focus", "node": to_str(val)?})),
+            _ => Err((
+                2,
+                "expected focus --attach <addr> (--label <text> | --node <id>)".into(),
+            )),
+        },
+        "hover" => match rest {
+            [x, y] => Ok(json!({"cmd": "hover", "x": to_f64(x)?, "y": to_f64(y)?})),
+            _ => Err((2, "expected hover --attach <addr> <x> <y>".into())),
+        },
+        "scroll" => match rest {
+            [dy] => Ok(json!({"cmd": "scroll", "dy": to_f64(dy)?})),
+            [dy, x, y] => {
+                Ok(json!({"cmd": "scroll", "dy": to_f64(dy)?, "x": to_f64(x)?, "y": to_f64(y)?}))
+            }
+            _ => Err((2, "expected scroll --attach <addr> <dy> [<x> <y>]".into())),
+        },
+        "type" | "paste" => match rest {
+            [text] => Ok(json!({"cmd": cmd, "text": to_str(text)?})),
+            _ => Err((2, format!("expected {cmd} --attach <addr> <text>"))),
+        },
+        "key" => match rest {
+            [key] => Ok(json!({"cmd": "key", "key": to_str(key)?})),
+            _ => Err((2, "expected key --attach <addr> <key>".into())),
+        },
+        _ => Err((2, format!("unknown remote command {cmd:?}"))),
+    }
+}
+
+fn run_remote_action(cmd: &str, args: &[OsString]) -> Result<(), (u8, String)> {
+    let (addr, rest) = parse_attach(args)?;
+    let req = build_remote_request(cmd, rest)?;
+    let mut remote = remote::Remote::connect(addr).map_err(|e| (1, e))?;
+    let reply = remote.request(&req).map_err(|e| (1, e))?;
+    if reply["ok"] == true {
+        output(reply)
+    } else {
+        Err((
+            1,
+            reply["error"]
+                .as_str()
+                .unwrap_or("request failed")
+                .to_owned(),
+        ))
+    }
+}
+
 fn dispatch(args: &[OsString]) -> Result<(), (u8, String)> {
     let Some((cmd, args)) = args.split_first() else {
         return Err((2, "a command is required".into()));
@@ -571,6 +659,9 @@ fn dispatch(args: &[OsString]) -> Result<(), (u8, String)> {
         },
         "tree" => run_tree(args),
         "screenshot" => run_screenshot(args),
+        "click" | "focus" | "hover" | "scroll" | "type" | "paste" | "key" => {
+            run_remote_action(cmd, args)
+        }
         "render" => {
             let (json, path) = render_options(args).map_err(|m| (2, m))?;
             let app = demo_app(true);
@@ -617,6 +708,44 @@ pub(super) fn run() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn remote_action_request_builder_covers_cli_parity() {
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            build_remote_request("click", &os(&["--label", "Save"])).unwrap(),
+            json!({"cmd": "click", "label": "Save"})
+        );
+        assert_eq!(
+            build_remote_request("click", &os(&["12.5", "30"])).unwrap(),
+            json!({"cmd": "click", "x": 12.5, "y": 30.0})
+        );
+        assert_eq!(
+            build_remote_request("focus", &os(&["--node", "7"])).unwrap(),
+            json!({"cmd": "focus", "node": "7"})
+        );
+        assert_eq!(
+            build_remote_request("hover", &os(&["1", "2"])).unwrap(),
+            json!({"cmd": "hover", "x": 1.0, "y": 2.0})
+        );
+        assert_eq!(
+            build_remote_request("scroll", &os(&["-40"])).unwrap(),
+            json!({"cmd": "scroll", "dy": -40.0})
+        );
+        assert_eq!(
+            build_remote_request("type", &os(&["hi"])).unwrap(),
+            json!({"cmd": "type", "text": "hi"})
+        );
+        assert_eq!(
+            build_remote_request("paste", &os(&["clip"])).unwrap(),
+            json!({"cmd": "paste", "text": "clip"})
+        );
+        assert_eq!(
+            build_remote_request("key", &os(&["Enter"])).unwrap(),
+            json!({"cmd": "key", "key": "Enter"})
+        );
+        assert!(build_remote_request("click", &os(&[])).is_err());
+    }
+
     #[test]
     fn demo_inspection_skips_pixels_without_changing_the_scene() {
         let (insp, rend) = (demo_app(false), demo_app(true));

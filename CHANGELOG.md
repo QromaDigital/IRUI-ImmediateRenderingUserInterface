@@ -4,6 +4,15 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Browser incremental LiveView client `crates/irui-backend-web/js/irui_liveview.js`
+  preserving focus, selection, scroll offsets, and IME composition with
+  reconnecting WebSocket backoff (`P2`, `P3`, `P5`).
+- `irui-backend-web::session` (`no_std`): `SessionStore`, `SessionEntry` with
+  constant-time auth & coalescing backpressure queue (`P10`), and
+  `StringDictionary` interning (`P12`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

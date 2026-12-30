@@ -38,6 +38,7 @@
 extern crate alloc;
 
 pub mod liveview;
+pub mod session;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;

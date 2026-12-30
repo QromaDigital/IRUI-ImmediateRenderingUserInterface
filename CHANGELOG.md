@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Integration test `crates/irui-core/tests/damage_and_soak.rs` verifying
+  overlapping damage-superset parity against full redraw, determinism, and
+  500-frame idle invariance.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

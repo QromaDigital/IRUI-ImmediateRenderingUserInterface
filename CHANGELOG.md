@@ -23,6 +23,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `ImageFit` (`Fill`, `Contain`, `Cover`, `compute_rect`) and
   `Ui::image_with_alt` for accessible image descriptions.
 
+- Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
+  `layout_hit_rate`) and `App::frame_profile()`.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

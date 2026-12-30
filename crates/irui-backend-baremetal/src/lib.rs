@@ -32,6 +32,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod format;
 pub mod screen;
 pub mod stream;
 

@@ -4,6 +4,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Bare-metal `format` module: native/big-endian RGB565 strip packing
+  (`pack_strip_rgb565`, `pack_strip_rgb565_be`), RGB332, 4-bit grayscale, 1-bit
+  monochrome (threshold and 4×4 Bayer ordered dither), and transport-aware
+  damage merging (`TransportCost`, `merge_damage_for_transport`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

@@ -4,6 +4,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- GPU damage-scoped scissor rendering via `WgpuRenderer::draw_offscreen_damage`
+  (`P50`) using `LoadOp::Load` and clipped scissor passes.
+- GPU fallback policy types (`FallbackPolicy`, `RecoveryDecision`,
+  `decide_gpu_recovery`) for automatic CPU fallback on device loss (`P53`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

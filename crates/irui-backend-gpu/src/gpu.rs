@@ -761,6 +761,74 @@ fn bgl(binding: u32, visibility: wgpu::ShaderStages, ty: BindingType) -> BindGro
     }
 }
 
+/// Policy describing how a host runner responds to GPU surface/device errors (`P53`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FallbackPolicy {
+    /// Retry transient surface errors up to a threshold, then switch to CPU rendering.
+    #[default]
+    AutoFallbackToCpu,
+    /// Keep retrying surface reconfiguration indefinitely.
+    Retry,
+    /// Surface the error immediately instead of falling back.
+    Fail,
+}
+
+/// Action recommended by [`decide_gpu_recovery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// Keep using the GPU renderer normally.
+    Continue,
+    /// Reconfigure the surface and retry the frame.
+    Reconfigure,
+    /// Switch presentation to the CPU (`softbuffer`) backend.
+    FallbackToCpu,
+    /// Abort presentation and report the error.
+    Abort,
+}
+
+/// Decide how to recover from a GPU frame error or device loss (`P53`).
+pub const fn decide_gpu_recovery(
+    device_lost: bool,
+    consecutive_failures: u32,
+    policy: FallbackPolicy,
+) -> RecoveryDecision {
+    if device_lost {
+        return match policy {
+            FallbackPolicy::AutoFallbackToCpu => RecoveryDecision::FallbackToCpu,
+            FallbackPolicy::Retry | FallbackPolicy::Fail => RecoveryDecision::Abort,
+        };
+    }
+    if consecutive_failures == 0 {
+        return RecoveryDecision::Continue;
+    }
+    match policy {
+        FallbackPolicy::AutoFallbackToCpu if consecutive_failures >= 3 => {
+            RecoveryDecision::FallbackToCpu
+        }
+        FallbackPolicy::Fail => RecoveryDecision::Abort,
+        _ => RecoveryDecision::Reconfigure,
+    }
+}
+
+/// Intersect two pixel scissor rects `[x, y, w, h]`. Returns `None` if empty.
+fn clip_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
+    if x1 > x0 && y1 > y0 {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        None
+    }
+}
+
+/// Convert a logical damage `Rect` into a clamped pixel scissor `[x, y, w, h]`.
+fn damage_to_scissor(r: Rect, target_size: [u32; 2]) -> Option<[u32; 4]> {
+    let (x, y, w, h) = r.pixel_bounds(target_size[0], target_size[1])?;
+    (w > 0 && h > 0).then_some([x, y, w, h])
+}
+
 /// wgpu renderer for the batched scene: rounded rectangles as instanced quads, text from a glyph atlas. Draws to a window surface or an offscreen texture.
 pub struct WgpuRenderer {
     device: Device,
@@ -1476,6 +1544,136 @@ impl WgpuRenderer {
         }
     }
 
+    /// Render only the damaged pixel regions into the retained offscreen target (`P50`).
+    ///
+    /// Uses `LoadOp::Load` and hardware scissor rects clipped to each damage
+    /// rectangle, clearing each damaged region to `clear_color` before drawing
+    /// intersecting commands so untouched pixels are preserved on the GPU.
+    /// Returns `Ok(true)` if any damaged region was rendered, or `Ok(false)` if
+    /// `damage` contained no non-empty on-screen rects.
+    pub fn draw_offscreen_damage(
+        &mut self,
+        items: &[DisplayItem],
+        inr: &Interner,
+        damage: &[Rect],
+    ) -> Result<bool, GpuError> {
+        let Some((_, view)) = self.offscreen.as_ref().map(|(t, v)| (t, v.clone())) else {
+            return Err(GpuError::NotOffscreen);
+        };
+        let scissors: Vec<[u32; 4]> = damage
+            .iter()
+            .filter_map(|&r| damage_to_scissor(r, self.target_size))
+            .collect();
+        if scissors.is_empty() {
+            return Ok(false);
+        }
+        // Build scene with one background-clear quad prepended per damage rect.
+        let mut expanded = Vec::with_capacity(scissors.len() + items.len());
+        for s in &scissors {
+            expanded.push(DisplayItem::Rect {
+                rect: Rect::new(s[0] as f32, s[1] as f32, s[2] as f32, s[3] as f32),
+                color: self.clear_color,
+                radius: 0.0,
+                border: None,
+            });
+        }
+        expanded.extend_from_slice(items);
+        self.glyph_instances(&expanded, inr);
+
+        #[cfg(feature = "shaped-text")]
+        if let Some(atlas) = &mut self.dynamic {
+            atlas.upload(&self.queue);
+        }
+        if !self.instances.is_empty() {
+            const STRIDE: usize = InstanceData::STRIDE;
+            self.ensure_vbuf((self.instances.len() * STRIDE) as u64);
+            let bytes = InstanceData::upload_bytes(&self.instances);
+            let vbuf = self.vbuf.as_ref().unwrap();
+            self.queue.write_buffer(vbuf, 0, &bytes);
+            self.prev_instance_bytes.clear();
+            self.prev_instance_bytes.extend_from_slice(&bytes);
+        }
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("irui-damage-enc"),
+            });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("irui-damage-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+                occlusion_query_set: None,
+            });
+            if !self.draw_cmds.is_empty() {
+                let vbuf = self.vbuf.as_ref().unwrap();
+                pass.set_vertex_buffer(0, self.quad_buf.slice(..));
+                pass.set_vertex_buffer(1, vbuf.slice(..));
+                let mut active_main = false;
+                for &dmg in &scissors {
+                    for &cmd in &self.draw_cmds {
+                        match cmd {
+                            DrawCmd::Instanced {
+                                start,
+                                end,
+                                scissor,
+                            } => {
+                                let Some(clipped) = clip_scissor(scissor, dmg) else {
+                                    continue;
+                                };
+                                if !active_main {
+                                    pass.set_pipeline(&self.pipeline);
+                                    pass.set_bind_group(0, &self.bind_group, &[]);
+                                    active_main = true;
+                                }
+                                pass.set_scissor_rect(
+                                    clipped[0], clipped[1], clipped[2], clipped[3],
+                                );
+                                pass.draw(0..6, start..end);
+                            }
+                            DrawCmd::Image {
+                                key,
+                                instance,
+                                scissor,
+                            } => {
+                                let Some(clipped) = clip_scissor(scissor, dmg) else {
+                                    continue;
+                                };
+                                if let Some(bind_group) = self
+                                    .image_textures
+                                    .get(&key)
+                                    .and_then(|image| image.bind_group.as_ref())
+                                {
+                                    pass.set_pipeline(&self.img_pipeline);
+                                    pass.set_bind_group(0, bind_group, &[]);
+                                    active_main = false;
+                                    pass.set_scissor_rect(
+                                        clipped[0], clipped[1], clipped[2], clipped[3],
+                                    );
+                                    pass.draw(0..6, instance..instance + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+        self.frames_presented += 1;
+        Ok(true)
+    }
+
     /// Read back the offscreen target as RGBA8 rows (tightly packed).
     pub fn read_offscreen(&self) -> Result<(u32, u32, Vec<u8>), GpuError> {
         let (tex, _) = self.offscreen.as_ref().ok_or(GpuError::NotOffscreen)?;
@@ -1563,6 +1761,84 @@ mod tests {
         if cfg!(target_endian = "little") {
             assert_eq!(bytes.as_ptr(), instances.as_ptr().cast());
         }
+    }
+
+    #[test]
+    fn gpu_recovery_policy_decisions() {
+        assert_eq!(
+            decide_gpu_recovery(false, 0, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::Continue
+        );
+        assert_eq!(
+            decide_gpu_recovery(false, 1, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::Reconfigure
+        );
+        assert_eq!(
+            decide_gpu_recovery(false, 3, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::FallbackToCpu
+        );
+        assert_eq!(
+            decide_gpu_recovery(true, 0, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::FallbackToCpu
+        );
+        assert_eq!(
+            decide_gpu_recovery(true, 0, FallbackPolicy::Fail),
+            RecoveryDecision::Abort
+        );
+        assert_eq!(
+            decide_gpu_recovery(false, 5, FallbackPolicy::Retry),
+            RecoveryDecision::Reconfigure
+        );
+    }
+
+    #[test]
+    fn offscreen_damage_scissor_matches_full_redraw() {
+        let Some(mut gpu) = test_offscreen(64, 48) else {
+            return;
+        };
+        let mut ref_gpu = test_offscreen(64, 48).unwrap();
+        let bg = Color::rgb(20, 22, 28);
+        gpu.set_clear_color(bg);
+        ref_gpu.set_clear_color(bg);
+        let inr = Interner::new();
+
+        let initial = [
+            DisplayItem::Rect {
+                rect: Rect::new(4.0, 4.0, 20.0, 16.0),
+                color: Color::rgb(200, 50, 50),
+                radius: 0.0,
+                border: None,
+            },
+            DisplayItem::Rect {
+                rect: Rect::new(36.0, 20.0, 20.0, 16.0),
+                color: Color::rgb(50, 180, 90),
+                radius: 0.0,
+                border: None,
+            },
+        ];
+        gpu.draw(&[], &initial, &inr);
+
+        let updated = [
+            initial[0].clone(),
+            DisplayItem::Rect {
+                rect: Rect::new(36.0, 20.0, 20.0, 16.0),
+                color: Color::rgb(40, 120, 250),
+                radius: 0.0,
+                border: None,
+            },
+        ];
+        assert!(gpu
+            .draw_offscreen_damage(&updated, &inr, &[Rect::new(36.0, 20.0, 20.0, 16.0)])
+            .unwrap());
+        ref_gpu.draw(&[], &updated, &inr);
+
+        let got = gpu.read_offscreen().unwrap().2;
+        let expected = ref_gpu.read_offscreen().unwrap().2;
+        assert_eq!(got, expected);
+
+        assert!(!gpu
+            .draw_offscreen_damage(&updated, &inr, &[Rect::new(200.0, 200.0, 10.0, 10.0)])
+            .unwrap());
     }
 
     #[test]

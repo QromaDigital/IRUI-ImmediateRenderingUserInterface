@@ -1008,8 +1008,10 @@ impl<M> Ui<'_, M> {
                 changed = *selected != to;
                 *selected = to;
                 let id = self.mem(tab_id(to));
-                self.focus_target = Some(id);
-                *self.focus = Some(id);
+                if id != 0 {
+                    self.focus_target = Some(id);
+                    *self.focus = Some(id);
+                }
             }
         }
         let bar = Style::default()

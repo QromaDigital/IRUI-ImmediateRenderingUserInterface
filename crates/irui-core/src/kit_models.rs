@@ -445,7 +445,8 @@ mod tests {
 
     #[test]
     fn markdown_parser_and_css_selector_matcher() {
-        let md = "# Title\n#hashtag\n####### not heading\n- item 1\n> quote\n````md\n```\ninside\n````";
+        let md =
+            "# Title\n#hashtag\n####### not heading\n- item 1\n> quote\n````md\n```\ninside\n````";
         let blocks = parse_markdown(md);
         assert_eq!(blocks.len(), 6);
         assert_eq!(

@@ -179,9 +179,9 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                             if w == 0 || ch == '\r' {
                                 continue;
                             }
-                            if col + w > cols {
+                            if w > cols - col {
                                 (row, col) = (row + 1, x0);
-                                if row >= self.rows || col + w > cols {
+                                if row >= self.rows || w > cols - col {
                                     break 'outer;
                                 }
                             }
@@ -325,6 +325,16 @@ mod tests {
         terminal.draw(&[], &[fill, text, over], &names);
         let out = String::from_utf8(terminal.out).unwrap();
         assert!(out.contains(" !") && !out.contains('世'), "{out:?}");
+    }
+
+    #[test]
+    fn wide_character_at_last_column_does_not_overflow() {
+        let mut names = Interner::new();
+        let mut terminal = TerminalDevice::new(Vec::new(), u16::MAX, 1);
+        let last_column = f32::from(u16::MAX - 1) * terminal.cell_w;
+        let text = text_item(&mut names, "世", last_column);
+        terminal.draw(&[], &[text], &names);
+        assert!(!String::from_utf8(terminal.out).unwrap().contains('世'));
     }
 
     #[test]

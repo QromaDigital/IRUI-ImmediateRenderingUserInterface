@@ -246,12 +246,10 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
         );
     }
     let p = &node.style.padding;
-    if p.top != 0.0 || p.right != 0.0 || p.bottom != 0.0 || p.left != 0.0 {
-        let _ = write!(
-            s,
-            ";padding:{}px {}px {}px {}px",
-            p.top, p.right, p.bottom, p.left
-        );
+    let pad = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let (pt, pr, pb, pl) = (pad(p.top), pad(p.right), pad(p.bottom), pad(p.left));
+    if pt > 0.0 || pr > 0.0 || pb > 0.0 || pl > 0.0 {
+        let _ = write!(s, ";padding:{pt}px {pr}px {pb}px {pl}px");
     }
     if node.style.font_size > 0.0
         && node.style.font_size.is_finite()

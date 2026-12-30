@@ -107,20 +107,30 @@ pub fn resolve_tracks(tracks: &[TrackSize], available: f32, gap: f32) -> Vec<f32
     if tracks.is_empty() {
         return Vec::new();
     }
-    let total_gap = gap.max(0.0) * (tracks.len().saturating_sub(1) as f32);
-    let usable = (available - total_gap).max(0.0);
+    let g = if gap.is_finite() { gap.max(0.0) } else { 0.0 };
+    let total_gap = g * (tracks.len().saturating_sub(1) as f32);
+    let avail = if available.is_finite() {
+        available
+    } else {
+        0.0
+    };
+    let usable = (avail - total_gap).max(0.0);
     let mut out = vec![0.0f32; tracks.len()];
     let mut used = 0.0f32;
     let mut fr_sum = 0.0f32;
     for (i, &t) in tracks.iter().enumerate() {
         match t {
             TrackSize::Px(px) => {
-                let v = px.max(0.0);
+                let v = if px.is_finite() { px.max(0.0) } else { 0.0 };
                 out[i] = v;
                 used += v;
             }
             TrackSize::Percent(pct) => {
-                let v = (pct.clamp(0.0, 100.0) / 100.0) * usable;
+                let v = if pct.is_finite() {
+                    (pct.clamp(0.0, 100.0) / 100.0) * usable
+                } else {
+                    0.0
+                };
                 out[i] = v;
                 used += v;
             }
@@ -230,6 +240,17 @@ mod tests {
         );
         // usable = 420 - 20 = 400; remaining = 300 -> 100, 100, 200.
         assert_eq!(sizes, vec![100.0, 100.0, 200.0]);
+        let bad = resolve_tracks(
+            &[
+                TrackSize::Px(f32::INFINITY),
+                TrackSize::Percent(f32::NAN),
+                TrackSize::Percent(50.0),
+                TrackSize::Fr(1.0),
+            ],
+            200.0,
+            0.0,
+        );
+        assert_eq!(bad, vec![0.0, 0.0, 100.0, 100.0]);
 
         let lines = wrap_flex_items(&[40.0, 40.0, 40.0, 90.0], 100.0, 10.0);
         assert_eq!(lines, vec![0..2, 2..3, 3..4]);

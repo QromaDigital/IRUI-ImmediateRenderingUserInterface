@@ -71,7 +71,7 @@ impl Executor {
 
 /// Deterministic manual clock with one-shot and repeating timers for tests and
 /// headless simulations (`no_std + alloc`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FakeClock {
     now: Duration,
     next_id: u64,
@@ -84,6 +84,12 @@ struct FakeTimer {
     name: String,
     deadline: Duration,
     interval: Option<Duration>,
+}
+
+impl Default for FakeClock {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FakeClock {
@@ -120,7 +126,8 @@ impl FakeClock {
         id
     }
 
-    /// Schedule a repeating timer firing every `interval` starting `interval` from now.
+    /// Schedule a repeating timer firing every `interval` starting `interval`
+    /// from now. A zero interval schedules a single immediate firing.
     pub fn schedule_every(&mut self, interval: Duration, name: impl Into<String>) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -128,7 +135,7 @@ impl FakeClock {
             id,
             name: name.into(),
             deadline: self.now.saturating_add(interval),
-            interval: Some(interval),
+            interval: (!interval.is_zero()).then_some(interval),
         });
         id
     }
@@ -158,28 +165,29 @@ impl FakeClock {
         let mut i = 0;
         while i < self.timers.len() {
             if self.timers[i].deadline <= self.now {
-                if let Some(interval) = self.timers[i].interval {
-                    let name = self.timers[i].name.clone();
-                    let dl = self.timers[i].deadline;
-                    if !interval.is_zero() {
-                        let mut next = dl.saturating_add(interval);
-                        while next <= self.now {
-                            next = next.saturating_add(interval);
-                        }
-                        self.timers[i].deadline = next;
-                    }
-                    ready.push((dl, name));
+                let timer = &mut self.timers[i];
+                let next = timer.interval.and_then(|interval| {
+                    let interval_ns = interval.as_nanos();
+                    let elapsed_ns = (self.now - timer.deadline).as_nanos();
+                    let remaining_ns = interval_ns - (elapsed_ns % interval_ns);
+                    let seconds = (remaining_ns / 1_000_000_000) as u64;
+                    let nanos = (remaining_ns % 1_000_000_000) as u32;
+                    self.now.checked_add(Duration::new(seconds, nanos))
+                });
+                if let Some(next) = next {
+                    ready.push((timer.deadline, timer.id, timer.name.clone()));
+                    timer.deadline = next;
                     i += 1;
                 } else {
                     let t = self.timers.swap_remove(i);
-                    ready.push((t.deadline, t.name));
+                    ready.push((t.deadline, t.id, t.name));
                 }
             } else {
                 i += 1;
             }
         }
-        ready.sort_by_key(|(dl, _)| *dl);
-        ready.into_iter().map(|(_, name)| name).collect()
+        ready.sort_unstable_by_key(|(deadline, id, _)| (*deadline, *id));
+        ready.into_iter().map(|(_, _, name)| name).collect()
     }
 }
 
@@ -227,5 +235,29 @@ mod tests {
         assert!(batch.contains(&String::from("tick")));
         assert!(clk.cancel_timer(tick));
         assert_eq!(clk.pending_count(), 0);
+    }
+
+    #[test]
+    fn fake_clock_skips_missed_ticks_and_stops_at_the_time_limit() {
+        let mut clock = FakeClock::default();
+        clock.schedule_every(Duration::ZERO, "zero");
+        clock.schedule_every(Duration::from_nanos(3), "repeat");
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(clock.drain_ready(), ["zero", "repeat"]);
+        assert_eq!(clock.next_deadline(), Some(Duration::new(2, 1)));
+        assert!(clock.drain_ready().is_empty());
+
+        clock.advance(Duration::MAX);
+        assert_eq!(clock.drain_ready(), ["repeat"]);
+        assert_eq!(clock.next_deadline(), None);
+    }
+
+    #[test]
+    fn fake_clock_fires_equal_deadlines_in_schedule_order() {
+        let mut clock = FakeClock::new();
+        clock.schedule_after(Duration::ZERO, "first");
+        clock.schedule_after(Duration::ZERO, "second");
+        clock.schedule_after(Duration::ZERO, "third");
+        assert_eq!(clock.drain_ready(), ["first", "second", "third"]);
     }
 }

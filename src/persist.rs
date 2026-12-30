@@ -246,10 +246,24 @@ impl Store {
             return Ok(None);
         };
         let path = self.path(key);
-        let found = raw
-            .get("$schema_version")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok());
+        let found = match raw.get("$schema_version") {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        PersistError::Io(
+                            path.clone(),
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid $schema_version: {v}"),
+                            ),
+                        )
+                    })?;
+                Some(n)
+            }
+        };
         match found {
             Some(v) if v > current_version => Err(PersistError::Io(
                 path,

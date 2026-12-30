@@ -2,6 +2,16 @@
 
 Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com/).
 
+## [Unreleased]
+
+### Fixed
+
+- GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
+  driver is installed. Before, they failed with "no suitable GPU adapter".
+- Opening a GPU window on a machine with no graphics driver returns the new
+  `GpuError::NoGraphicsDriver`, which says what to install, instead of an empty
+  `CreateSurface` error.
+
 ## [0.2.3] — 2026-12-26
 
 ### Added

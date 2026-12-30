@@ -561,7 +561,7 @@ complete -c irui -f -n '__fish_seen_subcommand_from completions' -a 'bash zsh fi
   param($wordToComplete, $commandAst, $cursorPosition)
   $cmds = @('new','doctor','version','features','inspect','tree','screenshot','render','replay','mcp','completions','help')
   $elems = $commandAst.CommandElements
-  if ($elems.Count -le 2) {
+  if ($elems.Count -lt 2 -or $cursorPosition -le $elems[1].Extent.EndOffset) {
     $cmds | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }
   } elseif ($elems[1].Value -eq 'completions') {
     @('bash','zsh','fish','powershell') | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object { [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }

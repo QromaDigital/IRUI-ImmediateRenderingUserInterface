@@ -1789,10 +1789,18 @@ impl<M> Ui<'_, M> {
         label: impl AsRef<str>,
     ) -> bool {
         let t = self.ext.theme;
+        let (min, max) = (
+            if min.is_finite() { min } else { 0.0 },
+            if max.is_finite() { max } else { 1.0 },
+        );
         let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
         let span = (hi - lo).max(f64::EPSILON);
         let step = number_step(step);
-        let cur = value.clamp(lo, hi);
+        let cur = if value.is_finite() {
+            value.clamp(lo, hi)
+        } else {
+            lo
+        };
         let norm = ((cur - lo) / span).clamp(0.0, 1.0);
         let mut changed = false;
         let row = Style::default().row().gap(t.space_sm).align(Align::Center);

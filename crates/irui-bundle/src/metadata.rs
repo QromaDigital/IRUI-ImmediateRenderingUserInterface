@@ -193,7 +193,7 @@ impl BundleConfig {
     /// Validate bundle metadata beyond schema parsing (identifier format,
     /// update endpoint placeholders, and format-specific prerequisites).
     pub fn validate(&self) -> Result<(), String> {
-        let id = self.identifier.trim();
+        let id = &self.identifier;
         if id.is_empty() || id.chars().any(char::is_whitespace) {
             return Err("identifier must be non-empty and contain no whitespace".into());
         }
@@ -285,12 +285,14 @@ mod tests {
             .validate()
             .is_ok());
 
-        let bad_id = cargo_meta(serde_json::json!({ "identifier": "has space" }));
-        assert!(select_package(&bad_id, None)
-            .unwrap()
-            .config
-            .validate()
-            .is_err());
+        for identifier in ["has space", " com.example.app", "com.example.app "] {
+            let bad_id = cargo_meta(serde_json::json!({ "identifier": identifier }));
+            assert!(select_package(&bad_id, None)
+                .unwrap()
+                .config
+                .validate()
+                .is_err());
+        }
 
         let bad_http = cargo_meta(serde_json::json!({
             "identifier": "com.example.app",

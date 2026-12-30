@@ -126,10 +126,16 @@ pub struct WindowEntry {
 }
 
 /// Tracks open windows, focus, and close-interception decisions across a host loop.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WindowManager {
     windows: Vec<WindowEntry>,
     next_id: u64,
+}
+
+impl Default for WindowManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl WindowManager {

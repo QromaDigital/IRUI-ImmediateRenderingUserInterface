@@ -1669,7 +1669,14 @@ impl<M> Ui<'_, M> {
     /// Snap a scroll `offset` to the nearest multiple of `step`, clamped to
     /// `0.0..=max_offset`.
     pub fn snap_scroll_offset(offset: f32, step: f32, max_offset: f32) -> f32 {
-        let max_o = max_offset.max(0.0);
+        let max_o = if max_offset.is_finite() {
+            max_offset.max(0.0)
+        } else {
+            0.0
+        };
+        if offset.is_nan() {
+            return 0.0;
+        }
         if !step.is_finite() || step <= 0.0 || !offset.is_finite() {
             return offset.clamp(0.0, max_o);
         }

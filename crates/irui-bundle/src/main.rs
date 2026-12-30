@@ -623,6 +623,7 @@ fn verify_command(args: &Args) -> Result<(), CliError> {
 fn check_command(args: &Args) -> Result<(), CliError> {
     let meta = cargo_metadata()?;
     let pkg = metadata::select_package(&meta, args.get("package"))?;
+    metadata::check_formats(&pkg.config, &pkg.config.formats).map_err(CliError::Usage)?;
     let json = matches!(args.get("json"), Some("true") | Some("1"));
     let report = format_check_report(&pkg, json);
     println!("{report}");
@@ -639,12 +640,14 @@ fn format_check_report(pkg: &metadata::PackageInfo, json: bool) -> String {
         .is_some();
     let product = pkg.config.product_name.as_deref().unwrap_or(&pkg.name);
     if json {
-        let escaped_name = pkg.name.replace('\\', "\\\\").replace('"', "\\\"");
-        let escaped_product = product.replace('\\', "\\\\").replace('"', "\\\"");
-        format!(
-            "{{\"package\":\"{escaped_name}\",\"version\":\"{}\",\"product_name\":\"{escaped_product}\",\"has_update_pubkey\":{has_update},\"has_sparkle_pubkey\":{has_sparkle}}}",
-            pkg.version
-        )
+        serde_json::json!({
+            "package": pkg.name,
+            "version": pkg.version.to_string(),
+            "product_name": product,
+            "has_update_pubkey": has_update,
+            "has_sparkle_pubkey": has_sparkle,
+        })
+        .to_string()
     } else {
         format!(
             "OK: {} v{} (product: {product})\n  update pubkey: {}\n  sparkle pubkey: {}",

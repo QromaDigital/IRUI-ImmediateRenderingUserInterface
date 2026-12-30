@@ -77,7 +77,7 @@ at a time. For a headless preview, run it with `--no-default-features` to write
 | [`bench_native.rs`](bench_native.rs) | `window` (+ `softbuffer`) | Unpaced start-to-start frame cadence through the native winit runner. |
 | [`bench_reactive.rs`](bench_reactive.rs) | default | Fine-grained signals benchmark (`Ui::reactive` savings on large lists). |
 | [`bench_table.rs`](bench_table.rs) | `--no-default-features` | Headless `Table` scrolling at three dataset sizes. |
-| [`bench_text_view.rs`](bench_text_view.rs) | default | Shaped editor replay benchmark. |
+| [`bench_text_view.rs`](bench_text_view.rs) | default + `rope` | Shaped editor replay benchmark. |
 | [`bench_workloads.rs`](bench_workloads.rs) | default | Headless dashboard, input, resize, animation, and churn workloads. |
 | [`counter.rs`](counter.rs) | default | Elm counter rendered headlessly to `target/counter.ppm`. |
 | [`dashboard.rs`](dashboard.rs) | default | Flex rows/columns, sidebar, cards, slider, checkboxes, text input. |

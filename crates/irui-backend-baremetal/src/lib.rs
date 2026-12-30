@@ -141,17 +141,17 @@ impl<'a> FixedSurface<'a> {
             interner,
             scratch,
             |first, strip| {
+                let start = first as usize * stride;
+                if x0 == 0 && x1 == stride {
+                    fb[start..start + strip.len()].copy_from_slice(strip);
+                    return;
+                }
                 let rows = strip.len() / stride;
                 for row in 0..rows {
-                    let row_start = (first as usize + row) * stride;
                     let src_start = row * stride;
-                    if x0 == 0 && x1 == stride {
-                        fb[row_start..row_start + stride]
-                            .copy_from_slice(&strip[src_start..src_start + stride]);
-                    } else {
-                        fb[row_start + x0..row_start + x1]
-                            .copy_from_slice(&strip[src_start + x0..src_start + x1]);
-                    }
+                    let row_start = start + src_start;
+                    fb[row_start + x0..row_start + x1]
+                        .copy_from_slice(&strip[src_start + x0..src_start + x1]);
                 }
             },
         )

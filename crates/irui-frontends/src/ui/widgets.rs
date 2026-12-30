@@ -1724,7 +1724,7 @@ impl<M> Ui<'_, M> {
                             let fg = if *disabled { t.text_muted } else { t.text };
                             if ui
                                 .add(
-                                    Button::new(text).style(
+                                    Button::new(text).enabled(!*disabled).style(
                                         Style::default()
                                             .bg(t.surface_raised)
                                             .fg(fg)

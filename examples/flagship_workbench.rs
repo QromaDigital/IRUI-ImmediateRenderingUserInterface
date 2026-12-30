@@ -111,7 +111,9 @@ fn main() {
     let mut app = App::<FlagshipApp>::new(Workbench::default(), vp);
     app.set_theme(Theme::for_mode(ThemeMode::Dark));
     app.frame(&FrameInput::default());
-    let _ = app.renderer.write_ppm("target/flagship_workbench_dark.ppm");
+    app.renderer
+        .write_ppm("target/flagship_workbench_dark.ppm")
+        .expect("write dark PPM");
 
     // Idle frame must skip work.
     let before = app.stats.skipped_frames;
@@ -126,9 +128,9 @@ fn main() {
     app.model.tab = 1;
     app.set_theme(Theme::for_mode(ThemeMode::Light));
     app.frame(&FrameInput::default());
-    let _ = app
-        .renderer
-        .write_ppm("target/flagship_workbench_light.ppm");
+    app.renderer
+        .write_ppm("target/flagship_workbench_light.ppm")
+        .expect("write light PPM");
 
     println!(
         "flagship_workbench: rendered dark/light PPMs (frames={}, skipped={})",

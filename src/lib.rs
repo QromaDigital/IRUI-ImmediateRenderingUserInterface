@@ -96,6 +96,12 @@ const OPTIONAL_FEATURES: &[(&str, bool)] = &[
     ("tui", cfg!(feature = "tui")),
     ("file-dialog", cfg!(feature = "file-dialog")),
     ("win32", cfg!(feature = "win32")),
+    ("appkit", cfg!(feature = "appkit")),
+    ("gtk", cfg!(feature = "gtk")),
+    ("uikit", cfg!(feature = "uikit")),
+    ("html", cfg!(feature = "html")),
+    ("web", cfg!(feature = "web")),
+    ("baremetal", cfg!(feature = "baremetal")),
     ("persist", cfg!(feature = "persist")),
     ("autoupdate", cfg!(feature = "autoupdate")),
     ("autoupdate-http", cfg!(feature = "autoupdate-http")),
@@ -109,6 +115,24 @@ pub fn compiled_features() -> Vec<&'static str> {
         .filter(|&&(_, on)| on)
         .map(|&(n, _)| n)
         .collect()
+}
+
+#[cfg(test)]
+mod feature_tests {
+    #[test]
+    fn reports_facade_backend_features() {
+        let compiled = super::compiled_features();
+        for (feature, enabled) in [
+            ("appkit", cfg!(feature = "appkit")),
+            ("gtk", cfg!(feature = "gtk")),
+            ("uikit", cfg!(feature = "uikit")),
+            ("html", cfg!(feature = "html")),
+            ("web", cfg!(feature = "web")),
+            ("baremetal", cfg!(feature = "baremetal")),
+        ] {
+            assert_eq!(compiled.contains(&feature), enabled, "{feature}");
+        }
+    }
 }
 
 /// The strip renderer for microcontrollers (feature `baremetal`).

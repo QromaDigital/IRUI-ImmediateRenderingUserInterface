@@ -1708,7 +1708,8 @@ impl<M> Ui<'_, M> {
 
     /// A text input enforcing a character-class [`InputFilter`], optional
     /// maximum length (in characters), and an inline validator hook returning
-    /// `Err(message)` when invalid. Returns `true` if `value` changed.
+    /// `Err(message)` when invalid. An existing value stays intact until the
+    /// user edits the field. Returns `true` if `value` changed.
     #[track_caller]
     pub fn validated_text_input(
         &mut self,
@@ -1719,13 +1720,14 @@ impl<M> Ui<'_, M> {
         validate: impl FnOnce(&str) -> Result<(), &'static str>,
     ) -> bool {
         let t = self.ext.theme;
-        let sanitized_before = filter.sanitize(value, max_chars);
         let mut changed = false;
-        if sanitized_before != *value {
-            *value = sanitized_before;
-            changed = true;
-        }
-        let error = validate(value).err();
+        let conforms = value
+            .chars()
+            .enumerate()
+            .all(|(index, ch)| filter.allows(ch) && max_chars.is_none_or(|limit| index < limit));
+        let error = validate(value)
+            .err()
+            .or((!conforms).then_some("Edit this value to meet the character and length limits"));
         let border = if error.is_some() {
             t.danger
         } else {
@@ -2571,12 +2573,16 @@ mod tests {
                 );
             }
         }
-        let h = TestHarness::<ValidApp>::new(
+        let mut h = TestHarness::<ValidApp>::new(
             State {
                 code: "12ab345".into(),
             },
             VP,
         );
+        assert_eq!(h.app.model.code, "12ab345");
+        assert!(h.click_text("12ab345"));
+        h.command(EditCommand::SelectAll);
+        h.type_text("12xy345");
         assert_eq!(h.app.model.code, "1234");
     }
 }

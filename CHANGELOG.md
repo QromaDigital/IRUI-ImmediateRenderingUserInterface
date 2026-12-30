@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-backend-baremetal::panel_sinks` (`no_std`): `encode_sharp_row_lsb`
+  (Sharp Memory LCD), `pack_hub75_bitplane` (HUB75 LED matrix), and
+  fixed-capacity `StaticArena<T, N>` (`P40`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

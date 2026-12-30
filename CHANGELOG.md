@@ -17,6 +17,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   or contains path separators/control characters are now rejected with
   `ManifestError::InvalidFileName`. Resumed HTTP 206 downloads verify that
   `Content-Range` starts at the existing partial length before appending.
+
+- Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`
+  (`5.15.1 -> 5.15.2`), and `zvariant_utils` (`4.2.1`) in `Cargo.lock` to clear
+  RUSTSEC-2026-0740 and RUSTSEC-2026-0741 in `cargo-deny`.
+
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
   driver is installed. Before, they failed with "no suitable GPU adapter".
 - Opening a GPU window on a machine with no graphics driver returns the new
@@ -38,6 +43,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 ## [0.2.3] — 2026-12-26
 
 ### Added
+
+- Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
+  `layout_hit_rate`) and `App::frame_profile()`.
 
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release

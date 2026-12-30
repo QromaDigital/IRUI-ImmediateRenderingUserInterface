@@ -70,8 +70,12 @@ impl KeptInstallers {
         self.dir.join("state.json")
     }
 
-    fn lock(&self) -> Option<fs::File> {
-        lock_state(&self.dir.join("state.lock"))
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join("state.lock")
+    }
+
+    fn lock(&self) -> Result<fs::File, SlotError> {
+        lock_state(&self.lock_path())
     }
 
     /// Path where `release`'s installer file is stored.
@@ -104,25 +108,27 @@ impl KeptInstallers {
         bytes: &[u8],
         running: &Version,
     ) -> Result<PathBuf, SlotError> {
+        fs::create_dir_all(&self.dir).map_err(io_err("create update cache", &self.dir))?;
+        let _lock = self.lock()?;
+        let mut state = self.state()?;
         let path = self.installer_path(release);
         write_atomic(&path, bytes).map_err(io_err("write", &path))?;
-        let _lock = self.lock();
-        let mut state = self.state()?;
-        if let Some(old) = state.candidate.replace(release.clone()) {
-            self.forget(&old, &state);
-        }
+        let old = state.candidate.replace(release.clone());
         state.pending = Some(Pending {
             version: release.version.clone(),
             previous_version: running.clone(),
             unconfirmed_launches: 0,
         });
         self.write_state(&state)?;
+        if let Some(old) = old.filter(|old| old.version != release.version) {
+            self.forget(&old, &state);
+        }
         Ok(path)
     }
 
     /// Drops an abandoned candidate when the installer failed to launch or apply.
     pub fn abandon(&self) -> Result<(), SlotError> {
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let mut state = self.state()?;
         state.pending = None;
         if let Some(c) = state.candidate.take() {
@@ -132,17 +138,21 @@ impl KeptInstallers {
     }
 
     fn forget(&self, release: &Release, state: &KeptState) {
-        if state.confirmed.as_ref() != Some(release) {
+        if !state
+            .confirmed
+            .as_ref()
+            .is_some_and(|confirmed| confirmed.version == release.version)
+        {
             let _ = fs::remove_dir_all(self.dir.join(release.version.to_string()));
         }
     }
 
     /// Call on every start with the currently running version.
     pub fn on_startup(&self, running: &Version) -> Result<KeptStartup, SlotError> {
-        if !self.state_path().exists() {
+        if !self.lock_path().exists() && !self.state_path().exists() {
             return Ok(KeptStartup::Normal);
         }
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let mut state = self.state()?;
         let Some(mut pending) = state.pending.take() else {
             return Ok(KeptStartup::Normal);
@@ -207,7 +217,7 @@ impl KeptInstallers {
         if !self.state_path().exists() {
             return Ok(());
         }
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let mut state = self.state()?;
         if !state.pending.as_ref().is_some_and(|p| vouches(&p.version)) {
             return Ok(());
@@ -241,4 +251,31 @@ pub fn default_dir(app_id: &str) -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/state")))
     };
     base.map(|b| b.join(app_id).join("updates"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparing_a_release_again_preserves_the_staged_installer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let kept = KeptInstallers::new(scratch.path().join("updates"));
+        let release: Release = serde_json::from_value(serde_json::json!({
+            "version": "2.0.0",
+            "channel": "stable",
+            "format": "nsis",
+            "url": "https://example.test/update.exe",
+            "signature": "fixture"
+        }))
+        .unwrap();
+        let running = Version::new(1, 0, 0);
+
+        let path = kept.prepare(&release, b"fixture bytes", &running).unwrap();
+        assert_eq!(
+            kept.prepare(&release, b"fixture bytes", &running).unwrap(),
+            path
+        );
+        assert_eq!(fs::read(path).unwrap(), b"fixture bytes");
+    }
 }

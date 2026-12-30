@@ -161,16 +161,25 @@ fn run(cmd: &mut Command) -> Result<(), CliError> {
     }
 }
 
-fn restrict_secret_permissions(path: &Path) {
+fn write_secret_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), CliError> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| other(e.to_string()))?;
+    file.write_all(contents.as_ref())
+        .map_err(|e| other(e.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| other(e.to_string()))?;
     }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    Ok(())
 }
 
 fn keygen(args: &Args) -> Result<(), CliError> {
@@ -184,8 +193,7 @@ fn keygen(args: &Args) -> Result<(), CliError> {
     }
     let keys = sign::keygen(env("IRUI_BUNDLE_KEY_PASSWORD")?)?;
     fs::create_dir_all(&dir).map_err(|e| other(e.to_string()))?;
-    fs::write(&path, keys.secret_key_box).map_err(|e| other(e.to_string()))?;
-    restrict_secret_permissions(&path);
+    write_secret_file(&path, keys.secret_key_box)?;
     println!(
         "Secret key written to {} — keep it out of git and back it up offline.",
         path.display()
@@ -208,8 +216,7 @@ fn sparkle_keygen(args: &Args) -> Result<(), CliError> {
     }
     let (seed, public) = appcast::sparkle_keygen();
     fs::create_dir_all(&dir).map_err(|e| other(e.to_string()))?;
-    fs::write(&path, seed).map_err(|e| other(e.to_string()))?;
-    restrict_secret_permissions(&path);
+    write_secret_file(&path, seed)?;
     println!(
         "Sparkle key written to {}; keep it out of git and back it up offline.",
         path.display()
@@ -245,7 +252,11 @@ fn package(args: &Args) -> Result<(), CliError> {
     }
     run(&mut build_cmd)?;
 
-    let profile_dir = if profile == "dev" { "debug" } else { profile };
+    let profile_dir = match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        other => other,
+    };
     let bin_dir = match target_triple {
         Some(t) => target_dir.join(t).join(profile_dir),
         None => target_dir.join(profile_dir),
@@ -664,6 +675,9 @@ fn doctor_command(args: &Args) -> Result<(), CliError> {
             "not configured"
         }
     );
+    if !cargo_ok {
+        return Err(other("cargo not found on PATH"));
+    }
     Ok(())
 }
 

@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `docs/MERGE_ORDER.md` (safe merge sequence for `#139`–`#281`) and
+  `docs/NATIVE_OS_BACKENDS.md` (`irui-backend-os` platform/CI matrix).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

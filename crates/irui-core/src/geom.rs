@@ -148,11 +148,14 @@ methods! {
             if self.w <= 0.0 || self.h <= 0.0 {
                 return Some(0);
             }
-            let w = ceilf(self.w);
-            let h = ceilf(self.h);
-            if w > u64::MAX as f32 || h > u64::MAX as f32 {
+            // `u64::MAX as f32` rounds up to 2^64, so check before `ceilf`
+            // (whose `no_std` `floorf` helper saturates above `i32::MAX`).
+            if self.w >= u64::MAX as f32 || self.h >= u64::MAX as f32 {
                 return None;
             }
+            // Every finite `f32 >= 2^24` is already an exact integer.
+            let w = if self.w >= 16_777_216.0 { self.w } else { ceilf(self.w) };
+            let h = if self.h >= 16_777_216.0 { self.h } else { ceilf(self.h) };
             (w as u64).checked_mul(h as u64)
         }
         /// Returns a finite rectangle with non-negative dimensions (`NaN`/`Inf` become `0.0`).
@@ -869,9 +872,12 @@ pub fn mix_u64(mut h: u64, v: u64) -> u64 {
 /// Stable node identity within a frame's structure (path + kind + text).
 pub type NodeId = u64;
 
-/// Overwrites `bytes` with zeroes, using a compiler fence and `black_box` to
-/// discourage dead-store elimination (safe under `#![forbid(unsafe_code)]`).
-#[inline]
+/// Best-effort zeroing of `bytes` under `#![forbid(unsafe_code)]`.
+///
+/// Uses a compiler fence and `black_box` to discourage dead-store elimination,
+/// though safe Rust cannot guarantee this in the presence of LLVM optimizations
+/// (unlike volatile writes). For cryptographic secrets, prefer the `zeroize` crate.
+#[inline(never)]
 pub fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {
         *b = 0;
@@ -880,8 +886,9 @@ pub fn zeroize_bytes(bytes: &mut [u8]) {
     core::hint::black_box(bytes);
 }
 
-/// Overwrites a secret `String`'s UTF-8 buffer with zeroes and clears it.
-#[inline]
+/// Best-effort zeroing of a `String`'s UTF-8 buffer before clearing it.
+/// See [`zeroize_bytes`] for the safe-Rust guarantee caveat.
+#[inline(never)]
 pub fn zeroize_string(s: &mut alloc::string::String) {
     let mut owned = core::mem::take(s).into_bytes();
     zeroize_bytes(&mut owned);
@@ -1003,8 +1010,19 @@ mod tests {
             Rect::new(0.0, 0.0, f32::INFINITY, 1.0).checked_pixel_area(),
             None
         );
+        assert_eq!(
+            Rect::new(0.0, 0.0, (1u128 << 64) as f32, 1.0).checked_pixel_area(),
+            None
+        );
+        assert_eq!(
+            Rect::new(0.0, 0.0, (1u64 << 32) as f32, 2.0).checked_pixel_area(),
+            Some(1u64 << 33)
+        );
         assert_eq!(Style::default().fill_portion(3).grow, 3.0);
 
+        let mut buf = *b"hunter2";
+        zeroize_bytes(&mut buf);
+        assert_eq!(buf, [0u8; 7]);
         let mut secret = alloc::string::String::from("hunter2");
         zeroize_string(&mut secret);
         assert!(secret.is_empty());

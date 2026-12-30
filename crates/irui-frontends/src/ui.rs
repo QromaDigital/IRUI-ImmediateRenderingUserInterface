@@ -719,7 +719,12 @@ impl ImageFit {
     /// Computes the drawn rectangle for an image of natural size `(src_w, src_h)`
     /// inside `dst`. Returns `dst` if dimensions are zero or non-finite.
     pub fn compute_rect(self, src_w: f32, src_h: f32, dst: Rect) -> Rect {
-        if !(src_w.is_finite() && src_h.is_finite() && src_w > 0.0 && src_h > 0.0)
+        if !(src_w.is_finite()
+            && src_h.is_finite()
+            && src_w > 0.0
+            && src_h > 0.0
+            && dst.w.is_finite()
+            && dst.h.is_finite())
             || dst.w <= 0.0
             || dst.h <= 0.0
         {

@@ -36,10 +36,25 @@ fn multi_script_wrap_never_panics_or_splits_utf8() {
     for sample in samples {
         for &max_w in &[1.0f32, 12.0, 48.0, 120.0, 400.0] {
             let lines = wrap_lines(sample, max_w, |s| s.chars().count() as f32 * 8.0);
-            for line in lines {
-                assert!(line.is_char_boundary(0));
-                assert!(line.is_char_boundary(line.len()));
+            if !sample.is_empty() {
+                assert!(!lines.is_empty(), "empty wrap output for {sample:?}");
             }
+            if max_w == 12.0 && sample.chars().count() > 20 {
+                assert!(
+                    lines.len() > 1,
+                    "expected wrap at width {max_w} for {sample:?}"
+                );
+            }
+            let expected_chars: String = sample.chars().filter(|c| !c.is_whitespace()).collect();
+            let actual_chars: String = lines
+                .iter()
+                .flat_map(|l| l.chars())
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            assert_eq!(
+                actual_chars, expected_chars,
+                "wrap lost chars for {sample:?}"
+            );
         }
     }
 }

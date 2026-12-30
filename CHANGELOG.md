@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::editor_layout` (`no_std`): `find_all_matches`, `replace_all`,
+  `matching_bracket` (`W45`), `TrackSize`/`resolve_tracks` (`W48`),
+  `wrap_flex_items` (`W47`), and `ThrottleGate` (`D65`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

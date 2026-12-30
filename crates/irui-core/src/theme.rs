@@ -54,7 +54,7 @@ pub enum Breakpoint {
 impl Breakpoint {
     /// Classify a logical viewport `width` into a responsive breakpoint.
     pub const fn from_width(width: f32) -> Self {
-        if width < 600.0 {
+        if !(width >= 600.0) {
             Self::Compact
         } else if width < 960.0 {
             Self::Medium

@@ -24,6 +24,8 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// `irui_wait_for` blocks the server, so it has a ceiling.
 const MAX_WAIT_MS: u64 = 30_000;
 const DEFAULT_WAIT_MS: u64 = 5_000;
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(100);
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WAIT_STATES: &[&str] = &["present", "absent", "focused", "enabled", "idle"];
 const MATCH_MODES: &[&str] = &["exact", "contains"];
 
@@ -59,7 +61,15 @@ impl Server {
     /// Send one automation request to the attached app, or to the built-in demo.
     /// A node action carries what the agent last saw of that node as `expect`,
     /// so a re-render that moved the id to another row fails instead of acting.
-    fn automation(&mut self, mut req: Value) -> Result<Value, String> {
+    fn automation(&mut self, req: Value) -> Result<Value, String> {
+        self.automation_until(req, None)
+    }
+
+    fn automation_until(
+        &mut self,
+        mut req: Value,
+        deadline: Option<Instant>,
+    ) -> Result<Value, String> {
         if let Some(seen) = req["node"]
             .as_str()
             .filter(|_| req.get("expect").is_none())
@@ -67,9 +77,17 @@ impl Server {
         {
             req["expect"] = seen.clone();
         }
-        let reply = match &mut self.remote {
-            Some(r) => r.request(&req)?,
-            None => {
+        let reply = match (&mut self.remote, deadline) {
+            (Some(r), Some(deadline)) => match r.request_before(&req, deadline) {
+                Ok(reply) => reply,
+                Err(error) => {
+                    self.remote = None;
+                    self.seen.clear();
+                    return Err(format!("{error}. Reattach to the app before retrying."));
+                }
+            },
+            (Some(r), None) => r.request(&req)?,
+            (None, _) => {
                 let app = self.local.get_or_insert_with(|| demo_app(false));
                 automation::handle_request(app, &req, &mut |a, i| {
                     a.frame(i);
@@ -135,10 +153,16 @@ impl Server {
             return tool_error(HELP);
         }
         let started = Instant::now();
+        let deadline = started
+            + if timeout == 0 {
+                SNAPSHOT_TIMEOUT
+            } else {
+                Duration::from_millis(timeout)
+            };
         let mut last_frames: Option<u64> = None;
         loop {
             if state == "idle" {
-                let stats = match self.automation(json!({"cmd": "stats"})) {
+                let stats = match self.automation_until(json!({"cmd": "stats"}), Some(deadline)) {
                     Ok(s) => s,
                     Err(e) => return tool_error(&e),
                 };
@@ -154,16 +178,20 @@ impl Server {
                     );
                 }
                 last_frames = Some(frames);
-                if started.elapsed() >= Duration::from_millis(timeout) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if timeout == 0 || remaining <= WAIT_POLL_INTERVAL {
+                    if timeout != 0 {
+                        std::thread::sleep(remaining);
+                    }
                     return tool_error(&format!(
                         "app did not become idle within {timeout} ms ({frames} frames)"
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(WAIT_POLL_INTERVAL);
                 continue;
             }
             let label = label.expect("checked above");
-            let tree = match self.automation(json!({"cmd": "tree"})) {
+            let tree = match self.automation_until(json!({"cmd": "tree"}), Some(deadline)) {
                 Ok(t) => t,
                 Err(e) => return tool_error(&e),
             };
@@ -187,13 +215,17 @@ impl Server {
                 );
                 return tool_result(text, structured.then_some(found));
             }
-            if waited >= Duration::from_millis(timeout) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if timeout == 0 || remaining <= WAIT_POLL_INTERVAL {
+                if timeout != 0 {
+                    std::thread::sleep(remaining);
+                }
                 return tool_error(&format!(
                     "\"{label}\" was not {state} within {timeout} ms\n{}",
                     tree_text(&tree["nodes"])
                 ));
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(WAIT_POLL_INTERVAL);
         }
     }
 
@@ -790,6 +822,39 @@ pub(crate) fn serve(attach: Option<&str>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_wait_disconnects_an_app_that_misses_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            io::BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap()["cmd"],
+                "stats"
+            );
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = stream.write_all(b"{\"ok\":true,\"frames\":1}\n");
+        });
+        let remote = Remote::connect(&address.to_string()).unwrap();
+        let mut server = Server::new(Some(remote));
+        let args = json!({"state": "idle", "timeout_ms": 40});
+        let reply = server.wait_for(args.as_object().unwrap(), true);
+        assert_eq!(reply["isError"], true);
+        assert!(server.remote.is_none());
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn idle_wait_accepts_a_stable_local_app() {
+        let mut server = Server::new(None);
+        let args = json!({"state": "idle", "timeout_ms": 1000});
+        let reply = server.wait_for(args.as_object().unwrap(), true);
+        assert_ne!(reply["isError"], true, "{reply}");
+    }
+
     #[test]
     fn framing_accepts_limit_and_drains_oversized_messages() {
         let mut bytes = vec![b' '; MAX_REQUEST_BYTES];

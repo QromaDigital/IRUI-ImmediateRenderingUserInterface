@@ -108,7 +108,7 @@ Live screenshots require a new output file with a `.ppm` or `.png` extension.
 | Tool | Does |
 | --- | --- |
 | `irui_find` | Exact accessible label and optional role; all matching nodes with ancestry |
-| `irui_wait_for` | Waits until a `label` (optional `role`) is `present`, `absent`, `focused` or `enabled`; `timeout_ms` up to 30000, default 5000. `timeout_ms: 0` asserts the current state |
+| `irui_wait_for` | Waits until a `label` (optional `role`) is `present`, `absent`, `focused` or `enabled`, or until frame counts stop changing (`state: "idle"`, no label needed). `timeout_ms` up to 30000, default 5000, bounds attached-app requests for every state. `timeout_ms: 0` asks for one snapshot, with up to 100 ms for an attached app to reply |
 | `irui_tree` | Accessibility tree: node ids, roles, labels, rects, focus and disabled state |
 | `irui_click` | Clicks a node (`node` id or `label`, optional `role`) or a point (`x`, `y`) |
 | `irui_focus` | Moves keyboard focus to a node |

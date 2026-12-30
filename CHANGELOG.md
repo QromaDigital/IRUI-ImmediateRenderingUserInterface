@@ -4,6 +4,15 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Web LiveView reconnect/resync handshake: `ApplyOutcome`,
+  `LiveView::apply_patch_resync`, `apply_wire_resync`, `replace_snapshot`,
+  `resync_request`, and `ResyncRequest` wire encode/decode.
+- Faithful LiveView CSS emission (`border-radius`, `border`, `padding`,
+  `font-size`) and ARIA semantics (`role="progressbar"`, `aria-checked`,
+  `aria-valuemin`/`max`/`now`, `alt=""`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

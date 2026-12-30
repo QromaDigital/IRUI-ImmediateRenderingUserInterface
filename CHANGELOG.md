@@ -4,6 +4,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::edit_cache` (`no_std`): `EditHistoryRetention`
+  (`DropImmediately`, `KeepFrames`, `KeepAlways`) and `HiddenEditCache<T>` so
+  hidden text fields can opt into preserving undo history without breaking the
+  legacy default (`A13`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

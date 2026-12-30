@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::schedule_models` (`no_std`): `GanttTask`, `CalendarWeek` /
+  `CalendarEvent`, and `QrBuffer`.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

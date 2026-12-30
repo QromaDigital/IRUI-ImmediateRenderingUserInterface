@@ -31,6 +31,7 @@ pub mod geom;
 pub mod history;
 pub mod i18n;
 pub mod render;
+pub mod state_machine;
 pub mod text_doc;
 pub mod text_edit;
 pub mod theme;
@@ -50,6 +51,10 @@ pub use executor::{Executor, TaskId};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
+};
+pub use state_machine::{
+    DismissableLayerStack, LayerEntry, MacroEntry, OperatorRegistry, OperatorSpec, PressSource,
+    PressState,
 };
 pub use text_doc::{DocEdit, Document, Lines, Pos};
 pub use text_edit::{EditCommand, EditState, KeyMods, Motion, Segmenter, TextBuffer};

@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Headless interaction primitives in `irui-core::state_machine` (`no_std`):
+  `DismissableLayerStack`, `PressState` / `PressSource`, and
+  `OperatorRegistry` with macro recording.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

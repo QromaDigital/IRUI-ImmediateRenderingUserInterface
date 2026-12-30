@@ -34,7 +34,6 @@ impl Debouncer {
         if raw != self.pending {
             self.pending = raw;
             self.changed_at_ms = now_ms;
-            return None;
         }
         if raw != self.stable && now_ms.saturating_sub(self.changed_at_ms) >= self.debounce_ms {
             self.stable = raw;
@@ -80,6 +79,9 @@ impl RotaryAccel {
 
     /// Scale a raw encoder `delta` based on elapsed time since the previous tick.
     pub fn apply(&mut self, delta: i32, now_ms: u64) -> i32 {
+        if delta == 0 {
+            return 0;
+        }
         let mult = match self.last_ms {
             Some(prev) => {
                 let dt = now_ms.saturating_sub(prev);
@@ -120,5 +122,22 @@ mod tests {
         assert_eq!(a.apply(1, 200), 1); // slow
         assert_eq!(a.apply(1, 280), 3); // medium (80ms)
         assert_eq!(a.apply(-1, 300), -8); // fast (20ms)
+    }
+
+    #[test]
+    fn zero_debounce_changes_immediately() {
+        let mut d = Debouncer::new(false, 0);
+        assert_eq!(d.update(true, 10), Some(true));
+        assert_eq!(d.update(true, 10), None);
+        assert_eq!(d.update(false, 11), Some(false));
+    }
+
+    #[test]
+    fn encoder_samples_without_a_tick_do_not_change_the_interval() {
+        let mut a = RotaryAccel::default();
+        assert_eq!(a.apply(0, 0), 0);
+        assert_eq!(a.apply(1, 1), 1);
+        assert_eq!(a.apply(0, 198), 0);
+        assert_eq!(a.apply(1, 200), 1);
     }
 }

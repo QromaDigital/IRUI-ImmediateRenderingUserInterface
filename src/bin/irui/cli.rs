@@ -541,9 +541,13 @@ fn build_remote_request(cmd: &str, rest: &[OsString]) -> Result<Value, (u8, Stri
             .ok_or_else(|| (2, "arguments must be valid UTF-8".into()))
     }
     let to_f64 = |s: &OsString| -> Result<f64, (u8, String)> {
-        to_str(s)?
+        let v = to_str(s)?
             .parse::<f64>()
-            .map_err(|_| (2, format!("expected number, got {s:?}")))
+            .map_err(|_| (2, format!("expected number, got {s:?}")))?;
+        if !v.is_finite() {
+            return Err((2, format!("expected finite number, got {s:?}")));
+        }
+        Ok(v)
     };
     match cmd {
         "click" => match rest {

@@ -384,6 +384,7 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
         "irui_attach",
         "irui_detach",
         "irui_find",
+        "irui_wait_for",
         "irui_tree",
         "irui_stats",
         "irui_screenshot",
@@ -704,6 +705,80 @@ fn cli_doctor_reports_toolchain_and_features() {
         .unwrap()
         .iter()
         .any(|f| f == "mcp"));
+}
+
+#[test]
+fn mcp_wait_for_sees_a_change_and_times_out_on_none() {
+    use irui::prelude::*;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let auto = irui::automation::Automation::bind("127.0.0.1:0", || {}).unwrap();
+    let addr = auto.local_addr().to_string();
+    let server = std::thread::spawn(move || {
+        let step = Arc::new(AtomicU32::new(1));
+        let shown = Arc::clone(&step);
+        let mut app = irui::app((), move |_, ui| {
+            ui.label(format!("step {}", shown.load(Ordering::Relaxed)));
+        })
+        .window_size((200.0, 100.0))
+        .into_app();
+        app.frame(&FrameInput::default());
+        let mut first_request = None;
+        while !stop_bg.load(Ordering::Relaxed) {
+            if auto.poll(&mut app) > 0 {
+                first_request.get_or_insert_with(Instant::now);
+            }
+            // Change some time after the client has started to wait.
+            if first_request.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
+                step.store(2, Ordering::Relaxed);
+                app.request_repaint(irui::ROOT_ID);
+                app.frame(&FrameInput::default());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+
+    let call = |id: u32, args: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": "irui_wait_for", "arguments": args}})
+        .to_string()
+    };
+    let attach = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                        "params": {"name": "irui_attach", "arguments": {"address": addr}}})
+    .to_string();
+    let lines = [
+        INIT.to_owned(),
+        INITED.to_owned(),
+        attach,
+        call(3, json!({"label": "step 2"})),
+        call(
+            4,
+            json!({"label": "step 1", "state": "absent", "timeout_ms": 0}),
+        ),
+        call(5, json!({"label": "step 1", "timeout_ms": 100})),
+        call(6, json!({"label": "step 2", "state": "gone"})),
+        call(7, json!({"label": "step 2", "timeout": 1})),
+    ];
+    let replies = mcp(None, &lines.iter().map(String::as_str).collect::<Vec<_>>());
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+
+    let failed: Vec<_> = replies
+        .iter()
+        .skip(1)
+        .map(|r| r["result"]["isError"] == true)
+        .collect();
+    assert_eq!(
+        failed,
+        [false, false, false, true, true, true],
+        "{replies:#?}"
+    );
 }
 
 #[test]

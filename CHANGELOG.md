@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `SessionRecorder` and `RecordedStep` in `irui-frontends::recorder` for
+  exporting interaction sessions to `irui inspect --trace` JSON, Rust
+  `TestHarness` tests, and Maestro-style YAML flows.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

@@ -24,6 +24,7 @@ pub mod input;
 pub mod kit;
 pub mod panels;
 mod perfetto;
+pub mod recorder;
 pub mod snapshot;
 pub mod table;
 pub mod ui;

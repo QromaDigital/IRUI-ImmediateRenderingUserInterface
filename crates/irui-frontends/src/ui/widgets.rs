@@ -1671,6 +1671,10 @@ impl<M> Ui<'_, M> {
     #[track_caller]
     pub fn range_slider(&mut self, low: &mut f64, high: &mut f64, min: f64, max: f64) -> bool {
         let t = self.ext.theme;
+        let (min, max) = (
+            if min.is_finite() { min } else { 0.0 },
+            if max.is_finite() { max } else { 1.0 },
+        );
         let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
         let span = (hi - lo).max(f64::EPSILON);
         let mut changed = false;

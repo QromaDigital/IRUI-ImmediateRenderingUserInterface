@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Scene-level `PaintFlashOverlay` (Chrome DevTools-style fading damage
+  highlights) and bounded `FrameHistory` / `FrameSample` profiler ring in
+  `irui-core` (`no_std`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

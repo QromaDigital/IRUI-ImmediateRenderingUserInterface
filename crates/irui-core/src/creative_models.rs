@@ -24,9 +24,15 @@ pub struct KnobState {
 impl KnobState {
     /// Create a knob mapped over `[min, max]`.
     pub fn new(min: f32, max: f32, initial: f32) -> Self {
+        let (min, max) = if min <= max { (min, max) } else { (max, min) };
         let span = (max - min).max(f32::EPSILON);
+        let value = if initial.is_finite() {
+            ((initial - min) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
-            value: ((initial - min) / span).clamp(0.0, 1.0),
+            value,
             min,
             max,
             sensitivity: 0.005,
@@ -140,7 +146,13 @@ impl CanvasCamera {
 
     /// Zoom by `factor` keeping the world point under `anchor_screen` fixed.
     pub fn zoom_at(&mut self, anchor_screen: Point, factor: f32) {
-        if !factor.is_finite() || factor <= 0.0 {
+        if !factor.is_finite()
+            || factor <= 0.0
+            || !self.zoom.is_finite()
+            || !self.min_zoom.is_finite()
+            || !self.max_zoom.is_finite()
+            || self.min_zoom > self.max_zoom
+        {
             return;
         }
         let world_before = self.screen_to_world(anchor_screen);

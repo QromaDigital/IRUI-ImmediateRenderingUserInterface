@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::audit` (`no_std`): axe/Lighthouse-style scored `AuditReport`,
+  case-insensitive wildcard `match_glob` (`D18`), and MCP `ToolAnnotation`
+  presets (`D22`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

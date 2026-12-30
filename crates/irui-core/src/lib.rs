@@ -23,6 +23,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod anim;
+pub mod audit;
 pub mod backend;
 pub mod core;
 pub mod executor;
@@ -37,6 +38,9 @@ pub mod theme;
 pub mod tree;
 
 pub use anim::{Easing, Keyframes, Spring};
+pub use audit::{
+    finding, match_glob, AuditFinding, AuditReport, AuditSeverity, AuditTag, ToolAnnotation,
+};
 pub use backend::{Frame, IRUIBackend};
 pub use core::{
     char_advance, fnv1a, mix_u64, shape_text, visual_order, wrap_lines, Align, Arena,

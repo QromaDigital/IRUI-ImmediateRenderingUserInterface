@@ -11,6 +11,12 @@ pub struct BundleConfig {
     pub product_name: Option<String>,
     #[serde(default)]
     pub icons: Vec<String>,
+    /// Extra resource files or directories copied into the bundle (`D37`).
+    #[serde(default)]
+    pub resources: Vec<String>,
+    /// Sidecar binaries bundled alongside the main executable (`D37`).
+    #[serde(default)]
+    pub external_binaries: Vec<String>,
     /// Package format names (`nsis`, `wix`, `deb`, `rpm`, `appimage`, `app`, `dmg`, `archive`).
     #[serde(default)]
     pub formats: Vec<String>,

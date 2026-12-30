@@ -4,6 +4,14 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-bundle` support for `resources` and `external-binaries` sidecar
+  configuration (`D37`).
+- `irui-autoupdate::recovery` with interrupted-swap recovery
+  (`inspect_swap_target`, `execute_recovery`) and lowest-byte multi-version
+  delta chain planning (`plan_delta_chain`) (`D45`, `D48`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

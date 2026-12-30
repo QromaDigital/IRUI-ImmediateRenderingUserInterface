@@ -1175,17 +1175,29 @@ impl<'a, M> Ui<'a, M> {
         let had_focus = self.prev_focus == Some(id);
         (has_focus, has_focus && !had_focus, !has_focus && had_focus)
     }
-    /// Moves keyboard focus to the widget created immediately before this call.
+    /// Moves keyboard focus to the last widget if it accepts keyboard focus.
     pub fn request_focus_last(&mut self) {
-        if let Some(id) = self.last_node_id() {
+        if let Some(id) = self
+            .last_node_id()
+            .filter(|id| self.focusables.contains(id))
+        {
+            if self.blocked_by_modal() {
+                return;
+            }
             *self.focus = Some(id);
             self.focus_target = Some(id);
+            self.ext.suppress_autofocus = false;
         }
     }
-    /// Clears keyboard focus for this window.
+    /// Clears keyboard focus until the user or application moves it again.
     pub fn focus_clear(&mut self) {
-        *self.focus = None;
+        if let Some(id) = self.focus.take() {
+            self.set_caret(id, None);
+        }
         self.focus_target = None;
+        self.focused_button = None;
+        self.ime_area = None;
+        self.ext.suppress_autofocus = true;
     }
     /// True if the widget made just before this call has keyboard focus and
     /// Enter was pressed this frame.
@@ -1605,6 +1617,7 @@ impl<'a, M> Ui<'a, M> {
         let focused = self.focus_target == Some(id);
         if focused {
             *self.focus = Some(id);
+            self.ext.suppress_autofocus = false;
         }
         self.focusables.push(id);
         focused
@@ -1627,9 +1640,13 @@ impl<'a, M> Ui<'a, M> {
             self.focusables.push(id);
             return *self.focus == Some(id);
         }
-        let focused = *self.focus_target.get_or_insert(id) == id;
+        if !self.ext.suppress_autofocus {
+            self.focus_target.get_or_insert(id);
+        }
+        let focused = self.focus_target == Some(id);
         if focused {
             *self.focus = Some(id);
+            self.ext.suppress_autofocus = false;
         }
         self.focusables.push(id);
         focused
@@ -5646,6 +5663,19 @@ mod tests {
         assert_eq!(
             h.focused_access().map(|n| n.label),
             Some("Second".to_owned())
+        );
+        h.app.model.0 = false;
+        h.app.model.1 = true;
+        h.frame(&FrameInput::default());
+        assert!(h.focused_access().is_none());
+
+        h.app.model.1 = false;
+        h.frame(&FrameInput::default());
+        assert!(h.focused_access().is_none());
+        h.press(KeyAction::Tab);
+        assert_eq!(
+            h.focused_access().map(|n| n.label),
+            Some("First".to_owned())
         );
     }
 }

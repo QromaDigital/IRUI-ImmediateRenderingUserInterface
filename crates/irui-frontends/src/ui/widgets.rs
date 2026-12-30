@@ -70,6 +70,7 @@ pub(crate) struct WidgetState {
     clip_stack: Vec<Rect>,
     /// Tab-focusable widgets that do not steal text-input focus when clicked.
     pub(crate) passive_focusables: Vec<NodeId>,
+    pub(crate) suppress_autofocus: bool,
     floating_depth: u32,
     pub(super) previous_modal: Option<NodeId>,
     pub(super) modal: Option<NodeId>,

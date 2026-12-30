@@ -21,15 +21,16 @@ import tempfile
 import time
 
 IDLE_SECONDS = float(os.environ.get("IRUI_IDLE_SECONDS", "5"))
-# Linux reports CPU time in clock ticks (usually 10 ms); allow two ticks.
-MAX_IDLE_CPU_SECONDS = 0.02
+# Linux reports CPU time in whole clock ticks (usually 10 ms). Compare ticks,
+# not seconds: a difference of floats can put exactly two ticks over the limit.
+MAX_IDLE_CPU_TICKS = 2
 
 
-def cpu_seconds(pid):
+def cpu_ticks(pid):
     with open(f"/proc/{pid}/stat") as f:
         fields = f.read().rsplit(")", 1)[1].split()
     utime, stime = int(fields[11]), int(fields[12])
-    return (utime + stime) / os.sysconf("SC_CLK_TCK")
+    return utime + stime
 
 
 class Endpoint:
@@ -88,14 +89,16 @@ def main():
             print("PASS relocated app rendered its initial counter")
 
             # 1. Untouched window.
-            s0, c0 = ep(cmd="stats"), cpu_seconds(app.pid)
+            s0, c0 = ep(cmd="stats"), cpu_ticks(app.pid)
             time.sleep(IDLE_SECONDS)
-            s1, c1 = ep(cmd="stats"), cpu_seconds(app.pid)
-            idle_frames, idle_cpu = s1["frames"] - s0["frames"], c1 - c0
+            s1, c1 = ep(cmd="stats"), cpu_ticks(app.pid)
+            idle_frames, idle_ticks = s1["frames"] - s0["frames"], c1 - c0
+            tick_ms = 1000 / os.sysconf("SC_CLK_TCK")
             check(idle_frames == 0, f"idle {IDLE_SECONDS:g} s: {idle_frames} frames rendered (want 0)")
             check(
-                idle_cpu <= MAX_IDLE_CPU_SECONDS,
-                f"idle {IDLE_SECONDS:g} s: {idle_cpu * 1000:.0f} ms CPU (want <= {MAX_IDLE_CPU_SECONDS * 1000:.0f} ms)",
+                idle_ticks <= MAX_IDLE_CPU_TICKS,
+                f"idle {IDLE_SECONDS:g} s: {idle_ticks * tick_ms:.0f} ms CPU "
+                f"(want <= {MAX_IDLE_CPU_TICKS * tick_ms:.0f} ms)",
             )
             check(not s1["wakePending"], "no timer is pending while idle")
 

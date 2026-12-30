@@ -110,16 +110,15 @@ fn remove_path(path: &Path) -> io::Result<()> {
 
 /// Exclusive lock held while update state is read and rewritten, so a second
 /// app instance or a recovery launcher cannot interleave. Released on drop.
-/// Best effort: in a folder we cannot write to, no state can change either.
-pub(crate) fn lock_state(path: &Path) -> Option<fs::File> {
+pub(crate) fn lock_state(path: &Path) -> Result<fs::File, SlotError> {
     let file = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .open(path)
-        .ok()?;
-    file.lock().ok()?;
-    Some(file)
+        .map_err(io_err("open update lock", path))?;
+    file.lock().map_err(io_err("acquire update lock", path))?;
+    Ok(file)
 }
 
 /// Whether two versions are the same release, ignoring build metadata.
@@ -178,8 +177,12 @@ impl Slots {
         self.sibling(".update-state.json")
     }
 
-    fn lock(&self) -> Option<fs::File> {
-        lock_state(&self.sibling(".update-lock"))
+    fn lock_path(&self) -> PathBuf {
+        self.sibling(".update-lock")
+    }
+
+    fn lock(&self) -> Result<fs::File, SlotError> {
+        lock_state(&self.lock_path())
     }
 
     /// Sibling staging path on the same volume so swaps are atomic renames.
@@ -216,7 +219,7 @@ impl Slots {
     /// confirmation or rollback. If the process is interrupted between renames,
     /// a separate recovery process can restore `.previous` via [`Slots::on_startup`].
     pub fn swap_in(&self, staged: &Path, new: &Version, old: &Version) -> Result<(), SlotError> {
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let state = self.state()?;
         if let Some(pending) = &state.pending {
             return Err(SlotError::PendingUpdate(pending.version.clone()));
@@ -269,10 +272,13 @@ impl Slots {
     /// and rolls back builds that failed to confirm health.
     pub fn on_startup(&self) -> Result<Startup, SlotError> {
         // An app that never updated has nothing to repair and gets no lock file.
-        if !self.state_path().exists() && !self.previous_path().exists() {
+        if !self.lock_path().exists()
+            && !self.state_path().exists()
+            && !self.previous_path().exists()
+        {
             return Ok(Startup::Normal);
         }
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         // Power loss between the two renames of `swap_in` or of a rollback:
         // restore `.previous`.
         if !self.executable.exists() && self.previous_path().exists() {
@@ -319,7 +325,7 @@ impl Slots {
         if !self.state_path().exists() {
             return Ok(());
         }
-        let _lock = self.lock();
+        let _lock = self.lock()?;
         let mut state = self.state()?;
         if state.pending.as_ref().is_some_and(|p| vouches(&p.version)) {
             state.pending = None;
@@ -437,5 +443,20 @@ mod tests {
         assert_eq!(slots.on_startup().unwrap(), Startup::Normal);
         slots.confirm_version_healthy(&v(0)).unwrap();
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn swap_preserves_installed_build_when_lock_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = Slots::new(dir.path().join("app"));
+        fs::write(slots.executable(), "old").unwrap();
+        fs::write(slots.staging_path(), "new").unwrap();
+        fs::create_dir(slots.lock_path()).unwrap();
+
+        let result = slots.swap_in(&slots.staging_path(), &v(1), &v(0));
+        assert!(matches!(result, Err(SlotError::Io { .. })));
+        assert_eq!(fs::read_to_string(slots.executable()).unwrap(), "old");
+        assert_eq!(fs::read_to_string(slots.staging_path()).unwrap(), "new");
+        assert!(!slots.state_path().exists());
     }
 }

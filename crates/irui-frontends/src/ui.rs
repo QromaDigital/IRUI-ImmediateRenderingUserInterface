@@ -5482,7 +5482,7 @@ mod tests {
     }
 
     #[test]
-    fn single_line_backspace_pops_whole_grapheme_cluster() {
+    fn single_line_backspace_uses_the_enabled_segmenter() {
         struct Field(String);
         impl ImmediateApp for Field {
             fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
@@ -5495,7 +5495,12 @@ mod tests {
         };
         let mut h =
             TestHarness::<Immediate<Field>>::new(Field("e\u{301}x".into()), Size::new(200.0, 40.0));
-        for exp in ["e\u{301}", "", ""] {
+        let expected = if cfg!(feature = "grapheme") {
+            ["e\u{301}", "", ""]
+        } else {
+            ["e\u{301}", "e", ""]
+        };
+        for exp in expected {
             h.frame(&bs);
             assert_eq!(h.app.model.0, exp);
         }

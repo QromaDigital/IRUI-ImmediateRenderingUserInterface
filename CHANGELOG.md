@@ -24,6 +24,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `text_scale`, `scaled_font_size`) and focus helpers `Ui::request_focus_last`
   and `Ui::focus_clear`.
 
+- Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
+  `layout_hit_rate`) and `App::frame_profile()`.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

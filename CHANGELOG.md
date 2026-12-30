@@ -10,6 +10,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   insertion indicators (`W41`), plus schema-driven `FieldRule` /
   `validate_field` validation (List 4 #59 / `W9`).
 
+- MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
+  enabled, or check it without waiting (`timeout_ms: 0`).
+
 ### Fixed
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

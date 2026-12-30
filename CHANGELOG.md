@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- MCP stdio server (`src/bin/irui/mcp.rs`) now supports `resources/list`,
+  `resources/read` (`irui://version`, `irui://features`, `irui://stats`),
+  `prompts/list`, and `prompts/get` (`audit_ui`, `smoke_counter`) (`D22`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

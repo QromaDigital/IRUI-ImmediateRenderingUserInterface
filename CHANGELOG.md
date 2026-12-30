@@ -10,6 +10,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   (Sharp Memory LCD), `pack_hub75_bitplane` (HUB75 LED matrix), and
   fixed-capacity `StaticArena<T, N>` (`P40`).
 
+- MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
+  enabled, or check it without waiting (`timeout_ms: 0`).
+
 ### Fixed
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

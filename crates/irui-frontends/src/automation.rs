@@ -577,7 +577,7 @@ fn run<P: Program>(
                     .ok_or_else(|| format!("resize needs a finite {k:?} between 1 and 8192"))
             };
             let (w, h) = (dim("width")?, dim("height")?);
-            app.viewport = irui_core::core::Size::new(w, h);
+            app.resize(irui_core::core::Size::new(w, h));
             send_frames(app, frame, &[idle])
         }
         "theme" => {

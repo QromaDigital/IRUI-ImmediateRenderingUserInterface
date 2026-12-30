@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Documentation guides: `docs/FEATURE_TIERS.md` (`P30`),
+  `docs/PERFETTO_RECIPES.md` (List 4 #103), `docs/RENDERDOC_WGPU.md` (List 4
+  #104), and `docs/APG_CHECKLIST.md` (List 4 #93).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

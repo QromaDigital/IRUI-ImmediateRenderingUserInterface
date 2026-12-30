@@ -25,6 +25,7 @@ pub mod kit;
 pub mod panels;
 mod perfetto;
 pub mod snapshot;
+pub mod stubs;
 pub mod table;
 pub mod ui;
 pub mod widget;

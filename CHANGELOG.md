@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `docs/SECURITY_HARDENING.md`: supply-chain (`cargo-vet`, `cargo-deny`,
+  SHA-pinned Actions), signing-key, loopback DNS-rebinding, and archive
+  extraction hardening checklist.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

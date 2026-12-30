@@ -22,6 +22,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 - Complete index of all 33 examples in `examples/README.md`.
 
+- Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
+  `layout_hit_rate`) and `App::frame_profile()`.
+
 - Opt-in signed auto-updates through the `autoupdate`, `autoupdate-http` and
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.

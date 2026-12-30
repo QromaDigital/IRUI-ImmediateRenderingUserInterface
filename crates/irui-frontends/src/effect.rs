@@ -196,6 +196,10 @@ impl<M> Task<M> {
     }
     /// Run `work` alongside a timer; whichever finishes first delivers its
     /// message and cancels the other.
+    /// Race a single-op task against `delay`, emitting `on_timeout` if it does not finish first.
+    ///
+    /// To make the timed task externally cancellable, call [`Self::abortable`] on the
+    /// returned task rather than on `work` (which replaces `work`'s internal abort slot).
     pub fn timeout(delay: Duration, mut work: Self, on_timeout: M) -> Self {
         let work_abort = AbortHandle::default();
         let timer_abort = AbortHandle::default();

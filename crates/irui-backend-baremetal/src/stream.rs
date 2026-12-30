@@ -350,4 +350,49 @@ mod tests {
         assert_eq!(pixel_area(Rect::new(9.0, 0.0, 4.0, 4.0), 8, 8), None);
         assert_eq!(pixel_area(Rect::EMPTY, 8, 8), None);
     }
+
+    #[test]
+    fn panel_sizes_and_strip_heights_match_full_render() {
+        let interner = Interner::default();
+        let clear = Color::from_hex(0x14141a);
+        for &(w, h) in &[(128u32, 64u32), (240, 240), (320, 240)] {
+            let items = [
+                DisplayItem::Rect {
+                    rect: Rect::new(4.0, 4.0, (w - 8) as f32, (h - 8) as f32),
+                    color: Color::from_hex(0x1f6feb),
+                    border: Some(Color::WHITE),
+                    radius: 8.0,
+                },
+                DisplayItem::Rect {
+                    rect: Rect::new((w / 4) as f32, (h / 3) as f32, 36.0, 22.0),
+                    color: Color::from_hex(0x4cc38a),
+                    border: None,
+                    radius: 4.0,
+                },
+            ];
+            let mut full = vec![0u32; (w * h) as usize];
+            let mut full_scratch = vec![0u32; (w * 8) as usize];
+            let mut fixed = crate::FixedSurface::new(w, h, clear, &mut full, &mut full_scratch)
+                .expect("fixed surface");
+            assert!(fixed.render(&items, &interner));
+
+            for &strip_h in &[1u32, 3, 8, 16, 64] {
+                let mut scratch = vec![0u32; (w * strip_h) as usize];
+                let mut got = vec![0u32; (w * h) as usize];
+                let mut stream =
+                    StreamSurface::new(w, h, clear, &mut scratch).expect("stream surface");
+                stream
+                    .render(&items, &interner, &[], &mut |strip: &Strip<'_>| {
+                        for (dy, row) in strip.rows().enumerate() {
+                            let y = strip.y as usize + dy;
+                            let x = strip.x as usize;
+                            got[y * w as usize + x..y * w as usize + x + row.len()]
+                                .copy_from_slice(row);
+                        }
+                    })
+                    .expect("infallible sink");
+                assert_eq!(got, full, "mismatch for {w}x{h} strip_h={strip_h}");
+            }
+        }
+    }
 }

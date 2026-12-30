@@ -33,7 +33,7 @@ pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 mod widgets;
 use irui_core::theme::Theme;
 pub use widgets::required_error;
-pub use widgets::ScrollAreaState;
+pub use widgets::{InputFilter, ScrollAreaState};
 
 /// Persistent position and focus for one fixed-height [virtual scroll list](Ui::virtual_scroll).
 #[derive(Debug)]

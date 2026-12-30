@@ -45,7 +45,7 @@ pub struct CalendarEvent {
     pub title: String,
 }
 
-/// 7-day calendar scheduler model with overlap queries.
+/// 7-day calendar scheduler model sorted by start time per day.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CalendarWeek {
     events: Vec<CalendarEvent>,
@@ -57,9 +57,16 @@ impl CalendarWeek {
         Self::default()
     }
 
-    /// Insert an event if `day < 7` and `duration_min > 0`.
+    /// Insert an event if `day < 7`, `start_min < 1440`, `duration_min > 0`,
+    /// and `start_min + duration_min <= 1440`.
     pub fn add(&mut self, event: CalendarEvent) -> bool {
-        if event.day >= 7 || event.duration_min == 0 {
+        if event.day >= 7 || event.start_min >= 1440 || event.duration_min == 0 {
+            return false;
+        }
+        let Some(end) = event.start_min.checked_add(event.duration_min) else {
+            return false;
+        };
+        if end > 1440 {
             return false;
         }
         self.events.push(event);
@@ -84,10 +91,13 @@ pub struct QrBuffer {
 
 impl QrBuffer {
     /// Allocate a blank `size × size` module grid.
+    ///
+    /// Panics if `size * size` overflows `usize`.
     pub fn new(size: usize) -> Self {
+        let len = size.checked_mul(size).expect("QrBuffer size overflow");
         Self {
             size,
-            modules: vec![false; size.saturating_mul(size)],
+            modules: vec![false; len],
         }
     }
 
@@ -166,6 +176,18 @@ mod tests {
             start_min: 0,
             duration_min: 30,
             title: "Invalid".into(),
+        }));
+        assert!(!week.add(CalendarEvent {
+            day: 1,
+            start_min: 1440,
+            duration_min: 10,
+            title: "Late".into(),
+        }));
+        assert!(!week.add(CalendarEvent {
+            day: 1,
+            start_min: 1430,
+            duration_min: 20,
+            title: "PastMidnight".into(),
         }));
         let tuesday = week.events_for_day(1);
         assert_eq!(tuesday.len(), 2);

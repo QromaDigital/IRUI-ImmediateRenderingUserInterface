@@ -70,6 +70,10 @@
 //! ```
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/main/docs/images/icon.png",
+    html_favicon_url = "https://raw.githubusercontent.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/main/docs/images/favicon.ico"
+)]
 
 /// Crate version reported by the CLI and MCP server.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -239,8 +243,8 @@ pub use irui_frontends::panels::{CentralPanel, SidePanel, SplitPane, TopBottomPa
 pub use irui_frontends::table::{Column, RowUi, SortOrder, Table, TableResponse, TableState};
 pub use irui_frontends::ui::{
     AccessValue, App, AuditIssue, AuditKind, AuditSeverity, BoundValue, FlightRecord, FrameInput,
-    FrameStats, MemoCache, Program, ScrollAreaState, ScrollController, Stats, TestHarness,
-    TextView, Ui, INTERNER_COMPACT_BYTES, ROOT_ID,
+    FrameProfile, FrameStats, MemoCache, Program, ScrollAreaState, ScrollController, Stats,
+    TestHarness, TextView, Ui, INTERNER_COMPACT_BYTES, ROOT_ID,
 };
 pub use irui_frontends::widget::{
     Button, Checkbox, Label, Response, ScrollArea, ScrollAreaOutput, Slider, TextEdit, Widget,

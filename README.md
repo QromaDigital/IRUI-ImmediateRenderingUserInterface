@@ -1,4 +1,4 @@
-# IRUI
+<h1><img src="docs/images/banner.png" alt="IRUI, immediate-mode UI for Rust"></h1>
 
 [![Rust checks](https://github.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/actions/workflows/check.yml/badge.svg)](https://github.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/actions/workflows/check.yml)
 [![crates.io](https://img.shields.io/crates/v/irui.svg)](https://crates.io/crates/irui)
@@ -164,6 +164,12 @@ still evolving:
   **HTML subset (`irui-frontends/html`)**, and **alternative CPU devices
   (`tiny-skia`, `vello-cpu`)** remain experimental prototypes.
 
+## Graphics APIs and power use
+
+The GPU path is wgpu, which picks Vulkan, Direct3D 12 or Metal; IRUI has no
+OpenGL code of its own. Idle CPU use is measured, including against Slint.
+Battery life is not. [Backends, OpenGL versions and idle results](docs/BACKENDS.md)
+
 ## Platform and text behavior
 
 Windowed apps use system fonts by default. The CPU and GPU renderers
@@ -197,6 +203,7 @@ cargo-semver-checks.
 
 ## Documentation
 
+- [Backends and power use](docs/BACKENDS.md): graphics APIs, OpenGL versions, CPU fallback and idle measurements
 - [Guide](GUIDE.md): state, signals, virtual lists and custom widgets
 - [Roadmap](ROADMAP.md)
 - [Examples](examples/README.md): Studio, to-do, layouts and workbench walkthroughs

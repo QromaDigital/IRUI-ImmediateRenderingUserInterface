@@ -1746,10 +1746,15 @@ impl<T: Clone + PartialEq> Signal<T> {
                 st.versions.push(0); // reserve id 0 as sentinel
             }
             if let Some(reused) = st.free_ids.pop() {
-                // Bump the recycled slot's version instead of resetting to 0 so
-                // stale `(id, old_ver)` snapshots never collide with the new signal.
+                // Bump the recycled slot's version and global epoch instead of
+                // resetting to 0 so stale `(id, old_ver)` snapshots and memo
+                // epochs never collide with the new signal (ABA protection).
                 let slot = &mut st.versions[reused as usize];
                 *slot = slot.wrapping_add(1);
+                let _ = SIGNAL_CHANGE.try_with(|c| {
+                    let (epoch, _) = c.get();
+                    c.set((epoch.wrapping_add(1), reused));
+                });
                 (reused, *slot)
             } else {
                 let id = st.versions.len() as u64;
@@ -2001,6 +2006,19 @@ mod tests {
         );
         s.set(2);
         assert!(deps_changed(&deps) && n.load(SeqCst) > before);
+    }
+
+    #[test]
+    fn signal_slot_reuse_bumps_memo_epoch() {
+        let s1 = Signal::new(10i32);
+        let (_, deps) = track(|| s1.get());
+        let epoch_before = signal_epoch();
+        drop(s1);
+        let s2 = Signal::new(10i32);
+        let (epoch_after, changed) = check_memo_deps(epoch_before, &deps);
+        assert_ne!(epoch_after, epoch_before);
+        assert!(changed);
+        drop(s2);
     }
 
     #[test]

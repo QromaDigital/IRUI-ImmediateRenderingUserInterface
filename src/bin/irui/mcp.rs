@@ -302,8 +302,21 @@ impl Server {
             }
             "irui_stats" => "stats",
             "irui_diagnostics" => {
-                let stats = self.automation(json!({"cmd": "stats"})).ok();
-                let tree = self.automation(json!({"cmd": "tree"})).ok();
+                let mut errors = Vec::new();
+                let stats = match self.automation(json!({"cmd": "stats"})) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        errors.push(format!("stats: {e}"));
+                        None
+                    }
+                };
+                let tree = match self.automation(json!({"cmd": "tree"})) {
+                    Ok(v) => Some(v),
+                    Err(e) => {
+                        errors.push(format!("tree: {e}"));
+                        None
+                    }
+                };
                 let nodes = tree
                     .as_ref()
                     .and_then(|t| t["nodes"].as_array())
@@ -319,6 +332,7 @@ impl Server {
                     "nodeCount": nodes,
                     "focused": focused,
                     "stats": stats,
+                    "errors": errors,
                 });
                 let summary = format!(
                     "irui {} ({}, {} nodes)",

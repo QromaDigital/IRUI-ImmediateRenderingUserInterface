@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::tile_layout` (`no_std`): n-ary `TileTree` docking layout model,
+  `NineSlice` image slicing, and `ArenaBudget` static memory precomputation.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

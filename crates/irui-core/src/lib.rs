@@ -34,6 +34,7 @@ pub mod render;
 pub mod text_doc;
 pub mod text_edit;
 pub mod theme;
+pub mod tile_layout;
 pub mod tree;
 
 pub use anim::{Easing, Keyframes, Spring};
@@ -54,6 +55,7 @@ pub use render::{
 pub use text_doc::{DocEdit, Document, Lines, Pos};
 pub use text_edit::{EditCommand, EditState, KeyMods, Motion, Segmenter, TextBuffer};
 pub use theme::{Theme, ThemeMode};
+pub use tile_layout::{ArenaBudget, NineSlice, SliceRect, TileId, TileNode, TileRect, TileTree};
 pub use tree::{
     arrange_ex, build_scene_ex, build_scene_ex_vp, capture_subtree, diff, hash_subtree, measure,
     measure_ex, AccessInfo, AccessNode, AccessRole, CustomWidget, Damage, Kind, LayoutCache, Node,

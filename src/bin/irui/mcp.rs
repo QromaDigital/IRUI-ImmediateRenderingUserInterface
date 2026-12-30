@@ -330,7 +330,10 @@ impl Server {
                     }
                 }
                 if dry_run {
-                    let summary = format!("dry_run ok: {} valid steps", cmds.len());
+                    let summary = format!(
+                        "dry_run ok: {} allowlisted step(s) (parameters not executed)",
+                        cmds.len()
+                    );
                     return Some(tool_result(
                         summary,
                         structured.then(|| json!({"dry_run": true, "valid": cmds.len()})),
@@ -341,10 +344,19 @@ impl Server {
                     match self.automation(step.clone()) {
                         Ok(r) => results.push(r),
                         Err(e) => {
-                            return Some(tool_error(&format!(
+                            let mut err = tool_error(&format!(
                                 "step {i} failed after {} ok: {e}",
                                 results.len()
-                            )));
+                            ));
+                            if structured {
+                                err["structuredContent"] = json!({
+                                    "failed_step": i,
+                                    "completed": results.len(),
+                                    "error": e,
+                                    "results": results,
+                                });
+                            }
+                            return Some(err);
                         }
                     }
                 }

@@ -34,14 +34,16 @@ pub enum RecoveryPlan {
 /// Inspect `target` alongside sibling `<name>.bak` and `<name>.staging` files
 /// and return the safest [`RecoveryPlan`].
 pub fn inspect_swap_target(target: &Path) -> RecoveryPlan {
-    let file_name = target.file_name().and_then(|n| n.to_str()).unwrap_or("app");
+    let Some(file_name) = target.file_name().and_then(|n| n.to_str()) else {
+        return RecoveryPlan::Clean;
+    };
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let backup = parent.join(format!("{file_name}.bak"));
     let staging = parent.join(format!("{file_name}.staging"));
 
-    let target_exists = target.exists();
-    let backup_exists = backup.exists();
-    let staging_exists = staging.exists();
+    let target_exists = fs::symlink_metadata(target).is_ok();
+    let backup_exists = fs::symlink_metadata(&backup).is_ok();
+    let staging_exists = fs::symlink_metadata(&staging).is_ok();
 
     if !target_exists && backup_exists {
         return RecoveryPlan::RestoreBackup {
@@ -68,13 +70,24 @@ pub fn inspect_swap_target(target: &Path) -> RecoveryPlan {
 pub fn execute_recovery(plan: &RecoveryPlan) -> io::Result<()> {
     match plan {
         RecoveryPlan::Clean => Ok(()),
-        RecoveryPlan::RestoreBackup { target, backup } => fs::rename(backup, target),
+        RecoveryPlan::RestoreBackup { target, backup } => {
+            if fs::symlink_metadata(target).is_ok() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "recovery target already exists",
+                ));
+            }
+            fs::rename(backup, target)
+        }
         RecoveryPlan::CleanupLeftovers { paths } => {
             for path in paths {
-                if path.is_dir() {
-                    fs::remove_dir_all(path)?;
-                } else if path.exists() {
+                let Ok(meta) = fs::symlink_metadata(path) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
                     fs::remove_file(path)?;
+                } else {
+                    fs::remove_dir_all(path)?;
                 }
             }
             Ok(())
@@ -103,6 +116,9 @@ pub fn plan_delta_chain<'a>(
         let Some(patch) = deltas.get(*idx) else {
             continue;
         };
+        if &patch.from_version != src {
+            continue;
+        }
         let Some(size) = patch.size else {
             continue;
         };

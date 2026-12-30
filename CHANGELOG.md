@@ -11,6 +11,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   permissions, `docs/bundle-schema.json`, and `docs/RELEASE_PIPELINE.md` (`D40`,
   `D43`, `D44`).
 
+- MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
+  enabled, or check it without waiting (`timeout_ms: 0`).
+
 ### Fixed
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

@@ -14,6 +14,10 @@ view_app!(Short, Style, |m, ui| {
     ui.label_styled("ok", m.clone().width(100.0));
 });
 
+view_app!(Narrow, Style, |m, ui| {
+    ui.label_styled(LONG, m.clone().width(measure_text_size(".", 14.0).w));
+});
+
 fn texts<P: Program>(h: &TestHarness<P>) -> Vec<(String, f32)> {
     h.app
         .scene()
@@ -55,6 +59,14 @@ fn ellipsis_keeps_a_long_label_to_one_line_that_fits() {
         texts(&draw::<Short>(Style::default().ellipsis()))[0].0,
         "ok"
     );
+}
+
+#[test]
+fn ellipsis_marker_fits_labels_narrower_than_three_dots() {
+    let h = draw::<Narrow>(Style::default().ellipsis());
+    let drawn = texts(&h);
+    assert_eq!(drawn.len(), 1);
+    assert_eq!(drawn[0].0, ".");
 }
 
 #[test]

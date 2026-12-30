@@ -1078,8 +1078,8 @@ impl TextCache {
         }
         &self.wrapped[&key]
     }
-    /// The first line of `text` cut to fit `max_w`, ending in `...`; `text`
-    /// itself when it already fits.
+    /// The first line of `text` cut to fit `max_w`, ending in up to three dots;
+    /// `text` itself when it already fits.
     pub(crate) fn ellipsize_cached(
         &mut self,
         inr: &mut Interner,
@@ -1097,16 +1097,20 @@ impl TextCache {
             text
         } else {
             // Three dots: the built-in font has no ellipsis glyph.
+            let suffix = ["...", "..", "."]
+                .into_iter()
+                .find(|suffix| self.measure_any(suffix, fs) <= max_w)
+                .unwrap_or("");
             let ends: Vec<usize> = line
                 .char_indices()
                 .map(|(i, _)| i)
                 .chain([line.len()])
                 .collect();
             let keep = ends.partition_point(|&end| {
-                self.measure_any(&alloc::format!("{}...", &line[..end]), fs) <= max_w
+                self.measure_any(&alloc::format!("{}{suffix}", line[..end].trim_end()), fs) <= max_w
             });
             let end = ends[keep.saturating_sub(1)];
-            let short = alloc::format!("{}...", line[..end].trim_end());
+            let short = alloc::format!("{}{suffix}", line[..end].trim_end());
             inr.get_or_intern(&short)
         };
         if self.ellipsized.len() >= 4096 {

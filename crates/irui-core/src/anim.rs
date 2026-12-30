@@ -4,6 +4,59 @@
 
 use alloc::vec::Vec;
 
+/// Coalesced delayed-repaint scheduler (`no_std`).
+///
+/// Multiple widgets can call [`Self::request_after_ms`] in the same frame; the
+/// scheduler retains only the earliest pending deadline so the host loop sleeps
+/// until the single soonest wakeup instead of polling.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepaintScheduler {
+    next_deadline_ms: Option<u64>,
+}
+
+impl RepaintScheduler {
+    /// Create a scheduler with no pending wakeup.
+    pub const fn new() -> Self {
+        Self {
+            next_deadline_ms: None,
+        }
+    }
+
+    /// Schedule a repaint `delay_ms` after `now_ms`, coalescing to the earlier deadline.
+    pub fn request_after_ms(&mut self, now_ms: u64, delay_ms: u64) {
+        let deadline = now_ms.saturating_add(delay_ms);
+        self.next_deadline_ms = Some(match self.next_deadline_ms {
+            Some(existing) => existing.min(deadline),
+            None => deadline,
+        });
+    }
+
+    /// Next pending deadline in milliseconds, if any.
+    pub fn deadline_ms(&self) -> Option<u64> {
+        self.next_deadline_ms
+    }
+
+    /// Milliseconds remaining until the next deadline relative to `now_ms`.
+    pub fn wait_ms(&self, now_ms: u64) -> Option<u64> {
+        self.next_deadline_ms.map(|d| d.saturating_sub(now_ms))
+    }
+
+    /// Returns `true` and clears the pending deadline if it is due at `now_ms`.
+    pub fn take_due(&mut self, now_ms: u64) -> bool {
+        if self.next_deadline_ms.is_some_and(|d| now_ms >= d) {
+            self.next_deadline_ms = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clear any pending deadline.
+    pub fn clear(&mut self) {
+        self.next_deadline_ms = None;
+    }
+}
+
 /// Damped spring toward a target: `a = (target - x) * stiffness - v * damping`.
 #[derive(Debug, Clone, Copy)]
 pub struct Spring {
@@ -344,5 +397,27 @@ mod tests {
         let mut slow = mk(1.0, 1.0, 1e16);
         slow.step_exact(1e16);
         assert!((slow.x - (1.0 - (-1.0f64).exp())).abs() < 1e-12);
+    }
+
+    #[test]
+    fn repaint_scheduler_coalesces_earliest_deadline() {
+        let mut sched = RepaintScheduler::new();
+        assert_eq!(sched.deadline_ms(), None);
+        assert!(!sched.take_due(100));
+
+        sched.request_after_ms(100, 500);
+        sched.request_after_ms(100, 120);
+        sched.request_after_ms(150, 400);
+        assert_eq!(sched.deadline_ms(), Some(220));
+        assert_eq!(sched.wait_ms(150), Some(70));
+        assert!(!sched.take_due(219));
+        assert_eq!(sched.deadline_ms(), Some(220));
+        assert!(sched.take_due(220));
+        assert_eq!(sched.deadline_ms(), None);
+
+        sched.request_after_ms(u64::MAX - 5, 100);
+        assert_eq!(sched.deadline_ms(), Some(u64::MAX));
+        sched.clear();
+        assert_eq!(sched.deadline_ms(), None);
     }
 }

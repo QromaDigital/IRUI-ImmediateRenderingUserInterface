@@ -31,12 +31,14 @@ pub mod geom;
 pub mod history;
 pub mod i18n;
 pub mod render;
+#[cfg(feature = "std")]
+pub mod shared_signal;
 pub mod text_doc;
 pub mod text_edit;
 pub mod theme;
 pub mod tree;
 
-pub use anim::{Easing, Keyframes, Spring};
+pub use anim::{Easing, Keyframes, RepaintScheduler, Spring};
 pub use backend::{Frame, IRUIBackend};
 pub use core::{
     char_advance, fnv1a, mix_u64, shape_text, visual_order, wrap_lines, Align, Arena,
@@ -51,6 +53,8 @@ pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
 };
+#[cfg(feature = "std")]
+pub use shared_signal::SharedSignal;
 pub use text_doc::{DocEdit, Document, Lines, Pos};
 pub use text_edit::{EditCommand, EditState, KeyMods, Motion, Segmenter, TextBuffer};
 pub use theme::{Theme, ThemeMode};

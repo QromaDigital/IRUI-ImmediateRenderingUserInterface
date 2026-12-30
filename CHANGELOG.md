@@ -4,6 +4,14 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Thread-safe external-store bridge `SharedSignal<T>` (`irui-core`, feature
+  `std`) with non-cloning `with()`, `set_if_changed()`, version polling, and
+  wakeup callback registration.
+- Coalesced delayed-repaint scheduler `RepaintScheduler` (`irui-core`,
+  `no_std`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

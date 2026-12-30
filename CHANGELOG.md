@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `book.toml` and `docs/SUMMARY.md` mdBook site configuration with search
+  enabled (`D52`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

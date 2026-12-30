@@ -10,6 +10,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   compatibility, full `Kind`/`Align`/`Justify`/`Direction` round-trips,
   every-prefix truncation sweep, and all `ClientKey` variants.
 
+- MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
+  enabled, or check it without waiting (`timeout_ms: 0`).
+
 ### Fixed
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

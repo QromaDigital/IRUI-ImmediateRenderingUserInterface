@@ -110,8 +110,13 @@ impl StyleTable {
     /// Interns `style`, returning a compact [`StyleId`]. Equal styles reuse the
     /// same handle, including ones that hold NaN.
     #[inline]
+    #[allow(clippy::eq_op)]
     pub fn intern(&mut self, style: Style) -> StyleId {
-        let h = style.hash();
+        let h = if style != style {
+            style.without_nan().hash() ^ 0x9e37_79b9_7f4a_7c15
+        } else {
+            style.hash()
+        };
         let slot = (h as usize) & 7;
         let (rh, ridx) = self.recent[slot];
         if rh == h && ridx != u32::MAX && same_style(&self.styles[ridx as usize], &style) {

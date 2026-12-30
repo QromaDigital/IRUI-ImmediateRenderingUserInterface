@@ -621,11 +621,11 @@ mod png {
                     let p = r.pos / 8;
                     let hdr = z.get(p..p + 4).ok_or("truncated deflate")?;
                     let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
-                    out.extend_from_slice(z.get(p + 4..p + 4 + len).ok_or("truncated deflate")?);
-                    r.pos = (p + 4 + len) * 8;
-                    if out.len() > limit {
+                    if out.len().saturating_add(len) > limit {
                         return Err("more data than the image size".into());
                     }
+                    out.extend_from_slice(z.get(p + 4..p + 4 + len).ok_or("truncated deflate")?);
+                    r.pos = (p + 4 + len) * 8;
                 }
                 1 => loop {
                     let sym = r.fixed_lit()?;

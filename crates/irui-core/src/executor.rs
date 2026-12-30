@@ -73,8 +73,13 @@ impl Executor {
 /// Cooperative cancellation flag with optional parent propagation (`no_std + alloc`).
 #[derive(Debug, Clone)]
 pub struct CancelToken {
-    cancelled: Rc<Cell<bool>>,
-    parent: Option<Box<CancelToken>>,
+    state: Rc<CancelState>,
+}
+
+#[derive(Debug)]
+struct CancelState {
+    cancelled: Cell<bool>,
+    parent: Option<Rc<CancelState>>,
 }
 
 impl Default for CancelToken {
@@ -87,8 +92,10 @@ impl CancelToken {
     /// Create a fresh, uncancelled token.
     pub fn new() -> Self {
         Self {
-            cancelled: Rc::new(Cell::new(false)),
-            parent: None,
+            state: Rc::new(CancelState {
+                cancelled: Cell::new(false),
+                parent: None,
+            }),
         }
     }
 
@@ -96,24 +103,28 @@ impl CancelToken {
     /// cancelling `self` when the child is cancelled.
     pub fn child(&self) -> Self {
         Self {
-            cancelled: Rc::new(Cell::new(false)),
-            parent: Some(Box::new(self.clone())),
+            state: Rc::new(CancelState {
+                cancelled: Cell::new(false),
+                parent: Some(Rc::clone(&self.state)),
+            }),
         }
     }
 
     /// Signal cancellation to this token and any children derived from it.
     pub fn cancel(&self) {
-        self.cancelled.set(true);
+        self.state.cancelled.set(true);
     }
 
     /// Return `true` if this token or any ancestor has been cancelled.
     pub fn is_cancelled(&self) -> bool {
-        if self.cancelled.get() {
-            return true;
+        let mut ancestor = Some(self.state.as_ref());
+        while let Some(state) = ancestor {
+            if state.cancelled.get() {
+                return true;
+            }
+            ancestor = state.parent.as_deref();
         }
-        self.parent
-            .as_deref()
-            .is_some_and(CancelToken::is_cancelled)
+        false
     }
 }
 
@@ -156,5 +167,19 @@ mod tests {
         assert!(!sibling.is_cancelled());
         root.cancel();
         assert!(sibling.is_cancelled());
+    }
+
+    #[test]
+    fn nested_cancellation_shares_ancestors_and_observes_parent_cancellation() {
+        let root = CancelToken::new();
+        let mut leaf = root.clone();
+        for _ in 0..1024 {
+            leaf = leaf.child();
+        }
+        let cloned_leaf = leaf.clone();
+        assert!(Rc::ptr_eq(&leaf.state, &cloned_leaf.state));
+        assert!(!leaf.is_cancelled());
+        root.cancel();
+        assert!(cloned_leaf.is_cancelled());
     }
 }

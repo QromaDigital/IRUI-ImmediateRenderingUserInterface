@@ -3283,6 +3283,19 @@ impl<P: Program> App<P> {
     pub fn flight_recorder(&self) -> &VecDeque<FlightRecord> {
         &self.inner.flight
     }
+    /// Snapshot the app's lifetime frame and layout-cache counters.
+    pub fn frame_profile(&self) -> FrameProfile {
+        FrameProfile {
+            frames: self.stats.frames,
+            skipped_frames: self.stats.skipped_frames,
+            paint_skipped_frames: self.stats.paint_skipped_frames,
+            nodes: self.stats.nodes_total,
+            items: self.stats.items_total,
+            batches: self.stats.batches_total,
+            layout_hits: self.inner.layout_cache.hits,
+            layout_misses: self.inner.layout_cache.misses,
+        }
+    }
     /// Start a fresh, bounded capture of CPU frame phases. Disabled by default.
     pub fn enable_perfetto_trace(&mut self) {
         self.inner.perfetto = Some(crate::perfetto::Trace::new(FLIGHT_CAPACITY));
@@ -5616,5 +5629,36 @@ mod tests {
         };
         assert!((p.skip_rate() - 0.8).abs() < 1e-6);
         assert!((p.layout_hit_rate() - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn frame_profile_reads_the_app_counters() {
+        struct StaticView;
+        impl Program for StaticView {
+            type Model = ();
+            type Msg = ();
+
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.label("Counter snapshot");
+            }
+        }
+
+        let mut app = App::<StaticView>::new((), Size::new(200.0, 100.0));
+        assert_eq!(app.frame_profile(), FrameProfile::default());
+        let first = app.frame(&FrameInput::default());
+        assert!(app.frame(&FrameInput::default()).skipped);
+
+        let profile = app.frame_profile();
+        assert_eq!(profile.frames, 2);
+        assert_eq!(profile.skipped_frames, 1);
+        assert_eq!(profile.nodes, first.nodes as u64);
+        assert_eq!(profile.items, first.items as u64);
+        assert_eq!(profile.batches, first.batches as u64);
+        assert_eq!(profile.layout_hits, first.layout_hits);
+        assert_eq!(profile.layout_misses, first.layout_misses);
     }
 }

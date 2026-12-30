@@ -4,6 +4,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-autoupdate::policy`: `UpdateSchedule` (periodic checks, exponential
+  backoff, snooze), `UpdatePolicy` (mandatory version floor, prerelease gate,
+  bandwidth limit), and `validate_archive_entry_path` extraction-escape guard
+  (`D46`, `D47`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

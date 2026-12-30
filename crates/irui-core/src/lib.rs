@@ -31,6 +31,7 @@ pub mod geom;
 pub mod history;
 pub mod i18n;
 pub mod render;
+pub mod table_tree;
 pub mod text_doc;
 pub mod text_edit;
 pub mod theme;
@@ -51,6 +52,7 @@ pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
 };
+pub use table_tree::{ColumnConfig, ColumnLayout, GlyphRangeSet, TreeModelState};
 pub use text_doc::{DocEdit, Document, Lines, Pos};
 pub use text_edit::{EditCommand, EditState, KeyMods, Motion, Segmenter, TextBuffer};
 pub use theme::{Theme, ThemeMode};

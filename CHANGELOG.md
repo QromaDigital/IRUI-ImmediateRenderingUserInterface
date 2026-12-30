@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::table_tree` (`no_std`): `ColumnConfig`/`ColumnLayout` (frozen,
+  hidden, reorder, column virtualization), `TreeModelState`, and `GlyphRangeSet`
+  for embedded font subsetting (`W37`, `W38`, `W39`, `P42`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

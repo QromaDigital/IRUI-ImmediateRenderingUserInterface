@@ -122,7 +122,9 @@ fn modifiers(m: KeyModifiers) -> (KeyMods, ShortcutMods) {
 
 fn is_quit(ev: &Event) -> bool {
     matches!(ev, Event::Key(k) if k.kind != KeyEventKind::Release
-        && k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
+        && k.code == KeyCode::Char('c')
+        && k.modifiers.contains(KeyModifiers::CONTROL)
+        && !k.modifiers.contains(KeyModifiers::ALT))
 }
 
 #[derive(Default)]
@@ -276,6 +278,12 @@ mod tests {
             assert_eq!(ev(&key(c)).unwrap().key, Some(act));
         }
         assert_eq!(ev(&key(KeyCode::F(5))).unwrap().function_key, Some(5));
+        let altgr = Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert!(!is_quit(&altgr));
+        assert_eq!(ev(&altgr).unwrap().text, "c");
         let undo = ev(&Event::Key(KeyEvent::new(
             KeyCode::Char('z'),
             KeyModifiers::CONTROL,

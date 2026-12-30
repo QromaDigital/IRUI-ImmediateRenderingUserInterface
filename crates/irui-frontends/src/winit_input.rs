@@ -72,10 +72,15 @@ impl WinitInput {
             // The release of a held button or modifier goes to whichever
             // window has focus, so forget both when this one loses it.
             WindowEvent::Focused(false) => {
+                let had_state =
+                    f.mouse_down || f.ime_composition.is_some() || f.mods != KeyMods::default();
                 self.modifiers = ModifiersState::default();
                 f.mods = KeyMods::default();
                 (f.ime_composition, f.ime_cursor) = (None, None);
                 f.mouse_down = false;
+                if had_state {
+                    return InputResponse::Redraw;
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 if f.mouse.take().is_some() {

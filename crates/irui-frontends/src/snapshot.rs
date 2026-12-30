@@ -270,7 +270,11 @@ impl Image {
     /// Count pixels whose largest channel difference exceeds `channel`;
     /// `None` when the sizes differ.
     pub fn diff_count(&self, other: &Image, channel: u8) -> Option<usize> {
-        self.pixel_diff(other, channel).map(|d| d.changed_pixels)
+        ((self.width, self.height) == (other.width, other.height)).then(|| {
+            self.pixel_pairs(other)
+                .filter(|(a, b)| Self::pixel_differs(a, b, channel))
+                .count()
+        })
     }
 
     /// Detailed pixel difference statistics between `self` and `other`, or
@@ -352,22 +356,24 @@ impl PixelDiff {
         }
     }
 
-    /// True if `changed_pixels` is within `tol.pixels`.
-    pub fn within(&self, tol: Tolerance) -> bool {
-        self.changed_pixels <= tol.pixels
+    /// True when no more than `allowed_pixels` exceeded the channel threshold
+    /// passed to [`Image::pixel_diff`].
+    pub fn within_pixels(&self, allowed_pixels: usize) -> bool {
+        self.changed_pixels <= allowed_pixels
     }
 }
 
 /// Return snapshot files (`.snap` / `.png`, ignoring `.new` / `.diff.png`) in
 /// `dir` whose stem is not in `expected_names`.
-pub fn list_obsolete_snapshots(dir: &Path, expected_names: &[&str]) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+pub fn list_obsolete_snapshots(
+    dir: &Path,
+    expected_names: &[&str],
+) -> std::io::Result<Vec<PathBuf>> {
     let mut obsolete = Vec::new();
-    for entry in entries.flatten() {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        if !entry.file_type()?.is_file() {
             continue;
         }
         let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
@@ -391,7 +397,7 @@ pub fn list_obsolete_snapshots(dir: &Path, expected_names: &[&str]) -> Vec<PathB
         }
     }
     obsolete.sort();
-    obsolete
+    Ok(obsolete)
 }
 
 /// Compare `actual` with the pixel snapshot `name` (`<name>.png`).
@@ -938,23 +944,22 @@ mod tests {
         assert_eq!(d.changed_pixels, 1);
         assert_eq!(d.max_delta, 16);
         assert!((d.changed_ratio() - 0.5).abs() < 1e-9);
-        assert!(d.within(Tolerance {
-            channel: 4,
-            pixels: 1,
-        }));
-        assert!(!d.within(Tolerance {
-            channel: 4,
-            pixels: 0,
-        }));
+        assert_eq!(a.diff_count(&b, 4), Some(d.changed_pixels));
+        assert!(d.within_pixels(1));
+        assert!(!d.within_pixels(0));
 
-        let dir = std::env::temp_dir().join("irui_test_obsolete_snaps");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::env::temp_dir().join(format!("irui-snap-obsolete-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
         std::fs::write(dir.join("keep.snap"), "ok").unwrap();
         std::fs::write(dir.join("old.png"), "x").unwrap();
         std::fs::write(dir.join("old.diff.png"), "x").unwrap();
-        let obs = list_obsolete_snapshots(&dir, &["keep"]);
+        let obs = list_obsolete_snapshots(&dir, &["keep"]).unwrap();
         assert_eq!(obs, vec![dir.join("old.png")]);
-        let _ = std::fs::remove_dir_all(&dir);
+        let error = list_obsolete_snapshots(&dir.join("missing"), &[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        for name in ["keep.snap", "old.png", "old.diff.png"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 }

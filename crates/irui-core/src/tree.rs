@@ -661,7 +661,12 @@ impl LayoutCtx<'_> {
                     sz(full.w, st.font_size * lh)
                 } else {
                     let raw = measure_label(self.text, self.interner, n.text, st.font_size, aw);
-                    let lines_est = (raw.h / (st.font_size * 1.25)).max(1.0);
+                    let denom = st.font_size * 1.25;
+                    let lines_est = if denom > 0.0 {
+                        (raw.h / denom).max(1.0)
+                    } else {
+                        1.0
+                    };
                     let capped = if st.text.max_lines > 0 {
                         lines_est.min(st.text.max_lines as f32)
                     } else {
@@ -2798,7 +2803,11 @@ impl SceneCtx<'_> {
                             .ellipsize_cached(self.interner, node.text, fs, max_w)
                     };
                     self.push_label_line(x, y0, id, st, max_w);
-                } else if fits || st.text.no_wrap {
+                } else if st.text.no_wrap
+                    || (fits
+                        && !(st.text.max_lines > 0
+                            && self.interner.resolve(node.text).contains('\n')))
+                {
                     self.push_label_line(x, y0, node.text, st, max_w);
                 } else {
                     let lines = self

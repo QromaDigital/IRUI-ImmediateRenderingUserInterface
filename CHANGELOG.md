@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::creative_models` (`no_std`): `KnobState`, `XyPadState`,
+  `format_hex_row`, `CanvasCamera` (`zoom_at`), and `StorySpec`.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

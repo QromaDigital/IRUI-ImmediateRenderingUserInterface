@@ -693,7 +693,7 @@ mod tests {
                 ui.duration_picker(&mut m.duration);
             }
         }
-        let mut h = TestHarness::<Demo>::new(
+        let h = TestHarness::<Demo>::new(
             State {
                 color: Color::rgb(0x11, 0x22, 0x33),
                 time: Time::new(14, 30, 0).unwrap(),

@@ -358,7 +358,10 @@ fn read_request(
 fn token_eq(expected: &str, provided: &str) -> bool {
     let (a, b) = (expected.as_bytes(), provided.as_bytes());
     let mut diff = a.len() ^ b.len();
-    for i in 0..a.len().max(b.len()) {
+    // Iterate at least 64 bytes so short expected token lengths aren't leaked
+    // by loop-count timing when `provided` is shorter.
+    let len = a.len().max(b.len()).max(64);
+    for i in 0..len {
         let ba = a.get(i).copied().unwrap_or(0);
         let bb = b.get(i).copied().unwrap_or(0);
         diff |= usize::from(ba ^ bb);

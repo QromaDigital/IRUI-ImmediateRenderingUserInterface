@@ -9,6 +9,7 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 fn time_left(deadline: Instant) -> Result<Duration, String> {
     deadline
@@ -99,6 +100,9 @@ impl Remote {
                 }
                 let newline = chunk.iter().position(|byte| *byte == b'\n');
                 let consumed = newline.map_or(chunk.len(), |index| index + 1);
+                if buf.len().saturating_add(consumed) > MAX_RESPONSE_BYTES {
+                    return Err("automation response exceeded maximum size".into());
+                }
                 buf.extend_from_slice(&chunk[..consumed]);
                 self.reader.consume(consumed);
                 if newline.is_some() {

@@ -307,26 +307,30 @@ fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
     if !value.is_finite() {
         return if lo.is_finite() { lo } else { 0.0 };
     }
+    if value <= lo || value >= hi {
+        return value.clamp(lo, hi);
+    }
     let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
     snapped.clamp(lo, hi)
 }
 
-/// Decimal places needed to write `step` exactly (capped at 10), so values
+/// Decimal places needed to write a grid component (capped at 10), so values
 /// print as `0.25` / `2.5` / `3` rather than `0.30000000000000004`.
-fn number_decimals(step: f64) -> u32 {
-    let step = number_step(step);
+fn number_decimals(value: f64) -> u32 {
+    let value = value.abs();
     (0..=10u32)
-        .find(|&d| ((step * 10f64.powi(d as i32)).fract()).abs() < 1e-9)
+        .find(|&d| {
+            let scaled = value * 10f64.powi(d as i32);
+            (scaled - scaled.round()).abs() < 1e-9
+        })
         .unwrap_or(10)
 }
 
-fn format_number(value: f64, step: f64, suffix: &str) -> String {
-    format!(
-        "{:.*}{suffix}",
-        number_decimals(step) as usize,
-        value,
-        suffix = suffix
-    )
+fn format_number(value: f64, lo: f64, hi: f64, step: f64, suffix: &str) -> String {
+    let value = snap_number(value, lo, hi, step);
+    let anchor = if value == hi { hi } else { lo };
+    let decimals = number_decimals(step).max(number_decimals(anchor)) as usize;
+    format!("{value:.decimals$}{suffix}")
 }
 
 impl<M> Ui<'_, M> {
@@ -1458,7 +1462,8 @@ impl<M> Ui<'_, M> {
     /// typing parses on change (invalid intermediate text like `""` or
     /// `"-"` is kept while focused and never assigned), button clicks and
     /// external changes reformat the field to the `step` grid clamped to
-    /// `min..=max`. `suffix` (e.g. `"kg"`) is drawn after the field.
+    /// `min..=max`, including bounds that fall between steps. `suffix`
+    /// (e.g. `"kg"`) is drawn after the field.
     /// Returns `true` when `*value` changed.
     #[track_caller]
     pub fn number_input(
@@ -1482,7 +1487,7 @@ impl<M> Ui<'_, M> {
             .number_buffers
             .remove(&id)
             .filter(|_| unchanged)
-            .unwrap_or_else(|| format_number(snap_number(*value, lo, hi, step), step, ""));
+            .unwrap_or_else(|| format_number(*value, lo, hi, step, ""));
         let mut changed = false;
         let mut text_changed = false;
         let mut stepped = false;
@@ -1530,7 +1535,7 @@ impl<M> Ui<'_, M> {
         // While the field has focus, leave a half-typed "-" or "1." alone.
         let typing = input.is_some() && *self.focus == input;
         if stepped || (!text_changed && !typing) {
-            buf = format_number(snap_number(*value, lo, hi, step), step, "");
+            buf = format_number(*value, lo, hi, step, "");
         }
         self.ext.number_buffers.insert(id, buf);
         self.set_mem(seen, value.to_bits());
@@ -1608,7 +1613,7 @@ impl<M> Ui<'_, M> {
             }
             self.release_capture(id);
         }
-        let text = format_number(snap_number(*value, lo, hi, step), step, suffix);
+        let text = format_number(*value, lo, hi, step, suffix);
         let mut field = Style::default()
             .row()
             .align(Align::Center)
@@ -2258,7 +2263,7 @@ mod tests {
             ui.tabs_enabled(&mut m.tab, &["One", "Two"], false);
             ui.combo_box_enabled(&mut m.fruit, &["Apple", "Banana"], false);
             ui.number_input(&mut m.amount, 0.0, 100.0, 0.5, "kg", Style::default());
-            ui.drag_value(&mut m.qty, 0.0, 10.0, 1.0, "", Style::default());
+            ui.drag_value(&mut m.qty, 0.0, 10.25, 1.0, "", Style::default());
             let (_, v) = ui.slider(m.slider, Style::default());
             m.slider = v;
             ui.spinner(m.phase, Style::default());
@@ -2424,6 +2429,9 @@ mod tests {
         assert_eq!(h.app.model.qty, 6.0);
         h.press(KeyAction::Home);
         assert_eq!(h.app.model.qty, 0.0);
+        h.press(KeyAction::End);
+        assert_eq!(h.app.model.qty, 10.25);
+        assert!(h.texts().iter().any(|text| text == "10.25"));
     }
 
     #[test]

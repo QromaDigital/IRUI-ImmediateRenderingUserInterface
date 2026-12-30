@@ -70,6 +70,10 @@
 //! ```
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/main/docs/images/icon.png",
+    html_favicon_url = "https://raw.githubusercontent.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/main/docs/images/favicon.ico"
+)]
 
 /// Crate version reported by the CLI and MCP server.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

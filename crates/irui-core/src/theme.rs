@@ -226,7 +226,7 @@ impl Theme {
     /// Linearly interpolate every color and metric token between `self` and
     /// `other` by `t` (clamped to `0.0..=1.0`), switching `mode` at `0.5`.
     pub fn lerp(&self, other: &Self, t: f32) -> Self {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
         let lf = |a: f32, b: f32| a + (b - a) * t;
         Self {
             mode: if t < 0.5 { self.mode } else { other.mode },

@@ -4607,7 +4607,7 @@ impl<P: Program> TestHarness<P> {
     }
     /// Resizes the viewport to `(width, height)` logical pixels and runs one frame.
     pub fn resize(&mut self, width: f32, height: f32) {
-        self.app.viewport = Size::new(width.max(0.0), height.max(0.0));
+        self.app.resize(Size::new(width.max(0.0), height.max(0.0)));
         self.app.frame(&FrameInput::default());
     }
     /// Switches the active theme and runs one frame.

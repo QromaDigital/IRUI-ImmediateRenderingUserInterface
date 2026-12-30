@@ -51,9 +51,10 @@ fn theme_resize_and_state_round_trips_are_pixel_identical() {
     );
 
     // 2. Viewport resize round-trip: 320x240 -> 480x320 -> 320x240.
-    h.app.viewport = Size::new(480.0, 320.0);
+    h.app.resize(Size::new(480.0, 320.0));
     h.frame(&FrameInput::default());
-    h.app.viewport = Size::new(320.0, 240.0);
+    assert_eq!(h.app.renderer.fb.len(), 480 * 320);
+    h.app.resize(Size::new(320.0, 240.0));
     h.frame(&FrameInput::default());
     assert_eq!(h.app.renderer.fb, baseline_pixels, "resize A->B->A pixels");
     assert_eq!(h.a11y_snapshot(), baseline_a11y, "resize A->B->A a11y");

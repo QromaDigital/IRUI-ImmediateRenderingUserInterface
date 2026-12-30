@@ -8,7 +8,8 @@ export class IruiLiveViewClient {
     this.root = root;
     this.url = url;
     this.maxBackoffMs = opts.maxBackoffMs ?? 15000;
-    this.backoffMs = opts.initialBackoffMs ?? 250;
+    this.initialBackoffMs = opts.initialBackoffMs ?? 250;
+    this.backoffMs = this.initialBackoffMs;
     this.ws = null;
     this.composing = false;
     this.pendingHtml = null;
@@ -30,12 +31,21 @@ export class IruiLiveViewClient {
 
   connect() {
     this.closed = false;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      const prev = this.ws;
+      this.ws = null;
+      prev.close();
+    }
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
 
     ws.onopen = () => {
-      this.backoffMs = 250;
+      this.backoffMs = this.initialBackoffMs;
     };
 
     ws.onmessage = (ev) => {
@@ -45,7 +55,7 @@ export class IruiLiveViewClient {
     };
 
     ws.onclose = () => {
-      if (this.closed) return;
+      if (this.closed || this.ws !== ws) return;
       const delay = this.backoffMs;
       this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
       this.reconnectTimer = setTimeout(() => this.connect(), delay);
@@ -71,7 +81,10 @@ export class IruiLiveViewClient {
     }
     // Snapshot focus, selection, and scroll positions keyed by data-irui-id.
     const active = document.activeElement;
-    const focusId = active && active.getAttribute ? active.getAttribute("data-irui-id") : null;
+    const focusId =
+      active && this.root.contains(active) && active.getAttribute
+        ? active.getAttribute("data-irui-id")
+        : null;
     let selStart = null;
     let selEnd = null;
     if (active && typeof active.selectionStart === "number") {
@@ -87,17 +100,23 @@ export class IruiLiveViewClient {
 
     const template = document.createElement("template");
     template.innerHTML = html;
+    IruiLiveViewClient.sanitizeFragment(template.content);
     this.root.replaceChildren(template.content);
 
+    const escapeId = (val) =>
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(val)
+        : val.replace(/["\\]/g, "\\$&");
+
     for (const [id, [top, left]] of scrolls.entries()) {
-      const el = this.root.querySelector(`[data-irui-id="${id}"]`);
+      const el = this.root.querySelector(`[data-irui-id="${escapeId(id)}"]`);
       if (el) {
         el.scrollTop = top;
         el.scrollLeft = left;
       }
     }
     if (focusId !== null) {
-      const el = this.root.querySelector(`[data-irui-id="${focusId}"]`);
+      const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);
       if (el) {
         el.focus({ preventScroll: true });
         if (selStart !== null && typeof el.setSelectionRange === "function") {
@@ -105,6 +124,33 @@ export class IruiLiveViewClient {
             el.setSelectionRange(selStart, selEnd ?? selStart);
           } catch (_) {}
         }
+      }
+    }
+  }
+
+  static sanitizeFragment(fragment) {
+    const blocked = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED", "STYLE", "LINK", "META", "BASE"]);
+    const stack = [fragment];
+    while (stack.length > 0) {
+      const node = stack.pop();
+      for (const child of Array.from(node.childNodes || [])) {
+        if (child.nodeType !== 1) continue;
+        if (blocked.has(child.tagName)) {
+          child.remove();
+          continue;
+        }
+        for (const attr of Array.from(child.attributes || [])) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith("on")) {
+            child.removeAttribute(attr.name);
+          } else if (
+            (name === "href" || name === "src" || name === "action" || name === "formaction") &&
+            /^\s*(javascript|vbscript|data):/i.test(attr.value)
+          ) {
+            child.removeAttribute(attr.name);
+          }
+        }
+        stack.push(child);
       }
     }
   }

@@ -34,21 +34,21 @@ impl SessionEntry {
         }
     }
 
-    /// Constant-time token comparison.
+    /// Constant-time token comparison without early return on length mismatch.
     pub fn authorize(&self, presented: &str) -> bool {
         if self.auth_token.is_empty() {
             return true;
         }
         let a = self.auth_token.as_bytes();
         let b = presented.as_bytes();
-        if a.len() != b.len() {
-            return false;
-        }
-        let mut diff = 0u8;
-        for (&x, &y) in a.iter().zip(b.iter()) {
+        let mut diff = (a.len() ^ b.len()) as u8;
+        let max_len = a.len().max(b.len());
+        for i in 0..max_len {
+            let x = a.get(i).copied().unwrap_or(0);
+            let y = b.get(i).copied().unwrap_or(0);
             diff |= x ^ y;
         }
-        diff == 0
+        diff == 0 && a.len() == b.len()
     }
 
     /// Enqueue an outbound patch, coalescing with any unsent patch to enforce

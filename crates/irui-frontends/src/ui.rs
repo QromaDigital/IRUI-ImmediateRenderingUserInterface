@@ -1373,10 +1373,10 @@ impl<'a, M> Ui<'a, M> {
         self.clipboard_out = child.clipboard_out;
         self.ime_area = child.ime_area;
         self.exit_requested = child.exit_requested;
-        self.pending.extend(child.pending.into_iter().map(f));
         if let Err(payload) = res {
             std::panic::resume_unwind(payload);
         }
+        self.pending.extend(child.pending.into_iter().map(f));
     }
     /// A text label.
     #[track_caller]
@@ -5683,6 +5683,7 @@ mod tests {
         struct MappedModel {
             count: i32,
             toggled: bool,
+            test_unwind: bool,
         }
         struct MappedApp;
         impl Program for MappedApp {
@@ -5696,6 +5697,15 @@ mod tests {
                 Task::none()
             }
             fn view(model: &mut Self::Model, ui: &mut Ui<'_, Self::Msg>) {
+                if std::mem::take(&mut model.test_unwind) {
+                    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ui.map(ParentMsg::Child, |sub| {
+                            sub.pending.push(ChildMsg::Inc);
+                            panic!("child view failed");
+                        });
+                    }));
+                    assert!(failure.is_err());
+                }
                 ui.map(ParentMsg::Child, |sub| {
                     sub.add(crate::widget::Button::new("Plus").on_press(ChildMsg::Inc));
                     sub.map(ChildMsg::Nested, |leaf| {
@@ -5711,9 +5721,12 @@ mod tests {
             MappedModel {
                 count: 0,
                 toggled: false,
+                test_unwind: true,
             },
             Size::new(300.0, 200.0),
         );
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.count, 0, "discard messages from a failed child");
         let plus = rect_center(h.app.find_rect("Plus").unwrap());
         h.click_at(plus);
         assert_eq!(h.app.model.count, 1);

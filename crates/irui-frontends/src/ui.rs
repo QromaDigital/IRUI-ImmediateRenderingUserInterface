@@ -1345,6 +1345,17 @@ impl<'a, M> Ui<'a, M> {
             exit_requested: self.exit_requested,
         };
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view(&mut child)));
+        if let (
+            PrevRects::Lazy {
+                linear_probes: dst, ..
+            },
+            PrevRects::Lazy {
+                linear_probes: src, ..
+            },
+        ) = (&self.prev_rects, &child.prev_rects)
+        {
+            dst.set(src.get());
+        }
         self.needs_region_hit_test = child.needs_region_hit_test;
         self.signal_column = child.signal_column;
         self.prev_focus = child.prev_focus;

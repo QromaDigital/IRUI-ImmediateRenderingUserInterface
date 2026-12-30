@@ -107,6 +107,9 @@ pub enum UnsafePathReason {
 }
 
 /// Validate that a relative archive member path cannot escape its extraction root.
+///
+/// Note: callers extracting archives must separately reject symlink, hardlink,
+/// and special device entries and verify canonicalized destination paths.
 pub fn validate_archive_entry_path(rel_path: &str) -> Result<(), UnsafePathReason> {
     if rel_path.is_empty() {
         return Err(UnsafePathReason::Empty);
@@ -118,15 +121,14 @@ pub fn validate_archive_entry_path(rel_path: &str) -> Result<(), UnsafePathReaso
         return Err(UnsafePathReason::Backslash);
     }
     let lower = rel_path.to_ascii_lowercase();
-    if lower.contains("%2f") || lower.contains("%5c") {
+    if lower.contains("%2f") || lower.contains("%5c") || lower.contains("%2e") {
         return Err(UnsafePathReason::EncodedSeparator);
     }
     if rel_path.starts_with('/') {
         return Err(UnsafePathReason::Absolute);
     }
-    // Reject Windows drive-letter prefixes such as `C:` or `c:foo`.
-    let bytes = rel_path.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    // Reject Windows drive-letter prefixes and alternate data streams (`foo:bar`).
+    if rel_path.contains(':') {
         return Err(UnsafePathReason::Absolute);
     }
     for segment in rel_path.split('/') {
@@ -200,6 +202,14 @@ mod tests {
         assert_eq!(
             validate_archive_entry_path("a%2F..%2Fb"),
             Err(UnsafePathReason::EncodedSeparator)
+        );
+        assert_eq!(
+            validate_archive_entry_path("%2e%2e/secret"),
+            Err(UnsafePathReason::EncodedSeparator)
+        );
+        assert_eq!(
+            validate_archive_entry_path("foo.exe:stream"),
+            Err(UnsafePathReason::Absolute)
         );
         assert_eq!(
             validate_archive_entry_path("a\0b"),

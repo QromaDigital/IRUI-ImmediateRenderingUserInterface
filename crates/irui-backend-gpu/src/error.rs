@@ -11,6 +11,12 @@ use std::fmt;
 pub enum GpuError {
     /// No adapter matched the request (no GPU, or none compatible with the surface).
     RequestAdapter(Box<dyn std::error::Error + Send + Sync>),
+    /// No graphics driver could be loaded, so no window surface can exist.
+    NoGraphicsDriver {
+        /// What to install or enable. A field, so that it also shows in the
+        /// `Debug` output Rust prints when `main` returns this error.
+        help: &'static str,
+    },
     /// The adapter refused to open a device.
     RequestDevice(Box<dyn std::error::Error + Send + Sync>),
     /// The window could not provide a wgpu surface.
@@ -27,10 +33,27 @@ pub enum GpuError {
     ReadbackCancelled,
 }
 
+impl GpuError {
+    #[cfg(feature = "window")]
+    pub(crate) fn no_graphics_driver() -> Self {
+        Self::NoGraphicsDriver {
+            help: if cfg!(target_os = "linux") {
+                "install a Vulkan or OpenGL driver (on Debian and Ubuntu: \
+                 mesa-vulkan-drivers, or libegl1 with libegl-mesa0), or enable \
+                 IRUI's `softbuffer` feature so `irui::run` can use the CPU window"
+            } else {
+                "install or update the graphics driver, or enable IRUI's \
+                 `softbuffer` feature so `irui::run` can use the CPU window"
+            },
+        }
+    }
+}
+
 impl fmt::Display for GpuError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RequestAdapter(e) => write!(f, "no suitable GPU adapter: {e}"),
+            Self::NoGraphicsDriver { help } => write!(f, "no graphics driver found: {help}"),
             Self::RequestDevice(e) => write!(f, "GPU device request failed: {e}"),
             Self::CreateSurface(e) => write!(f, "could not create a window surface: {e}"),
             Self::NoSurfaceFormat => f.write_str("the surface supports no usable texture format"),

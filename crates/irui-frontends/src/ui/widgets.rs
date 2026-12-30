@@ -1708,13 +1708,14 @@ impl<M> Ui<'_, M> {
         self.container(row, |ui| {
             let input_style = Style::default().grow(1.0);
             changed |= ui.text_input(query, placeholder.as_ref(), input_style);
-            if ui.last_focused() {
-                if ui.input().key == Some(KeyAction::Enter) {
-                    submitted = true;
-                } else if ui.input().key == Some(KeyAction::Escape) && !query.is_empty() {
-                    query.clear();
-                    changed = true;
-                }
+            if ui.last_submitted() {
+                submitted = true;
+            } else if ui.last_focused()
+                && ui.input().key == Some(KeyAction::Escape)
+                && !query.is_empty()
+            {
+                query.clear();
+                changed = true;
             }
             if !query.is_empty() && ui.icon_button("×", "Clear search") {
                 query.clear();

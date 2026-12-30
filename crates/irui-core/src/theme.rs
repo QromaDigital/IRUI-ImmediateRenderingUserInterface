@@ -53,8 +53,9 @@ pub enum Breakpoint {
 
 impl Breakpoint {
     /// Classify a logical viewport `width` into a responsive breakpoint.
+    /// NaN widths use the compact breakpoint.
     pub const fn from_width(width: f32) -> Self {
-        if !(width >= 600.0) {
+        if width.is_nan() || width < 600.0 {
             Self::Compact
         } else if width < 960.0 {
             Self::Medium
@@ -452,5 +453,25 @@ mod tests {
         };
         let e = insets.to_edges();
         assert_eq!((e.top, e.bottom), (24.0, 34.0));
+    }
+
+    #[test]
+    fn breakpoint_boundaries_and_non_finite_widths() {
+        const NAN_BREAKPOINT: Breakpoint = Breakpoint::from_width(f32::NAN);
+        assert_eq!(NAN_BREAKPOINT, Breakpoint::Compact);
+        for (width, expected) in [
+            (f32::NEG_INFINITY, Breakpoint::Compact),
+            (-1.0, Breakpoint::Compact),
+            (0.0, Breakpoint::Compact),
+            (599.0, Breakpoint::Compact),
+            (600.0, Breakpoint::Medium),
+            (959.0, Breakpoint::Medium),
+            (960.0, Breakpoint::Expanded),
+            (1439.0, Breakpoint::Expanded),
+            (1440.0, Breakpoint::Large),
+            (f32::INFINITY, Breakpoint::Large),
+        ] {
+            assert_eq!(Breakpoint::from_width(width), expected, "width: {width}");
+        }
     }
 }

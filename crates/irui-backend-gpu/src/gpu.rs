@@ -7,11 +7,17 @@
 #[cfg(test)]
 use crate::wgpu_resources::surface_config;
 use crate::wgpu_resources::{
-    buf, map_read, present_surface, request_offscreen, request_surface, rgba8, tex2d, tex_view,
+    buf, map_read, present_surface_checked, request_offscreen, request_surface_with_options, rgba8,
+    tex2d, tex_view, PresentOutcome,
 };
+pub use crate::wgpu_resources::{PresentPreference, SurfaceOptions};
 use crate::GpuError;
+#[cfg(feature = "shaped-text")]
+pub use glyph_atlas::AtlasStats;
 use irui_core::core::*;
 use irui_core::render::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use wgpu::{
     BindGroup, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType,
     Buffer, BufferUsages, Device, Extent3d, Queue, Surface, SurfaceConfiguration, Texture,
@@ -761,10 +767,69 @@ fn bgl(binding: u32, visibility: wgpu::ShaderStages, ty: BindingType) -> BindGro
     }
 }
 
+/// Per-frame GPU upload and atlas metrics recorded by [`WgpuRenderer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuFrameStats {
+    /// Total instances built for the frame.
+    pub instance_count: usize,
+    /// Number of instances written to the GPU buffer this frame.
+    pub instances_uploaded: usize,
+    /// Bytes written to the GPU instance buffer this frame.
+    pub upload_bytes: usize,
+    /// Total byte size of the frame's instance array.
+    pub total_bytes: usize,
+    /// Number of distinct contiguous byte ranges uploaded.
+    pub upload_ranges: usize,
+}
+
+impl GpuFrameStats {
+    /// Fraction of instance bytes saved by range diffing, in `[0.0, 1.0]`.
+    pub fn saved_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            1.0
+        } else {
+            1.0 - (self.upload_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Find contiguous changed instance ranges (`start..end` in instance indices),
+/// coalescing runs separated by at most `gap_tolerance` unchanged instances to
+/// avoid tiny back-to-back queue uploads.
+fn diff_instance_ranges<const STRIDE: usize>(
+    prev: &[[u8; STRIDE]],
+    cur: &[[u8; STRIDE]],
+    gap_tolerance: usize,
+) -> Vec<std::ops::Range<usize>> {
+    debug_assert_eq!(prev.len(), cur.len());
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < cur.len() {
+        if prev[i] != cur[i] {
+            let start = i;
+            i += 1;
+            while i < cur.len() && prev[i] != cur[i] {
+                i += 1;
+            }
+            if let Some(last) = ranges.last_mut() {
+                if start.saturating_sub(last.end) <= gap_tolerance {
+                    last.end = i;
+                    continue;
+                }
+            }
+            ranges.push(start..i);
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
 /// wgpu renderer for the batched scene: rounded rectangles as instanced quads, text from a glyph atlas. Draws to a window surface or an offscreen texture.
 pub struct WgpuRenderer {
     device: Device,
     queue: Queue,
+    device_lost: Arc<AtomicBool>,
     pipeline: wgpu::RenderPipeline,
     img_pipeline: wgpu::RenderPipeline,
     bind_group: BindGroup,
@@ -775,6 +840,7 @@ pub struct WgpuRenderer {
     instances: Vec<InstanceData>,
     draw_cmds: Vec<DrawCmd>,
     prev_instance_bytes: Vec<u8>,
+    last_frame_stats: GpuFrameStats,
     surface: Option<SurfaceTarget>,
     offscreen: Option<(Texture, TextureView)>,
     viewport: Size,
@@ -785,6 +851,8 @@ pub struct WgpuRenderer {
     linearize: bool,
     /// Frames submitted so far.
     pub frames_presented: u64,
+    /// Count of surface reconfigurations triggered by lost/outdated/suboptimal frames.
+    pub surface_reconfigures: u64,
     profiler: Option<TimestampProfiler>,
     last_gpu_us: Option<f64>,
     bind_layout: BindGroupLayout,
@@ -976,6 +1044,7 @@ impl WgpuRenderer {
         Self {
             device,
             queue,
+            device_lost: Arc::new(AtomicBool::new(false)),
             pipeline,
             img_pipeline,
             bind_group,
@@ -986,6 +1055,7 @@ impl WgpuRenderer {
             instances: Vec::new(),
             draw_cmds: Vec::new(),
             prev_instance_bytes: Vec::new(),
+            last_frame_stats: GpuFrameStats::default(),
             surface: None,
             offscreen: None,
             viewport,
@@ -994,6 +1064,7 @@ impl WgpuRenderer {
             adapter_name,
             linearize: format.has_srgb_suffix(),
             frames_presented: 0,
+            surface_reconfigures: 0,
             profiler: None,
             last_gpu_us: None,
             bind_layout,
@@ -1099,32 +1170,79 @@ impl WgpuRenderer {
         Ok(r)
     }
 
+    /// Surface renderer for a winit window using typed [`SurfaceOptions`].
+    pub fn for_surface_with_options(
+        inst: &wgpu::Instance,
+        surface: Surface<'static>,
+        w: u32,
+        h: u32,
+        options: SurfaceOptions,
+    ) -> Result<Self, GpuError> {
+        let (dev, q, cfg, name, lost) =
+            request_surface_with_options(inst, &surface, "irui-gpu", true, w, h, options, |fs| {
+                fs.iter()
+                    .copied()
+                    .find(|f| {
+                        matches!(
+                            f,
+                            TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
+                        )
+                    })
+                    .or_else(|| fs.first().copied())
+            })?;
+        let mut r = Self::finish(dev, q, cfg.format, Size::new(w as f32, h as f32), name);
+        r.device_lost = lost;
+        r.surface = Some(SurfaceTarget {
+            surface,
+            config: cfg,
+        });
+        Ok(r)
+    }
+
     /// Surface renderer for a winit window.
     /// Set `IRUI_PRESENT_MODE=mailbox` before creation to prefer the newest
     /// pending frame. Defaults to FIFO and uses FIFO if Mailbox is unavailable.
+    /// Prefer [`Self::for_surface_with_options`] for typed configuration.
     pub fn for_surface(
         inst: &wgpu::Instance,
         surface: Surface<'static>,
         w: u32,
         h: u32,
     ) -> Result<Self, GpuError> {
-        let (dev, q, cfg, name) = request_surface(inst, &surface, "irui-gpu", true, w, h, |fs| {
-            fs.iter()
-                .copied()
-                .find(|f| {
-                    matches!(
-                        f,
-                        TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
-                    )
-                })
-                .or_else(|| fs.first().copied())
-        })?;
-        let mut r = Self::finish(dev, q, cfg.format, Size::new(w as f32, h as f32), name);
-        r.surface = Some(SurfaceTarget {
+        let pref = std::env::var("IRUI_PRESENT_MODE")
+            .map(|s| PresentPreference::from_env_str(&s))
+            .unwrap_or_default();
+        Self::for_surface_with_options(
+            inst,
             surface,
-            config: cfg,
-        });
-        Ok(r)
+            w,
+            h,
+            SurfaceOptions {
+                present_mode: pref,
+                ..SurfaceOptions::default()
+            },
+        )
+    }
+
+    /// Active wgpu present mode for a windowed renderer, or `None` when offscreen.
+    pub fn present_mode(&self) -> Option<wgpu::PresentMode> {
+        self.surface.as_ref().map(|s| s.config.present_mode)
+    }
+
+    /// Returns `true` if the underlying GPU device has reported loss.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Instance upload metrics from the most recent frame.
+    pub fn last_frame_stats(&self) -> GpuFrameStats {
+        self.last_frame_stats
+    }
+
+    /// Snapshot of the dynamic glyph atlas usage and eviction count, if active.
+    #[cfg(feature = "shaped-text")]
+    pub fn atlas_stats(&self) -> Option<AtlasStats> {
+        self.dynamic.as_ref().map(glyph_atlas::DynamicAtlas::stats)
     }
 
     /// Shared wgpu 31 device.
@@ -1304,32 +1422,41 @@ impl WgpuRenderer {
         }
         if !self.instances.is_empty() {
             const STRIDE: usize = InstanceData::STRIDE;
+            const GAP_TOLERANCE: usize = 8;
             let reallocated = self.ensure_vbuf((self.instances.len() * STRIDE) as u64);
             let bytes = InstanceData::upload_bytes(&self.instances);
             let vbuf = self.vbuf.as_ref().unwrap();
+            let mut uploaded = 0usize;
+            let mut upload_ranges = 0usize;
             if reallocated || self.prev_instance_bytes.len() != bytes.len() {
                 self.queue.write_buffer(vbuf, 0, &bytes);
+                uploaded = bytes.len();
+                upload_ranges = 1;
                 self.prev_instance_bytes.clear();
                 self.prev_instance_bytes.extend_from_slice(&bytes);
             } else {
                 let (cur, _) = bytes.as_chunks::<STRIDE>();
                 let (prev, _) = self.prev_instance_bytes.as_chunks::<STRIDE>();
-                if let Some(first) = cur.iter().zip(prev).position(|(a, b)| a != b) {
-                    let last_rev = cur
-                        .iter()
-                        .rev()
-                        .zip(prev.iter().rev())
-                        .position(|(a, b)| a != b)
-                        .unwrap();
-                    let start = first * STRIDE;
-                    let end = (cur.len() - last_rev) * STRIDE;
+                for range in diff_instance_ranges(prev, cur, GAP_TOLERANCE) {
+                    let start = range.start * STRIDE;
+                    let end = range.end * STRIDE;
                     self.queue
                         .write_buffer(vbuf, start as u64, &bytes[start..end]);
                     self.prev_instance_bytes[start..end].copy_from_slice(&bytes[start..end]);
+                    uploaded += end - start;
+                    upload_ranges += 1;
                 }
             }
+            self.last_frame_stats = GpuFrameStats {
+                instance_count: self.instances.len(),
+                instances_uploaded: uploaded / STRIDE,
+                upload_bytes: uploaded,
+                total_bytes: bytes.len(),
+                upload_ranges,
+            };
         } else {
             self.prev_instance_bytes.clear();
+            self.last_frame_stats = GpuFrameStats::default();
         }
         let [r, g, b, _] = c4_lin(self.clear_color, self.linearize);
         let mut enc = self
@@ -1512,13 +1639,19 @@ impl GpuDevice for WgpuRenderer {
         let Some(st) = self.surface.take() else {
             return;
         };
-        present_surface(
+        let outcome = present_surface_checked(
             &st.surface,
             &self.device.clone(),
             &self.queue.clone(),
             Some(&st.config),
             |v| self.draw_into(v),
         );
+        if matches!(
+            outcome,
+            PresentOutcome::Reconfigured | PresentOutcome::PresentedAndReconfigured
+        ) {
+            self.surface_reconfigures += 1;
+        }
         self.surface = Some(st);
     }
 }
@@ -1563,6 +1696,73 @@ mod tests {
         if cfg!(target_endian = "little") {
             assert_eq!(bytes.as_ptr(), instances.as_ptr().cast());
         }
+    }
+
+    #[test]
+    fn diff_instance_ranges_coalesces_nearby_and_splits_distant() {
+        let a = [[0u8; 4]; 20];
+        let mut b = a;
+        assert!(diff_instance_ranges(&a, &b, 2).is_empty());
+
+        b[1] = [1; 4];
+        assert_eq!(diff_instance_ranges(&a, &b, 2), vec![1..2]);
+
+        // Gap of 2 (indices 2, 3) is within tolerance 2 -> coalesced.
+        b[4] = [2; 4];
+        assert_eq!(diff_instance_ranges(&a, &b, 2), vec![1..5]);
+
+        // Distant edit at 18 -> separate range instead of uploading 5..18.
+        b[18] = [3; 4];
+        assert_eq!(diff_instance_ranges(&a, &b, 2), vec![1..5, 18..19]);
+
+        let stats = GpuFrameStats {
+            instance_count: 100,
+            instances_uploaded: 10,
+            upload_bytes: 560,
+            total_bytes: 5600,
+            upload_ranges: 2,
+        };
+        assert!((stats.saved_ratio() - 0.9).abs() < 1e-5);
+        assert_eq!(GpuFrameStats::default().saved_ratio(), 1.0);
+    }
+
+    #[test]
+    fn present_preference_resolves_with_fifo_fallback() {
+        use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, Mailbox};
+        assert_eq!(
+            PresentPreference::from_env_str("MAILBOX"),
+            PresentPreference::Mailbox
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("immediate"),
+            PresentPreference::Immediate
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("auto_vsync"),
+            PresentPreference::AutoVsync
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("auto_no_vsync"),
+            PresentPreference::AutoNoVsync
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("bogus"),
+            PresentPreference::Fifo
+        );
+        assert_eq!(PresentPreference::Immediate.resolve(&[Fifo]), Fifo);
+        assert_eq!(
+            PresentPreference::AutoVsync.resolve(&[AutoVsync, Fifo]),
+            AutoVsync
+        );
+        assert_eq!(
+            PresentPreference::AutoNoVsync.resolve(&[AutoNoVsync, Fifo]),
+            AutoNoVsync
+        );
+        assert_eq!(
+            PresentPreference::Mailbox.resolve(&[Mailbox, Fifo]),
+            Mailbox
+        );
+        assert_eq!(PresentPreference::Mailbox.resolve(&[Fifo]), Fifo);
     }
 
     #[test]

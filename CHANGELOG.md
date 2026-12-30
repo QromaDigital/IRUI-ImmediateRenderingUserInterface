@@ -4,6 +4,17 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Typed GPU presentation options: `PresentPreference`, `SurfaceOptions`, and
+  `WgpuRenderer::for_surface_with_options`, plus `present_mode()`.
+- Coalescing multi-range GPU instance buffer diffing with
+  `WgpuRenderer::last_frame_stats()` (`GpuFrameStats`).
+- GPU device-loss tracking (`WgpuRenderer::is_device_lost()`), `Suboptimal`
+  surface reconfiguration, and `surface_reconfigures` counter.
+- Dynamic glyph atlas diagnostics (`AtlasStats`, `WgpuRenderer::atlas_stats()`)
+  including eviction counts and row utilization.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

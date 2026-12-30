@@ -602,6 +602,62 @@ impl Ui<'_> {
         let idx = self.push(Kind::Progress, "", style);
         self.screen.arena.get_mut(idx).value = f64::from(fraction.clamp(0.0, 1.0));
     }
+    /// A single radio option (`P41`). Returns `true` on the frame it is selected.
+    #[track_caller]
+    pub fn radio(&mut self, text: &str, selected: bool) -> bool {
+        let mut buf = core::mem::take(&mut self.screen.fmt);
+        buf.clear();
+        buf.push_str(if selected { "(*) " } else { "( ) " });
+        buf.push_str(text);
+        let style = Style::default()
+            .padding(Edges::symmetric(10.0, 5.0))
+            .radius(6.0)
+            .fg(Color::WHITE)
+            .bg(if selected {
+                Color::from_hex(ACCENT)
+            } else {
+                Color::rgb(0x28, 0x2c, 0x38)
+            });
+        let idx = self.push(Kind::Button, &buf, style);
+        self.screen.fmt = buf;
+        self.focusable(idx) || self.tapped(idx)
+    }
+    /// A horizontal tab bar (`P41`). Updates `*active` and returns `true` when changed.
+    #[track_caller]
+    pub fn tabs(&mut self, labels: &[&str], active: &mut usize) -> bool {
+        let mut changed = false;
+        self.row(Style::default().gap(4.0), |ui| {
+            for (i, &label) in labels.iter().enumerate() {
+                let selected = i == *active;
+                let style = Style::default()
+                    .padding(Edges::symmetric(10.0, 5.0))
+                    .radius(4.0)
+                    .fg(Color::WHITE)
+                    .bg(if selected {
+                        Color::from_hex(ACCENT)
+                    } else {
+                        Color::rgb(0x22, 0x26, 0x30)
+                    });
+                let idx = ui.push(Kind::Button, label, style);
+                if (ui.focusable(idx) || ui.tapped(idx)) && *active != i {
+                    *active = i;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+    /// A subtle status/dialog banner container with a single message line (`P41`).
+    #[track_caller]
+    pub fn banner(&mut self, text: &str, accent: Color) {
+        let style = Style::default()
+            .padding(Edges::symmetric(10.0, 6.0))
+            .radius(6.0)
+            .fg(Color::WHITE)
+            .bg(Color::rgb(0x1f, 0x23, 0x2d))
+            .border(accent);
+        self.push(Kind::Label, text, style);
+    }
 
     /// Register a focusable widget; true when it is focused and activated.
     fn focusable(&mut self, idx: usize) -> bool {
@@ -858,5 +914,45 @@ mod tests {
         // After a compaction the unchanged frame still diffs as identical.
         assert!(!s.update(None, |ui| tick(ui, n)));
         assert_eq!(fb.px, reference(&s, w, h));
+    }
+
+    #[test]
+    fn radio_tabs_and_banner_render_and_switch_selection() {
+        let (w, h) = (240, 120);
+        let (mut s, mut scratch, mut fb) = rig(w, h);
+        let mut surf = StreamSurface::new(w, h, s.clear_color(), &mut scratch).unwrap();
+        let mut active = 0usize;
+        let mut choice = 0u8;
+        let draw = |ui: &mut Ui<'_>, active: &mut usize, choice: &mut u8| {
+            ui.column(Style::default().padding_all(6.0).gap(6.0), |ui| {
+                ui.tabs(&["Overview", "Logs"], active);
+                if ui.radio("Fast", *choice == 0) {
+                    *choice = 0;
+                }
+                if ui.radio("Safe", *choice == 1) {
+                    *choice = 1;
+                }
+                ui.banner("Ready", Color::from_hex(ACCENT));
+            });
+        };
+        assert!(s.update(None, |ui| draw(ui, &mut active, &mut choice)));
+        s.paint(&mut surf, &mut fb).unwrap();
+        assert!(s.texts().contains(&"Ready"));
+
+        let logs = center(&s, "Logs");
+        assert!(s.update(Some(Input::PointerDown(logs)), |ui| draw(
+            ui,
+            &mut active,
+            &mut choice
+        )));
+        assert_eq!(active, 1);
+
+        let safe = center(&s, "( ) Safe");
+        assert!(s.update(Some(Input::PointerDown(safe)), |ui| draw(
+            ui,
+            &mut active,
+            &mut choice
+        )));
+        assert_eq!(choice, 1);
     }
 }

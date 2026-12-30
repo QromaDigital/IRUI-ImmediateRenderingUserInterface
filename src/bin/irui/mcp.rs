@@ -702,12 +702,7 @@ fn diff_trees(before: &[Value], after: &[Value]) -> Value {
         let Some(&prev) = before_map.get(id) else {
             continue;
         };
-        if prev["label"] != n["label"]
-            || prev["rect"] != n["rect"]
-            || prev["focused"] != n["focused"]
-            || prev["disabled"] != n["disabled"]
-            || prev["role"] != n["role"]
-        {
+        if prev != n {
             changed.push(json!({"id": id, "before": prev, "after": n}));
         }
     }
@@ -730,7 +725,13 @@ fn screenshot_png(reply: &Value, crop: Option<[f64; 4]>) -> Result<(Vec<u8>, u32
         return Err("screenshot reply has the wrong number of pixels".into());
     }
     let pixels = if let Some([rx, ry, rw, rh]) = crop {
-        if !rx.is_finite() || !ry.is_finite() || !rw.is_finite() || !rh.is_finite() {
+        if !rx.is_finite()
+            || !ry.is_finite()
+            || !rw.is_finite()
+            || !rh.is_finite()
+            || !(rx + rw).is_finite()
+            || !(ry + rh).is_finite()
+        {
             return Err("crop rect must be finite".into());
         }
         let x0 = (rx.max(0.0) as u32).min(w);
@@ -741,11 +742,20 @@ fn screenshot_png(reply: &Value, crop: Option<[f64; 4]>) -> Result<(Vec<u8>, u32
             return Err("crop rect is empty or outside screenshot bounds".into());
         }
         let (cw, ch) = (x1 - x0, y1 - y0);
-        let mut out_rgb = Vec::with_capacity((cw * ch * 3) as usize);
+        let row_len = (cw as usize)
+            .checked_mul(3)
+            .ok_or("crop rect exceeds addressable buffer size")?;
+        let cap = (ch as usize)
+            .checked_mul(row_len)
+            .ok_or("crop rect exceeds addressable buffer size")?;
+        let mut out_rgb = Vec::with_capacity(cap);
         for y in y0..y1 {
-            let start = ((y * w + x0) * 3) as usize;
-            let len = (cw * 3) as usize;
-            out_rgb.extend_from_slice(&rgb[start..start + len]);
+            let start = (y as usize)
+                .checked_mul(w as usize)
+                .and_then(|o| o.checked_add(x0 as usize))
+                .and_then(|o| o.checked_mul(3))
+                .ok_or("crop rect offset overflow")?;
+            out_rgb.extend_from_slice(&rgb[start..start + row_len]);
         }
         w = cw;
         h = ch;

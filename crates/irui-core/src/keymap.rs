@@ -31,7 +31,14 @@ impl KeyBinding {
     /// Parse a human-readable chord such as `"Ctrl+Shift+S"` or `"Cmd+K"`.
     pub fn parse(spec: &str) -> Option<Self> {
         let mut mods = KeyModifiers::NONE;
-        let mut key: Option<&str> = None;
+        let trimmed = spec.trim();
+        let (spec, mut key): (&str, Option<&str>) = if trimmed == "+" {
+            ("", Some("+"))
+        } else if let Some(prefix) = trimmed.strip_suffix("++") {
+            (prefix, Some("+"))
+        } else {
+            (trimmed, None)
+        };
         for part in spec.split('+') {
             let p = part.trim();
             if p.is_empty() {

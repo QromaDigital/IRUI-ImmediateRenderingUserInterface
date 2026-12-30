@@ -251,11 +251,14 @@ pub fn nice_ticks(min: f64, max: f64, target_count: usize) -> Vec<f64> {
     }
     let span = max - min;
     let rough_step = span / (target_count.max(1) as f64);
+    if !span.is_finite() || span <= 0.0 || !rough_step.is_finite() || rough_step <= 0.0 {
+        return Vec::new();
+    }
     let mut mag = 1.0f64;
-    while rough_step / mag >= 10.0 {
+    while rough_step / mag >= 10.0 && (mag * 10.0).is_finite() {
         mag *= 10.0;
     }
-    while rough_step / mag < 1.0 {
+    while rough_step / mag < 1.0 && mag * 0.1 > 0.0 {
         mag *= 0.1;
     }
     let norm = rough_step / mag;
@@ -269,6 +272,9 @@ pub fn nice_ticks(min: f64, max: f64, target_count: usize) -> Vec<f64> {
         10.0
     };
     let step = nice * mag;
+    if !step.is_finite() || step <= 0.0 {
+        return Vec::new();
+    }
     let mut v = (min / step).ceil_approx() * step;
     let mut out = Vec::new();
     while v <= max + step * 1e-6 && out.len() < 128 {
@@ -285,6 +291,10 @@ trait CeilApprox {
 }
 impl CeilApprox for f64 {
     fn ceil_approx(self) -> f64 {
+        // Every finite f64 with |x| >= 2^52 is already an exact integer.
+        if !self.is_finite() || self.abs() >= (1i64 << 52) as f64 {
+            return self;
+        }
         let t = self as i64 as f64;
         if self > t {
             t + 1.0
@@ -389,6 +399,8 @@ mod tests {
 
         let ticks = nice_ticks(0.0, 100.0, 5);
         assert_eq!(ticks, vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0]);
+        assert!(nice_ticks(-1e308, 1e308, 5).is_empty());
+        assert!(!nice_ticks(1e20, 2e20, 5).is_empty());
 
         let red = Color::rgb(255, 0, 0);
         let deutan = simulate_cvd(red, CvdKind::Deuteranopia);

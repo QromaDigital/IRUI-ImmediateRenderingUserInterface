@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Integration test `crates/irui-autoupdate/tests/fault_matrix.rs` covering
+  malformed/wrong-channel feeds, invalid RFC-3339 timestamps, SHA-256
+  tampering, and unknown channels.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

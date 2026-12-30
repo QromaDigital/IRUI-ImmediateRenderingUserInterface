@@ -273,7 +273,7 @@ fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
         return if lo.is_finite() { lo } else { 0.0 };
     }
     if value <= lo || value >= hi {
-        return value.clamp(lo, hi);
+        return value.max(lo).min(hi);
     }
     let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
     // Not `clamp`, which panics on a reversed or NaN range.

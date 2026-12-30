@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-core::kit_models` (`no_std`): `DateRange`, `KanbanBoard`, `LogBuffer`,
+  `NodeGraph`, `SignaturePad`, `parse_markdown` (`MarkdownBlock`), and
+  `matches_css_selector`.
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

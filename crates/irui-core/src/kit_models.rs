@@ -62,7 +62,12 @@ pub struct KanbanBoard {
 
 impl KanbanBoard {
     /// Move card `card_id` from its current column to column `to_column_id`.
+    /// Returns `false` without mutating the board if either the card or the
+    /// destination column does not exist.
     pub fn move_card(&mut self, card_id: u64, to_column_id: u64) -> bool {
+        let Some(dest_idx) = self.columns.iter().position(|c| c.id == to_column_id) else {
+            return false;
+        };
         let mut extracted = None;
         for col in &mut self.columns {
             if let Some(pos) = col.cards.iter().position(|c| c.id == card_id) {
@@ -73,12 +78,8 @@ impl KanbanBoard {
         let Some(card) = extracted else {
             return false;
         };
-        if let Some(dest) = self.columns.iter_mut().find(|c| c.id == to_column_id) {
-            dest.cards.push(card);
-            true
-        } else {
-            false
-        }
+        self.columns[dest_idx].cards.push(card);
+        true
     }
 }
 
@@ -262,42 +263,50 @@ pub enum MarkdownBlock {
     },
 }
 
-/// Lightweight `no_std` CommonMark block parser.
+/// Lightweight `no_std` CommonMark-style block parser.
 pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
     let mut blocks = Vec::new();
-    let mut in_code = false;
+    let mut fence_len: usize = 0;
     let mut code_lang = String::new();
     let mut code_buf = String::new();
 
     for line in src.lines() {
-        if let Some(rest) = line.strip_prefix("```") {
-            if in_code {
+        let backticks = line.bytes().take_while(|&b| b == b'`').count();
+        if fence_len > 0 {
+            if backticks >= fence_len && line[backticks..].trim().is_empty() {
                 blocks.push(MarkdownBlock::CodeBlock {
                     lang: core::mem::take(&mut code_lang),
                     code: core::mem::take(&mut code_buf),
                 });
-                in_code = false;
+                fence_len = 0;
             } else {
-                in_code = true;
-                code_lang = rest.trim().to_string();
+                if !code_buf.is_empty() {
+                    code_buf.push('\n');
+                }
+                code_buf.push_str(line);
             }
             continue;
         }
-        if in_code {
-            if !code_buf.is_empty() {
-                code_buf.push('\n');
-            }
-            code_buf.push_str(line);
+        if backticks >= 3 {
+            fence_len = backticks;
+            code_lang = line[backticks..].trim().to_string();
             continue;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if trimmed.starts_with('#') {
-            let level = trimmed.bytes().take_while(|&b| b == b'#').count().min(6) as u8;
-            let text = trimmed[level as usize..].trim().to_string();
-            blocks.push(MarkdownBlock::Heading { level, text });
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes)
+            && (hashes == trimmed.len()
+                || trimmed.as_bytes()[hashes] == b' '
+                || trimmed.as_bytes()[hashes] == b'\t')
+        {
+            let text = trimmed[hashes..].trim().to_string();
+            blocks.push(MarkdownBlock::Heading {
+                level: hashes as u8,
+                text,
+            });
         } else if let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -309,7 +318,7 @@ pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
             blocks.push(MarkdownBlock::Paragraph(trimmed.to_string()));
         }
     }
-    if in_code {
+    if fence_len > 0 {
         blocks.push(MarkdownBlock::CodeBlock {
             lang: code_lang,
             code: code_buf,
@@ -318,8 +327,8 @@ pub fn parse_markdown(src: &str) -> Vec<MarkdownBlock> {
     blocks
 }
 
-/// Simple CSS selector matcher supporting tag, `.class`, `#id`, `:hover`, and
-/// `[disabled]` tokens.
+/// Simple CSS selector matcher supporting a single tag, `.class`, or `#id`
+/// token with optional `:hover` and `[disabled]` suffixes in any order.
 pub fn matches_css_selector(
     selector: &str,
     tag: &str,
@@ -332,17 +341,20 @@ pub fn matches_css_selector(
     if s.is_empty() {
         return false;
     }
-    if let Some(rest) = s.strip_suffix("[disabled]") {
-        if !disabled {
-            return false;
+    loop {
+        if let Some(rest) = s.strip_suffix("[disabled]") {
+            if !disabled {
+                return false;
+            }
+            s = rest;
+        } else if let Some(rest) = s.strip_suffix(":hover") {
+            if !hovered {
+                return false;
+            }
+            s = rest;
+        } else {
+            break;
         }
-        s = rest;
-    }
-    if let Some(rest) = s.strip_suffix(":hover") {
-        if !hovered {
-            return false;
-        }
-        s = rest;
     }
     if let Some(class_name) = s.strip_prefix('.') {
         return classes.contains(&class_name);
@@ -380,6 +392,8 @@ mod tests {
                 },
             ],
         };
+        assert!(!board.move_card(42, 999));
+        assert_eq!(board.columns[0].cards.len(), 1);
         assert!(board.move_card(42, 2));
         assert!(board.columns[0].cards.is_empty());
         assert_eq!(board.columns[1].cards.len(), 1);
@@ -431,9 +445,9 @@ mod tests {
 
     #[test]
     fn markdown_parser_and_css_selector_matcher() {
-        let md = "# Title\nHello world\n- item 1\n> quote\n```rust\nlet x = 1;\n```";
+        let md = "# Title\n#hashtag\n####### not heading\n- item 1\n> quote\n````md\n```\ninside\n````";
         let blocks = parse_markdown(md);
-        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks.len(), 6);
         assert_eq!(
             blocks[0],
             MarkdownBlock::Heading {
@@ -441,13 +455,26 @@ mod tests {
                 text: "Title".into()
             }
         );
+        assert_eq!(blocks[1], MarkdownBlock::Paragraph("#hashtag".into()));
         assert_eq!(
-            blocks[4],
+            blocks[2],
+            MarkdownBlock::Paragraph("####### not heading".into())
+        );
+        assert_eq!(
+            blocks[5],
             MarkdownBlock::CodeBlock {
-                lang: "rust".into(),
-                code: "let x = 1;".into()
+                lang: "md".into(),
+                code: "```\ninside".into()
             }
         );
+        assert!(matches_css_selector(
+            "button:hover[disabled]",
+            "button",
+            None,
+            &[],
+            true,
+            true
+        ));
 
         assert!(matches_css_selector(
             ".btn:hover",

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/QromaDigital/IRUI-ImmediateRenderingUserInterface/blob/main/docs/bundle-schema.json",
+  "title": "IRUI Bundle Metadata",
+  "description": "Schema for [package.metadata.irui-bundle] in Cargo.toml",
+  "type": "object",
+  "required": ["identifier"],
+  "additionalProperties": false,
+  "properties": {
+    "identifier": { "type": "string", "minLength": 1 },
+    "product-name": { "type": "string" },
+    "icons": { "type": "array", "items": { "type": "string" } },
+    "formats": {
+      "type": "array",
+      "items": {
+        "enum": ["nsis", "wix", "deb", "rpm", "appimage", "app", "dmg", "archive"]
+      }
+    },
+    "update": {
+      "type": "object",
+      "required": ["pubkey", "endpoint", "channels"],
+      "additionalProperties": false,
+      "properties": {
+        "pubkey": { "type": "string" },
+        "endpoint": { "type": "string" },
+        "channels": {
+          "type": "array",
+          "items": { "enum": ["stable", "beta", "nightly"] }
+        },
+        "sparkle-pubkey": { "type": "string" }
+      }
+    },
+    "windows": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "installer-mode": { "enum": ["per-user", "per-machine"] },
+        "certificate-thumbprint": { "type": "string", "pattern": "^env:.+" }
+      }
+    },
+    "macos": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "signing-identity": { "type": "string", "pattern": "^env:.+" }
+      }
+    },
+    "linux": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "appimage-exclude-libs": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

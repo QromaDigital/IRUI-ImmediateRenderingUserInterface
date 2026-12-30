@@ -4,6 +4,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui-bundle package` cross-compile flags (`--target`, `--profile`,
+  `--features`, `--bin`), `irui-bundle doctor` command, Unix `0600` signing-key
+  permissions, `docs/bundle-schema.json`, and `docs/RELEASE_PIPELINE.md` (`D40`,
+  `D43`, `D44`).
+
 ### Fixed
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan

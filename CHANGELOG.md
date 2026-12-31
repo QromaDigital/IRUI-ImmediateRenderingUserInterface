@@ -187,6 +187,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   overlapping damage-superset parity against full redraw, determinism, and
   500-frame idle invariance.
 
+- Headless interaction primitives in `irui-core::state_machine` (`no_std`):
+  `DismissableLayerStack`, `PressState` / `PressSource`, and
+  `OperatorRegistry` with macro recording.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

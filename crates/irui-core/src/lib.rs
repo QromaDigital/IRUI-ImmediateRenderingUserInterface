@@ -39,6 +39,7 @@ pub mod input_filter;
 pub mod key;
 pub mod keymap;
 pub mod render;
+pub mod state_machine;
 pub mod rich_text;
 #[cfg(feature = "std")]
 pub mod shared_signal;
@@ -76,6 +77,10 @@ pub use panel::{ColorOrder, PanelConfig, PanelRotation};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
+};
+pub use state_machine::{
+    DismissableLayerStack, LayerEntry, MacroEntry, OperatorRegistry, OperatorSpec, PressSource,
+    PressState,
 };
 pub use rich_text::{truncate_end, truncate_middle, RichText, SpanStyle, TextSpan};
 #[cfg(feature = "std")]

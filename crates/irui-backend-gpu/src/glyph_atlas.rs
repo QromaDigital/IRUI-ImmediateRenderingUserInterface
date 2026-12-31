@@ -222,7 +222,7 @@ impl DynamicAtlas {
                                     ch,
                                     t.origin.x + pen_x,
                                     t.origin.y + base_dy,
-                                    t.size,
+                                    t,
                                     lh,
                                     text_rgba,
                                     ATLAS_SIZE,
@@ -356,6 +356,8 @@ mod tests {
                 text: inr.get_or_intern(s),
                 size: sz,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             })
         };
         let items = [

@@ -107,3 +107,35 @@ complete headless-testable example.
 | Error or power loss mid-update | State files use `NamedTempFile` + `sync_all()` + Windows retry backoff. If replacing the target returns an error, the updater attempts to restore the previous build immediately. A recovery process can restore `.previous` if an interruption leaves the launch path missing. |
 | System package manager conflict | Detects `/usr/bin`, `/nix/store`, `/snap/`, `/app/bin` (Flatpak), Homebrew Cellar, and `WindowsApps` (MSIX) and reports `CheckOutcome::ManagedBySystem`. |
 | Committed signing secrets | `[package.metadata.irui-bundle]` refuses literal signing values; only `env:VARIABLE_NAME` parses. |
+
+## Scheduling and download policy
+
+Set `UpdaterConfig::policy` to an `UpdatePolicy` to filter prereleases during
+feed selection and reject disallowed manual/offline installs. A configured
+`mandatory_below` bypasses staged rollout while checking. Both controllers expose
+`update_required()` for application workflow gating and refuse Dismiss while
+below the mandatory floor; they never install or exit without an app action.
+An unavailable mandatory release remains a blocked application decision, even
+when no eligible feed candidate exists.
+
+Set `check_interval_secs = Some(3600)` to enable periodic checks. Immediate-mode
+controllers start their sleeping scheduler at construction and stop it on Drop.
+Elm applications send `UpdateMsg::StartSchedule` once and forward its returned
+`Task` through the normal update loop. Only one deadline is outstanding; success
+resets the interval and failure backs off. Dismiss snoozes optional checks for
+`UpdaterConfig::snooze_secs`, including a check already in flight. Scheduling is
+in-memory and must be re-enabled after restart. `None` preserves manual checks.
+
+`bandwidth_limit_bps` is consumed by both full and delta artifact downloads.
+The HTTPS transport limits streaming chunks against elapsed time, excluding a
+resumed prefix; zero is an error. Custom transports implement
+`Fetch::fetch_resumable_limited` or explicitly reject a requested limit. A
+transport that cannot throttle never silently ignores the setting.
+
+Supply historical release descriptors in `UpdaterConfig::delta_history` to
+allow the existing lowest-byte planner to select multi-version hops. Each hop
+checks its source hash, patch signature, rebuilt hash and full release signature
+before proceeding. Any failure falls back to the full artifact, which still
+passes normal verification. Old descriptors with no patch size retain direct
+patch support. Intermediate artifacts are never installed. History must belong
+to the same platform as the configured updater.

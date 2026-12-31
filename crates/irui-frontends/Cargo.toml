@@ -29,12 +29,15 @@ taffy-layout = ["irui-layout/taffy-layout"]
 automation = ["dep:serde_json"]
 # HTML-subset frontend over Ui (html.rs): parse + render into the arena.
 html = []
+# Transport-neutral browser sessions and normalized IRUE input delivery.
+web = ["dep:irui-backend-web"]
 # Grapheme-aware cursor movement in editor widgets (irui-layout grapheme).
 grapheme = ["irui-layout/grapheme"]
 
 [dependencies]
 irui-core = { path = "../irui-core", version = "0.2.3" }
 irui-layout = { path = "../irui-layout", version = "0.2.3" }
+irui-backend-web = { path = "../irui-backend-web", version = "0.2.3", optional = true }
 accesskit = { version = "0.25", optional = true }
 ui-events = { version = "0.3", optional = true }
 winit = { version = "0.30", optional = true }

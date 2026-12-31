@@ -8,6 +8,8 @@
 #![warn(missing_docs)]
 
 #[cfg(feature = "softbuffer")]
+pub mod multi_window;
+#[cfg(feature = "softbuffer")]
 pub mod softbuffer_runner;
 #[cfg(feature = "tiny-skia")]
 pub mod tiny_skia_backend;

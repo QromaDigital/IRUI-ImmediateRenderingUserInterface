@@ -163,7 +163,10 @@ pub use irui_backend_os::windows_host::run as run_native;
 pub use irui_backend_os::HostError;
 /// The browser patch protocol and LiveView projection (feature `web`).
 #[cfg(feature = "web")]
-pub use irui_backend_web as web;
+pub mod web {
+    pub use irui_backend_web::*;
+    pub use irui_frontends::web::{WebApp, WebError};
+}
 /// Build a view from a subset of HTML (feature `html`).
 #[cfg(feature = "html")]
 pub use irui_frontends::html;
@@ -193,7 +196,10 @@ pub use irui_layout::shaping;
 
 pub mod prelude;
 
-pub use irui_core::{anim, core, executor, fuzzy, geom, history, i18n, text_doc, text_edit, theme};
+pub use irui_core::EditHistoryRetention;
+pub use irui_core::{
+    anim, core, executor, fuzzy, geom, history, i18n, text_doc, text_edit, theme, window,
+};
 #[cfg(feature = "automation")]
 pub use irui_frontends::automation;
 pub use irui_frontends::{effect, extend, kit, panels, snapshot, table, ui, widget};
@@ -301,3 +307,7 @@ pub use irui_layout::shaping::CosmicTextSystem;
 /// QR content encoding and scan-ready rendering (optional feature `qr`).
 #[cfg(feature = "qr")]
 pub use irui_frontends::qr;
+
+/// Coordinated software-rendered native windows and their UI-thread commands.
+#[cfg(feature = "softbuffer")]
+pub use irui_backend_cpu::multi_window::{MultiWindowApp, WindowCommands};

@@ -1775,10 +1775,10 @@ impl<M> Ui<'_, M> {
     }
 
     pub(super) fn pointer_in_drop_region(&self, id: NodeId) -> bool {
-        // Respect the active clip without treating the drag ghost as an occluder.
-        self.input
-            .mouse
-            .is_some_and(|point| self.inside_clip(point) && self.pointer_in(id))
+        // The drag ghost is a pass-through layer, so occlusion only counts
+        // layers that can block input.
+        self.prev_rect(id)
+            .is_some_and(|rect| self.hovered_rect(rect))
     }
 
     /// A place to drop what a [`Ui::drag_source`] carries. Highlights while

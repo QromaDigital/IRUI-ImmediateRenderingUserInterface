@@ -172,10 +172,17 @@ fn dock_tabs_select_real_pane_content() {
 }
 
 struct Typed;
+
+enum DropCover {
+    Floating(Point),
+    Modal,
+}
+
 #[derive(Default)]
 struct DragModel {
     session: DragSession,
     delivered: Option<TypedDrop>,
+    cover: Option<DropCover>,
 }
 impl Program for Typed {
     type Model = DragModel;
@@ -199,6 +206,15 @@ impl Program for Typed {
         ) {
             model.delivered = Some(drop);
         }
+        match model.cover {
+            Some(DropCover::Floating(point)) => {
+                ui.floating(point, Style::default().size(40.0, 40.0), |ui| {
+                    ui.label("Overlay");
+                });
+            }
+            Some(DropCover::Modal) => ui.modal("Dialog", |ui| ui.label("Overlay")),
+            None => {}
+        }
     }
 }
 #[test]
@@ -213,6 +229,44 @@ fn typed_drop_connects_keyboard_activation_to_validated_payload_delivery() {
         "17"
     );
     assert!(!harness.app.model.session.is_active());
+}
+
+#[test]
+fn typed_pointer_drop_rejects_buttons_covered_by_floating_layers() {
+    for modal in [false, true] {
+        let mut app = App::<Typed>::new(DragModel::default(), Size::new(600.0, 400.0));
+        app.frame(&FrameInput::default());
+        let center = |rect: Rect| Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let source = center(app.find_rect("Item").unwrap());
+        let destination = center(app.find_rect("Drop on Folder").unwrap());
+        app.frame(&FrameInput {
+            mouse: Some(source),
+            mouse_down: true,
+            click_edge: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            mouse_down: true,
+            ..Default::default()
+        });
+        assert!(app.model.session.is_active());
+        app.model.cover = Some(if modal {
+            DropCover::Modal
+        } else {
+            DropCover::Floating(Point::new(destination.x - 20.0, destination.y - 20.0))
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            mouse_down: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            ..Default::default()
+        });
+        assert!(app.model.delivered.is_none(), "modal: {modal}");
+    }
 }
 
 #[test]

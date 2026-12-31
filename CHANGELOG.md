@@ -262,6 +262,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `Rect::sanitized`, `Style::fill_portion`, `zeroize_bytes`, `zeroize_string`,
   and `Lens<S, T>`.
 
+- `ImageFit` (`Fill`, `Contain`, `Cover`, `compute_rect`) and
+  `Ui::image_with_alt` for accessible image descriptions.
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

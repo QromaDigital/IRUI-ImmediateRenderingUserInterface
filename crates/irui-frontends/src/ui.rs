@@ -713,6 +713,49 @@ impl PrevRects<'_> {
     }
 }
 
+/// How an image fits inside its destination box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFit {
+    /// Stretch to fill the box.
+    #[default]
+    Fill,
+    /// Scale uniformly to fit inside the box without cropping.
+    Contain,
+    /// Scale uniformly to cover the entire box (cropping overflow).
+    Cover,
+}
+
+impl ImageFit {
+    /// Computes the drawn rectangle for an image of natural size `(src_w, src_h)`
+    /// inside `dst`. Returns `dst` if dimensions are zero or non-finite.
+    pub fn compute_rect(self, src_w: f32, src_h: f32, dst: Rect) -> Rect {
+        if !(src_w.is_finite()
+            && src_h.is_finite()
+            && src_w > 0.0
+            && src_h > 0.0
+            && dst.w.is_finite()
+            && dst.h.is_finite())
+            || dst.w <= 0.0
+            || dst.h <= 0.0
+        {
+            return dst;
+        }
+        match self {
+            Self::Fill => dst,
+            Self::Contain => {
+                let s = (dst.w / src_w).min(dst.h / src_h);
+                let (w, h) = (src_w * s, src_h * s);
+                Rect::new(dst.x + (dst.w - w) * 0.5, dst.y + (dst.h - h) * 0.5, w, h)
+            }
+            Self::Cover => {
+                let s = (dst.w / src_w).max(dst.h / src_h);
+                let (w, h) = (src_w * s, src_h * s);
+                Rect::new(dst.x + (dst.w - w) * 0.5, dst.y + (dst.h - h) * 0.5, w, h)
+            }
+        }
+    }
+}
+
 /// Extra accessibility state exported alongside a node's role and label.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct AccessState {
@@ -1558,6 +1601,14 @@ impl<'a, M> Ui<'a, M> {
     #[track_caller]
     pub fn image(&mut self, path: &str, style: Style) {
         self.push_node(Kind::Image, path, style, 0.0, false);
+    }
+    /// An image loaded from `path` with an accessible `alt` description for
+    /// screen readers and automation agents.
+    #[track_caller]
+    pub fn image_with_alt(&mut self, path: &str, alt: impl AsRef<str>, style: Style) {
+        let idx = self.push_node(Kind::Image, path, style, 0.0, false);
+        let id = self.arena.get(idx).id;
+        self.set_access(id, AccessRole::Generic, alt.as_ref());
     }
     /// A button. Returns `true` on the frame it is clicked.
     ///
@@ -6423,6 +6474,39 @@ mod tests {
         assert_eq!(h.app.cursor_icon(), CursorIcon::Text);
         h.frame(&FrameInput::default()); // mouse: None (CursorLeft)
         assert_eq!(h.app.cursor_icon(), CursorIcon::Default);
+    }
+
+    #[test]
+    fn image_fit_and_alt_text() {
+        let dst = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(ImageFit::Fill.compute_rect(200.0, 100.0, dst), dst);
+        assert_eq!(
+            ImageFit::Contain.compute_rect(200.0, 100.0, dst),
+            Rect::new(0.0, 25.0, 100.0, 50.0)
+        );
+        assert_eq!(
+            ImageFit::Cover.compute_rect(200.0, 100.0, dst),
+            Rect::new(-50.0, 0.0, 200.0, 100.0)
+        );
+        assert_eq!(ImageFit::Contain.compute_rect(f32::NAN, 10.0, dst), dst);
+
+        struct ImgApp;
+        impl Program for ImgApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), (): ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.image_with_alt(
+                    "logo.png",
+                    "Company logo",
+                    Style::default().size(48.0, 48.0),
+                );
+            }
+        }
+        let h = TestHarness::<ImgApp>::new((), Size::new(200.0, 200.0));
+        assert!(h.find_access(AccessRole::Generic, "Company logo").is_some());
     }
 
     #[test]

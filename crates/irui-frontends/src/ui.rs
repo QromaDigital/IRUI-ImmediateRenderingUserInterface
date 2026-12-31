@@ -1493,6 +1493,7 @@ impl<'a, M> Ui<'a, M> {
     /// are shared seamlessly with the parent `Ui`.
     #[track_caller]
     pub fn map<N>(&mut self, f: impl FnMut(N) -> M, view: impl FnOnce(&mut Ui<'_, N>)) {
+        let stack_depth = self.stack.len;
         let mut child: Ui<'_, N> = Ui {
             arena: self.arena,
             styles: self.styles,
@@ -1597,6 +1598,9 @@ impl<'a, M> Ui<'a, M> {
         self.loc_counts = child.loc_counts;
         self.fmt_buf = child.fmt_buf;
         self.stack = child.stack;
+        if res.is_err() {
+            self.stack.len = stack_depth;
+        }
         self.region_depth = child.region_depth;
         self.region_nested_buf = child.region_nested_buf;
         self.next_key = child.next_key;
@@ -4593,7 +4597,10 @@ impl<P: Program> App<P> {
             }
             // Keyboard focus only: clicks do not focus these controls. The
             // box, or the filled part of a slider, takes the focus colour.
-            if let Some(idx) = ui.focused_control {
+            if let Some(idx) = ui
+                .focused_control
+                .filter(|&idx| *ui.focus == Some(ui.arena.get(idx).id))
+            {
                 let (kind, checked, sid) = {
                     let n = ui.arena.get(idx);
                     (n.kind, n.checked, n.style)
@@ -6391,6 +6398,67 @@ mod tests {
             App::<Immediate<ShadowedButton>>::new(ShadowedButton, Size::new(100.0, 100.0));
         app.frame(&FrameInput::default());
         assert_ne!(app.renderer.pixel(25, 25), app.renderer.clear);
+    }
+
+    #[test]
+    fn caught_mapped_view_panic_restores_parent_for_fallback() {
+        struct Fallback;
+        impl ImmediateApp for Fallback {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.label("before");
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ui.map(
+                        |msg: NoMsg| msg,
+                        |child| {
+                            child.column(Style::default(), |_| panic!("fixture"));
+                        },
+                    );
+                }));
+                assert!(caught.is_err());
+                ui.label("fallback");
+            }
+        }
+        let mut app = App::<Immediate<Fallback>>::new(Fallback, Size::new(200.0, 120.0));
+        app.frame(&FrameInput::default());
+        let nodes = app.arena_snapshot();
+        let before = nodes.iter().find(|node| node.text == "before").unwrap();
+        let fallback = nodes.iter().find(|node| node.text == "fallback").unwrap();
+        assert_eq!(fallback.parent, before.parent);
+    }
+
+    #[test]
+    fn focus_transfer_does_not_highlight_the_old_checkbox() {
+        #[derive(Default)]
+        struct Controls(bool, bool);
+        impl ImmediateApp for Controls {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.checkbox(&mut self.0, "checkbox");
+                ui.add(crate::widget::Button::new("target"));
+                if self.1 {
+                    ui.request_focus_last();
+                }
+            }
+        }
+        let mut app = App::<Immediate<Controls>>::new(Controls::default(), Size::new(200.0, 120.0));
+        app.frame(&FrameInput::default());
+        let checkbox = |app: &App<Immediate<Controls>>| {
+            app.arena_snapshot()
+                .into_iter()
+                .find(|node| node.kind == Kind::Checkbox)
+                .unwrap()
+        };
+        let normal = checkbox(&app);
+        app.set_focus_by_id(Some(normal.id));
+        app.frame(&FrameInput::default());
+        assert_ne!(checkbox(&app).style.border, normal.style.border);
+
+        app.model.1 = true;
+        app.frame(&FrameInput::default());
+        assert!(app
+            .accessibility_tree()
+            .iter()
+            .any(|node| node.label == "target" && node.focused));
+        assert_eq!(checkbox(&app).style.border, normal.style.border);
     }
 
     #[test]

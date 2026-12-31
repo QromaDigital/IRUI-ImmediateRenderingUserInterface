@@ -14,11 +14,28 @@ fn append_damage(damage: &mut Vec<Rect>, incoming: Vec<Rect>) {
     if damage.len().saturating_add(incoming.len()) <= MAX_DAMAGE_RECTS {
         damage.extend(incoming);
     } else {
-        let bounds = damage
-            .drain(..)
-            .chain(incoming)
-            .fold(Rect::EMPTY, |a, b| a.union(b));
-        damage.push(bounds);
+        let mut rects = damage.drain(..).chain(incoming).filter(|r| !r.is_empty());
+        let bounds = rects.next().map(|first| {
+            let (mut left, mut top, mut right, mut bottom) =
+                (first.x, first.y, first.right(), first.bottom());
+            for r in rects {
+                left = left.min(r.x);
+                top = top.min(r.y);
+                right = right.max(r.right());
+                bottom = bottom.max(r.bottom());
+            }
+            // A rounded-down extent may reconstruct an edge inside the damage.
+            let extent = |start, end| {
+                let size: f32 = end - start;
+                if size == 0.0 || start + size < end {
+                    size.next_up()
+                } else {
+                    size
+                }
+            };
+            Rect::new(left, top, extent(left, right), extent(top, bottom))
+        });
+        damage.push(bounds.unwrap_or(Rect::EMPTY));
     }
 }
 
@@ -266,6 +283,18 @@ mod tests {
                 .fold(Rect::EMPTY, |a, b| a.union(b)),
             expected
         );
+    }
+
+    #[test]
+    fn damage_collapse_rounds_both_far_edges_outward() {
+        let first = Rect::new(-1000.0, -2000.0, 1000.0, 2000.0);
+        let last = Rect::new(0.0, 0.0, 1.00001, 1.00001);
+        let mut damage = vec![first; MAX_DAMAGE_RECTS];
+        append_damage(&mut damage, vec![last]);
+        assert_eq!(damage.len(), 1);
+        let bound = damage[0];
+        assert!(bound.x <= first.x && bound.y <= first.y);
+        assert!(bound.right() >= last.right() && bound.bottom() >= last.bottom());
     }
 
     #[test]

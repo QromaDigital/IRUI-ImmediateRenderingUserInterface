@@ -21,7 +21,7 @@ export class IruiLiveViewClient {
     });
     this.root.addEventListener("compositionend", (event) => {
       this.composing = false;
-      if (this.pendingHtml !== null) {
+      if (!this.closed && this.pendingHtml !== null) {
         const html = this.pendingHtml;
         this.pendingHtml = null;
         this.applyHtml(html, event.target);
@@ -49,7 +49,7 @@ export class IruiLiveViewClient {
     };
 
     ws.onmessage = (ev) => {
-      if (typeof ev.data === "string") {
+      if (!this.closed && this.ws === ws && typeof ev.data === "string") {
         this.applyHtml(ev.data);
       }
     };
@@ -64,6 +64,7 @@ export class IruiLiveViewClient {
 
   close() {
     this.closed = true;
+    this.pendingHtml = null;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -87,9 +88,11 @@ export class IruiLiveViewClient {
         : null;
     let selStart = null;
     let selEnd = null;
+    let selDirection;
     if (active && typeof active.selectionStart === "number") {
       selStart = active.selectionStart;
       selEnd = active.selectionEnd;
+      selDirection = active.selectionDirection ?? undefined;
     }
     const scrolls = new Map();
     for (const el of this.root.querySelectorAll("[data-irui-id]")) {
@@ -132,7 +135,7 @@ export class IruiLiveViewClient {
         el.focus({ preventScroll: true });
         if (selStart !== null && typeof el.setSelectionRange === "function") {
           try {
-            el.setSelectionRange(selStart, selEnd ?? selStart);
+            el.setSelectionRange(selStart, selEnd ?? selStart, selDirection);
           } catch (_) {}
         }
       }

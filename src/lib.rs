@@ -297,3 +297,8 @@ pub use irui_frontends::widget::{
 pub use irui_layout::rope_editor::RopeEditor;
 #[cfg(feature = "shaped-text")]
 pub use irui_layout::shaping::CosmicTextSystem;
+
+/// Domain models used by the integrated docking, scheduling and creative widgets.
+pub use irui_core::{
+    creative_models, data_view, dnd_schema, kit_models, schedule_models, table_tree, tile_layout,
+};

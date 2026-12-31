@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Existing docking, variable-height lists, typed drag/drop, column layouts,
+  calendar/Gantt, knob/XY and node-graph models now have live frontend widgets
+  consuming input, focus and accessibility with model-owned state.
+
 ### Fixed
 
 - Tri-state checkboxes export the CheckBox role and mixed state to AccessKit

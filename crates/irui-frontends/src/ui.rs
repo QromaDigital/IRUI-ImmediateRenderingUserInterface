@@ -31,9 +31,11 @@ pub use text_view::TextView;
 /// Node ID of the root container every view builds into.
 pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 
+mod models;
 mod widgets;
 pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
+pub use models::{CalendarState, ColumnTableState, NodeGraphState, TypedDrop, VariableScrollState};
 pub use pickers::{Date, Time};
 pub use widgets::{required_error, ButtonVariant, CheckState};
 pub use widgets::{InputFilter, ScrollAreaState};
@@ -4446,6 +4448,7 @@ impl<P: Program> App<P> {
     fn finish_frame(&mut self, input: &FrameInput, presented: bool) {
         let ext = &mut self.inner.ext;
         if !input.mouse_down {
+            ext.graph_drags.clear();
             ext.drag = None;
         }
         ext.prev_mouse_down = input.mouse_down;

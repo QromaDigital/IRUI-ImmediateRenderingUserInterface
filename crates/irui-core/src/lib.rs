@@ -31,6 +31,7 @@ pub mod fuzzy;
 pub mod geom;
 pub mod history;
 pub mod i18n;
+pub mod prelude;
 pub mod panel;
 pub mod input_filter;
 pub mod key;

@@ -26,6 +26,7 @@ pub mod anim;
 pub mod audit;
 pub mod backend;
 pub mod core;
+pub mod creative_models;
 pub mod editor_layout;
 pub mod error;
 pub mod debug_overlay;
@@ -94,6 +95,7 @@ pub use editor_layout::{
     find_all_matches, matching_bracket, replace_all, resolve_tracks, wrap_flex_items, ThrottleGate,
     TrackSize,
 };
+pub use creative_models::{format_hex_row, CanvasCamera, KnobState, StorySpec, XyPadState};
 pub use executor::{Executor, TaskId};
 pub use kit_models::{
     matches_css_selector, parse_markdown, DateRange, GraphEdge, GraphNode, KanbanBoard, KanbanCard,

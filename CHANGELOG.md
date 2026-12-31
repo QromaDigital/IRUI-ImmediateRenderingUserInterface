@@ -258,6 +258,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 - Bare-metal `screen::Ui` widgets (`P41`): `radio`, `tabs`, and `banner`.
 
+- `irui-core::creative_models` (`no_std`): `KnobState`, `XyPadState`,
+  `format_hex_row`, `CanvasCamera` (`zoom_at`), and `StorySpec`.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

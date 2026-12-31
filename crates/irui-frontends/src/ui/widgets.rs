@@ -2543,6 +2543,122 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A circular avatar displaying short `initials` at `size` logical pixels.
+    #[track_caller]
+    pub fn avatar(&mut self, initials: impl AsRef<str>, size: f32) {
+        let t = self.ext.theme;
+        let sz = size.max(16.0);
+        let s = Style::default()
+            .size(sz, sz)
+            .radius(sz / 2.0)
+            .bg(t.accent)
+            .align(Align::Center)
+            .justify(Justify::Center);
+        self.container(s, |ui| {
+            ui.label_styled(
+                initials.as_ref(),
+                Style::default()
+                    .fg(t.on_accent)
+                    .font_size((sz * 0.42).max(10.0)),
+            );
+        });
+    }
+
+    /// A segmented OTP/PIN input accepting up to `digits` ASCII digits.
+    /// Returns `true` when `code` changed.
+    #[track_caller]
+    pub fn otp_input(&mut self, code: &mut String, digits: usize) -> bool {
+        let t = self.ext.theme;
+        let n = digits.clamp(1, 12);
+        let before = code.clone();
+        let mut changed = false;
+        self.container(Style::default().gap(t.space_sm), |ui| {
+            let row = Style::default().row().gap(6.0).align(Align::Center);
+            ui.container(row, |ui| {
+                let chars: Vec<char> = code.chars().collect();
+                for i in 0..n {
+                    let ch = chars.get(i).copied().unwrap_or(' ');
+                    let cell = Style::default()
+                        .size(28.0, 34.0)
+                        .radius(t.radius_sm)
+                        .bg(t.surface)
+                        .border(if i == chars.len() { t.focus } else { t.border })
+                        .align(Align::Center)
+                        .justify(Justify::Center);
+                    ui.container(cell, |ui| {
+                        let mut s = [0u8; 4];
+                        let txt = ch.encode_utf8(&mut s);
+                        ui.label(txt);
+                    });
+                }
+            });
+            ui.text_input(code, "Code", Style::default().width((n as f32) * 34.0));
+            code.retain(|c| c.is_ascii_digit());
+            code.truncate(n);
+            changed = *code != before;
+        });
+        changed
+    }
+
+    /// A muted label displaying a human-readable relative time (`just now`,
+    /// `5m ago`, `3h ago`, `2d ago`).
+    #[track_caller]
+    pub fn relative_time_label(&mut self, seconds_ago: u64) {
+        let t = self.ext.theme;
+        let text = if seconds_ago < 60 {
+            "just now".to_owned()
+        } else if seconds_ago < 3600 {
+            format!("{}m ago", seconds_ago / 60)
+        } else if seconds_ago < 86_400 {
+            format!("{}h ago", seconds_ago / 3600)
+        } else {
+            format!("{}d ago", seconds_ago / 86_400)
+        };
+        self.label_styled(text, Style::default().fg(t.text_muted).font_size(12.0));
+    }
+
+    /// A compact autosave status indicator (`Saving…`, `Save failed`, or `Saved`).
+    #[track_caller]
+    pub fn autosave_status(&mut self, saving: bool, failed: bool) {
+        let t = self.ext.theme;
+        let (text, color) = if failed {
+            ("Save failed", t.danger)
+        } else if saving {
+            ("Saving…", t.accent)
+        } else {
+            ("Saved", t.text_muted)
+        };
+        self.label_styled(text, Style::default().fg(color).font_size(12.0));
+    }
+
+    /// A two-step destructive confirmation button: the first click arms it;
+    /// the second click confirms and returns `true`.
+    #[track_caller]
+    pub fn confirm_action_button(&mut self, label: impl AsRef<str>, armed: &mut bool) -> bool {
+        let t = self.ext.theme;
+        let text = if *armed {
+            format!("Confirm {}", label.as_ref())
+        } else {
+            label.as_ref().to_owned()
+        };
+        let style = if *armed {
+            Style::default().bg(t.danger).fg(Color::WHITE)
+        } else {
+            Style::default()
+                .bg(t.surface_raised)
+                .fg(t.danger)
+                .border(t.danger)
+        };
+        if self.add(Button::new(text).style(style)).clicked() {
+            if *armed {
+                *armed = false;
+                return true;
+            }
+            *armed = true;
+        }
+        false
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -3312,6 +3428,52 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn widgets_pack_5_avatar_otp_relative_time_autosave_confirm_button() {
+        #[derive(Default)]
+        struct M {
+            code: String,
+            armed: bool,
+            confirmed: bool,
+            saving: bool,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.avatar("GD", 32.0);
+                    ui.otp_input(&mut m.code, 4);
+                    ui.relative_time_label(300);
+                    ui.autosave_status(m.saving, false);
+                    if ui.confirm_action_button("Reset", &mut m.armed) {
+                        m.confirmed = true;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(M::default(), Size::new(400.0, 400.0));
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "GD"));
+        assert!(h.texts().iter().any(|t| t == "5m ago"));
+        assert!(h.texts().iter().any(|t| t == "Saved"));
+
+        h.type_text("12a345");
+        assert_eq!(
+            h.app.model.code, "1234",
+            "OTP filters non-digits and caps length"
+        );
+
+        assert!(h.click_text("Reset"));
+        assert!(h.app.model.armed && !h.app.model.confirmed);
+        assert!(h.click_text("Confirm Reset"));
+        assert!(!h.app.model.armed && h.app.model.confirmed);
     }
 
     #[test]

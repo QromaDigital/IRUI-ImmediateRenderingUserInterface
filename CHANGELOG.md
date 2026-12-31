@@ -147,6 +147,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Added `Ui::range_slider`, `Ui::accordion`, `Ui::list_tile`, `Ui::callout`,
   `Ui::description_list`, `Ui::wizard_steps`, and `Ui::text_counter`.
 
+- Added `Ui::avatar`, `Ui::otp_input`, `Ui::relative_time_label`,
+  `Ui::autosave_status`, and `Ui::confirm_action_button`.
+
 ### Fixed
 
 - `irui-core`: dropping the last clone of a `Signal` recycles its version-table

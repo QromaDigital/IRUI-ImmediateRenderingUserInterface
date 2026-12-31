@@ -601,8 +601,12 @@ macro_rules! define_winit_runner_extras {
                 #[cfg(feature = "accesskit-winit")]
                 let frame = {
                     let mut frame = frame;
+                    // Let message updates reach the tree before consuming another action.
                     // A prepared input (e.g. automation) may already carry an action.
-                    if frame.access_click.is_none() && frame.access_value.is_none() {
+                    if !_app.needs_message_settle()
+                        && frame.access_click.is_none()
+                        && frame.access_value.is_none()
+                    {
                         while let Some(req) = self.pending_actions.pop_front() {
                             if req.action == accesskit::Action::Click {
                                 frame.access_click = Some(req.target_node.0);

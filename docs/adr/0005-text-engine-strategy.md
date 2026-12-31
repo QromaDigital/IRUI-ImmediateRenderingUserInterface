@@ -8,7 +8,7 @@
 
 1. **Keep `cosmic-text` as the default `shaped-text` engine** in `irui-layout`.
    It already ships shaping, bidi, system font fallback, and swash glyph
-   rasterization across Windows, macOS, and Linux CI.
+   rasterization, with automated coverage on Windows and Linux.
 2. **Keep `irui-core` completely dependency-free and `#![no_std]`.** Text
    engines always live behind optional features in `irui-layout`, never in core.
 3. **Evaluate `parley` + `fontique` as an optional `parley-text` feature**

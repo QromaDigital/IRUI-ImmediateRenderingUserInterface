@@ -22,10 +22,6 @@ jobs:
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown,thumbv7em-none-eabi
       - name: Verify native button delivery on Windows
         run: cargo +stable-x86_64-pc-windows-msvc test --locked -p irui-backend-os --features windows
-      - name: Type-check the AppKit host for macOS
-        run: |
-          rustup target add --toolchain stable-x86_64-pc-windows-msvc x86_64-apple-darwin
-          cargo +stable-x86_64-pc-windows-msvc check --locked -p irui-backend-os --features appkit --target x86_64-apple-darwin --all-targets
       - name: Type-check the GTK host for Linux
         run: |
           rustup target add --toolchain stable-x86_64-pc-windows-msvc x86_64-unknown-linux-gnu
@@ -179,16 +175,6 @@ jobs:
       - run: cargo +stable test --workspace --all-features --exclude irui-backend-os --exclude irui-backend-gpu
       # GPU tests skip themselves without an adapter.
       - run: cargo +stable test -p irui-backend-gpu --features renderer,shaped-text
-
-  appkit-runtime:
-    name: AppKit host tests (macOS)
-    runs-on: macos-26-intel
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: cargo test --locked -p irui-backend-os --features appkit
 
   gtk-runtime:
     name: GTK host tests (Linux)

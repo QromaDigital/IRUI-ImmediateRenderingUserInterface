@@ -5,7 +5,7 @@ Overview of IRUI's native control projection hosts:
 | Platform | Feature / Module | Status | CI Coverage |
 |---|---|---|---|
 | **Windows** | `win32` (`irui::run_native`) | Real Win32 controls, message loop, per-monitor DPI, UI Automation | Windows Server 2022 |
-| **macOS** | `appkit` | Projection prototype (NSView/NSControl mapping) | macOS AppKit host tests |
+| **macOS** | `appkit` | Projection prototype (NSView/NSControl mapping) | Manual testing; macOS CI disabled |
 | **Linux** | `gtk` | GTK4 projection prototype (`libgtk-4` required) | Ubuntu GTK host tests |
 | **iOS** | `uikit` | Projection prototype | Compilation & unit checks |
 

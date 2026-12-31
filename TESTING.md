@@ -2,6 +2,9 @@
 
 Run the [CI checks](CONTRIBUTING.md) with `python scripts/check.py`.
 
+Hosted jobs run on Windows and Linux. macOS runners and AppKit cross-checks
+are disabled; run AppKit tests manually on a Mac when needed.
+
 ## Test a widget headlessly
 
 Use [`TestHarness`](crates/irui-frontends/src/ui.rs) to drive clicks,

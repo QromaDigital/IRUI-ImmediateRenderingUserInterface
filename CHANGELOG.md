@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- App-integrated developer tools automatically draw inspector and paint-flash
+  overlays, trace real memo dependencies, record opt-in input and run watched
+  asset reload callbacks. Disabled tools add no polling or animation deadlines.
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

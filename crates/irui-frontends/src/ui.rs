@@ -3566,6 +3566,7 @@ struct AppInner {
     ime_area: Option<Rect>,
     file_dialog: Option<Box<dyn FileDialog>>,
     perfetto: Option<crate::perfetto::Trace>,
+    devtools: Option<crate::devtools::DevTools>,
     flight: VecDeque<FlightRecord>,
     bindings: Vec<(NodeId, BoundValue)>,
     motion: FrameMotion,
@@ -3816,6 +3817,8 @@ impl<P: Program> App<P> {
             scale: 1.0,
             cpu_render: true,
             title: String::from("IRUI"),
+            #[cfg(debug_assertions)]
+            devtools: (std::env::var("IRUI_DEVTOOLS").as_deref() == Ok("1")).then(Default::default),
             ..Default::default()
         };
         Self {
@@ -3912,7 +3915,29 @@ impl<P: Program> App<P> {
             .chain(self.inner.motion_wake_at)
             .chain(self.inner.settle_at())
             .chain(self.effects.deadline())
+            .chain(
+                self.inner
+                    .devtools
+                    .as_ref()
+                    .and_then(|tools| tools.deadline()),
+            )
             .min()
+    }
+    /// Enable app-integrated inspector, paint flashing, dependency tracing,
+    /// asset reload and optional input recording. F12 selects, F11 flashes.
+    pub fn enable_devtools(&mut self) -> &mut crate::devtools::DevTools {
+        self.inner.devtools.get_or_insert_with(Default::default)
+    }
+    /// Read the enabled developer tools without creating them.
+    pub fn devtools(&self) -> Option<&crate::devtools::DevTools> {
+        self.inner.devtools.as_ref()
+    }
+    /// Remove overlays and recording and return to normal idle behavior.
+    pub fn disable_devtools(&mut self) {
+        if self.inner.devtools.take().is_some() {
+            self.inner.last_root_hash = None;
+            self.inner.pending_force.push(ROOT_ID);
+        }
     }
     /// Spawn a cooperative task stepped once per frame (before the view).
     pub fn spawn_task(
@@ -4462,6 +4487,34 @@ impl<P: Program> App<P> {
             layout_misses: s.layout_misses,
             duration_us: started.elapsed().as_micros() as u64,
         };
+        if let Some(tools) = &mut d.devtools {
+            tools
+                .overlay
+                .history
+                .push(irui_core::debug_overlay::FrameSample {
+                    frame_ms: rec.duration_us as f32 / 1000.0,
+                    layout_ms: 0.0,
+                    paint_ms: 0.0,
+                    damage_px: s.damage_area.max(0.0) as u64,
+                    total_px: (self.viewport.w * self.viewport.h).max(0.0) as u64,
+                    skipped: s.skipped,
+                });
+            for entry in &d.memo.entries {
+                for &(signal, version) in entry.deps.as_slice() {
+                    let key = (signal, entry.id);
+                    if tools.versions.get(&key) != Some(&version) {
+                        if tools.versions.len() >= 4096 {
+                            tools.versions.clear();
+                            tools.signals.clear();
+                        }
+                        tools.versions.insert(key, version);
+                        tools
+                            .signals
+                            .record(signal.to_string(), entry.id.to_string());
+                    }
+                }
+            }
+        }
         d.flight.push_back(rec);
         if let Some(t) = &mut d.perfetto {
             t.push(started, rec, marks, FLIGHT_CAPACITY);
@@ -4469,8 +4522,43 @@ impl<P: Program> App<P> {
     }
 
     fn render_frame(&mut self, input: &FrameInput, device: &mut dyn GpuDevice) -> FrameStats {
-        let (started, mut marks, traced) =
-            (Instant::now(), [None; 4], self.inner.perfetto.is_some());
+        let mut inspected_input = None;
+        if let Some(mut tools) = self.inner.devtools.take() {
+            let changed = tools.begin_frame(input);
+            if tools.inspector.enabled && input.click_edge {
+                if let Some(point) = input.mouse {
+                    if let Some(node) = self
+                        .accessibility_tree()
+                        .into_iter()
+                        .rev()
+                        .find(|node| node.rect.contains(point))
+                    {
+                        tools.inspector.select(node.id, node.rect, Edges::all(0.0));
+                    }
+                }
+            }
+            let overlays = tools.inspector.enabled
+                || tools
+                    .overlay
+                    .needs_redraw(tools.started.elapsed().as_millis() as u64)
+                || tools.overlay_was_visible;
+            if changed || overlays {
+                self.inner.last_root_hash = None;
+            }
+            if tools.inspector.enabled {
+                let mut selected = input.clone();
+                selected.click_edge = false;
+                selected.access_click = None;
+                inspected_input = Some(selected);
+            }
+            self.inner.devtools = Some(tools);
+        }
+        let input = inspected_input.as_ref().unwrap_or(input);
+        let (started, mut marks, traced) = (
+            Instant::now(),
+            [None; 4],
+            self.inner.perfetto.is_some() || self.inner.devtools.is_some(),
+        );
         let ts = || traced.then(|| started.elapsed().as_micros() as u64);
         self.stats.frames += 1;
         self.run_effects();
@@ -4851,6 +4939,17 @@ impl<P: Program> App<P> {
         let track_ink = d.cpu_render && !self.renderer.fb.is_empty() && has_shaped_text;
         // Shaped ink can extend outside an empty layout rectangle. An external
         // renderer still needs the changed scene even when CPU ink tracking is off.
+        let debug_paint = d.devtools.as_ref().is_some_and(|tools| {
+            tools.inspector.enabled
+                || tools
+                    .overlay
+                    .needs_redraw(tools.started.elapsed().as_millis() as u64)
+                || tools.overlay_was_visible
+        });
+        let content_damage = d.devtools.as_ref().map(|_| damage.rects.clone());
+        if debug_paint {
+            damage.add(vp_rect);
+        }
         let refresh_shaped_scene = !identical && (track_ink || (!d.cpu_render && has_shaped_text));
         let refresh_effects_scene = !identical
             && damage.is_empty()
@@ -5028,6 +5127,17 @@ impl<P: Program> App<P> {
         }
         (stats.damage_rects, stats.damage_area) = (damage.rects.len(), damage.bounds().area());
 
+        if let Some(tools) = &mut d.devtools {
+            let now = tools.started.elapsed().as_millis() as u64;
+            tools
+                .overlay
+                .paint_flash
+                .push_damage(content_damage.as_deref().unwrap_or(&[]), now);
+            let before = d.scene.len();
+            tools.inspector.emit_overlay(&mut d.scene);
+            tools.overlay.emit_overlay(now, &mut d.scene);
+            tools.overlay_was_visible = d.scene.len() != before;
+        }
         let sys = d.text_cache.system();
         let (batches, items) = if d.scale == 1.0 {
             batch_into(&d.scene, &mut d.batches);

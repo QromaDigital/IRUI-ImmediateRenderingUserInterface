@@ -155,3 +155,23 @@ the app while it is on. Enable it for tests and agent sessions, not in
 production builds. Screenshots are the app's scene painted by the CPU
 rasterizer, so on GPU hosts they can differ from the window in antialiasing
 and text rendering.
+
+## In-app developer tools
+
+Debug applications can set `IRUI_DEVTOOLS=1` before startup. All standard runners
+use the app frame hooks: F12 toggles inspector selection (selection clicks do
+not activate controls), and F11 toggles fading damage highlights. Release apps
+can opt in explicitly with `App::enable_devtools()`; release builds ignore this
+environment variable. `disable_devtools()` removes overlays and deadlines.
+
+`app.devtools()` exposes frame history and the observed signal dependency graph.
+Recording is explicitly enabled through `enable_devtools().is_recording = true`
+because it captures typed input. The recorder exports JSON traces and test
+source; it stops at 4096 steps and reports the limit instead of growing forever.
+Nothing is written or uploaded automatically.
+
+Register asset loaders with `enable_devtools().watch_reload(path, loader)`.
+Watched files are checked every 250 ms and loaders run before the next view;
+update captured application signals in the loader. Errors remain available in
+`devtools().errors`. Removing the last watch removes the polling deadline.
+An app with tools disabled has no recording, file polling or overlay deadlines.

@@ -179,6 +179,160 @@ impl ReloadTracker {
     }
 }
 
+/// Per-application developer tools. Enable with `App::enable_devtools`.
+/// All runners then record frames and input and draw overlays automatically.
+pub struct DevTools {
+    /// F12 toggles selection mode; pointer clicks select boxes without activation.
+    pub inspector: InspectorState,
+    /// F11 toggles paint flashing.
+    pub overlay: crate::paint_flash::DebugOverlayController,
+    /// Observed signal dependencies; counts change when a dependency version changes.
+    pub signals: SignalGraph,
+    /// Automatically recorded normalized input, bounded to 4096 steps.
+    pub recorder: crate::recorder::SessionRecorder,
+    /// Recording is opt-in because typed text may contain private data.
+    pub is_recording: bool,
+    /// Recent reload or recording errors, oldest first (at most 64).
+    pub errors: std::collections::VecDeque<String>,
+    pub(crate) started: std::time::Instant,
+    pub(crate) next_reload: std::time::Instant,
+    pub(crate) tracker: ReloadTracker,
+    pub(crate) reloads: BTreeMap<PathBuf, ReloadCallback>,
+    pub(crate) versions: BTreeMap<(u64, u64), u64>,
+    pub(crate) overlay_was_visible: bool,
+}
+
+type ReloadCallback = Box<dyn FnMut(&Path) -> Result<(), String>>;
+
+impl Default for DevTools {
+    fn default() -> Self {
+        Self {
+            inspector: InspectorState::default(),
+            overlay: Default::default(),
+            signals: SignalGraph::default(),
+            recorder: Default::default(),
+            is_recording: false,
+            errors: Default::default(),
+            started: std::time::Instant::now(),
+            next_reload: std::time::Instant::now(),
+            tracker: ReloadTracker::new(),
+            reloads: BTreeMap::new(),
+            versions: BTreeMap::new(),
+            overlay_was_visible: false,
+        }
+    }
+}
+
+impl DevTools {
+    /// Watch an asset. Its loader runs automatically before the next view when
+    /// the file changes. Update captured application signals in the callback.
+    /// Only registered paths are polled, at most every 250 ms.
+    pub fn watch_reload(
+        &mut self,
+        path: impl AsRef<Path>,
+        loader: impl FnMut(&Path) -> Result<(), String> + 'static,
+    ) {
+        let path = path.as_ref().to_path_buf();
+        self.tracker.watch(&path);
+        self.reloads.insert(path, Box::new(loader));
+        self.next_reload = std::time::Instant::now();
+    }
+
+    /// Stop watching one asset; no polling occurs once the last watch is removed.
+    pub fn unwatch_reload(&mut self, path: impl AsRef<Path>) {
+        self.reloads.remove(path.as_ref());
+        self.tracker.watched.remove(path.as_ref());
+    }
+
+    pub(crate) fn error(&mut self, error: String) {
+        if self.errors.len() == 64 {
+            self.errors.pop_front();
+        }
+        self.errors.push_back(error);
+    }
+
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        let animation = self
+            .overlay
+            .needs_redraw(self.started.elapsed().as_millis() as u64)
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(16));
+        animation
+            .into_iter()
+            .chain((!self.reloads.is_empty()).then_some(self.next_reload))
+            .min()
+    }
+
+    pub(crate) fn begin_frame(&mut self, input: &crate::ui::FrameInput) -> bool {
+        let mut changed = false;
+        if std::time::Instant::now() >= self.next_reload && !self.reloads.is_empty() {
+            self.next_reload = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            for path in self.tracker.poll_changed() {
+                if let Some(loader) = self.reloads.get_mut(&path) {
+                    if let Err(error) = loader(&path) {
+                        self.error(format!("reload {}: {error}", path.display()));
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if input.function_key == Some(12) {
+            self.inspector.toggle();
+            changed = true;
+        }
+        if input.function_key == Some(11) {
+            self.overlay.toggle_paint_flash();
+            changed = true;
+        }
+        if self.is_recording {
+            use crate::recorder::RecordedStep;
+            let mut steps = Vec::new();
+            if let Some(mouse) = input.mouse.filter(|_| input.click_edge) {
+                steps.push(RecordedStep::Click {
+                    x: mouse.x,
+                    y: mouse.y,
+                    label: None,
+                });
+            }
+            if let Some(key) = input.key {
+                steps.push(RecordedStep::Key {
+                    key: format!("{key:?}"),
+                });
+            }
+            if input.backspace {
+                steps.push(RecordedStep::Key {
+                    key: "Backspace".into(),
+                });
+            }
+            if !input.text.is_empty() {
+                steps.push(RecordedStep::Type {
+                    text: input.text.clone(),
+                });
+            }
+            if let Some(text) = &input.ime_commit {
+                steps.push(RecordedStep::Type { text: text.clone() });
+            }
+            if let Some(text) = &input.paste {
+                steps.push(RecordedStep::Paste { text: text.clone() });
+            }
+            if input.scroll_x != 0.0 || input.scroll_y != 0.0 {
+                steps.push(RecordedStep::Scroll {
+                    dx: input.scroll_x,
+                    dy: input.scroll_y,
+                });
+            }
+            for step in steps {
+                if self.recorder.len() >= 4096 {
+                    self.is_recording = false;
+                    self.error("session recording reached its 4096 step limit; export or clear it before resuming".into());
+                    break;
+                }
+                self.recorder.record(step);
+            }
+        }
+        changed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

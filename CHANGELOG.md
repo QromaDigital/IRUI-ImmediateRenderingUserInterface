@@ -127,6 +127,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   added `irui_diff` for semantic accessibility-tree diffs.
 - Automation and MCP: added `resize`/`irui_resize` and `theme`/`irui_set_theme`
   for live viewport and theme control.
+- MCP: added `irui_batch` tool to validate (`dry_run`) and execute up to 64
+  automation steps in order.
 
 ### Added
 

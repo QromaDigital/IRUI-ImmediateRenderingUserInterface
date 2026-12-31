@@ -333,6 +333,71 @@ impl Server {
                 });
             }
             "irui_stats" => "stats",
+            "irui_batch" => {
+                let Some(cmds) = args.get("commands").and_then(Value::as_array) else {
+                    return Some(tool_error("irui_batch needs a \"commands\" array"));
+                };
+                if cmds.len() > 64 {
+                    return Some(tool_error("irui_batch accepts at most 64 commands"));
+                }
+                let dry_run = args
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                const ALLOWED: &[&str] = &[
+                    "click", "drag", "hover", "paste", "type", "key", "scroll", "focus", "resize",
+                    "theme", "stats", "tree",
+                ];
+                for (i, step) in cmds.iter().enumerate() {
+                    let Some(obj) = step.as_object() else {
+                        return Some(tool_error(&format!("step {i} must be a JSON object")));
+                    };
+                    let Some(name) = obj.get("cmd").and_then(Value::as_str) else {
+                        return Some(tool_error(&format!("step {i} is missing \"cmd\"")));
+                    };
+                    if !ALLOWED.contains(&name) {
+                        return Some(tool_error(&format!(
+                            "step {i}: unknown or disallowed command {name:?}"
+                        )));
+                    }
+                }
+                if dry_run {
+                    let summary = format!(
+                        "dry_run ok: {} allowlisted step(s) (parameters not executed)",
+                        cmds.len()
+                    );
+                    return Some(tool_result(
+                        summary,
+                        structured.then(|| json!({"dry_run": true, "valid": cmds.len()})),
+                    ));
+                }
+                let mut results = Vec::with_capacity(cmds.len());
+                for (i, step) in cmds.iter().enumerate() {
+                    match self.automation(step.clone()) {
+                        Ok(r) => results.push(r),
+                        Err(e) => {
+                            let mut err = tool_error(&format!(
+                                "step {i} failed after {} ok: {e}",
+                                results.len()
+                            ));
+                            if structured {
+                                err["structuredContent"] = json!({
+                                    "failed_step": i,
+                                    "completed": results.len(),
+                                    "error": e,
+                                    "results": results,
+                                });
+                            }
+                            return Some(err);
+                        }
+                    }
+                }
+                let summary = format!("batch done ({} steps)", results.len());
+                return Some(tool_result(
+                    summary,
+                    structured.then(|| json!({"steps": results.len(), "results": results})),
+                ));
+            }
             "irui_diff" => {
                 let prev = self.last_tree.clone().unwrap_or_default();
                 return Some(match self.automation(json!({"cmd": "tree"})) {
@@ -859,6 +924,11 @@ fn tools() -> Value {
              "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
          }), &[]), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),
+        ("irui_batch", "Run up to 64 automation commands in order (click, drag, hover, paste, type, key, scroll, focus, resize, theme, stats, tree). Supports dry_run validation.",
+         obj(json!({
+             "commands": {"type": "array", "maxItems": 64, "items": {"type": "object"}},
+             "dry_run": {"type": "boolean"}
+         }), &["commands"]), false),
         ("irui_diff", "Diff the current accessibility tree against the previous snapshot taken by irui_diff (added, removed, changed nodes).", empty, true),
         ("irui_screenshot", "Take a PNG screenshot of the app's current scene. Optionally crop to rect [x, y, w, h] in pixels.",
          obj(json!({

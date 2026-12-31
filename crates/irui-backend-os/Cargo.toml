@@ -20,12 +20,12 @@ windows = ["dep:windows", "dep:irui-frontends"]
 # Win32 loop, so `irui mcp --attach` can drive native-control apps.
 automation = ["irui-frontends?/automation"]
 # AppKit native host (objc2). Only builds on macOS targets.
-appkit = ["dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
+appkit = ["dep:irui-frontends", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation"]
 # GTK4 native host (hand-written libgtk-4 FFI subset, no crate deps).
 # Only builds on Linux targets.
-gtk = []
+gtk = ["dep:irui-frontends"]
 # UIKit native host (objc2). Only builds on iOS/tvOS targets.
-uikit = ["dep:objc2", "dep:objc2-ui-kit", "dep:objc2-foundation"]
+uikit = ["dep:irui-frontends", "dep:objc2", "dep:objc2-ui-kit", "dep:objc2-foundation"]
 
 # Apple UI calls must run on the process main thread.
 [[test]]
@@ -40,6 +40,7 @@ required-features = ["uikit"]
 
 [dependencies]
 irui-core = { path = "../irui-core", version = "0.2.3" }
+irui-frontends = { path = "../irui-frontends", version = "0.2.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = { version = "0.6", optional = true }
@@ -52,8 +53,6 @@ objc2-ui-kit = { version = "0.3", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
-# The Win32 host's message loop drives an irui-frontends App (`windows_host::run`).
-irui-frontends = { path = "../irui-frontends", version = "0.2.3", optional = true }
 windows = { version = "0.101", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

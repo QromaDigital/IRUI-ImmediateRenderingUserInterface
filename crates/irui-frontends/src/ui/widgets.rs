@@ -264,6 +264,8 @@ impl ScrollAreaState {
 /// each frame's `Ui` and back out again.
 #[derive(Default)]
 pub(crate) struct WidgetState {
+    pub(crate) typed_keyboard: FastMap<NodeId, bool>,
+    pub(crate) graph_drags: FastMap<NodeId, (u64, Point)>,
     pub(crate) theme: Theme,
     /// Small per-widget memory (open/closed and similar), keyed by id.
     mem: FastMap<NodeId, u64>,
@@ -285,7 +287,7 @@ pub(crate) struct WidgetState {
     pub(crate) prev_floating: Vec<(NodeId, Rect)>,
     /// Active clip bounds from enclosing `scroll_area` containers so clipped-out
     /// children cannot receive hover or clicks outside their viewport.
-    clip_stack: Vec<Rect>,
+    pub(super) clip_stack: Vec<Rect>,
     /// Tab-focusable widgets that do not steal text-input focus when clicked.
     pub(crate) passive_focusables: Vec<NodeId>,
     pub(crate) suppress_autofocus: bool,

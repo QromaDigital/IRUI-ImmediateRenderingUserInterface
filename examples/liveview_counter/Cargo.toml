@@ -3,6 +3,7 @@ name = "irui-liveview-counter"
 version = "0.0.0"
 edition = "2021"
 publish = false
+default-run = "irui-liveview-counter"
 
 [workspace]
 
@@ -10,7 +11,11 @@ publish = false
 name = "irui-liveview-counter"
 path = "counter.rs"
 
+[[bin]]
+name = "irui-liveview-socket"
+path = "socket.rs"
+
 [dependencies]
 irui-backend-web = { path = "../../crates/irui-backend-web" }
 irui-core = { path = "../../crates/irui-core" }
-irui-frontends = { path = "../../crates/irui-frontends" }
+irui-frontends = { path = "../../crates/irui-frontends", features = ["web"] }

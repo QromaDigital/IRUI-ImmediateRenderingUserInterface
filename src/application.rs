@@ -237,7 +237,12 @@ where
     }
 
     /// Runs the same app with native Win32 controls (Windows only).
-    #[cfg(all(feature = "win32", target_os = "windows"))]
+    #[cfg(any(
+        all(feature = "win32", target_os = "windows"),
+        all(feature = "gtk", target_os = "linux"),
+        all(feature = "appkit", target_os = "macos"),
+        all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
+    ))]
     pub fn run_native(self) -> Result<(), crate::HostError>
     where
         Self: 'static,
@@ -419,7 +424,12 @@ where
     }
 
     /// Runs the same app with native Win32 controls (Windows only).
-    #[cfg(all(feature = "win32", target_os = "windows"))]
+    #[cfg(any(
+        all(feature = "win32", target_os = "windows"),
+        all(feature = "gtk", target_os = "linux"),
+        all(feature = "appkit", target_os = "macos"),
+        all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
+    ))]
     pub fn run_native(self) -> Result<(), crate::HostError>
     where
         Self: 'static,

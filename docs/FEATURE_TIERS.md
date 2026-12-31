@@ -13,4 +13,4 @@ zero dependencies and supports `#![no_std]` + `alloc`.
 | **Full editing** | default + `rope`, `taffy-layout`, `file-dialog`, `persist` | Editors, large docs, JSON state store |
 | **Updater** | `autoupdate` (+ optional `autoupdate-http`, `autoupdate-delta`) | Signed updates, channels, delta patches, rollback |
 | **Terminal (experimental)** | `--no-default-features --features tui` | ANSI/crossterm terminal UI |
-| **Win32 native controls** | `--features win32` (Windows only) | Native Win32 host projection |
+| **Native controls (experimental)** | `win32` / `gtk` / `appkit` / `uikit` on their platform | Native widget projection and platform event loop; Apple runtime verification is manual |

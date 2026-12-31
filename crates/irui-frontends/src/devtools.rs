@@ -7,11 +7,11 @@
 //! - [`ReloadTracker`]: zero-dependency file modification-time watcher for
 //!   live-reloading themes, i18n catalogs, fonts, and assets.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use irui_core::core::{Color, Edges, NodeId, Rect};
 use irui_core::render::DisplayItem;
@@ -39,10 +39,15 @@ impl InspectorState {
     pub fn toggle(&mut self) -> bool {
         self.enabled = !self.enabled;
         if !self.enabled {
-            self.selected = None;
-            self.selected_rect = None;
+            self.clear_selection();
         }
         self.enabled
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_rect = None;
+        self.selected_padding = Edges::default();
     }
 
     /// Select a node and its layout box for overlay rendering.
@@ -179,6 +184,301 @@ impl ReloadTracker {
     }
 }
 
+/// Per-application developer tools. Enable with `App::enable_devtools`.
+/// All runners then record frames and input and draw overlays automatically.
+pub struct DevTools {
+    /// F12 toggles selection mode; pointer clicks select boxes without activation.
+    pub inspector: InspectorState,
+    /// F11 toggles paint flashing.
+    pub overlay: crate::paint_flash::DebugOverlayController,
+    /// Observed signal dependencies; counts change when a dependency version changes.
+    pub signals: SignalGraph,
+    /// Automatically recorded normalized input, bounded to 4096 steps.
+    pub recorder: crate::recorder::SessionRecorder,
+    /// Recording is opt-in because typed text may contain private data.
+    pub is_recording: bool,
+    /// Recent reload or recording errors, oldest first (at most 64).
+    pub errors: std::collections::VecDeque<String>,
+    pub(crate) started: std::time::Instant,
+    pub(crate) next_reload: std::time::Instant,
+    pub(crate) tracker: ReloadTracker,
+    pub(crate) reloads: BTreeMap<PathBuf, ReloadCallback>,
+    recorded_press: Option<(Option<irui_core::core::Point>, bool)>,
+    omitted_signal_edges: usize,
+    versions: BTreeMap<(u64, u64), u64>,
+    pub(crate) overlay_was_visible: bool,
+    pub(crate) flash_wake_at: Option<Instant>,
+}
+
+type ReloadCallback = Box<dyn FnMut(&Path) -> Result<(), String>>;
+
+impl Default for DevTools {
+    fn default() -> Self {
+        Self {
+            inspector: InspectorState::default(),
+            overlay: Default::default(),
+            signals: SignalGraph::default(),
+            recorder: Default::default(),
+            is_recording: false,
+            errors: Default::default(),
+            started: std::time::Instant::now(),
+            next_reload: std::time::Instant::now(),
+            tracker: ReloadTracker::new(),
+            reloads: BTreeMap::new(),
+            recorded_press: None,
+            omitted_signal_edges: 0,
+            versions: BTreeMap::new(),
+            overlay_was_visible: false,
+            flash_wake_at: None,
+        }
+    }
+}
+
+impl DevTools {
+    /// Watch an asset. Its loader runs automatically before the next view when
+    /// the file changes. Update captured application signals in the callback.
+    /// Only registered paths are polled, at most every 250 ms.
+    pub fn watch_reload(
+        &mut self,
+        path: impl AsRef<Path>,
+        loader: impl FnMut(&Path) -> Result<(), String> + 'static,
+    ) {
+        let path = path.as_ref().to_path_buf();
+        self.tracker.watch(&path);
+        self.reloads.insert(path, Box::new(loader));
+        self.next_reload = std::time::Instant::now();
+    }
+
+    /// Stop watching one asset; no polling occurs once the last watch is removed.
+    pub fn unwatch_reload(&mut self, path: impl AsRef<Path>) {
+        self.reloads.remove(path.as_ref());
+        self.tracker.watched.remove(path.as_ref());
+    }
+
+    pub(crate) fn error(&mut self, error: String) {
+        if self.errors.len() == 64 {
+            self.errors.pop_front();
+        }
+        self.errors.push_back(error);
+    }
+
+    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+        self.flash_wake_at
+            .into_iter()
+            .chain((!self.reloads.is_empty()).then_some(self.next_reload))
+            .min()
+    }
+
+    /// Number of dependency edges omitted in the last frame because the graph is full.
+    pub fn omitted_signal_edges(&self) -> usize {
+        self.omitted_signal_edges
+    }
+
+    pub(crate) fn record_dependencies(
+        &mut self,
+        dependencies: impl Iterator<Item = ((u64, u64), u64)>,
+    ) {
+        const MAX_EDGES: usize = 4096;
+        self.omitted_signal_edges = 0;
+        for (key, version) in dependencies {
+            let full = self.versions.len() >= MAX_EDGES;
+            match self.versions.entry(key) {
+                Entry::Occupied(mut prev) if *prev.get() != version => {
+                    prev.insert(version);
+                }
+                Entry::Vacant(prev) if !full => {
+                    prev.insert(version);
+                }
+                Entry::Vacant(_) => {
+                    self.omitted_signal_edges += 1;
+                    continue;
+                }
+                Entry::Occupied(_) => continue,
+            }
+            self.signals.record(key.0.to_string(), key.1.to_string());
+        }
+    }
+
+    pub(crate) fn begin_frame(&mut self, input: &crate::ui::FrameInput) -> bool {
+        let mut changed = false;
+        if std::time::Instant::now() >= self.next_reload && !self.reloads.is_empty() {
+            self.next_reload = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            for path in self.tracker.poll_changed() {
+                if let Some(loader) = self.reloads.get_mut(&path) {
+                    if let Err(error) = loader(&path) {
+                        self.error(format!("reload {}: {error}", path.display()));
+                    }
+                    changed = true;
+                }
+            }
+        }
+        if input.function_key == Some(12) {
+            self.inspector.toggle();
+            changed = true;
+        }
+        if input.function_key == Some(11) {
+            self.overlay.toggle_paint_flash();
+            changed = true;
+        }
+        changed
+    }
+
+    pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput, inspecting: bool) {
+        if self.is_recording {
+            use crate::recorder::RecordedStep;
+            let application_function_key = input.function_key.filter(|key| !matches!(key, 11 | 12));
+            let scroll = input.scroll_x != 0.0 || input.scroll_y != 0.0;
+            // Wheel position and deltas describe one action, as do a key and its
+            // modifier flags. Never split distinct actions across replay frames.
+            let actions = [
+                application_function_key.is_some(),
+                input.access_click.is_some(),
+                input.access_value.is_some(),
+                input.click_edge,
+                input.right_click,
+                input.middle_click,
+                input.key.is_some() || input.command.is_some() || input.shortcut_key.is_some(),
+                input.backspace,
+                !input.text.is_empty(),
+                input.ime_composition.is_some() && input.ime_commit.is_none(),
+                input.ime_commit.is_some(),
+                input.paste.is_some(),
+                scroll,
+            ];
+            if let Some(key) = application_function_key {
+                self.error(format!(
+                    "session recording omitted application function key F{key}"
+                ));
+            }
+            if actions.into_iter().filter(|&present| present).count() > 1 {
+                self.recorded_press = None;
+                self.error("session recording omitted a frame with combined actions".into());
+                return;
+            }
+            let mut steps = Vec::new();
+            let modified =
+                input.mods != Default::default() || input.shortcut_mods != Default::default();
+            if (modified && (input.key.is_some() || input.backspace || input.click_edge))
+                || input.command.is_some()
+                || input.shortcut_key.is_some()
+            {
+                self.error("session recording omitted modifiers, an edit command, or an application shortcut".into());
+            }
+            if let Some(id) = input.access_click {
+                steps.push(RecordedStep::AccessClick { id });
+            }
+            if let Some((id, value)) = &input.access_value {
+                if matches!(value, crate::ui::AccessValue::Number(v) if !v.is_finite()) {
+                    self.error("session recording omitted a non-finite native value".into());
+                } else {
+                    steps.push(RecordedStep::AccessValue {
+                        id: *id,
+                        value: value.clone(),
+                    });
+                }
+            }
+            if inspecting {
+                self.recorded_press = None;
+            }
+            let multi_click = input.click_edge && input.click_count > 1;
+            let moved = self.recorded_press.is_some_and(|(start, warned)| {
+                !warned && !input.click_edge && input.mouse.is_some() && start != input.mouse
+            });
+            let released_click = input.click_edge && !input.mouse_down;
+            if released_click {
+                self.error(
+                    "session recording omitted a primary click with the button released".into(),
+                );
+            } else if multi_click || moved {
+                self.error("session recording omitted part of a primary pointer gesture".into());
+            }
+            self.recorded_press = if input.mouse_down {
+                let (start, warned) = if input.click_edge {
+                    (input.mouse, false)
+                } else {
+                    self.recorded_press.unwrap_or((input.mouse, false))
+                };
+                Some((start, warned || multi_click || moved))
+            } else {
+                None
+            };
+            if input.right_click || input.middle_click {
+                self.error("session recording omitted a secondary or middle click".into());
+            }
+            if input.key_repeat && (input.key.is_some() || input.backspace) {
+                self.error("session recording omitted a repeated key action".into());
+            }
+            if let Some(mouse) = input
+                .mouse
+                .filter(|_| input.click_edge && input.mouse_down && !modified)
+            {
+                steps.push(RecordedStep::Click {
+                    x: mouse.x,
+                    y: mouse.y,
+                    label: None,
+                });
+            }
+            if let Some(key) = input.key.filter(|_| {
+                !input.key_repeat
+                    && !modified
+                    && input.shortcut_key.is_none()
+                    && input.command.is_none()
+            }) {
+                steps.push(RecordedStep::Key {
+                    key: format!("{key:?}"),
+                });
+            }
+            if input.backspace
+                && !input.key_repeat
+                && !modified
+                && input.command.is_none()
+                && input.shortcut_key.is_none()
+            {
+                steps.push(RecordedStep::Key {
+                    key: "Backspace".into(),
+                });
+            }
+            if !input.text.is_empty() {
+                steps.push(RecordedStep::Type {
+                    text: input.text.clone(),
+                });
+            }
+            if let Some(text) = &input.ime_commit {
+                steps.push(RecordedStep::Type { text: text.clone() });
+            }
+            if let Some(text) = &input.paste {
+                steps.push(RecordedStep::Paste { text: text.clone() });
+            }
+            if scroll {
+                if let Some(mouse) = input.mouse {
+                    steps.push(RecordedStep::Hover {
+                        x: mouse.x,
+                        y: mouse.y,
+                    });
+                    steps.push(RecordedStep::Scroll {
+                        dx: input.scroll_x,
+                        dy: input.scroll_y,
+                    });
+                } else {
+                    self.error(
+                        "session recording omitted scroll without a pointer position".into(),
+                    );
+                }
+            }
+            if self.recorder.len().saturating_add(steps.len()) > 4096 {
+                self.is_recording = false;
+                self.error("session recording reached its 4096 step limit; export or clear it before resuming".into());
+                return;
+            }
+            for step in steps {
+                self.recorder.record(step);
+            }
+        } else {
+            self.recorded_press = None;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,6 +499,26 @@ mod tests {
         items.clear();
         insp.emit_overlay(&mut items);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn dependency_overflow_preserves_retained_history() {
+        let mut tools = DevTools::default();
+        let dependencies = || (0..4097).map(|signal| ((signal, 1), 0));
+        tools.record_dependencies(dependencies());
+        let initial = tools.signals.to_dot();
+        for _ in 0..2 {
+            tools.record_dependencies(dependencies().rev());
+            assert_eq!(tools.signals.to_dot(), initial);
+            assert_eq!(tools.signals.edge_count(), 4096);
+            assert_eq!(tools.omitted_signal_edges(), 1);
+        }
+
+        tools.record_dependencies([((0, 1), 1)].into_iter());
+        assert_eq!(tools.signals.edge_count(), 4096);
+        assert_eq!(tools.signals.count("0", "1"), 2);
+        assert_eq!(tools.signals.count("1", "1"), 1);
+        assert_eq!(tools.omitted_signal_edges(), 0);
     }
 
     #[test]

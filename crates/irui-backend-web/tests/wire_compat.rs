@@ -138,3 +138,50 @@ fn event_wire_round_trips_every_key_variant() {
     let wire = encode_events(&events);
     assert_eq!(decode_events(&wire).unwrap(), events);
 }
+
+#[test]
+fn v3_preserves_text_styles_and_v2_nodes_remain_readable() {
+    let node = NodeSnapshot {
+        id: 1,
+        parent: None,
+        sibling_index: 0,
+        kind: Kind::Label,
+        text: "styled".into(),
+        rect: Rect::new(0.0, 0.0, 80.0, 20.0),
+        value: 0.0,
+        checked: false,
+        style: Style::default()
+            .bold()
+            .italic()
+            .underline()
+            .strikethrough()
+            .max_lines(2)
+            .line_height(1.5),
+    };
+    let patch = Patch {
+        seq: None,
+        viewport: None,
+        damage: vec![],
+        removes: vec![],
+        upserts: vec![node],
+    };
+    let wire = patch.encode();
+    assert_eq!(Patch::decode(&wire).unwrap(), patch);
+    let mut v2 = wire[..wire.len() - 5].to_vec();
+    v2[4] = 2;
+    let old = Patch::decode(&v2).unwrap();
+    assert_eq!(old.upserts[0].style.text, Default::default());
+    let mut view = irui_backend_web::liveview::LiveView::new();
+    view.apply_wire(&wire).unwrap();
+    let html = view.html();
+    for expected in [
+        "font-weight:700",
+        "font-style:italic",
+        "underline",
+        "line-through",
+        "line-height:1.5",
+        "-webkit-line-clamp:2",
+    ] {
+        assert!(html.contains(expected), "{expected}: {html}");
+    }
+}

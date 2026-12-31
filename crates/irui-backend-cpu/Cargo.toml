@@ -13,6 +13,8 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
+# Optional per-window loopback automation for multi-window hosts.
+automation = ["irui-frontends/automation"]
 # CPU framebuffer window runner (softbuffer present via winit).
 softbuffer = ["dep:softbuffer", "dep:winit", "irui-frontends/winit-input"]
 # tiny-skia CPU backend with damage-scoped repaint.

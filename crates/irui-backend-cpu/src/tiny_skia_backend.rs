@@ -1,6 +1,6 @@
-//! **Experimental** tiny-skia CPU backend (feature `tiny-skia`): prototype
-//! device painting rectangles and bitmap text into a persistent `Pixmap`.
-//! Prefer [`irui_core::render::CpuRenderer`] + `softbuffer` for production CPU rendering.
+//! tiny-skia CPU device with damage-scoped presentation and complete scene fallback.
+//! Simple scenes use tiny-skia directly. Clips, images, rounded shapes, shadows,
+//! lines and text use the reference rasterizer, with optional shaped text.
 
 use irui_core::core::*;
 use irui_core::render::*;
@@ -8,6 +8,7 @@ use tiny_skia::{Color as SkColor, Paint, Pixmap, Rect as SkRect, Shader, Transfo
 
 /// CPU device that paints the scene with tiny-skia (anti-aliased shapes).
 pub struct TinySkiaDevice {
+    fallback: crate::scene_fallback::SceneFallback,
     /// Width in pixels.
     pub width: u32,
     /// Height in pixels.
@@ -33,6 +34,7 @@ impl TinySkiaDevice {
     /// A device with a transparent `width` × `height` pixmap. Panics if either is zero.
     pub fn new(width: u32, height: u32) -> Self {
         Self {
+            fallback: Default::default(),
             pixmap: Pixmap::new(width, height).expect("tiny-skia pixmap size"),
             width,
             height,
@@ -45,8 +47,39 @@ impl TinySkiaDevice {
         self.pixmap
             .pixels()
             .iter()
-            .map(|p| Color::rgba(p.red(), p.green(), p.blue(), p.alpha()).to_argb())
+            .map(|p| {
+                let p = p.demultiply();
+                Color::rgba(p.red(), p.green(), p.blue(), p.alpha()).to_argb()
+            })
             .collect()
+    }
+
+    /// Install a shaping/rasterization text system; None retains bitmap text.
+    pub fn set_text_system(&mut self, system: Option<std::rc::Rc<dyn TextSystem>>) {
+        self.fallback.text_system = system;
+    }
+
+    fn fallback_damage(&mut self, items: &[DisplayItem], inr: &Interner, damage: &[Rect]) {
+        let pixels = self.fallback.rasterize(self.width, self.height, items, inr);
+        let target = self.pixmap.pixels_mut();
+        for (x, y, width, height) in damage
+            .iter()
+            .filter_map(|rect| rect.pixel_bounds(self.width, self.height))
+        {
+            for row in y..y + height {
+                for column in x..x + width {
+                    let index = row as usize * self.width as usize + column as usize;
+                    let color = Color::from_argb(pixels[index]);
+                    target[index] = tiny_skia::PremultipliedColorU8::from_rgba(
+                        crate::scene_fallback::premultiply(color.r, color.a),
+                        crate::scene_fallback::premultiply(color.g, color.a),
+                        crate::scene_fallback::premultiply(color.b, color.a),
+                        color.a,
+                    )
+                    .expect("premultiplied channels never exceed alpha");
+                }
+            }
+        }
     }
 
     fn paint_into_clipped(
@@ -137,6 +170,11 @@ impl TinySkiaDevice {
             self.frames += 1;
             return;
         }
+        if self.fallback.needed(items) {
+            self.fallback_damage(items, inr, damage);
+            self.frames += 1;
+            return;
+        }
         let w = self.width as usize;
         let dst = self.pixmap.pixels_mut();
         for (x, y, cw, ch) in damage
@@ -160,8 +198,22 @@ impl TinySkiaDevice {
 
 impl GpuDevice for TinySkiaDevice {
     fn draw(&mut self, _: &[Batch], items: &[DisplayItem], inr: &Interner) {
-        Self::paint_into(&mut self.pixmap, items, inr);
+        if self.fallback.needed(items) {
+            self.fallback_damage(
+                items,
+                inr,
+                &[Rect::new(0.0, 0.0, self.width as f32, self.height as f32)],
+            );
+        } else {
+            Self::paint_into(&mut self.pixmap, items, inr);
+        }
         self.frames += 1;
+    }
+    fn set_clear(&mut self, color: Color) {
+        self.fallback.clear = color;
+    }
+    fn sync_images(&mut self, images: &ImageStore) {
+        self.fallback.images.clone_from(images);
     }
 }
 

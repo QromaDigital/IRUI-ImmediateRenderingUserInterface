@@ -11,7 +11,16 @@ and wgpu talks to the graphics API.
 | Bare metal | `no_std` core, no feature | [`embedded/`](../embedded/README.md) | Strips of pixels sent to the display | Primary; checked in a simulator and QEMU, not yet on a physical board |
 | Native Win32 controls | `win32` | `irui::run_native` | Windows' own controls | Experimental |
 | Terminal | `tui` | | ANSI text through crossterm | Experimental |
-| Other CPU renderers | `tiny-skia`, `vello-cpu` | | Those libraries, offscreen | Experimental |
+| Other CPU renderers | `tiny-skia`, `vello-cpu` | `TinySkiaDevice`, `VelloCpuDevice` | Native simple shapes; reference fallback for complete scenes | Offscreen devices |
+
+The alternative CPU devices render clipping, rounded geometry, shadows, lines,
+registered RGBA images and text through the reference rasterizer when the native
+path cannot represent the scene. They no longer silently drop these operations.
+Call `sync_images` for registered images and `set_text_system(Some(system))` to
+use the same shaping system as the app; otherwise text uses the bitmap font.
+Tiny-skia retains damage-scoped output updates. Complex fallback scenes currently
+rasterize a complete reference frame before copying damaged regions; this is a
+correctness path, not a performance claim for those engines.
 
 ## Which graphics API, and which OpenGL version?
 

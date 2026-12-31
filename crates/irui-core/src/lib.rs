@@ -53,7 +53,7 @@ pub use core::{
     Point, Rect, ShapedText, Signal, Size, Style, TextAlign, TextCache, TextEditor, TextStyle,
     TextSystem,
 };
-pub use executor::{Executor, FakeClock, TaskId};
+pub use executor::{CancelToken, Executor, FakeClock, TaskId};
 pub use keymap::{KeyBinding, ShortcutConflict, ShortcutEntry, ShortcutRegistry};
 pub use geom::{zeroize_bytes, zeroize_string, Lens};
 pub use render::{

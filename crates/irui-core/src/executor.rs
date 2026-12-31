@@ -4,8 +4,10 @@
 //! `Signal`s, whose change then wakes/redraws through the normal pipeline.
 
 use alloc::boxed::Box;
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::time::Duration;
 
 /// Handle to a task spawned on an [`Executor`], used to cancel it.
@@ -66,6 +68,64 @@ impl Executor {
                 .map(|(_, name, _)| name),
         );
         self.tasks.len()
+    }
+}
+
+/// Cooperative cancellation flag with optional parent propagation (`no_std + alloc`).
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    state: Rc<CancelState>,
+}
+
+#[derive(Debug)]
+struct CancelState {
+    cancelled: Cell<bool>,
+    parent: Option<Rc<CancelState>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    /// Create a fresh, uncancelled token.
+    pub fn new() -> Self {
+        Self {
+            state: Rc::new(CancelState {
+                cancelled: Cell::new(false),
+                parent: None,
+            }),
+        }
+    }
+
+    /// Create a child token that observes cancellation of `self` without
+    /// cancelling `self` when the child is cancelled.
+    pub fn child(&self) -> Self {
+        Self {
+            state: Rc::new(CancelState {
+                cancelled: Cell::new(false),
+                parent: Some(Rc::clone(&self.state)),
+            }),
+        }
+    }
+
+    /// Signal cancellation to this token and any children derived from it.
+    pub fn cancel(&self) {
+        self.state.cancelled.set(true);
+    }
+
+    /// Return `true` if this token or any ancestor has been cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        let mut ancestor = Some(self.state.as_ref());
+        while let Some(state) = ancestor {
+            if state.cancelled.get() {
+                return true;
+            }
+            ancestor = state.parent.as_deref();
+        }
+        false
     }
 }
 
@@ -211,6 +271,39 @@ mod tests {
         assert_eq!((n.get(), ex.cancel(id)), (3, false));
         let id2 = ex.spawn("never", || false);
         assert!(ex.cancel(id2) && ex.step_all() == 0);
+    }
+
+    #[test]
+    fn cancel_token_propagates_down_only() {
+        let root = CancelToken::new();
+        let child = root.child();
+        let grandchild = child.child();
+        assert!(!root.is_cancelled());
+        assert!(!grandchild.is_cancelled());
+
+        child.cancel();
+        assert!(!root.is_cancelled());
+        assert!(child.is_cancelled());
+        assert!(grandchild.is_cancelled());
+
+        let sibling = root.child();
+        assert!(!sibling.is_cancelled());
+        root.cancel();
+        assert!(sibling.is_cancelled());
+    }
+
+    #[test]
+    fn nested_cancellation_shares_ancestors_and_observes_parent_cancellation() {
+        let root = CancelToken::new();
+        let mut leaf = root.clone();
+        for _ in 0..1024 {
+            leaf = leaf.child();
+        }
+        let cloned_leaf = leaf.clone();
+        assert!(Rc::ptr_eq(&leaf.state, &cloned_leaf.state));
+        assert!(!leaf.is_cancelled());
+        root.cancel();
+        assert!(cloned_leaf.is_cancelled());
     }
 
     #[test]

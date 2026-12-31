@@ -211,7 +211,7 @@ pub fn run_windowed_cpu<P: Program>(
             self.force_full = true;
         }
         fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
-            let input = self.extras.take_frame(input);
+            let input = self.extras.take_frame(input, app);
             app.frame_and_present(&input, |app, stats| {
                 if stats.skipped && !self.force_full {
                     return false;
@@ -224,7 +224,7 @@ pub fn run_windowed_cpu<P: Program>(
             self.extras.after_frame(app);
         }
         fn wake_deadline(&self, app: Option<std::time::Instant>) -> Option<std::time::Instant> {
-            self.retry.wake_deadline(app)
+            self.extras.wake_deadline(self.retry.wake_deadline(app))
         }
         fn paste(&self) -> Option<String> {
             self.extras.paste()
@@ -253,6 +253,115 @@ pub fn run_windowed_cpu<P: Program>(
 #[cfg(test)]
 mod cpu_present_tests {
     use super::*;
+
+    #[cfg(feature = "accesskit-winit")]
+    #[test]
+    fn queued_accesskit_actions_apply_in_order() {
+        use accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+        use irui_frontends::effect::Task;
+        use irui_frontends::ui::{FrameInput, Ui};
+
+        #[derive(Clone)]
+        enum Msg {
+            Reset,
+        }
+        struct Controls;
+        impl Program for Controls {
+            type Model = (f64, Option<f64>);
+            type Msg = Msg;
+
+            fn update(model: &mut Self::Model, msg: Msg) -> Task<Msg> {
+                match msg {
+                    Msg::Reset => model.0 = 50.0,
+                }
+                Task::none()
+            }
+
+            fn view((value, submitted): &mut Self::Model, ui: &mut Ui<'_, Msg>) {
+                if ui.button("Submit") {
+                    *submitted = Some(*value);
+                }
+                ui.add(irui_frontends::widget::Button::new("Reset").on_press(Msg::Reset));
+                ui.drag_value(value, 10.0, 100.0, 5.0, "", Style::default());
+            }
+        }
+
+        let mut app = App::<Controls>::new((25.0, None), Size::new(200.0, 120.0));
+        app.frame(&FrameInput::default());
+        let nodes = app.accessibility_tree();
+        let slider = nodes
+            .iter()
+            .find(|node| node.role == irui_core::tree::AccessRole::Slider)
+            .unwrap()
+            .id;
+        let id_for = |label| nodes.iter().find(|node| node.label == label).unwrap().id;
+        let submit = id_for("Submit");
+        let reset = id_for("Reset");
+        let event = |id, action, data| {
+            RunnerEvent::A11y(accesskit_winit::Event {
+                window_id: winit::window::WindowId::dummy(),
+                window_event: accesskit_winit::WindowEvent::ActionRequested(ActionRequest {
+                    action,
+                    data,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(id),
+                }),
+            })
+        };
+        let mut extras = RunnerExtras::default();
+        let mut input = WinitInput::default();
+        for (requests, expected_values) in [
+            (
+                [(Action::Increment, None), (Action::Increment, None)],
+                [30.0, 35.0],
+            ),
+            (
+                [
+                    (Action::SetValue, Some(ActionData::NumericValue(43.0))),
+                    (Action::Increment, None),
+                ],
+                [45.0, 50.0],
+            ),
+        ] {
+            for (action, data) in requests {
+                assert!(extras.on_user_event(event(slider, action, data), Some(&mut app)));
+            }
+            for expected in expected_values {
+                assert!(extras.wake_deadline(None).is_some());
+                app.frame(&extras.take_frame(&mut input, &app));
+                assert_eq!(app.model, (expected, None));
+            }
+            assert!(extras.wake_deadline(None).is_none());
+        }
+
+        let edit = event(
+            slider,
+            Action::SetValue,
+            Some(ActionData::NumericValue(63.0)),
+        );
+        assert!(extras.on_user_event(edit, Some(&mut app)));
+        assert!(extras.on_user_event(event(submit, Action::Click, None), Some(&mut app)));
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (65.0, None));
+        assert!(extras.wake_deadline(None).is_some());
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (65.0, Some(65.0)));
+        assert!(extras.wake_deadline(None).is_none());
+
+        app.model = (25.0, None);
+        app.frame(&FrameInput::default());
+        assert!(extras.on_user_event(event(reset, Action::Click, None), Some(&mut app)));
+        assert!(extras.on_user_event(event(slider, Action::Increment, None), Some(&mut app)));
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (50.0, None));
+        assert!(app.wake_deadline().is_some());
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (50.0, None), "settle before applying Increment");
+        assert!(extras.wake_deadline(app.wake_deadline()).is_some());
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (55.0, None));
+        assert!(extras.wake_deadline(None).is_none());
+    }
 
     #[test]
     fn present_retry_and_damage_copy() {

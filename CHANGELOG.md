@@ -169,6 +169,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   highlights) and bounded `FrameHistory` / `FrameSample` profiler ring in
   `irui-core` (`no_std`).
 
+- `SessionRecorder` and `RecordedStep` in `irui-frontends::recorder` for
+  exporting interaction sessions to `irui inspect --trace` JSON, Rust
+  `TestHarness` tests, and Maestro-style YAML flows.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

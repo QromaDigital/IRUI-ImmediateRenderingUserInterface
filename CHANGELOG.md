@@ -55,6 +55,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `uikit` features, so those parts no longer need their own crates listed. With
   all features on Linux, linking needs libgtk-4.
 
+
+- `irui-autoupdate`: `HttpFetchConfig` and `HttpFetch::with_config` let callers
+  set request timeouts, extra headers (e.g. `Authorization`), and an HTTP/HTTPS
+  proxy. Appcast parsing now reads optional `sparkle:expiresAt`/`irui:expiresAt`,
+  `sparkle:rolloutPercent`/`irui:rolloutPercent`, and `irui:minVersion`.
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 
@@ -81,6 +86,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 - A deeply nested view no longer overflows the stack and closes the app.
   Containers past 100 levels are laid out flat in the 100th.
+
+- `irui-autoupdate`: feed and appcast URLs whose file name is empty, `.`, `..`,
+  or contains path separators/control characters are now rejected with
+  `ManifestError::InvalidFileName`. Resumed HTTP 206 downloads verify that
+  `Content-Range` starts at the existing partial length before appending.
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`
   (`5.15.1 -> 5.15.2`), and `zvariant_utils` (`4.2.1`) in `Cargo.lock` to clear

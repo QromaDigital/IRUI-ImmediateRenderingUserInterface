@@ -87,6 +87,8 @@ pub enum UpdateBannerAction {
     Install,
     /// User clicked the **Restart now** button.
     Restart,
+    /// User clicked **Retry check** after a mandatory update failed.
+    Retry,
     /// User clicked the **Dismiss** button.
     Dismiss,
 }
@@ -226,6 +228,7 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
         ),
     };
 
+    let show_retry = is_required && matches!(status, UpdateBannerStatus::Failed { .. });
     let show_dismiss = show_dismiss && !is_required;
     let mut action = UpdateBannerAction::None;
     let container_style = Style::default()
@@ -260,6 +263,11 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
                             && ui.add(Button::new("Restart now").focusable(true)).clicked()
                         {
                             action = UpdateBannerAction::Restart;
+                        }
+                        if show_retry
+                            && ui.add(Button::new("Retry check").focusable(true)).clicked()
+                        {
+                            action = UpdateBannerAction::Retry;
                         }
                         if show_dismiss && ui.add(Button::new("Dismiss").focusable(true)).clicked()
                         {

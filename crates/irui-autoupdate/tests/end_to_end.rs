@@ -642,7 +642,7 @@ fn unsupported_download_limits_fail_before_fetching_an_artifact() {
 
 #[cfg(feature = "delta")]
 #[test]
-fn verified_multi_hop_download_uses_intermediate_release_and_falls_back_on_corruption() {
+fn verified_multi_hop_download_falls_back_for_corrupt_or_revoked_hops() {
     let dir = tempfile::tempdir().unwrap();
     let keys = KeySet::generate();
     let old = vec![0x11; 32768];
@@ -677,8 +677,16 @@ fn verified_multi_hop_download_uses_intermediate_release_and_falls_back_on_corru
     };
     let (intermediate, first_patch) = make_hop("1.0.0", "2.0.0", &old, &middle);
     let (release, last_patch) = make_hop("2.0.0", "3.0.0", &middle, &latest);
-    for corrupt in [false, true] {
-        let exe = dir.path().join(format!("{corrupt}.exe"));
+    for (case, corrupt, revoked) in [
+        ("verified", false, false),
+        ("corrupt", true, false),
+        ("revoked", false, true),
+    ] {
+        let exe = dir.path().join(format!("{case}.exe"));
+        let mut release = release.clone();
+        if revoked {
+            release.revoked_versions.push(intermediate.version.clone());
+        }
         fs::write(&exe, &old).unwrap();
         let mut config = UpdaterConfig::new(
             vec![keys.public_line.clone()],
@@ -701,6 +709,9 @@ fn verified_multi_hop_download_uses_intermediate_release_and_falls_back_on_corru
             Installed::Swapped
         );
         assert_eq!(fs::read(exe).unwrap(), latest);
-        assert_eq!(hits.lock().unwrap().contains(&release.url), corrupt);
+        let hits = hits.lock().unwrap();
+        assert_eq!(hits.contains(&release.url), corrupt || revoked);
+        assert_eq!(hits.contains(&intermediate.deltas[0].url), !revoked);
+        assert_eq!(hits.contains(&release.deltas[0].url), !revoked);
     }
 }

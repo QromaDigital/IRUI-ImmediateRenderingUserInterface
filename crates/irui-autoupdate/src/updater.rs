@@ -540,7 +540,9 @@ impl<F: Fetch> Updater<F> {
         let mut edges = Vec::new();
         for owner in releases {
             // Apply expiry, revocation and policy checks to intermediate versions too.
-            if self.check_release_allowed(owner).is_err() {
+            if release.revoked_versions.contains(&owner.version)
+                || self.check_release_allowed(owner).is_err()
+            {
                 continue;
             }
             for patch in &owner.deltas {

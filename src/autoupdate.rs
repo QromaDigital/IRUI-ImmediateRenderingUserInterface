@@ -279,6 +279,7 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
         match action {
             UpdateBannerAction::None => None,
             UpdateBannerAction::Dismiss => Some(UpdateMsg::Dismiss),
+            UpdateBannerAction::Retry => Some(UpdateMsg::CheckNow),
             UpdateBannerAction::Restart => Some(UpdateMsg::Restart),
             UpdateBannerAction::Install => match &self.status {
                 UpdateStatus::Available(release) => Some(UpdateMsg::Install(release.clone())),
@@ -922,6 +923,7 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
     pub fn handle_action(&self, action: UpdateBannerAction) {
         match action {
             UpdateBannerAction::None => {}
+            UpdateBannerAction::Retry => self.check(true),
             UpdateBannerAction::Dismiss => {
                 if self.update_required() {
                     return;
@@ -1100,7 +1102,7 @@ mod tests {
         assert_eq!(h.app.model.status(), UpdateStatus::Idle);
     }
     #[test]
-    fn scheduled_controller_respects_snooze_backoff_and_mandatory_dismissal() {
+    fn scheduled_controller_respects_snooze_and_offers_mandatory_retry() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = UpdaterConfig::new(
             vec![],
@@ -1139,6 +1141,26 @@ mod tests {
         assert_eq!(controller.status, UpdateStatus::Failed("mandatory".into()));
         let mut harness = TestHarness::<ElmDemo>::new(controller, Size::new(640.0, 240.0));
         assert!(!harness.click_text("Dismiss"));
+        assert!(harness.click_text("Retry check"));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while harness.app.model.status() != UpdateStatus::UpToDate && Instant::now() < deadline {
+            harness.app.run_effects();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(harness.app.model.status(), UpdateStatus::UpToDate);
+        assert!(harness.app.model.update_required());
+
+        let mut cfg = harness.app.model.updater.config.clone();
+        cfg.check_interval_secs = None;
+        let (handle, _) = ImmediateUpdater::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+        handle.status.lock().unwrap().status = UpdateStatus::Failed("offline".into());
+        handle.handle_action(UpdateBannerAction::Retry);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while handle.status() == UpdateStatus::Checking && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(handle.status(), UpdateStatus::UpToDate);
+        assert!(handle.update_required());
     }
 
     #[test]

@@ -49,16 +49,22 @@ pub(crate) struct LoopStep {
     pub deadline: Option<Instant>,
 }
 
+pub(crate) enum StopReason {
+    Clean,
+    Failed,
+}
+
 struct State {
     pump: Box<dyn FnMut() -> Result<LoopStep, HostError>>,
-    stop: Box<dyn FnMut()>,
+    stop: Box<dyn FnMut(StopReason)>,
     error: Option<HostError>,
     timer: *mut c_void,
     running: bool,
 }
 
 unsafe extern "C" fn observe(_: *mut c_void, _: usize, info: *mut c_void) {
-    // SAFETY: AppleLoop keeps the boxed State stable until observer/timer removal.
+    // SAFETY: AppleLoop keeps the boxed State stable until observer removal.
+    // Core Foundation skips observers already firing when a nested loop runs.
     let state = unsafe { &mut *info.cast::<State>() };
     if !state.running {
         return;
@@ -86,13 +92,13 @@ unsafe extern "C" fn observe(_: *mut c_void, _: usize, info: *mut c_void) {
         }
         Ok(_) => {
             state.running = false;
-            (state.stop)();
+            (state.stop)(StopReason::Clean);
         }
         Err(error) => {
             eprintln!("irui native host: {error}");
             state.error = Some(error);
             state.running = false;
-            (state.stop)();
+            (state.stop)(StopReason::Failed);
         }
     }
 }
@@ -113,7 +119,7 @@ pub(crate) struct AppleLoop {
 impl AppleLoop {
     pub fn install(
         pump: impl FnMut() -> Result<LoopStep, HostError> + 'static,
-        stop: impl FnMut() + 'static,
+        stop: impl FnMut(StopReason) + 'static,
     ) -> Result<Self, HostError> {
         if objc2::MainThreadMarker::new().is_none() {
             return Err(HostError::Runtime(

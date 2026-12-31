@@ -59,6 +59,7 @@ pub struct NativeApp<P: Program, H: ControlHost> {
     /// Independent application model, effects and accessibility tree.
     pub app: App<P>,
     projector: Projector<H>,
+    native_focus: Option<NodeId>,
     woke: Arc<AtomicBool>,
     wake: Arc<dyn Fn() + Send + Sync>,
     #[cfg(feature = "automation")]
@@ -92,6 +93,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         let mut native = Self {
             app,
             projector: Projector::new(host, (size.w, size.h)),
+            native_focus: None,
             woke,
             wake: callback,
             #[cfg(feature = "automation")]
@@ -126,12 +128,14 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
             self.app.resize(size);
         }
         let focus = host.focused_node();
+        let focus_changed = std::mem::replace(&mut self.native_focus, focus) != focus;
         self.app.set_focus_by_id(focus);
         let due = self
             .app
             .wake_deadline()
             .is_some_and(|deadline| deadline <= std::time::Instant::now());
-        let mut changed = resized || self.woke.swap(false, Ordering::AcqRel) || due;
+        let woke = self.woke.swap(false, Ordering::AcqRel);
+        let mut changed = resized || focus_changed || woke || due;
         let mut frames = 0;
         for _ in 0..MAX_PENDING {
             let host = self.projector.host();
@@ -216,15 +220,20 @@ mod tests {
             ui.label(format!("Count {}", model.count));
             ui.memo(1, 0, |ui| {
                 ui.password_input(&mut model.text, "Placeholder", Default::default());
+                if ui.last_focused() {
+                    ui.label("Native focus is active");
+                }
             });
+            ui.text_input(&mut String::new(), "Second field", Default::default());
         }
     }
     struct Host {
         size: Size,
         events: ControlEvents,
-        masked: bool,
+        masked: std::collections::BTreeMap<NodeId, bool>,
         values: std::collections::BTreeMap<NodeId, String>,
         is_open: bool,
+        focus: Option<NodeId>,
     }
     impl NativeHost for Host {
         fn upsert(&mut self, _: &irui_core::tree::NodeSnapshot) {}
@@ -238,7 +247,7 @@ mod tests {
             self.is_open
         }
         fn focused_node(&self) -> Option<NodeId> {
-            None
+            self.focus
         }
         fn next_click(&mut self) -> Option<NodeId> {
             self.events.next_click()
@@ -258,8 +267,8 @@ mod tests {
         fn has_pending_edit(&self, id: NodeId) -> bool {
             self.events.has_pending_edit(id)
         }
-        fn set_text_masked(&mut self, _: NodeId, masked: bool) -> bool {
-            self.masked = masked;
+        fn set_text_masked(&mut self, id: NodeId, masked: bool) -> bool {
+            self.masked.insert(id, masked);
             true
         }
         fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
@@ -274,9 +283,10 @@ mod tests {
         let host = Host {
             size,
             events: ControlEvents::default(),
-            masked: false,
+            masked: Default::default(),
             values: Default::default(),
             is_open: true,
+            focus: None,
         };
         let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let wake_count = wakes.clone();
@@ -310,7 +320,29 @@ mod tests {
             .find(|node| node.role == irui_core::tree::AccessRole::TextInput)
             .unwrap()
             .id;
-        assert!(native.host().masked);
+        native.host().focus = Some(field);
+        native.pump().unwrap();
+        assert!(native
+            .app
+            .arena_snapshot()
+            .iter()
+            .any(|node| node.text == "Native focus is active"));
+        let frames = native.app.stats.frames;
+        native.pump().unwrap();
+        assert_eq!(native.app.stats.frames, frames);
+        let second = nodes
+            .iter()
+            .find(|node| node.label == "Second field")
+            .unwrap()
+            .id;
+        native.host().focus = Some(second);
+        native.pump().unwrap();
+        assert!(!native
+            .app
+            .arena_snapshot()
+            .iter()
+            .any(|node| node.text == "Native focus is active"));
+        assert!(native.host().masked[&field]);
         assert_eq!(native.host().values[&field], "secret");
         assert_eq!(
             native

@@ -309,7 +309,7 @@ objc2::define_class!(
 /// lifecycle and suspension; call once on the process main thread, in an app
 /// bundle without a separate UIScene delegate. Existing scene-based apps can
 /// embed UIKitHost through native_app::NativeApp instead. A failure inside the
-/// UIKit launch callback is logged and exits the process with status 1.
+/// UIKit launch callback or a later pump is logged and exits the process with status 1.
 /// The standalone window uses the device screen bounds instead of the requested size.
 pub fn run<P: irui_frontends::ui::Program + 'static>(
     model: P::Model,
@@ -361,7 +361,12 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
                         },
                     })
                 },
-                move || window.setHidden(true),
+                move |reason| {
+                    if matches!(reason, crate::apple_loop::StopReason::Failed) {
+                        std::process::exit(1);
+                    }
+                    window.setHidden(true);
+                },
             )
         }))
     });

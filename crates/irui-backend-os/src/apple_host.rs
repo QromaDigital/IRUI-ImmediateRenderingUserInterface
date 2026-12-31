@@ -450,7 +450,7 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
                 },
             })
         },
-        move || {
+        move |_| {
             stop.stop(None);
             // AppKit checks its stop flag after dispatching an event.
             if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(

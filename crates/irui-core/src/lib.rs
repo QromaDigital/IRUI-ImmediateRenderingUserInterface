@@ -39,6 +39,7 @@ pub mod input_filter;
 pub mod key;
 pub mod keymap;
 pub mod render;
+pub mod rich_text;
 #[cfg(feature = "std")]
 pub mod shared_signal;
 pub mod ring;
@@ -76,6 +77,7 @@ pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
 };
+pub use rich_text::{truncate_end, truncate_middle, RichText, SpanStyle, TextSpan};
 #[cfg(feature = "std")]
 pub use shared_signal::SharedSignal;
 pub use ring::RingBuffer;

@@ -179,6 +179,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   (`inspect_swap_target`, `execute_recovery`) and lowest-byte multi-version
   delta chain planning (`plan_delta_chain`) (`D45`, `D48`).
 
+- `RichText`, `TextSpan`, and `SpanStyle` rich-text span model plus
+  Unicode-safe `truncate_end` and `truncate_middle` helpers in `irui-core`
+  (`no_std`, `W42`, `W44`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

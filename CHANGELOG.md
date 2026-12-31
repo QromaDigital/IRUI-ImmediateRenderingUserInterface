@@ -313,6 +313,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   hidden text fields can opt into preserving undo history without breaking the
   legacy default (`A13`).
 
+- `docs/adr/0005-text-engine-strategy.md`: documents keeping `cosmic-text` as
+  default and evaluating `parley` + `fontique` behind an optional feature.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

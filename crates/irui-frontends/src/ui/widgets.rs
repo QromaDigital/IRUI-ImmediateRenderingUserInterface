@@ -75,6 +75,7 @@ pub(crate) struct WidgetState {
     clip_stack: Vec<Rect>,
     /// Tab-focusable widgets that do not steal text-input focus when clicked.
     pub(crate) passive_focusables: Vec<NodeId>,
+    pub(crate) suppress_autofocus: bool,
     /// The floating subtrees being built, outermost first.
     floating_layers: Vec<NodeId>,
     pub(super) previous_modal: Option<NodeId>,

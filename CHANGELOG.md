@@ -266,6 +266,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `ImageFit` (`Fill`, `Contain`, `Cover`, `compute_rect`) and
   `Ui::image_with_alt` for accessible image descriptions.
 
+- Accessibility preferences `A11yPrefs` (`reduced_motion`, `high_contrast`,
+  `text_scale`, `scaled_font_size`) and focus helpers `Ui::request_focus_last`
+  and `Ui::focus_clear`.
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

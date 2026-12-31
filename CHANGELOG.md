@@ -191,6 +191,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `DismissableLayerStack`, `PressState` / `PressSource`, and
   `OperatorRegistry` with macro recording.
 
+- `irui-core::tile_layout` (`no_std`): n-ary `TileTree` docking layout model,
+  `NineSlice` image slicing, and `ArenaBudget` static memory precomputation.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

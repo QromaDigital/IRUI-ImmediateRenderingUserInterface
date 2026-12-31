@@ -32,6 +32,7 @@ pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 
 mod widgets;
 use irui_core::theme::Theme;
+pub use widgets::required_error;
 pub use widgets::ScrollAreaState;
 
 /// Persistent position and focus for one fixed-height [virtual scroll list](Ui::virtual_scroll).
@@ -566,6 +567,7 @@ struct RegionEntry {
     // Zero means the cache owns the nodes. Otherwise the range belongs to this arena epoch.
     capture_epoch: u64,
     viewport: Option<Size>,
+    theme: Theme,
     last_frame: u64,
     capture_idx: u32,
     capture_len: u32,
@@ -834,6 +836,25 @@ impl Segmenter for Seg {
         #[cfg(not(feature = "grapheme"))]
         irui_core::text_edit::CharSegmenter.next(text, at)
     }
+}
+
+/// One `•` per character, for password fields (3 bytes each in UTF-8).
+fn mask_chars(s: &str) -> String {
+    "•".repeat(s.chars().count())
+}
+
+/// Byte offset of `byte` in `real` expressed in its masked drawing.
+fn mask_byte(real: &str, byte: usize) -> usize {
+    real[..byte.min(real.len())].chars().count() * "•".len()
+}
+
+/// Char index of `drawn` (a masked drawing of `real`) as a byte offset in
+/// `real`.
+fn unmask_byte(real: &str, drawn: &str) -> usize {
+    let n = drawn.chars().count();
+    real.char_indices()
+        .nth(n)
+        .map_or(real.len(), |(byte, _)| byte)
 }
 
 /// Measures field text exactly like the scene builder does.
@@ -1439,6 +1460,7 @@ impl<'a, M> Ui<'a, M> {
     /// A checkbox that flips `v` when clicked. Returns `true` on the frame it changes.
     ///
     /// The value comes first and the label second, as in egui (changed in 0.2).
+    /// It takes keyboard focus (Tab) and flips on Space/Enter.
     #[track_caller]
     pub fn checkbox(&mut self, v: &mut bool, text: impl AsRef<str>) -> bool {
         self.checkbox_styled(v, text.as_ref(), Style::default())
@@ -1446,12 +1468,39 @@ impl<'a, M> Ui<'a, M> {
     /// A styled checkbox that flips `v` when clicked.
     #[track_caller]
     pub fn checkbox_styled(&mut self, v: &mut bool, text: impl AsRef<str>, s: Style) -> bool {
+        self.checkbox_impl(v, text.as_ref(), s, true)
+    }
+    /// A checkbox that cannot be changed while `enabled` is false: it is
+    /// greyed out, left out of the Tab ring, and exported as disabled to
+    /// assistive technology. Returns `true` on the frame it changes.
+    #[track_caller]
+    pub fn checkbox_enabled(&mut self, v: &mut bool, text: impl AsRef<str>, enabled: bool) -> bool {
+        self.checkbox_impl(v, text.as_ref(), Style::default(), enabled)
+    }
+    #[track_caller]
+    fn checkbox_impl(&mut self, v: &mut bool, text: &str, s: Style, enabled: bool) -> bool {
+        let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Checkbox);
-        let hit = self.activated(id);
+        // `key_activated` registers the widget in the Tab ring, so it must
+        // only run while enabled.
+        let hit = enabled && (self.activated(id) | self.key_activated(id));
         if hit {
             *v = !*v;
         }
-        self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, *v);
+        let s = if enabled {
+            s
+        } else {
+            let bg = t.disabled_fill(s.bg.unwrap_or(t.control));
+            let border = t.disabled_fill(s.border.unwrap_or(t.accent));
+            let fg = t.disabled_fill(if s.fg == Style::DEFAULT_FG {
+                t.text
+            } else {
+                s.fg
+            });
+            s.bg(bg).border(border).fg(fg)
+        };
+        let idx = self.push_node(Kind::Checkbox, text, s, 0.0, *v);
+        self.arena.get_mut(idx).set_disabled(!enabled);
         hit
     }
     /// A label bound to `sig`: when the signal changes, only this label repaints.
@@ -1492,18 +1541,31 @@ impl<'a, M> Ui<'a, M> {
     /// A checkbox bound to `sig`. Returns `true` on the frame it is clicked.
     #[track_caller]
     pub fn checkbox_signal(&mut self, text: impl AsRef<str>, sig: &Signal<bool>) -> bool {
+        self.checkbox_signal_enabled(text.as_ref(), sig, true)
+    }
+    /// A checkbox bound to `sig` that cannot change while `enabled` is false.
+    #[track_caller]
+    pub fn checkbox_signal_enabled(
+        &mut self,
+        text: impl AsRef<str>,
+        sig: &Signal<bool>,
+        enabled: bool,
+    ) -> bool {
+        let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Checkbox);
-        let hit = self.activated(id);
+        let hit = enabled && (self.activated(id) | self.key_activated(id));
         if hit {
             sig.set(!sig.peek());
         }
-        self.push_node(
-            Kind::Checkbox,
-            text.as_ref(),
-            Style::default(),
-            0.0,
-            sig.peek(),
-        );
+        let mut s = Style::default();
+        if !enabled {
+            s = s
+                .bg(t.disabled_fill(t.control))
+                .border(t.disabled_fill(t.accent))
+                .fg(t.disabled_fill(t.text));
+        }
+        let idx = self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, sig.peek());
+        self.arena.get_mut(idx).set_disabled(!enabled);
         self.bindings.push((id, BoundValue::Bool(sig.clone())));
         hit
     }
@@ -1523,12 +1585,27 @@ impl<'a, M> Ui<'a, M> {
     /// Determinate progress bar: `fraction` is clamped to 0..1 and fed
     /// through the node value, so changes damage exactly the bar.
     pub fn progress(&mut self, frac: f64, s: Style) {
+        // NaN never equals itself, so it would damage the bar every frame.
+        let frac = if frac.is_nan() { 0.0 } else { frac };
         self.push_node(Kind::Progress, "", s, frac.clamp(0.0, 1.0), false);
     }
     /// A multi-line text editor over `ed`, showing `ph` when empty. Returns `true` when the text or cursor changes.
     #[track_caller]
     pub fn text_editor(&mut self, ed: &mut TextEditor, ph: &str, s: Style) -> bool {
         self.edit_widget(ed, ph, s)
+    }
+    /// A [`text_editor`](Self::text_editor) that cannot be edited while
+    /// `enabled` is false.
+    #[track_caller]
+    pub fn text_editor_enabled(
+        &mut self,
+        ed: &mut TextEditor,
+        ph: &str,
+        s: Style,
+        enabled: bool,
+    ) -> bool {
+        let (changed, moved) = self.edit_field(ed, ph, s, false, enabled);
+        changed || moved
     }
     /// A multi-line editor over a rope buffer, for large documents.
     #[cfg(feature = "rope")]
@@ -1544,7 +1621,19 @@ impl<'a, M> Ui<'a, M> {
     /// A multi-line text field over `buf`. Returns `true` when it changes.
     #[track_caller]
     pub fn text_area(&mut self, buf: &mut String, ph: &str, s: Style) -> bool {
-        self.edit_field(&mut Area(buf), ph, s).0
+        self.edit_field(&mut Area(buf), ph, s, false, true).0
+    }
+    /// A multi-line text field that cannot be edited while `enabled` is
+    /// false: greyed out, out of the Tab ring, exported as disabled.
+    #[track_caller]
+    pub fn text_area_enabled(
+        &mut self,
+        buf: &mut String,
+        ph: &str,
+        s: Style,
+        enabled: bool,
+    ) -> bool {
+        self.edit_field(&mut Area(buf), ph, s, false, enabled).0
     }
 
     /// Register a widget in the Tab focus ring without stealing initial focus
@@ -1612,11 +1701,18 @@ impl<'a, M> Ui<'a, M> {
             let top = self.stack.last().unwrap();
             (top.arena_idx, top.parent_id)
         };
-        let id = mix_u64(
+        let base_id = mix_u64(
             mix_u64(pid, Kind::Container as u64 + 1),
             (key ^ 0x4d45_4d4f) ^ 0x4b45_795f,
         );
-        let existing_slot = self.memo.lookup_slot(id);
+        // A key used twice under one parent must still give two node ids.
+        let (mut id, mut repeat) = (base_id, 0);
+        let mut existing_slot = self.memo.lookup_slot(id);
+        while existing_slot.is_some_and(|s| self.memo.entries[s].last_frame == self.memo.frame) {
+            repeat += 1;
+            id = mix_u64(base_id, repeat);
+            existing_slot = self.memo.lookup_slot(id);
+        }
         let cur_epoch = if let Some(slot) = existing_slot {
             let (reusable, cur_epoch) = self.region_reusable_slot(slot, inputs);
             if reusable {
@@ -1647,6 +1743,8 @@ impl<'a, M> Ui<'a, M> {
             self.motions.len(),
         );
         let customs_before = self.customs.len();
+        let floating_before = self.ext.floating.len();
+        let theme = self.ext.theme;
         let is_top_level = self.allow_lazy_memo && self.region_depth == 0;
         let try_unwrap = self.next_key.is_none()
             && self.next_motion.is_none()
@@ -1662,7 +1760,9 @@ impl<'a, M> Ui<'a, M> {
         let track_start = enter_track();
         let (idx, unwrapped, contiguous) = self.build_region(parent_idx, id, key, try_unwrap, f);
         self.region_depth -= 1;
-        let cacheable = self.customs.len() == customs_before;
+        // Floating subtrees and custom widgets are not replayed.
+        let cacheable =
+            self.customs.len() == customs_before && self.ext.floating.len() == floating_before;
         let frame = self.memo.frame;
         let node_len = self.arena.alive() - idx;
         // Top-level contiguous regions defer node/rect cloning until their first
@@ -1686,6 +1786,7 @@ impl<'a, M> Ui<'a, M> {
         entry.inputs = inputs;
         entry.checked_epoch = cur_epoch;
         entry.viewport = self.viewport;
+        entry.theme = theme;
         entry.cacheable = cacheable;
         entry.unwrapped = unwrapped;
         entry.lazy_root = None;
@@ -1864,7 +1965,12 @@ impl<'a, M> Ui<'a, M> {
     fn region_reusable_slot(&self, slot: usize, inputs: u64) -> (bool, u64) {
         let e = &self.memo.entries[slot];
         let (cur_epoch, deps_dirty) = check_memo_deps(e.checked_epoch, e.deps.as_slice());
-        if deps_dirty || !e.cacheable || e.inputs != inputs || e.viewport != self.viewport {
+        if deps_dirty
+            || !e.cacheable
+            || e.inputs != inputs
+            || e.viewport != self.viewport
+            || e.theme != self.ext.theme
+        {
             return (false, cur_epoch);
         }
         let has_prev_capture = e.capture_epoch != 0;
@@ -2260,28 +2366,72 @@ impl<'a, M> Ui<'a, M> {
     }
 
     /// Returns (changed, new_value 0..1).
+    ///
+    /// The slider joins the Tab ring without stealing initial focus; while
+    /// focused, Left/Down and Right/Up step by 0.05, PageUp/PageDown by
+    /// 0.25, and Home/End jump to the ends.
     #[track_caller]
     pub fn slider(&mut self, value: f64, style: Style) -> (bool, f64) {
+        self.slider_impl(value, style, true)
+    }
+    /// A slider that cannot move while `enabled` is false: its fill is
+    /// greyed out, it leaves the Tab ring, and it is exported as disabled.
+    #[track_caller]
+    pub fn slider_enabled(&mut self, value: f64, style: Style, enabled: bool) -> (bool, f64) {
+        self.slider_impl(value, style, enabled)
+    }
+    #[track_caller]
+    fn slider_impl(&mut self, value: f64, style: Style, enabled: bool) -> (bool, f64) {
+        let t = self.ext.theme;
+        // NaN never equals itself, so a bound signal would change every frame.
+        let value = if value.is_nan() { 0.0 } else { value };
         let (mut v, mut changed) = (value.clamp(0.0, 1.0), false);
-        if let Some((id, AccessValue::Number(nv))) = &self.input.access_value {
-            if *id == self.node_id_peek(Kind::Slider) && nv.is_finite() && !self.blocked_by_modal()
-            {
-                let nv = nv.clamp(0.0, 1.0);
-                changed = (nv - v).abs() > f64::EPSILON;
-                v = nv;
+        let id = self.node_id_peek(Kind::Slider);
+        let focused = enabled && self.focus_register_passive(id);
+        if enabled {
+            if self.focus_target == Some(id) && focused {
+                let target = match self.input.key {
+                    Some(KeyAction::Right | KeyAction::Up) => Some(v + 0.05),
+                    Some(KeyAction::Left | KeyAction::Down) => Some(v - 0.05),
+                    Some(KeyAction::PageUp) => Some(v + 0.25),
+                    Some(KeyAction::PageDown) => Some(v - 0.25),
+                    Some(KeyAction::Home) => Some(0.0),
+                    Some(KeyAction::End) => Some(1.0),
+                    _ => None,
+                };
+                if let Some(nv) = target {
+                    let nv = nv.clamp(0.0, 1.0);
+                    changed = (nv - v).abs() > f64::EPSILON;
+                    v = nv;
+                }
             }
-        } else if self.input.mouse_down {
-            let id = self.node_id_peek(Kind::Slider);
-            if let (Some(r), Some(m)) = (self.prev_rect(id), self.input.mouse) {
-                if r.inflate(6.0).contains(m) && !self.occluded(m) {
-                    let nv = ((m.x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
-                    if (nv - v).abs() > f64::EPSILON {
-                        (v, changed) = (nv, true);
+            if !changed {
+                if let Some((target, AccessValue::Number(nv))) = &self.input.access_value {
+                    if *target == id && nv.is_finite() && !self.blocked_by_modal() {
+                        let nv = nv.clamp(0.0, 1.0);
+                        changed = (nv - v).abs() > f64::EPSILON;
+                        v = nv;
+                    }
+                } else if self.input.mouse_down {
+                    if let (Some(r), Some(m)) = (self.prev_rect(id), self.input.mouse) {
+                        if r.inflate(6.0).contains(m) && !self.occluded(m) {
+                            let nv = ((m.x - r.x) / r.w.max(1.0)).clamp(0.0, 1.0) as f64;
+                            if (nv - v).abs() > f64::EPSILON {
+                                (v, changed) = (nv, true);
+                            }
+                        }
                     }
                 }
             }
         }
-        self.push_node(Kind::Slider, "", style, v, false);
+        let style = if enabled {
+            style
+        } else {
+            let bg = t.disabled_fill(style.bg.unwrap_or(t.accent));
+            style.bg(bg)
+        };
+        let idx = self.push_node(Kind::Slider, "", style, v, false);
+        self.arena.get_mut(idx).set_disabled(!enabled);
         (changed, v)
     }
 
@@ -2290,12 +2440,52 @@ impl<'a, M> Ui<'a, M> {
     /// when the text changed.
     #[track_caller]
     pub fn text_input(&mut self, buf: &mut String, placeholder: &str, style: Style) -> bool {
-        self.edit_field(buf, placeholder, style).0
+        self.edit_field(buf, placeholder, style, false, true).0
+    }
+
+    /// A [`text_input`](Self::text_input) that cannot be edited while
+    /// `enabled` is false: greyed out, out of the Tab ring, exported as
+    /// disabled to assistive technology.
+    #[track_caller]
+    pub fn text_input_enabled(
+        &mut self,
+        buf: &mut String,
+        placeholder: &str,
+        style: Style,
+        enabled: bool,
+    ) -> bool {
+        self.edit_field(buf, placeholder, style, false, enabled).0
+    }
+
+    /// A single-line password field over a `String`: the text is drawn as
+    /// one bullet per character (including IME composition), so neither the
+    /// scene nor the accessibility tree ever contains the real text. Editing
+    /// (caret, selection, paste, undo) works on the real buffer. Returns
+    /// `true` when the text changed.
+    #[track_caller]
+    pub fn password_input(&mut self, buf: &mut String, placeholder: &str, style: Style) -> bool {
+        self.edit_field(buf, placeholder, style, true, true).0
+    }
+
+    /// A password field whose masking can be toggled, e.g. by your own
+    /// "show password" checkbox: `shown` draws the real text like
+    /// [`text_input`](Self::text_input). While `enabled` is false the field
+    /// cannot be edited.
+    #[track_caller]
+    pub fn password_input_shown(
+        &mut self,
+        buf: &mut String,
+        placeholder: &str,
+        style: Style,
+        shown: bool,
+        enabled: bool,
+    ) -> bool {
+        self.edit_field(buf, placeholder, style, !shown, enabled).0
     }
 
     #[track_caller]
     fn edit_widget<B: EditTarget>(&mut self, buf: &mut B, placeholder: &str, style: Style) -> bool {
-        let (changed, moved) = self.edit_field(buf, placeholder, style);
+        let (changed, moved) = self.edit_field(buf, placeholder, style, false, true);
         changed || moved
     }
 
@@ -2368,15 +2558,21 @@ impl<'a, M> Ui<'a, M> {
 
     /// The shared text-field engine: pointer, keys, shortcuts, typed text,
     /// paste and IME go through one [`EditState`]. Returns (text changed,
-    /// caret or selection moved).
+    /// caret or selection moved). `masked` draws one bullet per character
+    /// without touching the real buffer; `enabled == false` leaves the
+    /// field out of the Tab ring and ignores all editing input.
     #[track_caller]
     fn edit_field<B: EditTarget>(
         &mut self,
         buf: &mut B,
         placeholder: &str,
         style: Style,
+        masked: bool,
+        enabled: bool,
     ) -> (bool, bool) {
-        struct FieldAdapter<'a, B>(&'a mut EditState, &'a mut B);
+        /// The last field is true for a masked password, which never reaches the
+        /// clipboard.
+        struct FieldAdapter<'a, B>(&'a mut EditState, &'a mut B, bool);
         impl<B: EditTarget> TextEditable for FieldAdapter<'_, B> {
             const MULTILINE_TYPED: bool = B::MULTILINE;
             const MULTILINE_PASTE: bool = B::MULTILINE;
@@ -2384,9 +2580,15 @@ impl<'a, M> Ui<'a, M> {
                 self.0.select_all(&self.1.text());
             }
             fn copy(&self) -> Option<String> {
+                if self.2 {
+                    return None;
+                }
                 self.0.selected_text(&self.1.text()).map(Into::into)
             }
             fn cut(&mut self) -> Option<String> {
+                if self.2 {
+                    return None;
+                }
                 self.0.cut(self.1)
             }
             fn undo(&mut self) -> bool {
@@ -2429,7 +2631,7 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         let id = self.node_id_peek(Kind::TextInput);
-        let focused = self.focus_register(id);
+        let focused = enabled && self.focus_register(id);
         let inp = self.input;
         let mut st = self.edit_states.remove(&id).unwrap_or_else(|| {
             let mut st = EditState::new(buf.caret().unwrap_or(usize::MAX));
@@ -2444,7 +2646,7 @@ impl<'a, M> Ui<'a, M> {
         let comp = inp.ime_composition.as_deref().filter(|s| !s.is_empty());
         let mut changed = false;
         if let Some((target, AccessValue::Text(value))) = &inp.access_value {
-            if *target == id && !self.blocked_by_modal() {
+            if enabled && *target == id && !self.blocked_by_modal() {
                 let value = sanitize(value, B::MULTILINE);
                 if buf.text() != value {
                     st.select_all(&buf.text());
@@ -2458,8 +2660,23 @@ impl<'a, M> Ui<'a, M> {
             if let (Some((m, dragging)), Some(r)) = (self.pointer_drag(id, prev), prev) {
                 let text = buf.text();
                 let measure = field_measure(self.text_cache, style.font_size);
-                let g = FieldGeom::new(r, &style, &text, Some(st.cursor()), &measure);
-                let at = g.hit(&text, m.x, m.y, &measure);
+                // Hit-test against what is drawn: bullets when masked. The
+                // hit is a char index in the drawing, mapped back to a byte
+                // offset in the real buffer for the EditState.
+                let drawn;
+                let (drawn_text, cursor_in_drawn) = if masked {
+                    drawn = mask_chars(&text);
+                    (drawn.as_str(), mask_byte(&text, st.cursor()))
+                } else {
+                    (text.as_ref(), st.cursor())
+                };
+                let g = FieldGeom::new(r, &style, drawn_text, Some(cursor_in_drawn), &measure);
+                let hit = g.hit(drawn_text, m.x, m.y, &measure);
+                let at = if masked {
+                    unmask_byte(&text, &drawn_text[..hit.min(drawn_text.len())])
+                } else {
+                    hit
+                };
                 if !dragging && inp.click_edge && inp.click_count >= 3 {
                     let range = if B::MULTILINE {
                         line_range(&text, at)
@@ -2474,7 +2691,7 @@ impl<'a, M> Ui<'a, M> {
                     st.set_cursor(&text, at, dragging || inp.mods.shift);
                 }
             }
-            changed |= self.handle_text_input(&mut FieldAdapter(&mut st, buf));
+            changed |= self.handle_text_input(&mut FieldAdapter(&mut st, buf, masked));
             buf.set_caret(st.cursor());
         }
         self.release_capture(id);
@@ -2502,18 +2719,55 @@ impl<'a, M> Ui<'a, M> {
             }
             (false, _) => (text, None),
         };
+        // The scene builder positions the caret in the drawn text, so a
+        // masked field's caret (and preedit range) must be converted into
+        // bullet coordinates; the real buffer keeps real offsets.
+        let (shown, caret) = if masked {
+            let drawn = mask_chars(&shown);
+            let caret = caret.map(|c| {
+                let conv = |byte: u32| mask_byte(&shown, byte as usize) as u32;
+                TextCaret {
+                    cursor: conv(c.cursor),
+                    anchor: conv(c.anchor),
+                    preedit_start: conv(c.preedit_start),
+                    preedit_end: conv(c.preedit_end),
+                    ..c
+                }
+            });
+            (std::borrow::Cow::Owned(drawn), caret)
+        } else {
+            (shown, caret)
+        };
         if let (Some(c), Some(r)) = (caret, prev) {
             let measure = field_measure(self.text_cache, style.font_size);
             let g = FieldGeom::new(r, &style, &shown, Some(c.cursor as usize), &measure);
             self.ime_area = Some(g.caret_rect(&shown, c.cursor as usize, &measure));
         }
-        let empty = shown.is_empty();
-        if empty {
-            let ph = style.fg(Color::from_hex(PLACEHOLDER_FG));
-            self.push_node(Kind::TextInput, placeholder, ph, 0.0, false);
+        let style = if enabled {
+            style
         } else {
-            self.push_node(Kind::TextInput, &shown, style, 0.0, false);
-        }
+            let t = self.ext.theme;
+            let bg = t.disabled_fill(style.bg.unwrap_or(t.field));
+            let border = t.disabled_fill(style.border.unwrap_or(t.border_strong));
+            let fg = t.disabled_fill(if style.fg == Style::DEFAULT_FG {
+                t.text_muted
+            } else {
+                style.fg
+            });
+            style.bg(bg).border(border).fg(fg)
+        };
+        let empty = shown.is_empty();
+        let idx = if empty {
+            let ph_fg = if enabled {
+                Color::from_hex(PLACEHOLDER_FG)
+            } else {
+                style.fg
+            };
+            self.push_node(Kind::TextInput, placeholder, style.fg(ph_fg), 0.0, false)
+        } else {
+            self.push_node(Kind::TextInput, &shown, style, 0.0, false)
+        };
+        self.arena.get_mut(idx).set_disabled(!enabled);
         self.set_caret(
             id,
             caret.map(|c| if empty { TextCaret::default() } else { c }),
@@ -5217,6 +5471,67 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(app.wake_deadline(), None);
+    }
+
+    #[test]
+    fn memo_reruns_for_a_new_theme_and_a_repeated_key_or_floating_child() {
+        struct Regions(bool, u32);
+        impl ImmediateApp for Regions {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.set_theme(if self.0 {
+                    Theme::light()
+                } else {
+                    Theme::dark()
+                });
+                let runs = &mut self.1;
+                ui.memo(1, 0, |ui| {
+                    *runs += 1;
+                    ui.label("first");
+                });
+                ui.memo(1, 0, |ui| ui.label("second"));
+                ui.memo(2, 0, |ui| {
+                    ui.floating(Point::new(5.0, 80.0), Style::default(), |ui| {
+                        ui.label("floating");
+                    });
+                });
+            }
+        }
+        let mut h =
+            TestHarness::<Immediate<Regions>>::new(Regions(false, 0), Size::new(200.0, 160.0));
+        h.frame(&FrameInput::default());
+        let runs = h.app.model.1;
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.1, runs, "unchanged regions are reused");
+
+        let ids: Vec<_> = h.app.arena_snapshot().iter().map(|n| n.id).collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "node ids repeat");
+        for text in ["first", "second", "floating"] {
+            assert!(h.app.find_rect(text).is_some(), "{text} is missing");
+        }
+
+        h.app.model.0 = true;
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.1, runs + 1, "the theme changed");
+    }
+
+    #[test]
+    fn a_nan_slider_or_progress_value_lets_the_app_idle() {
+        struct Meters(f64);
+        impl ImmediateApp for Meters {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                let (changed, value) = ui.slider(f64::NAN, Style::default());
+                assert!(!changed);
+                self.0 = value;
+                ui.progress(f64::NAN, Style::default());
+            }
+        }
+        let mut h = TestHarness::<Immediate<Meters>>::new(Meters(1.0), Size::new(200.0, 60.0));
+        h.frame(&FrameInput::default());
+        assert!(h.frame(&FrameInput::default()).skipped);
+        assert_eq!(h.app.model.0, 0.0);
     }
 
     #[cfg(feature = "grapheme")]

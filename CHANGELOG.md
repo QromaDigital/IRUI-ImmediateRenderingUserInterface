@@ -6,8 +6,31 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- `irui-core`: `register_wakeup_guard` returns a `WakeupGuard` that unregisters
+  a signal waker on drop so closed windows stop receiving notifications.
+- `irui-core`: `Style::fg_explicit` tracks when `Style::fg(...)` was called, so
+  themes preserve an explicit `Style::DEFAULT_FG` instead of treating it as unset.
+- Form widgets: password fields, number inputs, a form-field wrapper with help
+  and error text, a spinner, and disabled states. A masked password cannot be
+  copied or cut.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
+
+### Fixed
+
+- `irui-core`: dropping the last clone of a `Signal` recycles its version-table
+  slot with a bumped version (ABA-safe), keeping the table bounded to live signals.
+
+### Changed
+
+- `Theme::toggled` keeps custom corner radii, spacing, font sizes and text on
+  accent, not only a custom accent.
+- Cached `Ui::memo` regions rerun after a theme change, when they make a
+  floating subtree, and a key used twice gives two node ids.
+- A NaN slider or progress value draws as zero instead of repainting every
+  frame, and a number field with a reversed range no longer panics.
+- A panic inside `track` no longer leaves dependency recording on.
 
 ### Fixed
 

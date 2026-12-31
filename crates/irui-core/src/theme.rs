@@ -196,17 +196,33 @@ impl Theme {
         self.mode == ThemeMode::Dark
     }
 
-    /// The same theme in the other mode, keeping a custom accent.
+    /// The same theme in the other mode, keeping a custom accent, text on
+    /// accent, corner radii, spacing and font sizes. Colours that differ
+    /// between light and dark take the new mode's values.
     /// Handy for a light/dark toggle.
     pub fn toggled(&self) -> Self {
         let mode = match self.mode {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
+        let from = Self::for_mode(self.mode);
         let mut next = Self::for_mode(mode);
-        if self.accent != Self::for_mode(self.mode).accent {
-            next.accent = self.accent;
+        macro_rules! keep {
+            ($($token:ident),*) => {
+                $(if self.$token != from.$token {
+                    next.$token = self.$token;
+                })*
+            };
         }
+        keep!(accent, on_accent, radius_sm, radius_md, radius_lg);
+        keep!(
+            space_sm,
+            space_md,
+            space_lg,
+            font_size_sm,
+            font_size,
+            font_size_lg
+        );
         next
     }
 
@@ -226,12 +242,12 @@ impl Theme {
     /// Fill in what `style` leaves unset for a widget of `kind`.
     ///
     /// Only "unset" values change: `bg`/`border` that are `None`, and an
-    /// `fg` still equal to [`Style::DEFAULT_FG`]. Layout fields are never
-    /// touched. Sliders and progress bars read `border` as their track
-    /// color.
+    /// `fg` still equal to [`Style::DEFAULT_FG`] unless set via [`Style::fg`].
+    /// Layout fields are never touched. Sliders and progress bars read
+    /// `border` as their track color.
     #[inline]
     pub fn resolve(&self, kind: Kind, mut s: Style) -> Style {
-        if s.fg == Style::DEFAULT_FG {
+        if !s.fg_explicit && s.fg == Style::DEFAULT_FG {
             s.fg = if kind == Kind::Button {
                 self.on_accent
             } else {
@@ -317,6 +333,12 @@ mod tests {
         assert_eq!((s.bg, s.fg), (Some(red), red));
         let s = t.resolve(Kind::Button, Style::default());
         assert_eq!((s.bg, s.fg), (Some(t.accent), t.on_accent));
+        let explicit_default = t.resolve(Kind::Label, Style::default().fg(Style::DEFAULT_FG));
+        assert_eq!(explicit_default.fg, Style::DEFAULT_FG);
+        assert_ne!(
+            t.resolve(Kind::Label, Style::default()).fg,
+            Style::DEFAULT_FG
+        );
         let s = t.resolve(Kind::TextInput, Style::default());
         assert_eq!((s.bg, s.border), (Some(t.field), Some(t.border_strong)));
         let s = t.resolve(Kind::Slider, Style::default());
@@ -333,6 +355,14 @@ mod tests {
         }
         .toggled();
         assert_eq!((t.mode, t.accent), (ThemeMode::Light, purple));
+        let custom = Theme {
+            radius_md: 0.0,
+            font_size: 18.0,
+            ..Theme::dark()
+        }
+        .toggled();
+        assert_eq!((custom.radius_md, custom.font_size), (0.0, 18.0));
+        assert_eq!(custom.background, Theme::light().background);
         assert_eq!(Theme::light().toggled(), Theme::dark());
     }
 }

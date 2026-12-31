@@ -264,6 +264,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `irui-frontends::stubs`: `ClipboardStub`, `FileDialogStub` (`D17`), and
   bounded `DiagnosticLog` ring for MCP introspection (`D21`).
 
+- Integration test `crates/irui-core/tests/ime_and_layout_corpus.rs` covering
+  IME preedit/commit/cancel and multi-script UTF-8 wrap safety.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

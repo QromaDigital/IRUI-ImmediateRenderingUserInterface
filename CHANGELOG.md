@@ -304,6 +304,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `docs/MERGE_ORDER.md` (safe merge sequence for `#139`–`#281`) and
   `docs/NATIVE_OS_BACKENDS.md` (`irui-backend-os` platform/CI matrix).
 
+- `irui-core::window` (`no_std`): canonical multi-window API shape
+  (`WindowId`, `WindowConfig`, `WindowEntry`, `CloseDecision`, `WindowManager`)
+  (`D70`, `P20`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

@@ -59,6 +59,7 @@ pub mod text_edit;
 pub mod theme;
 pub mod tile_layout;
 pub mod tree;
+pub mod window;
 
 pub use anim::{Easing, Keyframes, RepaintScheduler, Spring};
 pub use audit::{
@@ -126,3 +127,4 @@ pub use tree::{
     arrange_ex, build_scene_ex, build_scene_ex_vp, capture_subtree, diff, diff_access_trees, hash_subtree, measure, measure_ex, AccessDiff, AccessInfo, AccessNode, AccessRole, CustomWidget, Damage, Kind, LayoutCache, Node, Retained, SpatialIndex, TextCaret, WidgetEvent, inspect_access_at,
     WidgetRegistry,
 };
+pub use window::{CloseDecision, WindowConfig, WindowEntry, WindowId, WindowManager};

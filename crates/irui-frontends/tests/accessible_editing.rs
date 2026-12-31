@@ -117,3 +117,31 @@ fn undo_survives_hiding_only_with_an_explicit_retention_policy() {
         assert_eq!(h.app.model.text, expected, "{policy:?}");
     }
 }
+
+#[test]
+fn numeric_accessibility_matches_the_display_and_recovers_nonfinite_models() {
+    let mut h = harness();
+    for (raw, expected, label) in [(43.0, 45.0, "45 kg"), (f64::NAN, 10.0, "10 kg")] {
+        h.app.model.number = raw;
+        h.frame(&FrameInput::default());
+        let node = h.get_by_role(AccessRole::Slider, label);
+        assert_eq!(node.value, Some(expected));
+        #[cfg(feature = "accesskit")]
+        {
+            let access_value = irui_frontends::extend::accesskit_widget_action(
+                &h.app,
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Increment,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: accesskit::NodeId(node.id),
+                    data: None,
+                },
+            );
+            h.frame(&FrameInput {
+                access_value,
+                ..Default::default()
+            });
+            assert_eq!(h.app.model.number, expected + 5.0);
+        }
+    }
+}

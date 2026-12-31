@@ -991,8 +991,12 @@ pub fn tree_json(nodes: &[AccessNode]) -> Value {
                 node["checked"] = checked.into();
             }
             if let Some((min, max, step)) = n.value_range {
-                node["value_min"] = min.into();
-                node["value_max"] = max.into();
+                if min.is_finite() {
+                    node["value_min"] = min.into();
+                }
+                if max.is_finite() {
+                    node["value_max"] = max.into();
+                }
                 node["value_step"] = step.into();
             }
             if let Some(value) = n.value {

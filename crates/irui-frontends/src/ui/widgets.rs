@@ -562,14 +562,22 @@ fn number_step(step: f64) -> f64 {
 /// `value` snapped to the `step` grid anchored at `lo`, clamped to `lo..=hi`.
 fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
     if !value.is_finite() {
-        return if lo.is_finite() { lo } else { 0.0 };
+        return if lo.is_finite() {
+            lo
+        } else {
+            0.0f64.max(lo).min(hi)
+        };
     }
     if value <= lo || value >= hi {
         return value.max(lo).min(hi);
     }
-    let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
+    let origin = if lo.is_finite() { lo } else { 0.0 };
+    let snapped = origin + ((value - origin) / number_step(step)).round() * number_step(step);
+    // Overflow in the grid calculation must not turn finite input infinite.
     // Not `clamp`, which panics on a reversed or NaN range.
-    snapped.max(lo).min(hi)
+    (if snapped.is_finite() { snapped } else { value })
+        .max(lo)
+        .min(hi)
 }
 
 /// Decimal places needed to write a grid component (capped at 10), so values
@@ -586,7 +594,13 @@ fn number_decimals(value: f64) -> u32 {
 
 fn format_number(value: f64, lo: f64, hi: f64, step: f64, suffix: &str) -> String {
     let value = snap_number(value, lo, hi, step);
-    let anchor = if value == hi { hi } else { lo };
+    let anchor = if value == hi && hi.is_finite() {
+        hi
+    } else if lo.is_finite() {
+        lo
+    } else {
+        0.0
+    };
     let decimals = number_decimals(step).max(number_decimals(anchor)) as usize;
     format!("{value:.decimals$}{suffix}")
 }
@@ -2033,7 +2047,8 @@ impl<M> Ui<'_, M> {
             );
         });
         self.set_access(id, AccessRole::Slider, text);
-        self.access_state.entry(id).or_default().numeric = Some((*value, lo, hi, step));
+        self.access_state.entry(id).or_default().numeric =
+            Some((snap_number(*value, lo, hi, step), lo, hi, step));
         changed
     }
 
@@ -6059,5 +6074,20 @@ mod tests {
             .expect("icon button");
         assert!(h.click_access(add.id));
         assert_eq!(h.app.model.icon_clicks, 1);
+    }
+    #[test]
+    fn number_snapping_keeps_unbounded_and_extreme_finite_input_finite() {
+        for (value, lo, hi, step) in [
+            (43.0, f64::NEG_INFINITY, f64::INFINITY, 1.0),
+            (1e308, f64::NEG_INFINITY, f64::INFINITY, 1e-300),
+            (1e308, -1e308, f64::INFINITY, 1.0),
+        ] {
+            assert_eq!(snap_number(value, lo, hi, step), value);
+        }
+        assert_eq!(snap_number(f64::NAN, f64::NEG_INFINITY, -10.0, 1.0), -10.0);
+        assert_eq!(
+            format_number(43.0, f64::NEG_INFINITY, f64::INFINITY, 1.0, ""),
+            "43"
+        );
     }
 }

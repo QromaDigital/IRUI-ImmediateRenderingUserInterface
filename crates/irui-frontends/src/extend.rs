@@ -76,8 +76,12 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode, scrollable: bool) -> acc
     if let Some(value) = n.value {
         node.set_numeric_value(value);
         let (min, max, step) = n.value_range.unwrap_or((0.0, 1.0, 0.05));
-        node.set_min_numeric_value(min);
-        node.set_max_numeric_value(max);
+        if min.is_finite() {
+            node.set_min_numeric_value(min);
+        }
+        if max.is_finite() {
+            node.set_max_numeric_value(max);
+        }
         node.set_numeric_value_step(step);
     }
     if let Some(expanded) = n.expanded {

@@ -990,8 +990,13 @@ mod tests {
         WM_GETFONT,
     };
 
+    // Showing another test window can deactivate the window whose focus is
+    // being checked. Keep every native window alive under the same lock.
+    static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn native_checkbox_edit_and_slider_bridge() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct BoolForm;
         impl Program for BoolForm {
             type Model = bool;
@@ -1140,6 +1145,7 @@ mod tests {
 
     #[test]
     fn win32_app_loop_drives_the_program_from_native_controls() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[derive(Default)]
         struct M {
             count: i32,
@@ -1311,6 +1317,7 @@ mod tests {
 
     #[test]
     fn native_focus_outside_app_ring_leaves_both_text_fields_unfocused() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut w = Win32App::<TextFields>::new(
             (String::new(), String::new()),
             "focus",
@@ -1326,6 +1333,7 @@ mod tests {
 
         for (target, expected) in [(Some(done), Some(button.id)), (None, None)] {
             let _ = unsafe { SetFocus(Some(edit)) };
+            assert_eq!(w.host().focused_node(), Some(second.id));
             assert!(w.pump(false));
             assert!(w
                 .app
@@ -1342,6 +1350,7 @@ mod tests {
 
     #[test]
     fn skipped_wake_frame_synchronizes_the_raw_password() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut w = Win32App::<TextFields>::new(
             (String::new(), "abc".into()),
             "password",
@@ -1372,6 +1381,7 @@ mod tests {
         use std::io::{BufRead, BufReader, Write};
         use std::time::Duration;
 
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut w = Win32App::<TextFields>::new(
             (String::new(), String::new()),
             "automation focus",
@@ -1417,6 +1427,7 @@ mod tests {
     #[test]
     fn automation_endpoint_drives_the_native_window() {
         use std::io::{BufRead, BufReader, Write};
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct Count;
         impl Program for Count {
             type Model = i32;
@@ -1469,6 +1480,7 @@ mod tests {
 
     #[test]
     fn dpi_scales_native_controls_and_fonts() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = Win32Host::new("dpi", 320, 200).unwrap();
         host.set_dpi(192);
         assert_eq!(host.scale(), 2.0);
@@ -1489,6 +1501,7 @@ mod tests {
 
     #[test]
     fn menu_tab_progress_and_scaling() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = Win32Host::new("menu", 320, 200).unwrap();
         let mut other = Win32Host::new("other", 320, 200).unwrap();
         assert!(host.install_menu("F", &[(7, "A"), (7, "B")]).is_err());

@@ -1,7 +1,7 @@
 //! Coordinated software-rendered OS windows, with one App and input stream per window.
 
 use crate::softbuffer_runner::CpuPresenter;
-use irui_core::core::{register_wakeup, Size};
+use irui_core::core::{register_wakeup_guard, Size};
 use irui_core::window::{CloseDecision, WindowConfig, WindowId, WindowManager};
 use irui_frontends::ui::{App, Program};
 use irui_frontends::winit_input::{logical_size, InputResponse, WindowOptions, WinitInput};
@@ -155,7 +155,7 @@ impl<P: Program> MultiWindowApp<P> {
         let event_loop = EventLoop::<RunnerEvent>::with_user_event().build()?;
         let proxy = event_loop.create_proxy();
         let wake = proxy.clone();
-        register_wakeup(move || {
+        let _wakeup_guard = register_wakeup_guard(move || {
             let _ = wake.send_event(RunnerEvent::Wake);
         });
         let mut host = Host::<P, _> {

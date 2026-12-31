@@ -42,6 +42,12 @@ and typing replaces the password rather than editing snapshot bullets. Local
 password edits survive subsequent patches; clearing the model clears editors.
 The Chromium test covers these controls as well as shared input and reconnects.
 
+The Rust driver sleeps on native input, signal/effect wakeups and the next real
+application deadline. A reserved bridge notification wakes Python's publisher,
+which drains the bounded client queues without a periodic polling timer.
+The **Increase later** button demonstrates a delayed result reaching both
+browsers without further input. Reader, worker and publisher shutdown is bounded.
+
 Run from the repository root with Rust (1.96 or newer) and Python 3:
 
 ```sh

@@ -93,6 +93,10 @@ class SocketBrowserTest(unittest.TestCase):
                         second.get_by_role("button", name="Decrease", exact=True).focus()
                         second.keyboard.press("Enter")
                         expect(first.locator("#app")).to_contain_text("Count: 1")
+                        first.get_by_role("button", name="Increase later", exact=True).click()
+                        # No client sends another event while the delayed effect runs.
+                        expect(first.locator("#app")).to_contain_text("Count: 2")
+                        expect(second.locator("#app")).to_contain_text("Count: 2")
                         self.assertEqual(js_errors, [])
                         first.evaluate("window.iruiClient.close()")
                         second.evaluate("window.iruiClient.close()")

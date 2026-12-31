@@ -5,6 +5,9 @@ from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import logging
+import queue
+import socket
 from pathlib import Path
 import struct
 import subprocess
@@ -69,16 +72,53 @@ class Engine:
         binary = target / "debug" / ("irui-liveview-socket.exe" if os.name == "nt" else "irui-liveview-socket")
         self.process = subprocess.Popen([str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.worker = ThreadPoolExecutor(max_workers=1)
+        self.replies = queue.Queue(maxsize=1)
+        self.wake = threading.Event()
+        self.failure = None
+        self.is_closing = False
+        self.reader = threading.Thread(target=self._read_replies, daemon=True)
+        self.reader.start()
+
+    def _read_replies(self):
+        try:
+            while True:
+                size = struct.unpack("<I", read_exact(self.process.stdout, 4))[0]
+                if size == 0xffffffff:
+                    self.wake.set()
+                    continue
+                if size > 4 * MAX_MESSAGE:
+                    raise ValueError("Rust reply exceeds its budget")
+                self.replies.put_nowait(read_exact(self.process.stdout, size))
+        except (OSError, EOFError, ValueError, queue.Full) as error:
+            self.failure = error
+            if not self.is_closing:
+                logging.error("Rust bridge reader stopped: %s", error)
+            try:
+                self.replies.put_nowait(error)
+            except queue.Full:
+                # The outstanding request already has a reply. The next
+                # exchange observes failure before writing another request.
+                pass
+            self.wake.set()
 
     def _exchange(self, opcode, session, payload):
+        if self.failure is not None:
+            raise RuntimeError("Rust bridge stopped") from self.failure
         self.process.stdin.write(bytes([opcode]) + struct.pack("<QI", session, len(payload)) + payload)
         self.process.stdin.flush()
-        size = struct.unpack("<I", read_exact(self.process.stdout, 4))[0]
-        if size > 4 * MAX_MESSAGE:
-            raise ValueError("Rust reply exceeds its budget")
-        return read_exact(self.process.stdout, size)
+        try:
+            reply = self.replies.get(timeout=5)
+        except queue.Empty as error:
+            raise TimeoutError("Rust app did not reply within five seconds") from error
+        if isinstance(reply, Exception):
+            raise RuntimeError("Rust bridge stopped") from reply
+        return reply
 
     def exchange(self, opcode, session, payload=b""):
+        if self.is_closing:
+            if opcode == 3:
+                return b""
+            raise RuntimeError("Rust bridge is closing")
         future = self.worker.submit(self._exchange, opcode, session, payload)
         try:
             return future.result(timeout=5)
@@ -87,13 +127,15 @@ class Engine:
             raise TimeoutError("Rust app did not reply within five seconds") from error
 
     def close(self):
+        self.is_closing = True
+        self.worker.shutdown(wait=True, cancel_futures=True)
         self.process.stdin.close()
         try:
             self.process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             self.process.kill()
             self.process.wait(timeout=5)
-        self.worker.shutdown(wait=True, cancel_futures=True)
+        self.reader.join(timeout=5)
 
 
 class Server(ThreadingHTTPServer):
@@ -106,7 +148,49 @@ class Server(ThreadingHTTPServer):
         self.origin = f"http://{self.host_name}"
         self.lock = threading.Lock()
         self.clients = {}
+        self.connections = {}
         self.next_session = 1
+        self.stop_pump = threading.Event()
+        self.pump = threading.Thread(target=self._publish_background, daemon=True)
+        self.pump.start()
+
+    def _publish_background(self):
+        try:
+            while True:
+                self.engine.wake.wait()
+                self.engine.wake.clear()
+                if self.stop_pump.is_set():
+                    return
+                if self.engine.failure is not None:
+                    raise RuntimeError("Rust application stopped") from self.engine.failure
+                with self.lock:
+                    for peer, stream in list(self.clients.items()):
+                        pending = self.engine.exchange(2, peer)
+                        if pending:
+                            try:
+                                write_frame(stream, 2, pending)
+                            except OSError as error:
+                                logging.warning("Closing slow/disconnected browser %s: %s", peer, error)
+                                self.clients.pop(peer, None)
+                                self.engine.exchange(3, peer)
+        except (OSError, ValueError, RuntimeError, TimeoutError) as error:
+            if not self.stop_pump.is_set():
+                logging.error("Background LiveView delivery failed: %s", error)
+                self.shutdown()
+
+    def server_close(self):
+        self.stop_pump.set()
+        self.engine.wake.set()
+        # Interrupt outstanding socket I/O before joining the publisher.
+        for connection in list(self.connections.values()):
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass  # The peer may already have closed its socket.
+        self.pump.join(timeout=6)
+        if self.pump.is_alive():
+            logging.error("LiveView publisher exceeded its shutdown deadline")
+        super().server_close()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -169,6 +253,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Sec-WebSocket-Accept", base64.b64encode(hashlib.sha1(key + GUID).digest()).decode("ascii"))
             self.end_headers()
             self.server.clients[session] = self.wfile
+            self.server.connections[session] = self.request
             write_frame(self.wfile, 2, first)
         self.close_connection = True
         fragments = bytearray()
@@ -211,12 +296,14 @@ class Handler(BaseHTTPRequestHandler):
                             except OSError:
                                 self.server.clients.pop(peer, None)
                                 self.server.engine.exchange(3, peer)
-        except (OSError, EOFError, ValueError, TimeoutError) as error:
+        except (OSError, EOFError, ValueError, TimeoutError, RuntimeError) as error:
             self.log_error("WebSocket session ended: %s", error)
         finally:
             with self.server.lock:
-                self.server.clients.pop(session, None)
-                self.server.engine.exchange(3, session)
+                was_connected = self.server.clients.pop(session, None) is not None
+                self.server.connections.pop(session, None)
+                if was_connected:
+                    self.server.engine.exchange(3, session)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,37 @@ use irui_frontends::{
     widget::Button,
 };
 use std::io::{self, Read, Write};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender, TrySendError};
+
+enum Event {
+    Command(u8, u64, Vec<u8>),
+    Wake,
+    Closed(io::Result<()>),
+}
+
+fn read_commands(sender: &SyncSender<Event>) -> io::Result<()> {
+    let mut input = io::stdin().lock();
+    loop {
+        let mut header = [0; 13];
+        if input.read(&mut header[..1])? == 0 {
+            return Ok(());
+        }
+        input.read_exact(&mut header[1..])?;
+        let session = u64::from_le_bytes(header[1..9].try_into().unwrap());
+        let length = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
+        if length > 1024 * 1024 {
+            return Err(io::Error::other("bridge message exceeds 1 MiB"));
+        }
+        let mut bytes = vec![0; length];
+        input.read_exact(&mut bytes)?;
+        if sender
+            .send(Event::Command(header[0], session, bytes))
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+}
 
 #[derive(Default)]
 struct Model {
@@ -20,14 +51,26 @@ struct Model {
     number: f64,
 }
 struct Counter;
+#[derive(Clone, Copy)]
+enum Message {
+    Change(i64),
+    Later,
+}
 impl Program for Counter {
     type Model = Model;
-    type Msg = i64;
-    fn update(model: &mut Model, delta: i64) -> Task<i64> {
-        model.count = model.count.saturating_add(delta);
-        Task::none()
+    type Msg = Message;
+    fn update(model: &mut Model, message: Message) -> Task<Message> {
+        match message {
+            Message::Change(delta) => {
+                model.count = model.count.saturating_add(delta);
+                Task::none()
+            }
+            Message::Later => {
+                Task::after(std::time::Duration::from_millis(150), Message::Change(1))
+            }
+        }
     }
-    fn view(model: &mut Model, ui: &mut Ui<'_, i64>) {
+    fn view(model: &mut Model, ui: &mut Ui<'_, Message>) {
         ui.column(Style::default().padding_all(12.0).gap(8.0), |ui| {
             ui.label_styled(
                 format!("Count: {}", model.count),
@@ -38,13 +81,13 @@ impl Program for Counter {
                     Button::new("Decrease")
                         .style(Style::default().height(44.0).font_size(16.0))
                         .focusable(true)
-                        .on_press(-1),
+                        .on_press(Message::Change(-1)),
                 );
                 ui.add(
                     Button::new("Increase")
                         .style(Style::default().height(44.0).font_size(16.0))
                         .focusable(true)
-                        .on_press(1),
+                        .on_press(Message::Change(1)),
                 );
             });
             ui.text_input(
@@ -84,7 +127,12 @@ impl Program for Counter {
                 "Password length: {}",
                 model.password.chars().count()
             ));
-            ui.add(Button::new("Disabled action").enabled(false).on_press(1000));
+            ui.add(
+                Button::new("Disabled action")
+                    .enabled(false)
+                    .on_press(Message::Change(1000)),
+            );
+            ui.add(Button::new("Increase later").on_press(Message::Later));
         });
     }
 }
@@ -100,22 +148,45 @@ fn main() -> io::Result<()> {
         Size::new(480.0, 640.0),
         16,
     );
-    let mut input = io::stdin().lock();
+    let (sender, events) = mpsc::sync_channel(64);
+    let reader = sender.clone();
+    std::thread::spawn(move || {
+        let result = read_commands(&reader);
+        // A stopped UI loop no longer needs a reader completion message.
+        let _ = reader.send(Event::Closed(result));
+    });
+    app.set_waker(move || match sender.try_send(Event::Wake) {
+        Ok(()) | Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            // Work remains marked ready inside WebApp if the bounded channel
+            // is full. A disconnected receiver means the application stopped.
+        }
+    });
     let mut output = io::stdout().lock();
     loop {
-        let mut header = [0; 13];
-        match input.read_exact(&mut header) {
-            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
-            result => result?,
+        if app.pump() {
+            // Reserved length: notify the server to drain all client queues.
+            output.write_all(&u32::MAX.to_le_bytes())?;
+            output.flush()?;
         }
-        let id = u64::from_le_bytes(header[1..9].try_into().unwrap()).to_string();
-        let length = u32::from_le_bytes(header[9..13].try_into().unwrap()) as usize;
-        if length > 1024 * 1024 {
-            return Err(io::Error::other("bridge message exceeds 1 MiB"));
-        }
-        let mut bytes = vec![0; length];
-        input.read_exact(&mut bytes)?;
-        let response = match header[0] {
+        let event = match app.wake_deadline() {
+            Some(deadline) => match events
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            },
+            None => match events.recv() {
+                Ok(event) => event,
+                Err(_) => return Ok(()),
+            },
+        };
+        let (command, id, bytes) = match event {
+            Event::Wake => continue,
+            Event::Closed(result) => return result,
+            Event::Command(command, id, bytes) => (command, id.to_string(), bytes),
+        };
+        let response = match command {
             0 => app
                 .connect(&id, "")
                 .and_then(|()| app.take_pending(&id, "")),

@@ -71,7 +71,7 @@ mcp = ["dep:serde_json", "dep:png", "automation"]
 png-output = ["mcp"]
 # Loopback endpoint (IRUI_AUTOMATION=1) that lets tests and AI agents click,
 # type, read the accessibility tree and take screenshots of a running app.
-automation = ["irui-frontends/automation", "irui-backend-os?/automation"]
+automation = ["irui-frontends/automation", "irui-backend-cpu/automation", "irui-backend-os?/automation"]
 # Rasterize small SVG icon assets outside the rendering loop.
 svg-icons = ["dep:resvg"]
 # OS clipboard via arboard (Ctrl+V paste in the winit runner).
@@ -201,3 +201,7 @@ cosmic-text = { git = "https://github.com/pop-os/cosmic-text.git", rev = "8195b1
 wayland-scanner = { path = "vendor/wayland-scanner" }
 # winit 0.30 enables the legacy title feature; the backport uses Skrifa for it.
 sctk-adwaita = { path = "vendor/sctk-adwaita" }
+
+[[example]]
+name = "multi_window"
+required-features = ["softbuffer", "automation"]

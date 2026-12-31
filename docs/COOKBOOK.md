@@ -103,3 +103,19 @@ let rect = h.find_access(AccessRole::Button, "Submit").unwrap().rect;
 h.click_at(Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
 h.assert_a11y_snapshot("after_submit");
 ```
+
+## Coordinated native windows
+
+With `softbuffer`, construct `MultiWindowApp::<Program>::new()` and clone its
+`commands()` handle into models. `commands.open(WindowConfig, model)` reserves a
+stable `window::WindowId`; `run(on_close)` creates the queued OS windows and
+processes later open, close, focus and resize requests on the UI thread. Return
+`CloseDecision::Prevent` from the close callback to keep a window open.
+
+Each window owns an independent `App`, focus, clipboard/IME bridge, accessibility
+adapter and software surface. Models can share `Signal`s for coordinated views.
+Closing one window keeps its siblings running; the final close ends the event
+loop. Commands are capped at 64 and windows at 16. Handles are weak references
+and stop accepting commands after the host exits. The existing single-window
+GPU/CPU runners remain available; this multi-window API uses CPU presentation.
+See `examples/multi_window.rs` for dynamic tool windows and close confirmation.

@@ -4031,6 +4031,10 @@ impl<P: Program> App<P> {
     pub fn request_exit(&mut self) {
         self.inner.exit_requested = true;
     }
+    /// Cancel an intercepted close request so a host can continue sleeping.
+    pub fn cancel_exit_request(&mut self) {
+        self.inner.exit_requested = false;
+    }
     /// Whether the app has requested a clean exit via [`App::request_exit`] or
     /// [`Ui::request_exit`].
     pub fn exit_requested(&self) -> bool {

@@ -81,13 +81,14 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libfontconfig1-dev libwayland-dev libxkbcommon-x11-0 xvfb xauth
       # Default features, like an app from `irui new`; softbuffer adds the CPU fallback.
-      - run: cargo +stable build --locked -p irui --features softbuffer,automation --example windowed --example happy_path
+      - run: cargo +stable build --locked -p irui --features softbuffer,automation --example windowed --example happy_path --example multi_window
       # The runner image has no EGL library and no Vulkan driver. Keep this
       # before the next install, which adds OpenGL and still no Vulkan driver.
       - run: bash scripts/linux_window_smoke.sh no-driver
       - run: sudo apt-get install -y -qq --no-install-recommends libegl1 libegl-mesa0 libgl1-mesa-dri libwayland-egl1 weston imagemagick
       - run: bash scripts/linux_window_smoke.sh opengl
       - run: xvfb-run -a python3 scripts/runtime_fallback_smoke.py target/debug/examples/happy_path
+      - run: xvfb-run -a python3 scripts/multi_window_smoke.py target/debug/examples/multi_window
 
   msrv:
     name: Minimum supported Rust version (1.96)

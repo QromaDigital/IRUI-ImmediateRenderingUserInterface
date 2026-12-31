@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `MultiWindowApp` connects `WindowManager` to real OS windows with independent
+  app/input/accessibility state, dynamic window commands, shared signals and
+  close interception. Optional per-window automation exercises the real surfaces.
+
 ### Fixed
 
 - Automatic window fallback now switches the existing application to CPU

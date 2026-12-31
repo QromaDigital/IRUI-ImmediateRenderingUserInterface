@@ -102,3 +102,13 @@ failure, device loss or repeated presentation failures when `softbuffer` is
 enabled. Direct GPU runners retain retry behavior unless explicitly passed
 `FallbackPolicy::AutoFallbackToCpu`. Minimized windows do not trigger recovery.
 Actual hardware device loss remains distinct from the injected recovery test.
+
+## Multiple native windows
+
+Build `cargo build --locked --example multi_window --features softbuffer,automation`,
+then run `python scripts/multi_window_smoke.py target/debug/examples/multi_window`
+(append `.exe` on Windows; prefix `xvfb-run -a` on headless Linux).
+The smoke opens two actual OS windows with separate automation ports and verifies
+independent input, shared signals, resizing, close interception, continued
+operation of the remaining window, and return to idle. Ports are opt-in through
+`IRUI_MULTI_AUTOMATION_DIR`; each address file is created once and never overwritten.

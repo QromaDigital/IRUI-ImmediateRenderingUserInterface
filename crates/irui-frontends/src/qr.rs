@@ -83,9 +83,15 @@ impl CustomWidget for QrCode {
             radius: 0.0,
             border: None,
         });
-        // Keep dark edges inside their snapped pixels after the logical/physical
-        // round trip. CPU fills round outwards; GPU samples at pixel centers.
-        let inset = if scale == 1.0 { 0.0 } else { 0.25 };
+        // Allow for f32 error when the renderer scales these rectangles back
+        // to physical pixels and adds origin and extent. Cap the inset so the
+        // GPU's antialiased edge stays effectively opaque at pixel centers.
+        let magnitude = origin_x.abs().max(origin_y.abs()) + side;
+        let inset = if scale == 1.0 {
+            0.0
+        } else {
+            (4.0 * f32::EPSILON * magnitude).min(1.0 / 128.0)
+        };
         for y in 0..self.grid.size() {
             let mut x = 0;
             while x < self.grid.size() {
@@ -137,6 +143,7 @@ mod tests {
     use super::*;
     use crate::extend::{Immediate, ImmediateApp, NoMsg};
     use crate::ui::{App, FrameInput};
+    use irui_core::render::scale_items_into;
 
     #[test]
     fn fractional_scale_preserves_qr_modules_in_the_cpu_framebuffer() {
@@ -150,6 +157,7 @@ mod tests {
         let code = QrCode::encode_text("a", "Scan").unwrap();
         assert_eq!(code.modules().size(), 21);
         let mut app = App::<Immediate<Symbol>>::new(Symbol(code.clone()), Size::new(40.0, 40.0));
+        let mut physical = Vec::new();
         for scale in [1.0, 1.25, 1.3, 2.0, 1.0] {
             app.set_scale_factor(scale);
             app.frame(&FrameInput::default());
@@ -174,6 +182,26 @@ mod tests {
                         if dark { Color::BLACK } else { Color::WHITE },
                         "module ({x}, {y}) at scale {scale}"
                     );
+                }
+            }
+            scale_items_into(app.scene(), scale, &mut physical);
+            for item in &physical {
+                if let DisplayItem::Rect { rect, color, .. } = item {
+                    if *color == Color::BLACK {
+                        for drift in [
+                            rect.x - rect.x.round(),
+                            rect.y - rect.y.round(),
+                            rect.right().round() - rect.right(),
+                            rect.bottom().round() - rect.bottom(),
+                        ] {
+                            // Inward rounding must keep CPU coverage inside the grid.
+                            // At this distance the GPU edge's smoothstep alpha exceeds 0.999.
+                            assert!(
+                                (0.0..=0.018).contains(&drift),
+                                "edge drift {drift} at scale {scale}"
+                            );
+                        }
+                    }
                 }
             }
         }

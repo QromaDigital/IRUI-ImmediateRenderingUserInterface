@@ -73,6 +73,29 @@ impl CalendarWeek {
         true
     }
 
+    /// Events in stable insertion order; their indices identify them in widgets.
+    pub fn events(&self) -> &[CalendarEvent] {
+        &self.events
+    }
+
+    /// Move an existing event without changing its duration or identity.
+    pub fn move_event(&mut self, index: usize, day: u8, start_min: u16) -> bool {
+        let Some(event) = self.events.get_mut(index) else {
+            return false;
+        };
+        if day >= 7
+            || start_min >= 1440
+            || start_min
+                .checked_add(event.duration_min)
+                .is_none_or(|end| end > 1440)
+        {
+            return false;
+        }
+        event.day = day;
+        event.start_min = start_min;
+        true
+    }
+
     /// Return all events on `day` sorted by start time.
     pub fn events_for_day(&self, day: u8) -> Vec<&CalendarEvent> {
         let mut out: Vec<&CalendarEvent> = self.events.iter().filter(|e| e.day == day).collect();

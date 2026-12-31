@@ -165,6 +165,8 @@ mod tests {
                     text: lbl,
                     size: 7.0,
                     color: Color::rgb(30, 90, 120),
+                    bold: false,
+                    italic: false,
                 }),
                 DisplayItem::Image {
                     rect: r(4.0, 10.0, 4.0, 4.0),

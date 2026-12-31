@@ -2,6 +2,21 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
+width or the viewport. In a computed-width pane, pass its available content
+width to `ui.rich_label_wrapped(&rich, width)`. Span colours, sizes, emphasis,
+underlines and strikethroughs are preserved across line breaks. Links return
+`Some(url)` when clicked or activated by keyboard; the app decides how to open
+it. Bold and italic are portable synthetic emphasis, with unchanged advances,
+rather than automatic selection of another font face.
+
+To preserve a text field's undo history across tab switches, give it a stable
+`ui.key(...)` before rendering it and configure the built app with
+`app.set_edit_history_retention(irui::EditHistoryRetention::KeepFrames(60))`.
+`KeepAlways` retains hidden state until the app is dropped; `DropImmediately`
+is the default. The frame budget counts built frames, not elapsed time.
+App code remains responsible for preserving the field's text value.
+
 ## 1. Validated Form
 
 Combine `FieldState<T>` (or `Ui::validated_text_input`) with an inline error label:
@@ -96,3 +111,65 @@ let rect = h.find_access(AccessRole::Button, "Submit").unwrap().rect;
 h.click_at(Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
 h.assert_a11y_snapshot("after_submit");
 ```
+
+## Model-backed widgets
+
+The frontend now consumes the existing core models directly:
+
+- `Ui::variable_scroll` uses `VariableHeightIndex` and `VariableScrollState`,
+  building only intersecting rows with stable row keys. Update index heights when
+  your measurements/data change; wheel, Home/End, Page Up/Down and native scroll
+  actions use pixel offsets. Zero-height rows do not force a linear scan.
+- `Ui::dock_tree` renders `TileTree` panes, selectable tabs and live proportional
+  split handles. Pane closures receive stable `TileId`s. Recursive input is
+  bounded to 64 levels. Edit the tree to move panes between containers.
+- `Ui::column_table` renders `ColumnLayout` with aligned headers, hidden/reordered
+  columns, pinned leading columns and virtualized rows. The Columns controls
+  expose visibility, freeze and ordering to keyboard users. Cell callbacks receive
+  stable column IDs, never a display index. State owns horizontal scroll and selection.
+- `typed_drag_source` / `typed_drop_target` connect `DragSession` to the existing
+  pointer drag/ghost path and labelled pickup/drop buttons for keyboard use.
+  Accepted type tags are checked before delivery. A returned `TypedDrop` asks the
+  caller to apply the domain mutation; rejected payloads never mutate app data.
+- `knob` consumes `KnobState` with rotary pointer, arrow/Home/End and native
+  numeric actions. `xy_pad` consumes `XyPadState` with a pointer surface plus
+  labelled X/Y numeric controls for keyboard and accessibility.
+- `calendar_week` renders `CalendarWeek`, selects events, moves typed events
+  between days and edits start times while preserving duration. `gantt` renders
+  task bars and edits start, duration and progress in the supplied `GanttTask`s.
+- `node_graph` renders `NodeGraph` positions/connections, drags nodes, and exposes
+  selection, position and output/input connection controls. Default connection
+  controls use port zero; the graph's normal validation prevents duplicate edges
+  and self-loops. `NodeGraphState` holds pending selection/connection state.
+
+Keep widget state in the app model and scope repeated widget instances with
+stable `Ui::key`/`scope` identities. These APIs update only the model passed into
+that widget in response to input; they do not persist or migrate application data.
+
+## QR content
+
+Enable the optional `qr` feature. Encode content once with
+`irui::qr::QrCode::encode_text(content, accessible_description)?`, store the result
+in the model, and render `ui.qr_code(&code, Style::default().size(240.0, 240.0))`.
+The encoder uses QR Model 2 with medium error correction; the widget supplies a
+four-module white quiet zone and black modules. Re-encode when content changes,
+handle capacity errors, and provide at least `code.modules().size() + 8` logical
+pixels in each dimension. Keep the description useful without repeating secrets
+encoded in the payload. `examples/qr_code.rs` writes a complete CPU frame.
+The optional qrcodegen dependency is MIT licensed; core QrBuffer stays dependency free.
+
+## Coordinated native windows
+
+With `softbuffer`, construct `MultiWindowApp::<Program>::new()` and clone its
+`commands()` handle into models. `commands.open(WindowConfig, model)` reserves a
+stable `window::WindowId`; `run(on_close)` creates the queued OS windows and
+processes later open, close, focus and resize requests on the UI thread. Return
+`CloseDecision::Prevent` from the close callback to keep a window open.
+
+Each window owns an independent `App`, focus, clipboard/IME bridge, accessibility
+adapter and software surface. Models can share `Signal`s for coordinated views.
+Closing one window keeps its siblings running; the final close ends the event
+loop. Commands are capped at 64 and windows at 16. Handles are weak references
+and stop accepting commands after the host exits. The existing single-window
+GPU/CPU runners remain available; this multi-window API uses CPU presentation.
+See `examples/multi_window.rs` for dynamic tool windows and close confirmation.

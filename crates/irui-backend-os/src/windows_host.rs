@@ -64,6 +64,7 @@ const TBM_GETPOS: u32 = 0x0400;
 const TBM_SETRANGE: u32 = 0x0401;
 const TBM_SETPOS: u32 = 0x0405;
 const PBM_SETPOS: u32 = 0x0402;
+const BM_GETCHECK: u32 = 0x00F0;
 const BM_SETCHECK: u32 = 0x00F1;
 const WM_HSCROLL: u32 = 0x0114;
 const VK_TAB: usize = 0x09;
@@ -558,6 +559,10 @@ impl Win32Host {
         });
     }
 
+    fn slider_position(value: f64) -> isize {
+        (value.clamp(0.0, 1.0) * 100.0).round() as isize
+    }
+
     fn apply_value(&self, hwnd: HWND, node: &NodeSnapshot) {
         let pos = (node.value.clamp(0.0, 1.0) * 100.0) as usize;
         // SAFETY: `hwnd` is a projected child; control messages pass integer values only.
@@ -567,7 +572,7 @@ impl Win32Host {
                     send(hwnd, BM_SETCHECK, node.checked as usize, 0);
                 }
                 Kind::Slider => {
-                    send(hwnd, TBM_SETPOS, 1, pos as isize);
+                    send(hwnd, TBM_SETPOS, 1, Self::slider_position(node.value));
                 }
                 Kind::Progress => {
                     send(hwnd, PBM_SETPOS, pos, 0);
@@ -905,6 +910,23 @@ impl<P: Program> Win32App<P> {
         self.projector.apply_snapshot(&snap);
         // The native value may have changed and then been restored by a later
         // action in the same pump. Compare against the control itself.
+        let host = self.projector.host();
+        for n in snap
+            .iter()
+            .filter(|n| matches!(n.kind, Kind::Checkbox | Kind::Slider))
+        {
+            if let Some(hwnd) = host.hwnd_of(n.id) {
+                let (message, expected) = if n.kind == Kind::Checkbox {
+                    (BM_GETCHECK, n.checked as isize)
+                } else {
+                    (TBM_GETPOS, Win32Host::slider_position(n.value))
+                };
+                // SAFETY: hwnd is a live projected control of the corresponding kind.
+                if unsafe { send(hwnd, message, 0, 0) } != expected {
+                    host.apply_value(hwnd, n);
+                }
+            }
+        }
         for n in snap.iter().filter(|n| n.kind == Kind::TextInput) {
             if let Err(error) = self
                 .projector
@@ -933,8 +955,8 @@ mod tests {
     use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL};
     use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMenuItemCount, GetMenuItemID, GetSubMenu, GetWindowRect, IsWindow, BM_CLICK,
-        BM_GETCHECK, WM_CHAR, WM_GETFONT,
+        GetMenuItemCount, GetMenuItemID, GetSubMenu, GetWindowRect, IsWindow, BM_CLICK, WM_CHAR,
+        WM_GETFONT,
     };
 
     #[test]
@@ -1092,6 +1114,7 @@ mod tests {
             count: i32,
             name: String,
             volume: f64,
+            checked: bool,
         }
         struct Form;
         impl Program for Form {
@@ -1109,6 +1132,7 @@ mod tests {
                 if ui.button("Clear") {
                     m.name.clear();
                 }
+                ui.checkbox(&mut m.checked, "Check");
                 let (ch, v) = ui.slider(m.volume, Style::default().width(160.0).height(20.0));
                 if ch {
                     m.volume = v;
@@ -1174,6 +1198,45 @@ mod tests {
         }
         assert!(w.pump(false));
         assert_eq!(w.app.model.volume, 0.8);
+
+        // Each native position must survive projection, including positions
+        // whose normalized value multiplies back to just below the integer.
+        for position in 28..=59 {
+            unsafe {
+                send(sh, TBM_SETPOS, 1, position);
+                send(w.host().root, WM_HSCROLL, 1, sh.0 as isize);
+            }
+            assert!(w.pump(false));
+            assert_eq!(w.app.model.volume, position as f64 / 100.0);
+            assert_eq!(unsafe { send(sh, TBM_GETPOS, 0, 0) }, position);
+        }
+
+        // The host does not present overlays or intercept F12. If the app
+        // enables inspection itself, suppressed actions still restore controls.
+        w.app.enable_devtools();
+        unsafe {
+            let f12 = WPARAM(usize::from(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_F12.0,
+            ));
+            PostMessageW(Some(sh), WM_KEYDOWN, f12, LPARAM(0)).unwrap();
+        }
+        assert!(w.pump(false));
+        assert!(!w.app.devtools().unwrap().inspector.enabled);
+        w.app.enable_devtools().inspector.toggle();
+        let checkbox = id(Kind::Checkbox, "");
+        let ch = h(&mut w, checkbox);
+        unsafe {
+            send(ch, BM_CLICK, 0, 0);
+            send(sh, TBM_SETPOS, 1, 30);
+            send(w.host().root, WM_HSCROLL, 5, sh.0 as isize);
+        }
+        assert!(w.pump(false));
+        assert!(!w.app.model.checked);
+        assert_eq!(unsafe { send(ch, BM_GETCHECK, 0, 0) }, 0);
+        assert_eq!(w.app.model.volume, 0.59);
+        assert_eq!(w.app.devtools().unwrap().inspector.selected, Some(slider));
+        assert_eq!(unsafe { send(sh, TBM_GETPOS, 0, 0) }, 59);
+        w.app.disable_devtools();
 
         // Resizing the window resizes the app's logical viewport.
         w.host().set_client_size(Size::new(400.0, 300.0));

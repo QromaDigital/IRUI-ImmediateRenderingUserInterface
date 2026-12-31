@@ -17,6 +17,8 @@ pub enum UpdateBannerStatus {
     /// Banner is not shown (draws zero nodes).
     #[default]
     Hidden,
+    /// Mandatory update state: shows its inner status without a Dismiss action.
+    Required(Box<UpdateBannerStatus>),
     /// Checking an update feed in the background.
     Checking,
     /// Already running the latest version.
@@ -57,6 +59,13 @@ pub enum UpdateBannerStatus {
         /// Installed version ready to launch.
         version: String,
     },
+    /// The update is installed and a restart attempt failed.
+    RestartFailed {
+        /// Installed version ready to launch.
+        version: String,
+        /// Human-readable relaunch error.
+        message: String,
+    },
     /// The previous update failed health confirmation and was rolled back.
     RolledBack {
         /// Human-readable rollback summary.
@@ -78,6 +87,8 @@ pub enum UpdateBannerAction {
     Install,
     /// User clicked the **Restart now** button.
     Restart,
+    /// User clicked **Retry check** after a mandatory update failed.
+    Retry,
     /// User clicked the **Dismiss** button.
     Dismiss,
 }
@@ -88,6 +99,12 @@ pub enum UpdateBannerAction {
 /// Draws nothing (zero nodes, zero layout cost) when `status` is
 /// [`UpdateBannerStatus::Hidden`].
 pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> UpdateBannerAction {
+    let mut status = status;
+    let mut is_required = false;
+    while let UpdateBannerStatus::Required(inner) = status {
+        status = inner;
+        is_required = true;
+    }
     if matches!(status, UpdateBannerStatus::Hidden) {
         return UpdateBannerAction::None;
     }
@@ -95,7 +112,7 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
     let theme = *ui.theme();
     let (message, notes, accent, show_install, show_restart, show_dismiss, progress) = match status
     {
-        UpdateBannerStatus::Hidden => unreachable!(),
+        UpdateBannerStatus::Hidden | UpdateBannerStatus::Required(_) => unreachable!(),
         UpdateBannerStatus::Checking => (
             "Checking for updates...".to_owned(),
             None,
@@ -179,7 +196,16 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
             theme.success,
             false,
             true,
+            false,
+            None,
+        ),
+        UpdateBannerStatus::RestartFailed { version, message } => (
+            format!("Version {version} is ready. Restart to finish updating."),
+            Some(message.as_str()),
+            theme.danger,
+            false,
             true,
+            false,
             None,
         ),
         UpdateBannerStatus::RolledBack { message } => (
@@ -202,6 +228,8 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
         ),
     };
 
+    let show_retry = is_required && matches!(status, UpdateBannerStatus::Failed { .. });
+    let show_dismiss = show_dismiss && !is_required;
     let mut action = UpdateBannerAction::None;
     let container_style = Style::default()
         .bg(theme.surface_raised)
@@ -235,6 +263,11 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
                             && ui.add(Button::new("Restart now").focusable(true)).clicked()
                         {
                             action = UpdateBannerAction::Restart;
+                        }
+                        if show_retry
+                            && ui.add(Button::new("Retry check").focusable(true)).clicked()
+                        {
+                            action = UpdateBannerAction::Retry;
                         }
                         if show_dismiss && ui.add(Button::new("Dismiss").focusable(true)).clicked()
                         {
@@ -334,6 +367,18 @@ mod tests {
             version: "1.4.0".into(),
         };
         h.frame(&crate::ui::FrameInput::default());
+        assert!(!h.click_text("Dismiss"));
+        assert!(h.click_text("Restart now"));
+        assert_eq!(h.app.model.last_action, UpdateBannerAction::Restart);
+
+        h.app.model.status = UpdateBannerStatus::RestartFailed {
+            version: "1.4.0".into(),
+            message: "Relaunch failed".into(),
+        };
+        h.frame(&crate::ui::FrameInput::default());
+        assert!(h.texts().iter().any(|t| t.contains("Relaunch failed")));
+        assert!(!h.click_text("Install update"));
+        assert!(!h.click_text("Dismiss"));
         assert!(h.click_text("Restart now"));
         assert_eq!(h.app.model.last_action, UpdateBannerAction::Restart);
     }

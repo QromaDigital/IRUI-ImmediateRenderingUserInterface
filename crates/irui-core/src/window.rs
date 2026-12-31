@@ -171,6 +171,26 @@ impl WindowManager {
         true
     }
 
+    /// Clear focus when this window loses OS focus.
+    pub fn clear_focused(&mut self, id: WindowId) {
+        if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+            window.focused = false;
+        }
+    }
+
+    /// Update a window's current logical size after a host resize event.
+    pub fn set_size(&mut self, id: WindowId, size: Size) -> bool {
+        if !size.w.is_finite() || !size.h.is_finite() || size.w <= 0.0 || size.h <= 0.0 {
+            return false;
+        }
+        if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+            window.config.size = size;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Currently focused window, if any.
     pub fn focused(&self) -> Option<WindowId> {
         self.windows.iter().find(|w| w.focused).map(|w| w.id)

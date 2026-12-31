@@ -1,5 +1,39 @@
 # IRUI LiveView counter
 
+The WebSocket version connects the binary browser client and session driver:
+
+```sh
+python3 examples/liveview_counter/serve_socket.py
+```
+
+Open the printed URL in two tabs. Buttons, text, checkboxes and sliders update
+one shared Rust model. Reconnecting requests a current snapshot and keeps the
+model. `WebApp` validates input roles and authorizes sessions; the loopback demo
+uses empty tokens and validates Host/Origin. Its Python standard-library
+transport caps clients at 16, bounds frames, and times out stalled connections
+and Rust replies. It is a local example rather than a production deployment.
+
+The optional frontend `web` feature exposes `WebApp`; `irui` reexports it as
+`irui::web::WebApp`. An embedding transport calls `connect`, `handle`, and
+`take_pending` for each client, then `disconnect` on close. App-side mutations
+go through `update`. Drain every client's queue after an event. Normal replies
+are IRUI patches; full snapshots start with `IRUS` followed by a complete IRUI
+patch. The browser treats snapshots as a new sequence baseline. Slow-client
+queue overflow requests a snapshot instead of silently dropping removals.
+Scenes are limited to 4096 nodes, 1 MiB per text/input and 4 MiB per reply.
+Applications supply authentication tokens and transport origin checks outside
+the loopback example. Wire v3 adds text styles and retains v1/v2 decoding.
+
+Run JavaScript and real-browser regressions (Playwright/Chromium required only
+for the second command):
+
+```sh
+node --test crates/irui-backend-web/js/irui_wire.test.mjs
+python3 -m unittest discover -s examples/liveview_counter -p test_socket.py -v
+```
+
+The original HTTP counter remains available below.
+
 Run from the repository root with Rust (1.96 or newer) and Python 3:
 
 ```sh

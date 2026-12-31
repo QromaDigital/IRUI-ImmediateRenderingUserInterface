@@ -4,6 +4,7 @@ use std::fmt::Write;
 
 enum TreeSource<'a> {
     Frame(&'a AppInner),
+    CurrentFrame(&'a AppInner),
     Region(&'a RegionEntry, Option<Rect>),
 }
 
@@ -16,9 +17,11 @@ impl TreeSource<'_> {
         visit: &mut impl FnMut(&Node, Option<Rect>, Parent, usize) -> Parent,
     ) {
         let (nodes, rect) = match self {
-            Self::Frame(frame) => {
+            Self::Frame(frame) | Self::CurrentFrame(frame) => {
                 let nodes = frame.arena.as_slice();
-                let rect = if frame.arena_holds_prev {
+                let rect = if matches!(self, Self::CurrentFrame(_)) {
+                    frame.cur_rects.get(index).copied()
+                } else if frame.arena_holds_prev {
                     frame.prev_rects.get(index).copied()
                 } else {
                     frame.rect_of_id(nodes[index].id)
@@ -65,9 +68,35 @@ impl AppInner {
         }
     }
 
+    pub(super) fn inspector_hit(&self, point: Point) -> Option<NodeId> {
+        let mut hit = None;
+        self.visit_tree(true, |node, rect, visible, _| {
+            let inside = rect.is_some_and(|r| !r.is_empty() && r.contains(point));
+            if visible && inside && self.accessible_label(node).is_some() {
+                hit = Some(node.id);
+            }
+            visible && (!self.styles.get(node.style).clip || inside)
+        });
+        hit
+    }
+
+    pub(super) fn inspector_box(&self, id: NodeId) -> Option<(Rect, Edges)> {
+        let mut selected = None;
+        TreeSource::CurrentFrame(self).walk(self.last_root, (), 0, &mut |node, rect, (), _| {
+            if node.id == id {
+                selected = rect.map(|rect| (rect, self.styles.get(node.style).padding));
+            }
+        });
+        selected
+    }
+
     fn accessible_label(&self, node: &Node) -> Option<(AccessRole, String)> {
         if let Some(info) = self.access_info.get(&node.id) {
             return Some((info.role, info.label.clone()));
+        }
+        // Only the representative fragment has a logical link name.
+        if node.is_inline_link() {
+            return None;
         }
         let text = || self.interner.resolve(node.text).to_owned();
         Some(match node.kind {
@@ -112,7 +141,8 @@ impl AppInner {
             let id = node.id;
             let focusable = node.is_keyboard_button()
                 || node.kind == Kind::TextInput
-                || (matches!(node.kind, Kind::Container | Kind::Checkbox | Kind::Slider)
+                || ((role == AccessRole::Link
+                    || matches!(node.kind, Kind::Container | Kind::Checkbox | Kind::Slider))
                     && in_focus_ring(id))
                 || self
                     .customs
@@ -129,13 +159,19 @@ impl AppInner {
                     focused: self.focus == Some(id),
                     disabled: node.is_disabled(),
                     focusable,
-                    checked: (node.kind == Kind::Checkbox).then_some(node.checked),
-                    value: matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
-                        if node.value.is_finite() {
-                            node.value.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
+                    checked: st
+                        .checked
+                        .or_else(|| (node.kind == Kind::Checkbox).then_some(node.checked)),
+                    checked_mixed: st.checked_mixed,
+                    value_range: st.numeric.map(|(_, min, max, step)| (min, max, step)),
+                    value: st.numeric.map(|(value, _, _, _)| value).or_else(|| {
+                        matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
+                            if node.value.is_finite() {
+                                node.value.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                        })
                     }),
                     expanded: st.expanded,
                     selected: st.selected,

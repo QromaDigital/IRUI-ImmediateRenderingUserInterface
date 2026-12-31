@@ -332,6 +332,7 @@ impl Server {
             "irui_stats" => "stats",
             "irui_screenshot" => "screenshot",
             "irui_click" => "click",
+            "irui_drag" => "drag",
             "irui_hover" => "hover",
             "irui_paste" => "paste",
             "irui_type" => "type",
@@ -746,7 +747,21 @@ fn tools() -> Value {
          }), &[]), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),
         ("irui_screenshot", "Take a PNG screenshot of the app's current scene.", empty, true),
-        ("irui_click", "Click a node (by node id or label) or a point. Returns the updated tree.", with_target(json!({}), &[]), false),
+        ("irui_click", "Click a node (by node id or label) or a point. Supports button (left/right/middle), count (1-3 for double/triple click), and shift/word modifiers. Returns the updated tree.",
+         with_target(json!({
+             "button": {"enum": ["left", "right", "middle"]},
+             "count": {"type": "integer", "minimum": 1, "maximum": 3},
+             "shift": {"type": "boolean"},
+             "word": {"type": "boolean"}
+         }), &[]), false),
+        ("irui_drag", "Drag the primary mouse button from (from_x, from_y) to (to_x, to_y) in interpolated steps. Returns the updated tree.",
+         obj(json!({
+             "from_x": {"type": "number"},
+             "from_y": {"type": "number"},
+             "to_x": {"type": "number"},
+             "to_y": {"type": "number"},
+             "steps": {"type": "integer", "minimum": 1, "maximum": 64}
+         }), &["from_x", "from_y", "to_x", "to_y"]), false),
         ("irui_hover", "Move the pointer over a node (by node id or label) or a point without clicking. Returns the updated tree.", with_target(json!({}), &[]), false),
         ("irui_paste", "Paste text into the focused text input. Returns the updated tree.",
          obj(json!({"text": {"type": "string", "maxLength": 4096}}), &["text"]), false),
@@ -754,8 +769,12 @@ fn tools() -> Value {
         ("irui_scroll", "Scroll by dy pixels (positive scrolls down) at a node or point. Returns the updated tree.", with_target(json!({"dy": {"type": "number"}}), &["dy"]), false),
         ("irui_type", "Type text into the focused text input. Returns the updated tree.",
          obj(json!({"text": {"type": "string", "maxLength": 4096}}), &["text"]), false),
-        ("irui_key", "Press a key in the app. Returns the updated tree.",
-         obj(json!({"key": {"enum": ["Tab", "BackTab", "Enter", "Space", "Left", "Right", "Up", "Down", "Home", "End", "Delete", "Backspace", "PageUp", "PageDown", "Escape"]}}), &["key"]), false),
+        ("irui_key", "Press a key in the app, optionally holding shift or word (Ctrl/Alt). Returns the updated tree.",
+         obj(json!({
+             "key": {"enum": ["Tab", "BackTab", "Enter", "Space", "Left", "Right", "Up", "Down", "Home", "End", "Delete", "Backspace", "PageUp", "PageDown", "Escape"]},
+             "shift": {"type": "boolean"},
+             "word": {"type": "boolean"}
+         }), &["key"]), false),
     ];
     #[allow(unused_mut)]
     let mut list: Vec<Value> = specs

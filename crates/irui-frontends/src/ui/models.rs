@@ -943,7 +943,7 @@ impl<M> Ui<'_, M> {
     }
 
     /// Render a tile tree as live panes, tabs and proportional splits. Split
-    /// handles use the existing SplitPane pointer/keyboard implementation.
+    /// handles use SplitPane pointer capture plus labelled numeric keyboard controls.
     /// Invalid cycles or trees deeper than 64 are ignored.
     #[track_caller]
     pub fn dock_tree(
@@ -1049,24 +1049,39 @@ impl<M> Ui<'_, M> {
         };
         let mut ratio = (f64::from(weight(0)) / total) as f32;
         let mut state = (tree, budget, pane);
-        let changed = split.default_ratio(ratio).show_with_ratio_mut(
-            self,
-            &mut ratio,
-            &mut state,
-            |(tree, budget, pane), ui| ui.dock_node(tree, first, depth + 1, budget, *pane),
-            |(tree, budget, pane), ui| {
-                ui.dock_split(
-                    tree,
-                    parent,
-                    direction,
-                    rest,
-                    shares.get(1..).unwrap_or(&[]),
-                    depth + 1,
-                    budget,
-                    *pane,
-                )
-            },
-        );
+        let mut changed = false;
+        self.column(Style::default().grow(1.0).clip(), |ui| {
+            let (edited, value) = ui.slider(f64::from(ratio), Style::default().height(44.0));
+            if edited {
+                ratio = (value as f32).clamp(0.1, 0.9);
+                changed = true;
+            }
+            if let Some(id) = ui.last_node_id() {
+                ui.set_access(
+                    id,
+                    AccessRole::Slider,
+                    format!("Dock split {} {}", parent.0, first.0),
+                );
+            }
+            changed |= split.default_ratio(ratio).show_with_ratio_mut(
+                ui,
+                &mut ratio,
+                &mut state,
+                |(tree, budget, pane), ui| ui.dock_node(tree, first, depth + 1, budget, *pane),
+                |(tree, budget, pane), ui| {
+                    ui.dock_split(
+                        tree,
+                        parent,
+                        direction,
+                        rest,
+                        shares.get(1..).unwrap_or(&[]),
+                        depth + 1,
+                        budget,
+                        *pane,
+                    )
+                },
+            );
+        });
         if !changed {
             return;
         }
@@ -1076,7 +1091,6 @@ impl<M> Ui<'_, M> {
             ..
         }) = state.0.get_mut(parent)
         {
-            let remaining = 1.0 - ratio;
             let first_index = all_children
                 .iter()
                 .position(|child| *child == first)
@@ -1084,10 +1098,10 @@ impl<M> Ui<'_, M> {
             if all_shares.len() != all_children.len() {
                 all_shares.resize(all_children.len(), 1.0);
             }
-            all_shares[first_index] = ratio;
-            let old_remaining: f64 = all_shares
+            // Normalize the complete group only after input. This preserves
+            // preceding sibling proportions when a nested split is adjusted.
+            let normalized: Vec<f64> = all_shares
                 .iter()
-                .skip(first_index + 1)
                 .map(|share| {
                     if share.is_finite() && *share > 0.0 {
                         f64::from(*share)
@@ -1095,17 +1109,19 @@ impl<M> Ui<'_, M> {
                         1.0
                     }
                 })
-                .sum();
-            for share in all_shares.iter_mut().skip(first_index + 1) {
-                let old = if share.is_finite() && *share > 0.0 {
-                    *share
+                .collect();
+            let total: f64 = normalized.iter().sum();
+            let group: f64 = normalized[first_index..].iter().sum::<f64>() / total;
+            let remainder: f64 = normalized[first_index + 1..].iter().sum();
+            for (index, share) in all_shares.iter_mut().enumerate() {
+                *share = if index < first_index {
+                    (normalized[index] / total) as f32
+                } else if index == first_index {
+                    (group * f64::from(ratio)) as f32
+                } else if remainder > 0.0 {
+                    (group * f64::from(1.0 - ratio) * normalized[index] / remainder) as f32
                 } else {
-                    1.0
-                };
-                *share = if old_remaining > 0.0 {
-                    (f64::from(remaining) * f64::from(old) / old_remaining) as f32
-                } else {
-                    1.0
+                    0.0
                 };
             }
         }

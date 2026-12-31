@@ -404,3 +404,36 @@ fn gantt_progress_uses_live_numeric_input_and_task_identity() {
     assert_eq!(app.model[0].id, 44);
     assert_eq!(app.model[0].start, 3.0);
 }
+
+#[test]
+fn resizing_a_nested_dock_split_preserves_preceding_sibling_proportions() {
+    let mut tree = TileTree::new();
+    let a = tree.insert(TileNode::Pane { title: "A".into() });
+    let b = tree.insert(TileNode::Pane { title: "B".into() });
+    let c = tree.insert(TileNode::Pane { title: "C".into() });
+    let root = tree.insert(TileNode::Linear {
+        direction: Direction::Row,
+        children: vec![a, b, c],
+        shares: vec![1.0, 1.0, 1.0],
+    });
+    tree.set_root(root);
+    let mut app = App::<Dock>::new(tree, Size::new(600.0, 400.0));
+    app.frame(&Default::default());
+    let label = format!("Dock split {} {}", root.0, b.0);
+    let split = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.label == label)
+        .unwrap()
+        .id;
+    app.frame(&FrameInput {
+        access_value: Some((split, AccessValue::Number(0.75))),
+        ..Default::default()
+    });
+    let TileNode::Linear { shares, .. } = app.model.get(root).unwrap() else {
+        panic!("expected split")
+    };
+    let total: f32 = shares.iter().sum();
+    assert!((shares[0] / total - 1.0 / 3.0).abs() < 0.001);
+    assert!((shares[1] / (shares[1] + shares[2]) - 0.75).abs() < 0.001);
+}

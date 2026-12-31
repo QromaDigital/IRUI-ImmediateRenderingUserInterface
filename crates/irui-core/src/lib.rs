@@ -32,6 +32,7 @@ pub mod history;
 pub mod i18n;
 pub mod keymap;
 pub mod render;
+pub mod router;
 pub mod resource;
 pub mod text_doc;
 pub mod text_edit;
@@ -59,6 +60,7 @@ pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
 };
+pub use router::NavStack;
 pub use resource::Resource;
 pub use text_doc::{DocEdit, Document, Lines, Pos};
 pub use text_edit::{EditCommand, EditState, KeyMods, Motion, Segmenter, TextBuffer};

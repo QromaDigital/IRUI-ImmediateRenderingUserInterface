@@ -52,6 +52,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 - `date_picker` with a `Date` type, and `color_picker`.
 
+- `irui-core`: added `batch_signals`, `untracked`, and memoized `Computed<T>` derived
+  signals. `batch_signals` coalesces signal wakeup callbacks to fire at most once when
+  the outermost batch exits.
+
+### Added
+
 - `irui-core`: `register_wakeup_guard` returns a `WakeupGuard` that unregisters
   a signal waker on drop so closed windows stop receiving notifications.
 - `irui-core`: `Style::fg_explicit` tracks when `Style::fg(...)` was called, so

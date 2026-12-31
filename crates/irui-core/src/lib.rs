@@ -38,17 +38,17 @@ pub mod tree;
 
 pub use anim::{Easing, Keyframes, Spring};
 pub use backend::{Frame, IRUIBackend};
+#[cfg(feature = "std")]
+pub use core::{
+    batch_signals, deps_changed, register_wakeup, register_wakeup_guard, report_deps,
+    signal_version, track, untracked, Computed, FileDialog, WakeupGuard,
+};
 pub use core::{
     char_advance, fnv1a, mix_u64, shape_text, visual_order, wrap_lines, Align, Arena,
     BuildFastHasher, Clipboard, Color, DefaultTextSystem, Direction, Edges, FastHasher, FastMap,
     GenHandle, Glyph, GlyphImage, InternId, Interner, Justify, KeyAction, NodeId, OutlineCmd,
     Point, Rect, ShapedText, Signal, Size, Style, TextAlign, TextCache, TextEditor, TextStyle,
     TextSystem,
-};
-#[cfg(feature = "std")]
-pub use core::{
-    deps_changed, register_wakeup, register_wakeup_guard, report_deps, signal_version, track,
-    FileDialog, WakeupGuard,
 };
 pub use executor::{Executor, TaskId};
 pub use render::{

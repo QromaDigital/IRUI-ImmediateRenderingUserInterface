@@ -558,6 +558,9 @@ pub struct Style {
     pub bg: Option<Color>,
     /// Text and foreground colour.
     pub fg: Color,
+    /// Whether `fg` was explicitly set by the caller (prevents a theme from
+    /// replacing an explicit [`Style::DEFAULT_FG`]).
+    pub fg_explicit: bool,
     /// Border colour; `None` draws no border.
     pub border: Option<Color>,
     /// Border thickness in logical pixels (default `1.0`).
@@ -612,6 +615,7 @@ impl Default for Style {
         Self {
             bg: None,
             fg: Self::DEFAULT_FG,
+            fg_explicit: false,
             border: None,
             border_width: 1.0,
             shadow: None,
@@ -687,6 +691,7 @@ impl Style {
     /// Sets the text and foreground colour.
     pub fn fg(mut self, v: Color) -> Self {
         self.fg = v;
+        self.fg_explicit = true;
         self
     }
     /// Sets the padding on each side.
@@ -872,6 +877,7 @@ impl Style {
                 | ((self.align as u64) << 2)
                 | ((self.justify as u64) << 4)
                 | ((self.clip as u64) << 6)
+                | ((self.fg_explicit as u64) << 7)
                 | (self.cursor.map_or(0u64, |c| (c as u64 + 1) << 8))))
         .wrapping_mul(K2);
         let a3 = (0x6c62_272e_07bb_0142u64 ^ pair(self.font_size, self.radius)).wrapping_mul(K3);

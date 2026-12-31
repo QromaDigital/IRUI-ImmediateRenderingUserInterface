@@ -38,6 +38,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 ### Added
 
 - `date_picker` with a `Date` type, and `color_picker`.
+
+- `irui-core`: `register_wakeup_guard` returns a `WakeupGuard` that unregisters
+  a signal waker on drop so closed windows stop receiving notifications.
+- `irui-core`: `Style::fg_explicit` tracks when `Style::fg(...)` was called, so
+  themes preserve an explicit `Style::DEFAULT_FG` instead of treating it as unset.
 - Form widgets: password fields, number inputs, a form-field wrapper with help
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.
@@ -62,6 +67,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `sparkle:rolloutPercent`/`irui:rolloutPercent`, and `irui:minVersion`.
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
+
+### Fixed
+
+- `irui-core`: dropping the last clone of a `Signal` recycles its version-table
+  slot with a bumped version (ABA-safe), keeping the table bounded to live signals.
 
 ### Changed
 

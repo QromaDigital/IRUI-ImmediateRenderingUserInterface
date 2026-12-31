@@ -1990,6 +1990,35 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A container whose height is derived from `width / ratio` (clamping
+    /// invalid or non-positive ratios to `1.0`).
+    #[track_caller]
+    pub fn aspect_box(&mut self, width: f32, ratio: f32, style: Style, f: impl FnOnce(&mut Self)) {
+        let safe_ratio = if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            1.0
+        };
+        let safe_width = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            0.0
+        };
+        self.container(style.size(safe_width, safe_width / safe_ratio), f);
+    }
+
+    /// Place an arbitrary overlay subtree at `pos` on the floating layer.
+    #[track_caller]
+    pub fn positioned_overlay(
+        &mut self,
+        key: u64,
+        pos: Point,
+        style: Style,
+        f: impl FnOnce(&mut Self),
+    ) {
+        self.floating_keyed(key, pos, style, f);
+    }
+
     /// An anchored popover triggered by a button labeled `trigger`. When
     /// `*open` is true, renders `f` inside a floating surface below the trigger
     /// and closes on Escape or clicking the trigger again. Returns `true` while
@@ -4633,6 +4662,32 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn aspect_box_and_positioned_overlay() {
+        struct AspectApp;
+        impl Program for AspectApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.aspect_box(160.0, 16.0 / 9.0, Style::default(), |ui| {
+                    ui.label("16:9");
+                });
+                ui.positioned_overlay(42, Point::new(20.0, 30.0), Style::default(), |ui| {
+                    ui.label("Pinned");
+                });
+            }
+        }
+        let h = TestHarness::<AspectApp>::new((), VP);
+        let pinned = h.app.find_rect("Pinned").expect("overlay label");
+        assert!((pinned.x - 20.0).abs() < 1.0);
+        assert!((pinned.y - 30.0).abs() < 1.0);
+        let inner = h.app.find_rect("16:9").expect("aspect child");
+        assert!(inner.w <= 160.0);
     }
 
     #[test]

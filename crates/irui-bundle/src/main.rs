@@ -205,7 +205,11 @@ fn sparkle_keygen(args: &Args) -> Result<(), CliError> {
 
 fn package(args: &Args) -> Result<(), CliError> {
     let meta = cargo_metadata()?;
-    let pkg = metadata::select_package(&meta, args.get("package"))?;
+    let mut pkg = metadata::select_package(&meta, args.get("package"))?;
+    if let Some(formats) = args.get("formats") {
+        pkg.config.formats = formats.split(',').map(str::to_owned).collect();
+    }
+    pkg.config.validate().map_err(other)?;
     let target_dir = serde_json::from_str::<serde_json::Value>(&meta)
         .ok()
         .and_then(|v| v["target_directory"].as_str().map(PathBuf::from))
@@ -229,11 +233,7 @@ fn package(args: &Args) -> Result<(), CliError> {
     let manifest_dir = Path::new(&pkg.manifest_path)
         .parent()
         .unwrap_or(Path::new("."));
-    let requested: Vec<String> = match args.get("formats") {
-        Some(f) => f.split(',').map(str::to_owned).collect(),
-        None => pkg.config.formats.clone(),
-    };
-    metadata::check_formats(&pkg.config, &requested).map_err(other)?;
+    let requested = pkg.config.formats.clone();
     let wants_rpm = requested.iter().any(|f| f == "rpm");
     let wants_archive = requested.iter().any(|f| f == "archive");
     let packager_formats: Vec<String> = requested

@@ -1,0 +1,41 @@
+use std::{fs, process::Command};
+
+#[test]
+fn package_checks_requested_formats_before_building() {
+    let project = tempfile::tempdir().unwrap();
+    fs::create_dir(project.path().join("src")).unwrap();
+    fs::write(
+        project.path().join("Cargo.toml"),
+        r#"[package]
+name = "bundle-preflight"
+version = "0.1.0"
+edition = "2021"
+
+[package.metadata.irui-bundle]
+identifier = "com.example.preflight"
+formats = ["nsis"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        project.path().join("src/main.rs"),
+        "compile_error!(\"package build started before validation\"); fn main() {}",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_irui-bundle"))
+        .current_dir(project.path())
+        .args(["package", "--formats", "appimage"])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        stderr.contains("appimage format needs a square PNG icon"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("package build started before validation"),
+        "{stderr}"
+    );
+}

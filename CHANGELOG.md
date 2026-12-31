@@ -204,6 +204,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   interactive labels, tiny targets (< 24×24), zero-size controls, and viewport
   overflow.
 
+- Testing-Library-style query and assertion helpers on `TestHarness`:
+  `get_by_role`, `try_get_by_role`, `get_by_label`, `try_get_by_label`,
+  `expect_text`, and `expect_absent` with explicit ambiguity and missing-node
+  error messages.
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

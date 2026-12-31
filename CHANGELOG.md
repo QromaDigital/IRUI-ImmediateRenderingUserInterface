@@ -183,6 +183,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   Unicode-safe `truncate_end` and `truncate_middle` helpers in `irui-core`
   (`no_std`, `W42`, `W44`).
 
+- Integration test `crates/irui-core/tests/damage_and_soak.rs` verifying
+  overlapping damage-superset parity against full redraw, determinism, and
+  500-frame idle invariance.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

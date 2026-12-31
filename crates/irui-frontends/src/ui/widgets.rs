@@ -29,6 +29,17 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Interaction returned by [`Ui::split_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitButtonEvent {
+    /// No button was clicked this frame.
+    None,
+    /// Primary action segment was clicked.
+    Primary,
+    /// Dropdown option at the given index was clicked.
+    Option(usize),
+}
+
 /// Edge from which [`Ui::drawer`] slides into the viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SheetEdge {
@@ -1898,6 +1909,130 @@ impl<M> Ui<'_, M> {
             AccessRole::ProgressBar,
             "Working",
         );
+    }
+
+    /// A split button with a primary action and a dropdown toggle showing
+    /// `options` when `*open` is true.
+    #[track_caller]
+    pub fn split_button(
+        &mut self,
+        open: &mut bool,
+        primary: &str,
+        options: &[impl AsRef<str>],
+    ) -> SplitButtonEvent {
+        let t = self.ext.theme;
+        let mut ev = SplitButtonEvent::None;
+        self.column(
+            Style::default().direction(Direction::Column).gap(2.0),
+            |ui| {
+                ui.row(Style::default().direction(Direction::Row).gap(1.0), |ui| {
+                    if ui
+                        .add(
+                            Button::new(primary).style(
+                                Style::default()
+                                    .bg(t.accent)
+                                    .fg(t.on_accent)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        ev = SplitButtonEvent::Primary;
+                        *open = false;
+                    }
+                    if ui
+                        .add(
+                            Button::new("v").style(
+                                Style::default()
+                                    .bg(t.accent)
+                                    .fg(t.on_accent)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_sm, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        *open = !*open;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, format!("{primary} options"));
+                    }
+                });
+                if *open {
+                    if ui.input.key == Some(KeyAction::Escape) {
+                        *open = false;
+                    } else {
+                        ui.column(
+                            Style::default()
+                                .direction(Direction::Column)
+                                .gap(2.0)
+                                .padding(Edges::all(t.space_sm))
+                                .bg(t.surface_raised)
+                                .border(t.border)
+                                .radius(t.radius_sm)
+                                .shadow(Shadow::soft()),
+                            |ui| {
+                                for (i, opt) in options.iter().enumerate() {
+                                    if ui
+                                        .add(
+                                            Button::new(opt.as_ref()).style(
+                                                Style::default()
+                                                    .bg(t.surface_raised)
+                                                    .fg(t.text)
+                                                    .radius(t.radius_sm)
+                                                    .padding(Edges::symmetric(
+                                                        t.space_md, t.space_sm,
+                                                    )),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        ev = SplitButtonEvent::Option(i);
+                                        *open = false;
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }
+            },
+        );
+        ev
+    }
+
+    /// A compact horizontal group of action buttons. Returns the index of the
+    /// button clicked this frame, if any.
+    #[track_caller]
+    pub fn button_group(&mut self, labels: &[impl AsRef<str>]) -> Option<usize> {
+        let t = self.ext.theme;
+        let mut clicked = None;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(1.0)
+                .padding(Edges::all(1.0))
+                .bg(t.border)
+                .radius(t.radius_sm),
+            |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    if ui
+                        .add(
+                            Button::new(label.as_ref()).style(
+                                Style::default()
+                                    .bg(t.surface_raised)
+                                    .fg(t.text)
+                                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        clicked = Some(i);
+                    }
+                }
+            },
+        );
+        clicked
     }
 
     /// A drawer / side sheet / bottom sheet anchored to `edge` over a dimmed
@@ -4271,6 +4406,62 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn split_button_and_button_group_interact() {
+        struct State {
+            menu_open: bool,
+            primary_clicks: usize,
+            chosen_opt: Option<usize>,
+            group_click: Option<usize>,
+        }
+        struct SplitApp;
+        impl Program for SplitApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                match ui.split_button(&mut m.menu_open, "Save", &["Save As", "Export"]) {
+                    SplitButtonEvent::Primary => m.primary_clicks += 1,
+                    SplitButtonEvent::Option(i) => m.chosen_opt = Some(i),
+                    SplitButtonEvent::None => {}
+                }
+                if let Some(i) = ui.button_group(&["Cut", "Copy", "Paste"]) {
+                    m.group_click = Some(i);
+                }
+            }
+        }
+        let mut h = TestHarness::<SplitApp>::new(
+            State {
+                menu_open: false,
+                primary_clicks: 0,
+                chosen_opt: None,
+                group_click: None,
+            },
+            VP,
+        );
+        let save = h.find_access(AccessRole::Button, "Save").unwrap().rect;
+        h.click_at(center(save));
+        assert_eq!(h.app.model.primary_clicks, 1);
+
+        let toggle = h
+            .find_access(AccessRole::Button, "Save options")
+            .unwrap()
+            .rect;
+        h.click_at(center(toggle));
+        assert!(h.app.model.menu_open);
+
+        let export = h.find_access(AccessRole::Button, "Export").unwrap().rect;
+        h.click_at(center(export));
+        assert_eq!(h.app.model.chosen_opt, Some(1));
+        assert!(!h.app.model.menu_open);
+
+        let copy = h.find_access(AccessRole::Button, "Copy").unwrap().rect;
+        h.click_at(center(copy));
+        assert_eq!(h.app.model.group_click, Some(1));
     }
 
     #[test]

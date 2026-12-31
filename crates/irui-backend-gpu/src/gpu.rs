@@ -66,17 +66,48 @@ fn rounded_box_sdf(p: vec2<f32>, rect: vec4<f32>, radius: f32) -> f32 {
 
 @vertex fn vs(v: Vi) -> Vo {
     var p = v.r.xy + v.c * v.r.zw;
-    if v.rk.y > 0.5 && v.rk.y < 1.5 {
-        p.x += (1.0 - v.c.y) * v.r.w * v.rk.x;
+    let text_kind = abs(v.rk.y);
+    if text_kind > 0.5 && text_kind < 1.5 {
+        p.x += v.c.x * v.rk.x;
+        if text_kind > 1.125 {
+            p.x += (1.0 - v.c.y) * v.r.w * 0.2;
+        }
     }
     let ndc = vec4<f32>(p.x / u.vp.x * 2.0 - 1.0, 1.0 - p.y / u.vp.y * 2.0, 0.0, 1.0);
     return Vo(ndc, mix(v.uv.xy, v.uv.zw, v.c), v.col, v.r, v.rk, p, v.uv);
 }
 
+fn glyph_coverage(f: Vo, x: f32) -> f32 {
+    if x < 0.0 || x >= f.r.z {
+        return 0.0;
+    }
+    if f.rk.y < 0.0 {
+        let y = f.fp.y - f.r.y;
+        let edge = min(min(x, f.r.z - x), min(y, f.r.w - y));
+        return 1.0 - smoothstep(0.5, 1.5, edge);
+    }
+    let uv = vec2<f32>(mix(f.param.x, f.param.z, x / f.r.z), f.uv.y);
+    // Filter within this glyph's texels; adjacent atlas entries aren't coverage
+    // for either copy of the mask.
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(atlas));
+    return textureSampleLevel(atlas, samp, clamp(uv, f.param.xy + half_texel, f.param.zw - half_texel), 0.0).r;
+}
+
 @fragment fn fs(f: Vo) -> @location(0) vec4<f32> {
     let kind = f.rk.y;
-    if kind > 0.5 && kind < 1.5 {
-        return vec4<f32>(f.col.rgb, f.col.a * textureSampleLevel(atlas, samp, f.uv, 0.0).r);
+    if abs(kind) > 0.5 && abs(kind) < 1.5 {
+        if kind == 1.0 && f.rk.x == 0.0 {
+            return vec4<f32>(f.col.rgb, f.col.a * textureSampleLevel(atlas, samp, f.uv, 0.0).r);
+        }
+        var x = f.fp.x - f.r.x;
+        if abs(kind) > 1.125 {
+            x -= (f.r.y + f.r.w - f.fp.y) * 0.2;
+        }
+        var coverage = glyph_coverage(f, x);
+        if f.rk.x > 0.0 {
+            coverage = max(coverage, glyph_coverage(f, x - f.rk.x));
+        }
+        return vec4<f32>(f.col.rgb, f.col.a * coverage);
     }
     if kind >= 1.5 && kind < 2.5 {
         let a = f.param.xy;
@@ -520,12 +551,12 @@ fn emit_bitmap_fallback(
     ch: char,
     x: f32,
     y: f32,
-    size: f32,
+    t: &TextItem,
     lh: f32,
     text_rgba: [f32; 4],
     bsize: [u32; 2],
 ) {
-    let adv = char_advance(ch, size);
+    let adv = char_advance(ch, t.size);
     if ch == ' ' {
         return;
     }
@@ -542,6 +573,16 @@ fn emit_bitmap_fallback(
             text_rgba,
             0.0,
             1.0,
+        );
+    } else if t.bold || t.italic {
+        push_quad_rgba(
+            insts,
+            Rect::new(x, y, adv * 0.8, lh),
+            [0.0; 2],
+            [0.0; 2],
+            text_rgba,
+            0.0,
+            -1.0,
         );
     } else {
         for br in border_rects(Rect::new(x, y, adv * 0.8, lh)) {
@@ -591,7 +632,7 @@ fn emit_char_text(
             x += ag.advance;
             continue;
         }
-        emit_bitmap_fallback(insts, ch, x, t.origin.y, t.size, lh, text_rgba, bsize);
+        emit_bitmap_fallback(insts, ch, x, t.origin.y, t, lh, text_rgba, bsize);
         x += char_advance(ch, t.size);
     }
 }
@@ -677,15 +718,19 @@ fn build_instances_with_text(
             DisplayItem::Text(t) => {
                 let first = insts.len();
                 emit_text(t, inr.resolve(t.text), insts);
-                let end = insts.len();
-                for index in first..end {
-                    if t.italic {
-                        insts[index].radius_kind[0] = 0.2;
-                    }
-                    if t.bold {
-                        let mut extra = insts[index];
-                        extra.rect[0] += (t.size * 0.04).max(1.0);
-                        insts.push(extra);
+                if t.bold || t.italic {
+                    for glyph in &mut insts[first..] {
+                        let kind = glyph.radius_kind[1];
+                        // Signed kinds distinguish atlas glyphs from placeholders;
+                        // the fractional part selects oblique geometry.
+                        glyph.radius_kind = [
+                            if t.bold {
+                                (t.size * 0.04).max(1.0)
+                            } else {
+                                0.0
+                            },
+                            if t.italic { kind * 1.25 } else { kind },
+                        ];
                     }
                 }
             }
@@ -1981,6 +2026,36 @@ mod tests {
             decide_gpu_recovery(false, 5, FallbackPolicy::Retry),
             RecoveryDecision::Reconfigure
         );
+    }
+
+    #[test]
+    fn bold_glyph_does_not_blend_text_opacity_twice() {
+        let Some(mut gpu) = test_offscreen(64, 64) else {
+            return;
+        };
+        gpu.set_clear_color(Color::BLACK);
+        let mut inr = Interner::new();
+        let mut t = TextItem {
+            origin: Point::new(4.0, 4.0),
+            text: inr.get_or_intern("T"),
+            size: 36.0,
+            color: Color::WHITE.with_alpha(128),
+            bold: false,
+            italic: false,
+        };
+        let mut render = |text| {
+            gpu.draw(&[], &[DisplayItem::Text(text)], &inr);
+            gpu.read_offscreen().unwrap().2
+        };
+        let plain = render(t);
+        t.bold = true;
+        let bold = render(t);
+        let max_red = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().map(|p| p[0]).max().unwrap();
+        assert_eq!(max_red(&bold), max_red(&plain));
+        // A pixel in the top bar, just past the original quad's right edge.
+        let overhang = (6 * 64 + 23) * 4;
+        assert_eq!(plain[overhang], 0);
+        assert!(bold[overhang] > 0);
     }
 
     #[test]

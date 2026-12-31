@@ -222,7 +222,7 @@ impl DynamicAtlas {
                                     ch,
                                     t.origin.x + pen_x,
                                     t.origin.y + base_dy,
-                                    t.size,
+                                    t,
                                     lh,
                                     text_rgba,
                                     ATLAS_SIZE,

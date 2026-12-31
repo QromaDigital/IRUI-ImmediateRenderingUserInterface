@@ -69,6 +69,10 @@ impl AppInner {
         if let Some(info) = self.access_info.get(&node.id) {
             return Some((info.role, info.label.clone()));
         }
+        // Only the representative fragment has a logical link name.
+        if node.is_inline_link() {
+            return None;
+        }
         let text = || self.interner.resolve(node.text).to_owned();
         Some(match node.kind {
             Kind::Button => (AccessRole::Button, text()),
@@ -112,7 +116,8 @@ impl AppInner {
             let id = node.id;
             let focusable = node.is_keyboard_button()
                 || node.kind == Kind::TextInput
-                || (matches!(node.kind, Kind::Container | Kind::Checkbox | Kind::Slider)
+                || ((role == AccessRole::Link
+                    || matches!(node.kind, Kind::Container | Kind::Checkbox | Kind::Slider))
                     && in_focus_ring(id))
                 || self
                     .customs

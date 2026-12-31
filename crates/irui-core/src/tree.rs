@@ -234,6 +234,7 @@ const FLAG_DISABLED: u8 = 1 << 0;
 const FLAG_KEYBOARD_BUTTON: u8 = 1 << 1;
 const FLAG_HAS_GROW_CHILD: u8 = 1 << 2;
 const FLAG_ORDERED_LABELS: u8 = 1 << 3;
+const FLAG_INLINE_LINK: u8 = 1 << 4;
 
 #[inline(always)]
 fn opt_idx(raw: u32) -> Option<usize> {
@@ -288,6 +289,16 @@ impl Node {
     #[doc(hidden)]
     pub fn mark_ordered_labels(&mut self) {
         self.flags |= FLAG_ORDERED_LABELS;
+    }
+
+    #[doc(hidden)]
+    pub fn mark_inline_link(&mut self) {
+        self.flags |= FLAG_INLINE_LINK;
+    }
+
+    #[doc(hidden)]
+    pub fn is_inline_link(&self) -> bool {
+        self.flags & FLAG_INLINE_LINK != 0
     }
 
     #[doc(hidden)]

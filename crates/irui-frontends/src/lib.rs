@@ -25,6 +25,7 @@ pub mod input;
 pub mod kit;
 pub mod panels;
 mod perfetto;
+mod rich_label;
 pub mod recorder;
 pub mod snapshot;
 pub mod stubs;

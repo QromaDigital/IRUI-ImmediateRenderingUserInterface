@@ -4,7 +4,9 @@
 //! by default), wrapped with UAX#14 line-break opportunities.
 
 use irui_core::core::*;
-use irui_core::render::{Batch, CpuRenderer, DisplayItem, GpuDevice, ImageStore};
+use irui_core::render::{
+    image_key, Batch, CpuRenderer, DisplayItem, GpuDevice, ImageData, ImageStore,
+};
 use irui_core::tree::Damage;
 use std::fmt::Write as _;
 use unicode_width::UnicodeWidthChar;
@@ -124,6 +126,27 @@ impl<W: std::io::Write> TerminalDevice<W> {
     }
 }
 
+// Match the cell-center sampling and rounded coverage used by the CPU image rasterizer.
+fn opaque_image_cell(rect: Rect, radius: f32, image: &ImageData, x: u16, y: u16) -> bool {
+    let (x, y) = (f32::from(x) + 0.5 - rect.x, f32::from(y) + 0.5 - rect.y);
+    let (iw, ih) = (image.width(), image.height());
+    let sx = (x / rect.w * iw as f32).clamp(0.0, (iw - 1) as f32) as usize;
+    let sy = (y / rect.h * ih as f32).clamp(0.0, (ih - 1) as f32) as usize;
+    if image.rgba()[(sy * iw as usize + sx) * 4 + 3] != 255 {
+        return false;
+    }
+    let (hx, hy) = (rect.w * 0.5, rect.h * 0.5);
+    let radius = radius.min(hx).min(hy);
+    if radius <= 0.0 {
+        return true;
+    }
+    let dx = (x - hx).abs() - (hx - radius);
+    let dy = (y - hy).abs() - (hy - radius);
+    let distance =
+        (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - radius;
+    ((0.5 - distance).clamp(0.0, 1.0) * 255.0 + 0.5) as u8 == 255
+}
+
 impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
     fn draw(&mut self, _: &[Batch], items: &[DisplayItem], inr: &Interner) {
         let cols = self.cols;
@@ -137,6 +160,16 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
             f32::from(cols) * self.cell_w,
             f32::from(self.rows) * self.cell_h,
         );
+        let rect = |r: Rect| {
+            Rect::new(
+                r.x / self.cell_w,
+                r.y / self.cell_h,
+                r.w / self.cell_w,
+                r.h / self.cell_h,
+            )
+        };
+        let point = |p: Point| Point::new(p.x / self.cell_w, p.y / self.cell_h);
+        let unit = self.cell_w.max(self.cell_h).max(1.0);
         let mut clips = vec![bounds];
         for item in items {
             match item {
@@ -235,18 +268,32 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                         }
                     }
                 }
-                DisplayItem::Image { rect, path, .. } => {
-                    if self
-                        .images
-                        .contains_key(&irui_core::render::image_key(inr.resolve(*path)))
-                    {
+                DisplayItem::Image {
+                    rect: area,
+                    path,
+                    radius,
+                    opacity,
+                } => {
+                    let clipped = area.intersect(*clips.last().expect("base clip"));
+                    if clipped.is_empty() {
                         continue;
                     }
-                    let (x0, y0, _, _) = self.cell_range(*rect);
-                    if x0 < cols
-                        && y0 < self.rows
-                        && !clips.last().expect("base clip").intersect(*rect).is_empty()
-                    {
+                    let (x0, y0, x1, y1) = self.cell_range(clipped);
+                    if let Some(image) = self.images.get(&image_key(inr.resolve(*path))) {
+                        if *opacity == 255 {
+                            let area = rect(*area);
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    let cell = &mut self.grid[idx(x, y)];
+                                    if cell.ch != ' '
+                                        && opaque_image_cell(area, *radius / unit, image, x, y)
+                                    {
+                                        *cell = TermCell::default();
+                                    }
+                                }
+                            }
+                        }
+                    } else if x0 < x1 && y0 < y1 {
                         self.grid[idx(x0, y0)] = TermCell {
                             ch: '[',
                             fg: (255, 255, 255),
@@ -263,24 +310,14 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
         }
         // Quantize geometric operations into terminal cells through the same
         // renderer. Text remains real terminal text, preserving copy/search.
-        let rect = |r: Rect| {
-            Rect::new(
-                r.x / self.cell_w,
-                r.y / self.cell_h,
-                r.w / self.cell_w,
-                r.h / self.cell_h,
-            )
-        };
-        let point = |p: Point| Point::new(p.x / self.cell_w, p.y / self.cell_h);
-        let unit = self.cell_w.max(self.cell_h).max(1.0);
-        let complex = items.iter().any(|item| {
-            matches!(
-                item,
-                DisplayItem::Image { .. }
-                    | DisplayItem::Line { .. }
-                    | DisplayItem::Border { .. }
-                    | DisplayItem::Shadow { .. }
-            )
+        let complex = items.iter().any(|item| match item {
+            DisplayItem::Image { .. }
+            | DisplayItem::Rect {
+                border: Some(_), ..
+            }
+            | DisplayItem::Shadow { .. } => true,
+            DisplayItem::Line { width, .. } | DisplayItem::Border { width, .. } => *width > 0.0,
+            _ => false,
         });
         if complex {
             let scene: Vec<_> = items
@@ -288,6 +325,11 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                 .filter_map(|item| {
                     Some(match item {
                         DisplayItem::Text(_) => return None,
+                        DisplayItem::Line { width, .. } | DisplayItem::Border { width, .. }
+                            if *width <= 0.0 =>
+                        {
+                            return None
+                        }
                         DisplayItem::Rect {
                             rect: r,
                             color,
@@ -347,6 +389,7 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                 .collect();
             let mut damage = Damage::default();
             damage.add(Rect::new(0.0, 0.0, f32::from(cols), f32::from(self.rows)));
+            self.shapes.fb.fill(Color::TRANSPARENT.to_argb());
             self.shapes
                 .render_with_assets(&scene, inr, &damage, None, Some(&self.images));
             for (cell, &pixel) in self.grid.iter_mut().zip(&self.shapes.fb) {
@@ -361,7 +404,7 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
         }
         self.buf.clear();
         if !self.drawn_once {
-            self.buf.push_str("\x1b[2J\x1b[H");
+            self.buf.push_str("\x1b[0m\x1b[2J\x1b[H");
             self.drawn_once = true;
         }
         let mut bg_set = false;
@@ -500,6 +543,184 @@ mod tests {
         assert_eq!(terminal.prev[0].bg, None);
         assert_eq!(terminal.prev[5].bg, None);
         assert!(terminal.prev.iter().all(|cell| cell.ch != '['));
+    }
+
+    #[test]
+    fn placeholder_starts_inside_the_clip() {
+        let mut inr = Interner::new();
+        let mut terminal = TerminalDevice::new(Vec::new(), 2, 1);
+        terminal.draw(
+            &[],
+            &[
+                text_item(&mut inr, "AB", 0.0),
+                DisplayItem::PushClip {
+                    rect: Rect::new(8.0, 0.0, 8.0, 16.0),
+                },
+                DisplayItem::Image {
+                    rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+                    path: inr.get_or_intern("missing"),
+                    radius: 0.0,
+                    opacity: 255,
+                },
+                DisplayItem::PopClip,
+            ],
+            &inr,
+        );
+        assert_eq!((terminal.prev[0].ch, terminal.prev[1].ch), ('A', '['));
+    }
+
+    #[test]
+    fn inline_border_renders_without_other_geometry_and_zero_width_strokes_are_invisible() {
+        let inr = Interner::new();
+        let mut terminal = TerminalDevice::new(Vec::new(), 4, 3);
+        let rect = Rect::new(0.0, 0.0, 24.0, 48.0);
+        let bordered = DisplayItem::Rect {
+            rect,
+            color: Color::rgb(100, 0, 0),
+            radius: 0.0,
+            border: Some(Color::WHITE),
+        };
+        terminal.draw(&[], std::slice::from_ref(&bordered), &inr);
+        assert_eq!(terminal.prev[0].bg, Some((255, 255, 255)));
+        assert_eq!(terminal.prev[5].bg, Some((100, 0, 0)));
+        let expected = terminal.prev.clone();
+        terminal.draw(
+            &[],
+            &[
+                bordered,
+                DisplayItem::Border {
+                    rect,
+                    color: Color::BLACK,
+                    radius: 0.0,
+                    width: 0.0,
+                },
+                DisplayItem::Line {
+                    a: Point::new(9.0, 24.0),
+                    b: Point::new(31.0, 24.0),
+                    width: 0.0,
+                    color: Color::BLACK,
+                },
+            ],
+            &inr,
+        );
+        assert!(terminal.prev == expected);
+    }
+
+    #[test]
+    fn moving_a_translucent_image_clears_old_cells_and_blends_once() {
+        let mut inr = Interner::new();
+        let path = inr.get_or_intern("moving");
+        let mut terminal = TerminalDevice::new(Vec::new(), 3, 1);
+        register_test_image(&mut terminal, "moving", vec![200, 0, 0, 128]);
+        for x in [0.0, 8.0] {
+            terminal.draw(
+                &[],
+                &[DisplayItem::Image {
+                    rect: Rect::new(x, 0.0, 16.0, 16.0),
+                    path,
+                    radius: 0.0,
+                    opacity: 255,
+                }],
+                &inr,
+            );
+            let start = (x / 8.0) as usize;
+            for (i, cell) in terminal.prev.iter().enumerate() {
+                assert_eq!(
+                    cell.bg,
+                    (start..start + 2).contains(&i).then_some((100, 0, 0))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn registered_images_hide_only_earlier_glyphs_under_opaque_pixels() {
+        let mut inr = Interner::new();
+        let path = inr.get_or_intern("mixed");
+        let mut terminal = TerminalDevice::new(Vec::new(), 5, 1);
+        register_test_image(
+            &mut terminal,
+            "mixed",
+            [255, 0, 128, 255, 255]
+                .into_iter()
+                .flat_map(|a| [30, 200, 40, a])
+                .collect(),
+        );
+        terminal.draw(
+            &[],
+            &[
+                text_item(&mut inr, "ABCDE", 0.0),
+                DisplayItem::PushClip {
+                    rect: Rect::new(0.0, 0.0, 32.0, 16.0),
+                },
+                DisplayItem::Image {
+                    rect: Rect::new(0.0, 0.0, 40.0, 16.0),
+                    path,
+                    radius: 0.0,
+                    opacity: 255,
+                },
+                DisplayItem::PopClip,
+                text_item(&mut inr, "Z", 24.0),
+            ],
+            &inr,
+        );
+        assert_eq!(
+            terminal.prev.iter().map(|cell| cell.ch).collect::<String>(),
+            " BCZE"
+        );
+    }
+
+    fn register_test_image(terminal: &mut TerminalDevice<Vec<u8>>, path: &str, rgba: Vec<u8>) {
+        let mut images = ImageStore::default();
+        images.insert(
+            image_key(path),
+            ImageData::new((rgba.len() / 4) as u32, 1, rgba).unwrap(),
+        );
+        terminal.sync_images(&images);
+    }
+
+    #[test]
+    fn recovery_resets_attributes_before_repainting() {
+        use std::io::{self, Write};
+        #[derive(Default)]
+        struct Output {
+            bytes: Vec<u8>,
+            remaining: Option<usize>,
+        }
+        impl Write for Output {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = if let Some(left) = &mut self.remaining {
+                    if *left == 0 {
+                        return Err(io::Error::other("simulated partial write"));
+                    }
+                    let n = (*left).min(buf.len());
+                    *left -= n;
+                    n
+                } else {
+                    buf.len()
+                };
+                self.bytes.write(&buf[..n])
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut inr = Interner::new();
+        let mut styled = text_item(&mut inr, "A", 0.0);
+        if let DisplayItem::Text(text) = &mut styled {
+            text.bold = true;
+            text.italic = true;
+        }
+        let mut terminal = TerminalDevice::new(Output::default(), 2, 1);
+        terminal.out.remaining = Some(b"\x1b[0m\x1b[2J\x1b[H\x1b[1;1H\x1b[1m\x1b[3m".len());
+        terminal.draw(&[], &[styled], &inr);
+        assert!(terminal.out.bytes.ends_with(b"\x1b[1m\x1b[3m"));
+        terminal.out.remaining = None;
+        terminal.out.bytes.clear();
+        terminal.draw(&[], &[text_item(&mut inr, "B", 0.0)], &inr);
+        assert!(terminal.out.bytes.starts_with(b"\x1b[0m\x1b[2J\x1b[H"));
+        assert!(terminal.out.bytes.contains(&b'B'));
     }
 
     fn text_item(inr: &mut Interner, s: &str, x: f32) -> DisplayItem {

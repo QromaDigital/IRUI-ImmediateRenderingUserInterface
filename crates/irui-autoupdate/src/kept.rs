@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::atomic::write_atomic;
 use crate::manifest::Release;
-use crate::slots::{io_err, Pending, SlotError};
+use crate::slots::{io_err, lock_state, same_release, Pending, SlotError};
+
+/// How many starts of a bad build try the rollback installer before giving up.
+const ROLLBACK_ATTEMPTS: u32 = 3;
 
 /// Persistent state stored in `<installer_cache>/state.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +70,14 @@ impl KeptInstallers {
         self.dir.join("state.json")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join("state.lock")
+    }
+
+    fn lock(&self) -> Result<fs::File, SlotError> {
+        lock_state(&self.lock_path())
+    }
+
     /// Path where `release`'s installer file is stored.
     pub fn installer_path(&self, release: &Release) -> PathBuf {
         self.dir
@@ -97,23 +108,27 @@ impl KeptInstallers {
         bytes: &[u8],
         running: &Version,
     ) -> Result<PathBuf, SlotError> {
+        fs::create_dir_all(&self.dir).map_err(io_err("create update cache", &self.dir))?;
+        let _lock = self.lock()?;
+        let mut state = self.state()?;
         let path = self.installer_path(release);
         write_atomic(&path, bytes).map_err(io_err("write", &path))?;
-        let mut state = self.state()?;
-        if let Some(old) = state.candidate.replace(release.clone()) {
-            self.forget(&old, &state);
-        }
+        let old = state.candidate.replace(release.clone());
         state.pending = Some(Pending {
             version: release.version.clone(),
             previous_version: running.clone(),
             unconfirmed_launches: 0,
         });
         self.write_state(&state)?;
+        if let Some(old) = old.filter(|old| old.version != release.version) {
+            self.forget(&old, &state);
+        }
         Ok(path)
     }
 
     /// Drops an abandoned candidate when the installer failed to launch or apply.
     pub fn abandon(&self) -> Result<(), SlotError> {
+        let _lock = self.lock()?;
         let mut state = self.state()?;
         state.pending = None;
         if let Some(c) = state.candidate.take() {
@@ -123,18 +138,26 @@ impl KeptInstallers {
     }
 
     fn forget(&self, release: &Release, state: &KeptState) {
-        if state.confirmed.as_ref() != Some(release) {
+        if !state
+            .confirmed
+            .as_ref()
+            .is_some_and(|confirmed| confirmed.version == release.version)
+        {
             let _ = fs::remove_dir_all(self.dir.join(release.version.to_string()));
         }
     }
 
     /// Call on every start with the currently running version.
     pub fn on_startup(&self, running: &Version) -> Result<KeptStartup, SlotError> {
+        if !self.lock_path().exists() && !self.state_path().exists() {
+            return Ok(KeptStartup::Normal);
+        }
+        let _lock = self.lock()?;
         let mut state = self.state()?;
         let Some(mut pending) = state.pending.take() else {
             return Ok(KeptStartup::Normal);
         };
-        if &pending.version != running {
+        if !same_release(&pending.version, running) {
             if let Some(c) = state.candidate.take() {
                 self.forget(&c, &state);
             }
@@ -156,7 +179,15 @@ impl KeptInstallers {
         let target = state
             .confirmed
             .clone()
-            .filter(|c| c.version == pending.previous_version);
+            .filter(|c| c.version == pending.previous_version)
+            .filter(|_| pending.unconfirmed_launches <= ROLLBACK_ATTEMPTS);
+        // The marker stays on disk while the rollback installer runs, so a
+        // crash or a failed installer is retried on the next start. The
+        // restored version clears it above.
+        if target.is_some() {
+            pending.unconfirmed_launches += 1;
+            state.pending = Some(pending.clone());
+        }
         self.write_state(&state)?;
         Ok(match target {
             Some(release) => KeptStartup::RollBack {
@@ -171,11 +202,27 @@ impl KeptInstallers {
     }
 
     /// Promotes the verified candidate to the rollback target once healthy.
+    /// Prefer [`KeptInstallers::confirm_version_healthy`].
     pub fn confirm_healthy(&self) -> Result<(), SlotError> {
-        let mut state = self.state()?;
-        if state.pending.take().is_none() {
+        self.confirm_where(|_| true)
+    }
+
+    /// Like [`KeptInstallers::confirm_healthy`], but only when the pending
+    /// update is `running`.
+    pub fn confirm_version_healthy(&self, running: &Version) -> Result<(), SlotError> {
+        self.confirm_where(|pending| same_release(pending, running))
+    }
+
+    fn confirm_where(&self, vouches: impl Fn(&Version) -> bool) -> Result<(), SlotError> {
+        if !self.state_path().exists() {
             return Ok(());
         }
+        let _lock = self.lock()?;
+        let mut state = self.state()?;
+        if !state.pending.as_ref().is_some_and(|p| vouches(&p.version)) {
+            return Ok(());
+        }
+        state.pending = None;
         if let Some(candidate) = state.candidate.take() {
             if let Some(old) = state.confirmed.replace(candidate) {
                 self.forget(&old, &state);
@@ -204,4 +251,31 @@ pub fn default_dir(app_id: &str) -> Option<PathBuf> {
             .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".local/state")))
     };
     base.map(|b| b.join(app_id).join("updates"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparing_a_release_again_preserves_the_staged_installer() {
+        let scratch = tempfile::tempdir().unwrap();
+        let kept = KeptInstallers::new(scratch.path().join("updates"));
+        let release: Release = serde_json::from_value(serde_json::json!({
+            "version": "2.0.0",
+            "channel": "stable",
+            "format": "nsis",
+            "url": "https://example.test/update.exe",
+            "signature": "fixture"
+        }))
+        .unwrap();
+        let running = Version::new(1, 0, 0);
+
+        let path = kept.prepare(&release, b"fixture bytes", &running).unwrap();
+        assert_eq!(
+            kept.prepare(&release, b"fixture bytes", &running).unwrap(),
+            path
+        );
+        assert_eq!(fs::read(path).unwrap(), b"fixture bytes");
+    }
 }

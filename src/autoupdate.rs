@@ -182,6 +182,9 @@ pub struct UpdateController<F: Fetch + Send + Sync + 'static> {
     status: UpdateStatus,
     progress: Arc<SharedProgress>,
     exit_requested: bool,
+    // Tracked apart from `status`, which Dismiss can change mid-job.
+    checking: bool,
+    installing: bool,
 }
 
 impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
@@ -199,6 +202,8 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
             status,
             progress: Arc::default(),
             exit_requested: matches!(startup, Ok(Startup::RollbackStarted { .. })),
+            checking: false,
+            installing: false,
         };
         (controller, startup)
     }
@@ -250,11 +255,18 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
     }
 
     /// Processes an [`UpdateMsg`] and returns the background [`Task`] to run.
+    ///
+    /// A check or install requested while one is already running is ignored.
     pub fn update(&mut self, msg: UpdateMsg) -> Task<UpdateMsg> {
         match msg {
             UpdateMsg::Check => self.spawn_check(false),
             UpdateMsg::CheckNow => self.spawn_check(true),
             UpdateMsg::Checked(res) => {
+                self.checking = false;
+                // A check that finishes late must not replace install progress.
+                if self.installing {
+                    return Task::none();
+                }
                 self.status = match res {
                     Ok(CheckOutcome::UpToDate) => UpdateStatus::UpToDate,
                     Ok(CheckOutcome::Available(r)) => UpdateStatus::Available(r),
@@ -267,6 +279,9 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
                 Task::none()
             }
             UpdateMsg::Install(release) => {
+                if std::mem::replace(&mut self.installing, true) {
+                    return Task::none();
+                }
                 self.status = UpdateStatus::Installing(release.clone());
                 self.progress.reset();
                 let updater = Arc::clone(&self.updater);
@@ -274,9 +289,11 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
                 let r = release.clone();
                 Task::spawn_blocking(
                     move || {
-                        let out = updater
-                            .install_with_progress(&r, &|p| progress.record(p))
-                            .map_err(|e| e.to_string());
+                        let out = guarded("install", || {
+                            updater
+                                .install_with_progress(&r, &|p| progress.record(p))
+                                .map_err(|e| e.to_string())
+                        });
                         progress.finish();
                         out
                     },
@@ -287,19 +304,26 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
                 release,
                 artifact_path,
             } => {
+                if std::mem::replace(&mut self.installing, true) {
+                    return Task::none();
+                }
                 self.status = UpdateStatus::Installing(release.clone());
                 let updater = Arc::clone(&self.updater);
                 let r = release.clone();
                 Task::spawn_blocking(
                     move || {
-                        updater
-                            .install_offline(&r, &artifact_path)
-                            .map_err(|e| e.to_string())
+                        guarded("install", || {
+                            updater
+                                .install_offline(&r, &artifact_path)
+                                .map_err(|e| e.to_string())
+                        })
                     },
                     move |res| UpdateMsg::Installed(release, res),
                 )
             }
             UpdateMsg::Installed(release, res) => {
+                // An installer that runs after exit is still in progress.
+                self.installing = matches!(res, Ok(Installed::InstallerStarted));
                 match res {
                     Ok(Installed::Swapped | Installed::InstallerFinished) => {
                         self.status = UpdateStatus::ReadyToRestart(release);
@@ -328,13 +352,19 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
     }
 
     fn spawn_check(&mut self, ignore_rollout: bool) -> Task<UpdateMsg> {
+        if self.checking || self.installing {
+            return Task::none();
+        }
+        self.checking = true;
         self.status = UpdateStatus::Checking;
         let updater = Arc::clone(&self.updater);
         Task::spawn_blocking(
             move || {
-                updater
-                    .check_with_options(ignore_rollout)
-                    .map_err(|e| e.to_string())
+                guarded("check", || {
+                    updater
+                        .check_with_options(ignore_rollout)
+                        .map_err(|e| e.to_string())
+                })
             },
             UpdateMsg::Checked,
         )
@@ -344,6 +374,13 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
     pub fn updater(&self) -> &Updater<F> {
         &self.updater
     }
+}
+
+/// Run a background update job, reporting a panic as a failure instead of
+/// leaving the status stuck or taking the UI thread down with it.
+fn guarded<T>(what: &str, job: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+        .unwrap_or_else(|_| Err(format!("the update {what} crashed")))
 }
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
@@ -360,6 +397,8 @@ pub struct ImmediateUpdater<F: Fetch + Send + Sync + 'static> {
     status: Arc<Mutex<UpdateStatus>>,
     waker: Arc<Mutex<Option<WakeCallback>>>,
     exit_requested: Arc<AtomicBool>,
+    checking: Arc<AtomicBool>,
+    installing: Arc<AtomicBool>,
 }
 
 impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
@@ -377,6 +416,8 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
                 status,
                 waker: Arc::default(),
                 exit_requested,
+                checking: Arc::default(),
+                installing: Arc::default(),
             },
             startup,
         )
@@ -400,6 +441,10 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
         *status
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        Self::wake(waker);
+    }
+
+    fn wake(waker: &Mutex<Option<WakeCallback>>) {
         if let Some(w) = waker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -438,28 +483,56 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
         }
     }
 
-    /// Starts a background update check.
+    /// Starts a background update check. Ignored while a check or an install
+    /// is already running.
     pub fn check(&self, ignore_rollout: bool) {
+        if self.installing.load(Ordering::Acquire) || self.checking.swap(true, Ordering::AcqRel) {
+            return;
+        }
         Self::publish(&self.status, &self.waker, UpdateStatus::Checking);
+        let checking = Arc::clone(&self.checking);
+        let installing = Arc::clone(&self.installing);
         let updater = Arc::clone(&self.updater);
         let status = Arc::clone(&self.status);
         let waker = Arc::clone(&self.waker);
         std::thread::spawn(move || {
-            let next = match updater.check_with_options(ignore_rollout) {
+            let outcome = guarded("check", || {
+                updater
+                    .check_with_options(ignore_rollout)
+                    .map_err(|e| e.to_string())
+            });
+            let next = match outcome {
                 Ok(CheckOutcome::UpToDate) => UpdateStatus::UpToDate,
                 Ok(CheckOutcome::Available(r)) => UpdateStatus::Available(r),
                 Ok(CheckOutcome::ReinstallRequired(r)) => UpdateStatus::ReinstallRequired(r),
                 Ok(CheckOutcome::ManagedBySystem { release, manager }) => {
                     UpdateStatus::ManagedBySystem { release, manager }
                 }
-                Err(e) => UpdateStatus::Failed(e.to_string()),
+                Err(e) => UpdateStatus::Failed(e),
             };
-            Self::publish(&status, &waker, next);
+            checking.store(false, Ordering::Release);
+            {
+                // Decided under the status lock: an install that starts now
+                // publishes after us.
+                let mut current = status
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if installing.load(Ordering::Acquire) {
+                    return;
+                }
+                *current = next;
+            }
+            Self::wake(&waker);
         });
     }
 
     /// Downloads, verifies, and installs `release` on a background thread.
+    /// Ignored while another install is running.
     pub fn install(&self, release: Release) {
+        if self.installing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let installing = Arc::clone(&self.installing);
         Self::publish(
             &self.status,
             &self.waker,
@@ -473,32 +546,57 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
             let progress_status = Arc::clone(&status);
             let progress_waker = Arc::clone(&waker);
             let progress_release = release.clone();
-            let res = updater.install_with_progress(&release, &move |p| {
-                Self::publish(
-                    &progress_status,
-                    &progress_waker,
-                    UpdateStatus::Downloading {
-                        release: progress_release.clone(),
-                        downloaded_bytes: p.downloaded_bytes,
-                        total_bytes: p.total_bytes,
-                    },
-                );
+            let res = guarded("install", || {
+                updater
+                    .install_with_progress(&release, &move |p| {
+                        Self::publish(
+                            &progress_status,
+                            &progress_waker,
+                            UpdateStatus::Downloading {
+                                release: progress_release.clone(),
+                                downloaded_bytes: p.downloaded_bytes,
+                                total_bytes: p.total_bytes,
+                            },
+                        );
+                    })
+                    .map_err(|e| e.to_string())
             });
-            match res {
-                Ok(Installed::Swapped | Installed::InstallerFinished) => {
-                    Self::publish(&status, &waker, UpdateStatus::ReadyToRestart(release));
-                }
-                Ok(Installed::InstallerStarted) => {
-                    exit_flag.store(true, Ordering::Release);
-                    Self::publish(&status, &waker, UpdateStatus::Installing(release));
-                }
-                Err(e) => Self::publish(&status, &waker, UpdateStatus::Failed(e.to_string())),
-            }
+            Self::finish_install(release, res, &status, &waker, &exit_flag, &installing);
         });
+    }
+
+    fn finish_install(
+        release: Release,
+        res: Result<Installed, String>,
+        status: &Mutex<UpdateStatus>,
+        waker: &Mutex<Option<WakeCallback>>,
+        exit_flag: &AtomicBool,
+        installing: &AtomicBool,
+    ) {
+        let next = match res {
+            Ok(Installed::Swapped | Installed::InstallerFinished) => {
+                installing.store(false, Ordering::Release);
+                UpdateStatus::ReadyToRestart(release)
+            }
+            // Still installing until the app exits.
+            Ok(Installed::InstallerStarted) => {
+                exit_flag.store(true, Ordering::Release);
+                UpdateStatus::Installing(release)
+            }
+            Err(e) => {
+                installing.store(false, Ordering::Release);
+                UpdateStatus::Failed(e)
+            }
+        };
+        Self::publish(status, waker, next);
     }
 
     /// Installs an offline signed update from `artifact_path` on a background thread.
     pub fn install_offline(&self, release: Release, artifact_path: impl AsRef<Path>) {
+        if self.installing.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let installing = Arc::clone(&self.installing);
         let artifact_path = artifact_path.as_ref().to_path_buf();
         Self::publish(
             &self.status,
@@ -509,18 +607,14 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
         let status = Arc::clone(&self.status);
         let waker = Arc::clone(&self.waker);
         let exit_flag = Arc::clone(&self.exit_requested);
-        std::thread::spawn(
-            move || match updater.install_offline(&release, &artifact_path) {
-                Ok(Installed::Swapped | Installed::InstallerFinished) => {
-                    Self::publish(&status, &waker, UpdateStatus::ReadyToRestart(release));
-                }
-                Ok(Installed::InstallerStarted) => {
-                    exit_flag.store(true, Ordering::Release);
-                    Self::publish(&status, &waker, UpdateStatus::Installing(release));
-                }
-                Err(e) => Self::publish(&status, &waker, UpdateStatus::Failed(e.to_string())),
-            },
-        );
+        std::thread::spawn(move || {
+            let res = guarded("install", || {
+                updater
+                    .install_offline(&release, &artifact_path)
+                    .map_err(|e| e.to_string())
+            });
+            Self::finish_install(release, res, &status, &waker, &exit_flag, &installing);
+        });
     }
 
     /// Applies a clicked [`UpdateBannerAction`] directly.

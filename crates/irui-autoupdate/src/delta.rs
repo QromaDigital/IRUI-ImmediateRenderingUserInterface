@@ -59,7 +59,7 @@ pub fn apply_patch(
         });
     }
     let mut decompressed = Vec::new();
-    let max_patch_stream = max_output_bytes.saturating_mul(2).max(1024 * 1024);
+    let max_patch_stream = expected.saturating_mul(2).max(1024 * 1024);
     flate2::read::GzDecoder::new(&patch_bytes[16..])
         .take(max_patch_stream.saturating_add(1))
         .read_to_end(&mut decompressed)
@@ -69,6 +69,8 @@ pub fn apply_patch(
             max_bytes: max_output_bytes,
         });
     }
+
+    check_output_len(&decompressed, expected)?;
 
     let mut target = Vec::with_capacity(expected as usize);
     bsdiff::patch(old_bytes, &mut Cursor::new(&decompressed), &mut target)
@@ -81,6 +83,34 @@ pub fn apply_patch(
         )));
     }
     Ok(target)
+}
+
+/// `bsdiff::patch` appends every control record's bytes to the output without
+/// any limit of its own, so add the records up before running it. The stream is
+/// a run of `[mix u64][copy u64][seek i64]` followed by `mix + copy` bytes.
+fn check_output_len(stream: &[u8], expected: u64) -> Result<(), DeltaError> {
+    let mut rest = stream;
+    let mut output = 0u64;
+    while rest.len() >= 24 {
+        let word = |at: usize| u64::from_le_bytes(rest[at..at + 8].try_into().expect("8 bytes"));
+        let data = word(0).saturating_add(word(8));
+        output = output.saturating_add(data);
+        if output > expected {
+            return Err(DeltaError::Apply(format!(
+                "patch writes more than the {expected} bytes its header declares"
+            )));
+        }
+        // A truncated record is reported by `bsdiff::patch` itself.
+        let Some(next) = usize::try_from(data)
+            .ok()
+            .and_then(|d| d.checked_add(24))
+            .filter(|&n| n <= rest.len())
+        else {
+            break;
+        };
+        rest = &rest[next..];
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -103,6 +133,15 @@ mod tests {
         );
         let rebuilt = apply_patch(&old, &patch, 128 * 1024).unwrap();
         assert_eq!(rebuilt, new);
+    }
+
+    #[test]
+    fn rejects_patch_writing_past_its_declared_size() {
+        // Header says 16 bytes; the records inside write 1024.
+        let mut patch = create_patch(&[0u8; 8], &[7u8; 1024]).unwrap();
+        patch[8..16].copy_from_slice(&16u64.to_le_bytes());
+        let err = apply_patch(&[0u8; 8], &patch, 4096).unwrap_err();
+        assert!(err.to_string().contains("declares"), "{err}");
     }
 
     #[test]

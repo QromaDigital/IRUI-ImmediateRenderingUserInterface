@@ -290,11 +290,14 @@ impl<F: Fetch> Updater<F> {
         })
     }
 
-    /// Confirms the running build is healthy. Call once the first visible frame renders.
+    /// Confirms the running build is healthy. Call once the first visible frame
+    /// renders. A pending update is only confirmed when
+    /// [`UpdaterConfig::current_version`] is the version it installed.
     pub fn confirm_healthy(&self) -> Result<(), UpdateError> {
-        self.slots().confirm_healthy()?;
+        let running = &self.config.current_version;
+        self.slots().confirm_version_healthy(running)?;
         if let Some(kept) = self.kept() {
-            kept.confirm_healthy()?;
+            kept.confirm_version_healthy(running)?;
         }
         Ok(())
     }

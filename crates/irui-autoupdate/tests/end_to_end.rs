@@ -283,7 +283,7 @@ fn offline_signed_update_works_without_network() {
         v("1.0.0"),
         &exe,
     );
-    let updater = Updater::new(cfg, MockFetch::default());
+    let updater = Updater::new(cfg.clone(), MockFetch::default());
     assert_eq!(
         updater.install_offline(&rel, &local_pkg).unwrap(),
         Installed::Swapped
@@ -293,8 +293,13 @@ fn offline_signed_update_works_without_network() {
         updater.on_startup().unwrap(),
         Startup::AwaitingConfirmation(v("1.5.0"))
     );
+    // An old instance that is still open cannot vouch for the new build.
     updater.confirm_healthy().unwrap();
-    assert_eq!(updater.on_startup().unwrap(), Startup::Normal);
+    let mut new_build = cfg;
+    new_build.current_version = v("1.5.0");
+    let updated = Updater::new(new_build, MockFetch::default());
+    updated.confirm_healthy().unwrap();
+    assert_eq!(updated.on_startup().unwrap(), Startup::Normal);
 }
 
 #[test]

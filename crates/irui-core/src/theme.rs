@@ -196,17 +196,33 @@ impl Theme {
         self.mode == ThemeMode::Dark
     }
 
-    /// The same theme in the other mode, keeping a custom accent.
+    /// The same theme in the other mode, keeping a custom accent, text on
+    /// accent, corner radii, spacing and font sizes. Colours that differ
+    /// between light and dark take the new mode's values.
     /// Handy for a light/dark toggle.
     pub fn toggled(&self) -> Self {
         let mode = match self.mode {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
+        let from = Self::for_mode(self.mode);
         let mut next = Self::for_mode(mode);
-        if self.accent != Self::for_mode(self.mode).accent {
-            next.accent = self.accent;
+        macro_rules! keep {
+            ($($token:ident),*) => {
+                $(if self.$token != from.$token {
+                    next.$token = self.$token;
+                })*
+            };
         }
+        keep!(accent, on_accent, radius_sm, radius_md, radius_lg);
+        keep!(
+            space_sm,
+            space_md,
+            space_lg,
+            font_size_sm,
+            font_size,
+            font_size_lg
+        );
         next
     }
 
@@ -333,6 +349,14 @@ mod tests {
         }
         .toggled();
         assert_eq!((t.mode, t.accent), (ThemeMode::Light, purple));
+        let custom = Theme {
+            radius_md: 0.0,
+            font_size: 18.0,
+            ..Theme::dark()
+        }
+        .toggled();
+        assert_eq!((custom.radius_md, custom.font_size), (0.0, 18.0));
+        assert_eq!(custom.background, Theme::light().background);
         assert_eq!(Theme::light().toggled(), Theme::dark());
     }
 }

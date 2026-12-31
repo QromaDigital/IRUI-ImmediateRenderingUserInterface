@@ -13,6 +13,16 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 
+### Changed
+
+- `Theme::toggled` keeps custom corner radii, spacing, font sizes and text on
+  accent, not only a custom accent.
+- Cached `Ui::memo` regions rerun after a theme change, when they make a
+  floating subtree, and a key used twice gives two node ids.
+- A NaN slider or progress value draws as zero instead of repainting every
+  frame, and a number field with a reversed range no longer panics.
+- A panic inside `track` no longer leaves dependency recording on.
+
 ### Fixed
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

@@ -567,6 +567,7 @@ struct RegionEntry {
     // Zero means the cache owns the nodes. Otherwise the range belongs to this arena epoch.
     capture_epoch: u64,
     viewport: Option<Size>,
+    theme: Theme,
     last_frame: u64,
     capture_idx: u32,
     capture_len: u32,
@@ -1584,6 +1585,8 @@ impl<'a, M> Ui<'a, M> {
     /// Determinate progress bar: `fraction` is clamped to 0..1 and fed
     /// through the node value, so changes damage exactly the bar.
     pub fn progress(&mut self, frac: f64, s: Style) {
+        // NaN never equals itself, so it would damage the bar every frame.
+        let frac = if frac.is_nan() { 0.0 } else { frac };
         self.push_node(Kind::Progress, "", s, frac.clamp(0.0, 1.0), false);
     }
     /// A multi-line text editor over `ed`, showing `ph` when empty. Returns `true` when the text or cursor changes.
@@ -1698,11 +1701,18 @@ impl<'a, M> Ui<'a, M> {
             let top = self.stack.last().unwrap();
             (top.arena_idx, top.parent_id)
         };
-        let id = mix_u64(
+        let base_id = mix_u64(
             mix_u64(pid, Kind::Container as u64 + 1),
             (key ^ 0x4d45_4d4f) ^ 0x4b45_795f,
         );
-        let existing_slot = self.memo.lookup_slot(id);
+        // A key used twice under one parent must still give two node ids.
+        let (mut id, mut repeat) = (base_id, 0);
+        let mut existing_slot = self.memo.lookup_slot(id);
+        while existing_slot.is_some_and(|s| self.memo.entries[s].last_frame == self.memo.frame) {
+            repeat += 1;
+            id = mix_u64(base_id, repeat);
+            existing_slot = self.memo.lookup_slot(id);
+        }
         let cur_epoch = if let Some(slot) = existing_slot {
             let (reusable, cur_epoch) = self.region_reusable_slot(slot, inputs);
             if reusable {
@@ -1733,6 +1743,8 @@ impl<'a, M> Ui<'a, M> {
             self.motions.len(),
         );
         let customs_before = self.customs.len();
+        let floating_before = self.ext.floating.len();
+        let theme = self.ext.theme;
         let is_top_level = self.allow_lazy_memo && self.region_depth == 0;
         let try_unwrap = self.next_key.is_none()
             && self.next_motion.is_none()
@@ -1748,7 +1760,9 @@ impl<'a, M> Ui<'a, M> {
         let track_start = enter_track();
         let (idx, unwrapped, contiguous) = self.build_region(parent_idx, id, key, try_unwrap, f);
         self.region_depth -= 1;
-        let cacheable = self.customs.len() == customs_before;
+        // Floating subtrees and custom widgets are not replayed.
+        let cacheable =
+            self.customs.len() == customs_before && self.ext.floating.len() == floating_before;
         let frame = self.memo.frame;
         let node_len = self.arena.alive() - idx;
         // Top-level contiguous regions defer node/rect cloning until their first
@@ -1772,6 +1786,7 @@ impl<'a, M> Ui<'a, M> {
         entry.inputs = inputs;
         entry.checked_epoch = cur_epoch;
         entry.viewport = self.viewport;
+        entry.theme = theme;
         entry.cacheable = cacheable;
         entry.unwrapped = unwrapped;
         entry.lazy_root = None;
@@ -1950,7 +1965,12 @@ impl<'a, M> Ui<'a, M> {
     fn region_reusable_slot(&self, slot: usize, inputs: u64) -> (bool, u64) {
         let e = &self.memo.entries[slot];
         let (cur_epoch, deps_dirty) = check_memo_deps(e.checked_epoch, e.deps.as_slice());
-        if deps_dirty || !e.cacheable || e.inputs != inputs || e.viewport != self.viewport {
+        if deps_dirty
+            || !e.cacheable
+            || e.inputs != inputs
+            || e.viewport != self.viewport
+            || e.theme != self.ext.theme
+        {
             return (false, cur_epoch);
         }
         let has_prev_capture = e.capture_epoch != 0;
@@ -2363,6 +2383,8 @@ impl<'a, M> Ui<'a, M> {
     #[track_caller]
     fn slider_impl(&mut self, value: f64, style: Style, enabled: bool) -> (bool, f64) {
         let t = self.ext.theme;
+        // NaN never equals itself, so a bound signal would change every frame.
+        let value = if value.is_nan() { 0.0 } else { value };
         let (mut v, mut changed) = (value.clamp(0.0, 1.0), false);
         let id = self.node_id_peek(Kind::Slider);
         let focused = enabled && self.focus_register_passive(id);
@@ -5449,6 +5471,67 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(app.wake_deadline(), None);
+    }
+
+    #[test]
+    fn memo_reruns_for_a_new_theme_and_a_repeated_key_or_floating_child() {
+        struct Regions(bool, u32);
+        impl ImmediateApp for Regions {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.set_theme(if self.0 {
+                    Theme::light()
+                } else {
+                    Theme::dark()
+                });
+                let runs = &mut self.1;
+                ui.memo(1, 0, |ui| {
+                    *runs += 1;
+                    ui.label("first");
+                });
+                ui.memo(1, 0, |ui| ui.label("second"));
+                ui.memo(2, 0, |ui| {
+                    ui.floating(Point::new(5.0, 80.0), Style::default(), |ui| {
+                        ui.label("floating");
+                    });
+                });
+            }
+        }
+        let mut h =
+            TestHarness::<Immediate<Regions>>::new(Regions(false, 0), Size::new(200.0, 160.0));
+        h.frame(&FrameInput::default());
+        let runs = h.app.model.1;
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.1, runs, "unchanged regions are reused");
+
+        let ids: Vec<_> = h.app.arena_snapshot().iter().map(|n| n.id).collect();
+        let mut unique = ids.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), ids.len(), "node ids repeat");
+        for text in ["first", "second", "floating"] {
+            assert!(h.app.find_rect(text).is_some(), "{text} is missing");
+        }
+
+        h.app.model.0 = true;
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.1, runs + 1, "the theme changed");
+    }
+
+    #[test]
+    fn a_nan_slider_or_progress_value_lets_the_app_idle() {
+        struct Meters(f64);
+        impl ImmediateApp for Meters {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                let (changed, value) = ui.slider(f64::NAN, Style::default());
+                assert!(!changed);
+                self.0 = value;
+                ui.progress(f64::NAN, Style::default());
+            }
+        }
+        let mut h = TestHarness::<Immediate<Meters>>::new(Meters(1.0), Size::new(200.0, 60.0));
+        h.frame(&FrameInput::default());
+        assert!(h.frame(&FrameInput::default()).skipped);
+        assert_eq!(h.app.model.0, 0.0);
     }
 
     #[cfg(feature = "grapheme")]

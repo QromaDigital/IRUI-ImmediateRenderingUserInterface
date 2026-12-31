@@ -1540,10 +1540,21 @@ pub fn track<T>(f: impl FnOnce() -> T) -> (T, Vec<(u64, u64)>) {
 #[cfg(feature = "std")]
 #[inline]
 pub fn track_into<T>(deps: &mut Vec<(u64, u64)>, f: impl FnOnce() -> T) -> T {
+    /// Closes the scope if `f` panics, so later reads are not recorded.
+    struct Unwind(Option<usize>);
+    impl Drop for Unwind {
+        fn drop(&mut self) {
+            if let Some(token) = self.0 {
+                exit_track(token, |_| ());
+            }
+        }
+    }
     deps.clear();
-    let token = enter_track();
+    let mut scope = Unwind(Some(enter_track()));
     let out = f();
-    exit_track(token, |recorded| deps.extend_from_slice(recorded));
+    if let Some(token) = scope.0.take() {
+        exit_track(token, |recorded| deps.extend_from_slice(recorded));
+    }
     out
 }
 /// Begins a tracked scope, returning a token to pass to [`exit_track`].
@@ -1776,6 +1787,22 @@ impl<T: Clone + PartialEq> Signal<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panic_inside_track_does_not_leave_the_scope_open() {
+        let signal = Signal::new(1);
+        let mut deps = Vec::new();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            track_into(&mut deps, || panic!("view failed"));
+        }))
+        .is_err());
+        let (_, recorded) = track(|| {
+            track(|| signal.get());
+        });
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(TRACK_DEPTH.with(Cell::get), 0);
+    }
 
     #[test]
     fn word_wrap_and_capacity() {

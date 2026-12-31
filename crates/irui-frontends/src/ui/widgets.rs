@@ -273,10 +273,11 @@ fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
         return if lo.is_finite() { lo } else { 0.0 };
     }
     if value <= lo || value >= hi {
-        return value.clamp(lo, hi);
+        return value.max(lo).min(hi);
     }
     let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
-    snapped.clamp(lo, hi)
+    // Not `clamp`, which panics on a reversed or NaN range.
+    snapped.max(lo).min(hi)
 }
 
 /// Decimal places needed to write a grid component (capped at 10), so values
@@ -686,8 +687,7 @@ impl<M> Ui<'_, M> {
     /// `style`'s width/height), drawn above everything else in the frame and
     /// shifted as needed to stay inside the viewport. Returns its node id.
     ///
-    /// Floating subtrees made inside [`Ui::memo`] are not replayed on memo
-    /// hits; build them outside memoized blocks.
+    /// A [`Ui::memo`] block that makes a floating subtree reruns every frame.
     #[track_caller]
     pub fn floating(&mut self, pos: Point, style: Style, f: impl FnOnce(&mut Self)) -> NodeId {
         let (_, id) = self.resolve_id(Kind::Container, std::panic::Location::caller(), true);

@@ -516,7 +516,7 @@ macro_rules! define_winit_runner_extras {
             #[cfg(feature = "accesskit-winit")]
             pending_click: Option<irui_core::core::NodeId>,
             #[cfg(feature = "accesskit-winit")]
-            pending_value: Option<(irui_core::core::NodeId, $crate::ui::AccessValue)>,
+            pending_actions: std::collections::VecDeque<accesskit::ActionRequest>,
             #[cfg(feature = "ui-events-winit")]
             reducer: ui_events_winit::WindowEventReducer,
             #[cfg(feature = "ui-events-winit")]
@@ -568,16 +568,11 @@ macro_rules! define_winit_runner_extras {
                                 }
                                 true
                             }
-                            _ => {
-                                if let Some(value) = _app.and_then(|app| {
-                                    $crate::extend::accesskit_widget_action(app, req)
-                                }) {
-                                    self.pending_value = Some(value);
-                                    true
-                                } else {
-                                    false
-                                }
+                            _ if _app.is_some() => {
+                                self.pending_actions.push_back(req);
+                                true
                             }
+                            _ => false,
                         },
                         accesskit_winit::WindowEvent::AccessibilityDeactivated => false,
                     },
@@ -599,9 +594,10 @@ macro_rules! define_winit_runner_extras {
                     self.ui_input.on_pointer_event(&p);
                 }
             }
-            fn take_frame(
+            fn take_frame<P: $crate::ui::Program>(
                 &mut self,
                 input: &mut $crate::winit_input::WinitInput,
+                _app: &$crate::ui::App<P>,
             ) -> $crate::ui::FrameInput {
                 #[cfg(feature = "ui-events-winit")]
                 let ptr = Some(self.ui_input.take());
@@ -614,10 +610,23 @@ macro_rules! define_winit_runner_extras {
                 let frame = input.take_frame(ptr, click);
                 #[cfg(feature = "accesskit-winit")]
                 let frame = $crate::ui::FrameInput {
-                    access_value: self.pending_value.take(),
+                    // Resolve relative actions against the tree from the previous frame.
+                    access_value: std::iter::from_fn(|| self.pending_actions.pop_front())
+                        .find_map(|req| $crate::extend::accesskit_widget_action(_app, req)),
                     ..frame
                 };
                 frame
+            }
+            fn wake_deadline(
+                &self,
+                deadline: Option<std::time::Instant>,
+            ) -> Option<std::time::Instant> {
+                #[cfg(feature = "accesskit-winit")]
+                if !self.pending_actions.is_empty() {
+                    let now = std::time::Instant::now();
+                    return Some(deadline.map_or(now, |t| t.min(now)));
+                }
+                deadline
             }
             // Focus and accessibility labels can change on a skipped paint.
             fn after_frame<P: $crate::ui::Program>(&mut self, _app: &$crate::ui::App<P>) {

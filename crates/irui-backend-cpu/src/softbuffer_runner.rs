@@ -211,7 +211,7 @@ pub fn run_windowed_cpu<P: Program>(
             self.force_full = true;
         }
         fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
-            let input = self.extras.take_frame(input);
+            let input = self.extras.take_frame(input, app);
             app.frame_and_present(&input, |app, stats| {
                 if stats.skipped && !self.force_full {
                     return false;
@@ -224,7 +224,7 @@ pub fn run_windowed_cpu<P: Program>(
             self.extras.after_frame(app);
         }
         fn wake_deadline(&self, app: Option<std::time::Instant>) -> Option<std::time::Instant> {
-            self.retry.wake_deadline(app)
+            self.extras.wake_deadline(self.retry.wake_deadline(app))
         }
         fn paste(&self) -> Option<String> {
             self.extras.paste()
@@ -253,6 +253,73 @@ pub fn run_windowed_cpu<P: Program>(
 #[cfg(test)]
 mod cpu_present_tests {
     use super::*;
+
+    #[cfg(feature = "accesskit-winit")]
+    #[test]
+    fn queued_accesskit_actions_apply_in_order() {
+        use accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+        use irui_frontends::effect::Task;
+        use irui_frontends::ui::{FrameInput, Ui};
+
+        struct Controls;
+        impl Program for Controls {
+            type Model = f64;
+            type Msg = ();
+
+            fn update(_: &mut f64, _: ()) -> Task<()> {
+                Task::none()
+            }
+
+            fn view(value: &mut f64, ui: &mut Ui<'_, ()>) {
+                ui.drag_value(value, 10.0, 100.0, 5.0, "", Style::default());
+            }
+        }
+
+        let mut app = App::<Controls>::new(25.0, Size::new(200.0, 120.0));
+        app.frame(&FrameInput::default());
+        let id = app
+            .accessibility_tree()
+            .into_iter()
+            .find(|node| node.role == irui_core::tree::AccessRole::Slider)
+            .unwrap()
+            .id;
+        let event = |action, data| {
+            RunnerEvent::A11y(accesskit_winit::Event {
+                window_id: winit::window::WindowId::dummy(),
+                window_event: accesskit_winit::WindowEvent::ActionRequested(ActionRequest {
+                    action,
+                    data,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(id),
+                }),
+            })
+        };
+        let mut extras = RunnerExtras::default();
+        let mut input = WinitInput::default();
+        for (requests, expected_values) in [
+            (
+                [(Action::Increment, None), (Action::Increment, None)],
+                [30.0, 35.0],
+            ),
+            (
+                [
+                    (Action::SetValue, Some(ActionData::NumericValue(43.0))),
+                    (Action::Increment, None),
+                ],
+                [45.0, 50.0],
+            ),
+        ] {
+            for (action, data) in requests {
+                assert!(extras.on_user_event(event(action, data), Some(&mut app)));
+            }
+            for expected in expected_values {
+                assert!(extras.wake_deadline(None).is_some());
+                app.frame(&extras.take_frame(&mut input, &app));
+                assert_eq!(app.model, expected);
+            }
+            assert!(extras.wake_deadline(None).is_none());
+        }
+    }
 
     #[test]
     fn present_retry_and_damage_copy() {

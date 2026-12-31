@@ -168,11 +168,15 @@ pub fn accesskit_widget_action<P: Program>(
         .into_iter()
         .find(|node| node.id == id && !node.disabled)?;
     let value = match (node.role, request.action, request.data) {
-        (AccessRole::Slider, Action::Increment, _) => {
-            AccessValue::Number(node.value? + node.value_range.map_or(0.05, |range| range.2))
-        }
-        (AccessRole::Slider, Action::Decrement, _) => {
-            AccessValue::Number(node.value? - node.value_range.map_or(0.05, |range| range.2))
+        (AccessRole::Slider, action @ (Action::Increment | Action::Decrement), _) => {
+            let (lo, hi, step) = node.value_range.unwrap_or((0.0, 1.0, 0.05));
+            let delta = if action == Action::Increment {
+                step
+            } else {
+                -step
+            };
+            // A derived step can overflow even when the endpoint is finite.
+            AccessValue::Number((node.value? + delta).max(lo).min(hi))
         }
         (AccessRole::Slider, Action::SetValue, Some(ActionData::NumericValue(value)))
             if node.value.is_some() && value.is_finite() =>

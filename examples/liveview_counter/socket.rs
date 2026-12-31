@@ -85,6 +85,9 @@ impl Program for Counter {
                 model.password.chars().count()
             ));
             ui.add(Button::new("Disabled action").enabled(false).on_press(1000));
+            ui.menu_button("Actions", |ui| {
+                ui.menu_item("Example action");
+            });
         });
     }
 }

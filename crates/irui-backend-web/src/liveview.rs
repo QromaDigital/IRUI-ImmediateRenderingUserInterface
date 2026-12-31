@@ -579,6 +579,7 @@ fn semantic_tag(
             | AccessRole::Button
             | AccessRole::Link
             | AccessRole::Tab
+            | AccessRole::Menu
             | AccessRole::MenuItem
             | AccessRole::ComboBox,
         ) if node.kind != Kind::Checkbox => "button",

@@ -1192,6 +1192,57 @@ impl<'a, M> Ui<'a, M> {
     pub fn motion(&mut self, key: u64, spring: Spring) {
         self.next_motion = Some((key, spring));
     }
+    pub(crate) fn inline_width(&self) -> f32 {
+        let parent = self
+            .arena
+            .get(self.stack.last().expect("UI root").arena_idx);
+        let style = self.styles.get(parent.style);
+        let viewport = self.viewport.map_or(640.0, |size| size.w);
+        let width = style.width.unwrap_or(viewport);
+        let width = style.max_width.map_or(width, |max| width.min(max));
+        (width - style.padding.horizontal()).max(1.0)
+    }
+
+    pub(crate) fn inline_measure(&self, text: &str, size: f32) -> f32 {
+        self.text_cache.map_or_else(
+            || measure_text_size(text, size).w,
+            |cache| cache.measure_any(text, size),
+        )
+    }
+
+    pub(crate) fn inline_link_id(&self, span: usize) -> NodeId {
+        let root = self.stack.last().expect("rich label root").parent_id;
+        mix_u64(mix_u64(root, 0x7269_6368_6c69_6e6b), span as u64)
+    }
+
+    pub(crate) fn inline_link_fragment(
+        &mut self,
+        link: NodeId,
+        name: Option<&str>,
+        text: &str,
+        mut style: Style,
+    ) -> bool {
+        if self.focus_state_for(link).0 {
+            style.fg = self.theme().focus;
+            style.text.underline = true;
+        }
+        let idx = self.push_node(Kind::Label, text, style, 0.0, false);
+        let node = self.arena.get_mut(idx);
+        node.mark_inline_link();
+        if name.is_some() {
+            node.id = link;
+        }
+        let id = node.id;
+        if let Some(name) = name {
+            self.set_access(id, AccessRole::Link, name);
+        }
+        self.activated(id)
+    }
+
+    pub(crate) fn inline_link_key(&mut self, id: NodeId) -> bool {
+        self.key_activated(id)
+    }
+
     /// Current viewport when the view is driven by an `App`.
     pub fn viewport(&self) -> Option<Size> {
         self.viewport
@@ -3569,6 +3620,7 @@ struct AppInner {
     ime_area: Option<Rect>,
     file_dialog: Option<Box<dyn FileDialog>>,
     perfetto: Option<crate::perfetto::Trace>,
+    devtools: Option<crate::devtools::DevTools>,
     flight: VecDeque<FlightRecord>,
     bindings: Vec<(NodeId, BoundValue)>,
     motion: FrameMotion,
@@ -3820,6 +3872,8 @@ impl<P: Program> App<P> {
             scale: 1.0,
             cpu_render: true,
             title: String::from("IRUI"),
+            #[cfg(debug_assertions)]
+            devtools: (std::env::var("IRUI_DEVTOOLS").as_deref() == Ok("1")).then(Default::default),
             ..Default::default()
         };
         Self {
@@ -3927,7 +3981,29 @@ impl<P: Program> App<P> {
             .chain(self.inner.motion_wake_at)
             .chain(self.inner.settle_at())
             .chain(self.effects.deadline())
+            .chain(
+                self.inner
+                    .devtools
+                    .as_ref()
+                    .and_then(|tools| tools.deadline()),
+            )
             .min()
+    }
+    /// Enable app-integrated inspector, paint flashing, dependency tracing,
+    /// asset reload and optional input recording. F12 selects, F11 flashes.
+    pub fn enable_devtools(&mut self) -> &mut crate::devtools::DevTools {
+        self.inner.devtools.get_or_insert_with(Default::default)
+    }
+    /// Read the enabled developer tools without creating them.
+    pub fn devtools(&self) -> Option<&crate::devtools::DevTools> {
+        self.inner.devtools.as_ref()
+    }
+    /// Remove overlays and recording and return to normal idle behavior.
+    pub fn disable_devtools(&mut self) {
+        if self.inner.devtools.take().is_some() {
+            self.inner.last_root_hash = None;
+            self.inner.pending_force.push(ROOT_ID);
+        }
     }
     /// Whether hosts should refresh the view before using the tree for another action.
     #[doc(hidden)]
@@ -4448,11 +4524,13 @@ impl<P: Program> App<P> {
     }
 
     fn finish_frame(&mut self, input: &FrameInput, presented: bool) {
+        let mouse_down =
+            input.mouse_down && !self.devtools().is_some_and(|tools| tools.inspector.enabled);
         let ext = &mut self.inner.ext;
-        if !input.mouse_down {
+        if !mouse_down {
             ext.drag = None;
         }
-        ext.prev_mouse_down = input.mouse_down;
+        ext.prev_mouse_down = mouse_down;
         if let Some(cb) = &mut self.inner.clipboard {
             if let Some(t) = self.inner.copied.take() {
                 cb.set_text(&t);
@@ -4486,6 +4564,26 @@ impl<P: Program> App<P> {
             layout_misses: s.layout_misses,
             duration_us: started.elapsed().as_micros() as u64,
         };
+        if let Some(tools) = &mut d.devtools {
+            tools
+                .overlay
+                .history
+                .push(irui_core::debug_overlay::FrameSample {
+                    frame_ms: rec.duration_us as f32 / 1000.0,
+                    layout_ms: 0.0,
+                    paint_ms: 0.0,
+                    damage_px: s.damage_area.max(0.0) as u64,
+                    total_px: (self.viewport.w * self.viewport.h).max(0.0) as u64,
+                    skipped: s.skipped,
+                });
+            tools.record_dependencies(d.memo.entries.iter().flat_map(|entry| {
+                entry
+                    .deps
+                    .as_slice()
+                    .iter()
+                    .map(|&(signal, version)| ((signal, entry.id), version))
+            }));
+        }
         d.flight.push_back(rec);
         if let Some(t) = &mut d.perfetto {
             t.push(started, rec, marks, FLIGHT_CAPACITY);
@@ -4493,8 +4591,62 @@ impl<P: Program> App<P> {
     }
 
     fn render_frame(&mut self, input: &FrameInput, device: &mut dyn GpuDevice) -> FrameStats {
-        let (started, mut marks, traced) =
-            (Instant::now(), [None; 4], self.inner.perfetto.is_some());
+        let mut inspected_input = None;
+        if let Some(mut tools) = self.inner.devtools.take() {
+            let changed = tools.begin_frame(input);
+            if tools.inspector.enabled {
+                let target = input
+                    .access_click
+                    .or_else(|| input.access_value.as_ref().map(|(id, _)| *id));
+                let hit = if let Some(id) = target {
+                    self.accessibility_tree()
+                        .into_iter()
+                        .find(|node| node.id == id)
+                        .map(|node| node.id)
+                } else {
+                    input
+                        .mouse
+                        .filter(|_| input.click_edge)
+                        .and_then(|p| self.inner.inspector_hit(p))
+                };
+                if let Some(id) = hit {
+                    tools.inspector.selected = Some(id);
+                }
+            }
+            let overlays = tools.inspector.enabled
+                || tools
+                    .overlay
+                    .needs_redraw(tools.started.elapsed().as_millis() as u64)
+                || tools.overlay_was_visible;
+            if changed || overlays {
+                self.inner.last_root_hash = None;
+            }
+            if tools.inspector.enabled {
+                // Cancel active gestures before filtering the press or release.
+                self.inner.capture = None;
+                self.inner.ext.drag = None;
+                self.inner.ext.prev_mouse_down = false;
+                let mut selected = input.clone();
+                selected.click_edge = false;
+                selected.mouse_down = false;
+                selected.right_click = false;
+                selected.middle_click = false;
+                selected.access_click = None;
+                selected.access_value = None;
+                inspected_input = Some(selected);
+            }
+            tools.record_input(
+                inspected_input.as_ref().unwrap_or(input),
+                inspected_input.is_some(),
+            );
+            self.inner.devtools = Some(tools);
+        }
+        let input = inspected_input.as_ref().unwrap_or(input);
+        let (started, mut marks, traced) = (
+            Instant::now(),
+            [None; 4],
+            self.inner.perfetto.is_some() || self.inner.devtools.is_some(),
+        );
         let ts = || traced.then(|| started.elapsed().as_micros() as u64);
         self.stats.frames += 1;
         self.run_effects();
@@ -4876,16 +5028,29 @@ impl<P: Program> App<P> {
         let track_ink = d.cpu_render && !self.renderer.fb.is_empty() && has_shaped_text;
         // Shaped ink can extend outside an empty layout rectangle. An external
         // renderer still needs the changed scene even when CPU ink tracking is off.
+        let debug_paint = d.devtools.as_ref().is_some_and(|tools| {
+            tools.inspector.enabled
+                || tools
+                    .overlay
+                    .needs_redraw(tools.started.elapsed().as_millis() as u64)
+                || tools.overlay_was_visible
+        });
+        let content_damage = d.devtools.as_ref().map(|_| damage.rects.clone());
+        if debug_paint {
+            damage.add(vp_rect);
+        }
         let refresh_shaped_scene = !identical && (track_ink || (!d.cpu_render && has_shaped_text));
         let refresh_effects_scene = !identical
             && damage.is_empty()
             && (!d.previous_shadows.is_empty()
-                || d.scene
-                    .iter()
-                    .any(|item| matches!(item, DisplayItem::PushClip { .. }))
+                || d.scene.iter().any(|item| match item {
+                    DisplayItem::PushClip { .. } => true,
+                    DisplayItem::Text(t) => t.bold || t.italic,
+                    _ => false,
+                })
                 || d.arena.as_slice().iter().any(|node| {
                     let style = d.styles.get(node.style);
-                    style.clip || style.shadow.is_some()
+                    style.clip || style.shadow.is_some() || style.text.bold || style.text.italic
                 }));
         if damage.is_empty()
             && !refresh_shaped_scene
@@ -5050,9 +5215,40 @@ impl<P: Program> App<P> {
         if let Some(sys) = d.text_cache.system().filter(|_| track_ink) {
             d.ink_damage.update(&d.scene, &d.interner, sys, &mut damage);
             snap(&mut damage.rects, 1.0, vp_rect);
+        } else if d.cpu_render && !has_shaped_text {
+            d.ink_damage
+                .update_bitmap(&d.scene, &d.interner, &mut damage);
         }
         (stats.damage_rects, stats.damage_area) = (damage.rects.len(), damage.bounds().area());
 
+        let selection = d.devtools.as_ref().and_then(|tools| {
+            let id = tools
+                .inspector
+                .selected
+                .filter(|_| tools.inspector.enabled)?;
+            d.inspector_box(id)
+                .map(|(rect, padding)| (id, rect, padding))
+        });
+        if let Some(tools) = &mut d.devtools {
+            let now = tools.started.elapsed().as_millis() as u64;
+            tools
+                .overlay
+                .paint_flash
+                .push_damage(content_damage.as_deref().unwrap_or(&[]), now);
+            let before = d.scene.len();
+            if let Some((id, rect, padding)) = selection {
+                tools.inspector.select(id, rect, padding);
+            } else {
+                tools.inspector.clear_selection();
+            }
+            tools.inspector.emit_overlay(&mut d.scene);
+            let before_flash = d.scene.len();
+            tools.overlay.emit_overlay(now, &mut d.scene);
+            // A drawn flash needs another frame even if it expires before the host wakes.
+            tools.flash_wake_at =
+                (d.scene.len() != before_flash).then(|| Instant::now() + Duration::from_millis(16));
+            tools.overlay_was_visible = d.scene.len() != before;
+        }
         let sys = d.text_cache.system();
         let (batches, items) = if d.scale == 1.0 {
             batch_into(&d.scene, &mut d.batches);
@@ -5821,7 +6017,8 @@ fn topmost_click_target(d: &AppInner, pt: Point) -> Option<NodeId> {
                 && (matches!(
                     node.kind,
                     Kind::Button | Kind::TextInput | Kind::Checkbox | Kind::Slider
-                ) || d.focusables.contains(&node.id))
+                ) || node.is_inline_link()
+                    || d.focusables.contains(&node.id))
             {
                 return Some(node.id);
             }

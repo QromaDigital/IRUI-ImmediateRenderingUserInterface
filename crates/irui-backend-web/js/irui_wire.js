@@ -1,0 +1,181 @@
+// Browser counterpart of the Rust IRUI/IRUE/IRUR codecs. IDs stay decimal
+// strings throughout: adjacent u64 IDs must not collapse into JS Numbers.
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+const NONE = (1n << 64n) - 1n;
+const LIMIT = 4096;
+
+class Reader {
+  constructor(bytes) {
+    this.bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (this.bytes.length > 4 * 1024 * 1024) throw new Error("Patch exceeds 4 MiB");
+    this.view = new DataView(this.bytes.buffer, this.bytes.byteOffset, this.bytes.byteLength);
+    this.offset = 0;
+  }
+  take(size) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > this.bytes.length - this.offset) throw new Error("Truncated patch");
+    const start = this.offset;
+    this.offset += size;
+    return this.bytes.subarray(start, this.offset);
+  }
+  byte() { return this.take(1)[0]; }
+  u16() { const at = this.offset; this.take(2); return this.view.getUint16(at, true); }
+  u64() { const at = this.offset; this.take(8); return this.view.getBigUint64(at, true); }
+  float(size) {
+    const at = this.offset; this.take(size);
+    const value = size === 4 ? this.view.getFloat32(at, true) : this.view.getFloat64(at, true);
+    if (!Number.isFinite(value)) throw new Error("Non-finite patch value");
+    return value;
+  }
+  count(limit = LIMIT) {
+    let value = 0n;
+    for (let shift = 0n; shift < 70n; shift += 7n) {
+      const byte = this.byte();
+      value |= BigInt(byte & 127) << shift;
+      if (value > BigInt(limit)) throw new Error("Patch count exceeds its budget");
+      if ((byte & 128) === 0) return Number(value);
+    }
+    throw new Error("Invalid varint");
+  }
+  optional(read) {
+    const tag = this.byte();
+    if (tag > 1) throw new Error("Invalid option tag");
+    return tag ? read() : null;
+  }
+  tag(max) { const tag = this.byte(); if (tag > max) throw new Error("Unknown enum tag"); return tag; }
+  color() { return [...this.take(4)]; }
+  floats(count) { return Array.from({ length: count }, () => this.float(4)); }
+}
+
+export function decodePatch(bytes) {
+  const reader = new Reader(bytes);
+  if (decoder.decode(reader.take(4)) !== "IRUI") throw new Error("Invalid patch magic");
+  const version = reader.byte();
+  if (![1, 2, 3].includes(version)) throw new Error("Unsupported patch version");
+  const flags = reader.byte();
+  if (flags & ~(version === 1 ? 1 : 3)) throw new Error("Unknown patch flags");
+  const seq = flags & 2 ? reader.u64() : null;
+  const viewport = flags & 1 ? reader.floats(2) : null;
+  const damage = Array.from({ length: reader.count() }, () => reader.floats(4));
+  const removes = Array.from({ length: reader.count() }, () => reader.u64().toString());
+  const upserts = Array.from({ length: reader.count() }, () => {
+    const id = reader.u64().toString();
+    const parentId = reader.u64();
+    const sibling = reader.count(0xffffffff);
+    const kind = reader.tag(8);
+    const text = decoder.decode(reader.take(reader.count(1024 * 1024)));
+    const rect = reader.floats(4);
+    if (rect[2] < 0 || rect[3] < 0) throw new Error("Negative node extent");
+    const value = reader.float(8);
+    const checked = reader.tag(1) === 1;
+    const direction = reader.tag(1), align = reader.tag(3), justify = reader.tag(3);
+    const [fontSize, gap, grow, radius] = reader.floats(4);
+    const padding = reader.floats(4), margin = reader.floats(4);
+    const width = reader.optional(() => reader.float(4)), height = reader.optional(() => reader.float(4));
+    const foreground = reader.color(), background = reader.optional(() => reader.color()), border = reader.optional(() => reader.color());
+    const columns = reader.optional(() => reader.count(0xffffffff));
+    const textFlags = version >= 3 ? reader.byte() : 0;
+    if ((textFlags & 3) === 3) throw new Error("Invalid text alignment");
+    const maxLines = version >= 3 ? reader.u16() : 0;
+    const lineHeight = version >= 3 ? reader.u16() : 0;
+    return { id, parent: parentId === NONE ? null : parentId.toString(), sibling, kind, text, rect, value, checked,
+      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight } };
+  });
+  if (reader.offset !== reader.bytes.length) throw new Error("Trailing patch bytes");
+  return { seq, viewport, damage, removes, upserts };
+}
+
+export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
+  if (!snapshot && lastSeq !== null && patch.seq !== null && patch.seq !== ((lastSeq + 1n) & NONE)) {
+    throw new Error("Patch sequence gap");
+  }
+  const next = snapshot ? new Map() : new Map(nodes);
+  for (const id of patch.removes) next.delete(id);
+  for (const node of patch.upserts) next.set(node.id, node);
+  if (next.size > LIMIT) throw new Error("Scene exceeds node budget");
+  for (const node of next.values()) {
+    const seen = new Set([node.id]);
+    let parent = node.parent;
+    while (parent !== null) {
+      if (seen.has(parent) || seen.size >= 256) throw new Error("Cyclic or excessively deep scene");
+      seen.add(parent);
+      const ancestor = next.get(parent);
+      if (!ancestor) throw new Error("Missing parent");
+      parent = ancestor.parent;
+    }
+  }
+  return next;
+}
+
+const escapeHtml = (value) => String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+const color = (value) => `rgba(${value[0]},${value[1]},${value[2]},${value[3] / 255})`;
+export function sceneHtml(nodes) {
+  const children = new Map();
+  for (const node of nodes.values()) {
+    const list = children.get(node.parent) ?? [];
+    list.push(node); children.set(node.parent, list);
+  }
+  for (const list of children.values()) list.sort((a, b) => a.sibling - b.sibling || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+  const render = (node, origin) => {
+    const [x, y, width, height] = node.rect;
+    const s = node.style, t = s.textFlags;
+    const css = [`position:absolute`, `box-sizing:border-box`, `left:${x - origin[0]}px`, `top:${y - origin[1]}px`, `width:${width}px`, `height:${height}px`,
+      `font-size:${s.fontSize}px`, `color:${color(s.foreground)}`, `border-radius:${Math.max(0, s.radius)}px`,
+      `padding:${s.padding.map(value => `${Math.max(0, value)}px`).join(" ")}`, `line-height:${s.lineHeight ? s.lineHeight / 100 : 1.25}`,
+      `text-align:${["start", "center", "end"][t & 3]}`, `white-space:${t & 32 || ((t & 16) && s.maxLines <= 1) ? "pre" : "pre-wrap"}`];
+    if (s.background) css.push(`background:${color(s.background)}`);
+    if (s.border) css.push(`border:1px solid ${color(s.border)}`);
+    if (t & 64) css.push("font-weight:700");
+    if (t & 128) css.push("font-style:italic");
+    if (t & 12) css.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
+    if (t & 16) css.push("text-overflow:ellipsis", "overflow:hidden");
+    if (s.maxLines > 1) css.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
+    const tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
+    let attrs = ` data-irui-id="${node.id}" style="${css.join(";")}"`;
+    if ([3, 4, 5].includes(node.kind)) attrs += ` aria-label="${escapeHtml(node.text || (node.kind === 5 ? "Slider" : "Text input"))}"`;
+    if (node.kind === 3) {
+      // Existing snapshot contract: irui_frontends::ui::PLACEHOLDER_FG.
+      const placeholder = s.foreground.slice(0, 3).join(",") === "138,138,149";
+      attrs += ` type="text" value="${placeholder ? "" : escapeHtml(node.text)}"${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
+    }
+    if (node.kind === 4) attrs += ` type="checkbox" aria-checked="${node.checked}"${node.checked ? " checked" : ""}`;
+    if (node.kind === 5) attrs += ` type="range" min="0" max="1" step="any" value="${node.value}" aria-valuenow="${node.value}"`;
+    if (node.kind === 6) attrs += ` role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="${node.value}"`;
+    if (tag === "input") return `<input${attrs}>`;
+    const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);
+    return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y])).join("")}</${tag}>`;
+  };
+  return (children.get(null) ?? []).map(node => render(node, [0, 0])).join("");
+}
+
+class Writer {
+  constructor(magic) { this.bytes = [...encoder.encode(magic), 1]; }
+  u64(value) { if (typeof value === "number" && !Number.isSafeInteger(value)) throw new Error("Use a decimal string or BigInt for u64 IDs"); let number = BigInt(value); if (number < 0n || number > NONE) throw new Error("Invalid node ID"); for (let i = 0; i < 8; i++) { this.bytes.push(Number(number & 255n)); number >>= 8n; } }
+  optional(value) { this.bytes.push(value === null ? 0 : 1); if (value !== null) this.u64(value); }
+  string(value) {
+    const bytes = encoder.encode(value);
+    if (bytes.length > 1024 * 1024) throw new Error("Input exceeds 1 MiB");
+    let size = bytes.length;
+    do { this.bytes.push((size & 127) | (size >= 128 ? 128 : 0)); size >>>= 7; } while (size);
+    for (const byte of bytes) this.bytes.push(byte);
+  }
+  finish() { return new Uint8Array(this.bytes); }
+}
+
+export function encodeResync(lastSeq = null, observedSeq = null) {
+  const writer = new Writer("IRUR"); writer.optional(lastSeq); writer.optional(observedSeq); return writer.finish();
+}
+export function encodeEvent(event) {
+  const writer = new Writer("IRUE"); writer.bytes.push(1, event.tag);
+  if (event.tag === 4) { if (!Number.isInteger(event.key) || event.key < 0 || event.key > 14) throw new Error("Unknown key"); writer.optional(event.id ?? null); writer.bytes.push(event.key); }
+  else {
+    writer.u64(event.id);
+    if (event.tag === 1) writer.string(event.value);
+    else if (event.tag === 2) writer.bytes.push(event.checked ? 1 : 0);
+    else if (event.tag === 3) {
+      if (!Number.isFinite(event.value)) throw new Error("Non-finite slider value");
+      const bytes = new Uint8Array(8); new DataView(bytes.buffer).setFloat64(0, event.value, true); writer.bytes.push(...bytes);
+    } else if (event.tag !== 0) throw new Error("Unknown event tag");
+  }
+  return writer.finish();
+}

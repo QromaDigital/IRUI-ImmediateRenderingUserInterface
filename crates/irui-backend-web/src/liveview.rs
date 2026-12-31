@@ -315,13 +315,59 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
     {
         let _ = write!(s, ";font-size:{}px", node.style.font_size);
     }
+    let text = node.style.text;
+    let align = match text.align {
+        irui_core::core::TextAlign::Start => "start",
+        irui_core::core::TextAlign::Center => "center",
+        irui_core::core::TextAlign::End => "end",
+    };
+    let _ = write!(
+        s,
+        ";box-sizing:border-box;text-align:{align};line-height:{}",
+        text.line_height()
+    );
+    if text.bold {
+        s.push_str(";font-weight:700");
+    }
+    if text.italic {
+        s.push_str(";font-style:italic");
+    }
+    if text.underline || text.strikethrough {
+        s.push_str(";text-decoration:");
+        if text.underline {
+            s.push_str("underline ");
+        }
+        if text.strikethrough {
+            s.push_str("line-through");
+        }
+    }
+    if text.no_wrap || (text.ellipsis && text.max_lines <= 1) {
+        s.push_str(";white-space:pre;overflow:hidden");
+    } else {
+        s.push_str(";white-space:pre-wrap;overflow-wrap:anywhere");
+    }
+    if text.ellipsis {
+        s.push_str(";text-overflow:ellipsis;overflow:hidden");
+    }
+    if text.max_lines > 1 {
+        let _ = write!(s, ";display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:{};overflow:hidden", text.max_lines);
+    }
     s.push('"');
     let pct = (node.value.clamp(0.0, 1.0) * 100.0) as i32;
     match node.kind {
         Kind::TextInput => {
+            // Same placeholder-colour snapshot contract used by native hosts.
+            let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
             s.push_str(" type=\"text\" value=\"");
-            write_escaped(s, &node.text);
+            if !placeholder {
+                write_escaped(s, &node.text);
+            }
             s.push('"');
+            if placeholder {
+                s.push_str(" placeholder=\"");
+                write_escaped(s, &node.text);
+                s.push('"');
+            }
         }
         Kind::Checkbox => {
             let checked_str = if node.checked { "true" } else { "false" };

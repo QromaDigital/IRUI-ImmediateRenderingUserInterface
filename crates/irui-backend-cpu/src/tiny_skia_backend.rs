@@ -194,6 +194,8 @@ mod tests {
                     text: tid,
                     size: 14.0,
                     color: Color::WHITE,
+                    bold: false,
+                    italic: false,
                 }),
             ]
         };

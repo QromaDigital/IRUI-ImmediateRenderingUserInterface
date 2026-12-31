@@ -23,7 +23,7 @@ use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_ui_kit::{
     UIButton, UIButtonType, UIControlEvents, UIControlState, UILabel, UIProgressView, UISlider,
-    UISwitch, UITextField, UIView, UIViewController, UIWindow,
+    UISwitch, UITextField, UITextInputTraits, UIView, UIViewController, UIWindow,
 };
 
 fn field_text(f: &UITextField) -> String {
@@ -60,7 +60,7 @@ impl UIKitHost {
             mtm,
             _window: window,
             _root_controller: rc,
-            sink: EventSink::new_sink(),
+            sink: EventSink::new_sink(mtm),
             root,
             map: FastMap::default(),
             origins: FastMap::default(),
@@ -82,19 +82,14 @@ impl UIKitHost {
     pub fn next_button_click(&mut self) -> Option<NodeId> {
         self.state(|s| s.next_click())
     }
-    /// Drain the latest text for one bound UITextField. Changes coalesce
+    /// Drain the latest text for one bound UITextField. Consecutive changes coalesce
     /// per control until drained, like the desktop hosts.
     pub fn next_text_edit(&mut self) -> Option<(NodeId, String)> {
-        let id = self.state(|s| s.next_edit())?;
-        Some((id, field_text(&as_ctrl::<UITextField>(self.map.get(&id)?))))
+        self.state(|s| s.next_edit())
     }
     /// Drain the latest native value (0..1) for one changed UISlider.
     pub fn next_slider_value(&mut self) -> Option<(NodeId, f64)> {
-        let id = self.state(|s| s.next_slider())?;
-        Some((
-            id,
-            f64::from(as_ctrl::<UISlider>(self.map.get(&id)?).value()).clamp(0.0, 100.0) / 100.0,
-        ))
+        self.state(|s| s.next_slider())
     }
 
     /// Bind a UITextField to its raw app value, not its snapshot display
@@ -226,6 +221,30 @@ impl crate::native_app::ControlHost for UIKitHost {
     fn next_value(&mut self) -> Option<(NodeId, f64)> {
         self.next_slider_value()
     }
+    fn next_input(&mut self) -> Option<crate::ControlInput> {
+        self.state(|s| s.next_input())
+    }
+    fn has_pending_input(&self) -> bool {
+        self.state(|s| s.has_pending_input())
+    }
+    fn has_pending_edit(&self, id: NodeId) -> bool {
+        self.state(|s| s.has_pending_edit(id))
+    }
+    fn set_text_masked(&mut self, id: NodeId, masked: bool) -> bool {
+        if let Some(view) = self
+            .map
+            .get(&id)
+            .filter(|view| self.state(|s| s.edits.contains_key(&key_of(view))))
+        {
+            let field = as_ctrl::<UITextField>(view);
+            if field.isSecureTextEntry() != masked {
+                field.setSecureTextEntry(masked);
+            }
+            true
+        } else {
+            false
+        }
+    }
     fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
         self.set_text_input_value(id, value)
     }
@@ -235,7 +254,6 @@ type LaunchFactory = Box<dyn FnOnce() -> Result<crate::apple_loop::AppleLoop, Ho
 thread_local! {
     static LAUNCH: std::cell::RefCell<Option<LaunchFactory>> = const { std::cell::RefCell::new(None) };
     static APPLICATION_LOOP: std::cell::RefCell<Option<crate::apple_loop::AppleLoop>> = const { std::cell::RefCell::new(None) };
-    static LAUNCH_ERROR: std::cell::RefCell<Option<HostError>> = const { std::cell::RefCell::new(None) };
 }
 
 objc2::define_class!(
@@ -270,7 +288,7 @@ objc2::define_class!(
                 Ok(observer) => APPLICATION_LOOP.with(|slot| *slot.borrow_mut() = Some(observer)),
                 Err(error) => {
                     eprintln!("irui UIKit launch: {error}");
-                    LAUNCH_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+                    std::process::exit(1);
                 }
             }
         }
@@ -286,7 +304,8 @@ objc2::define_class!(
 /// Start a native UIKit application from its process main function. UIKit owns
 /// lifecycle and suspension; call once on the process main thread, in an app
 /// bundle without a separate UIScene delegate. Existing scene-based apps can
-/// embed UIKitHost through native_app::NativeApp instead.
+/// embed UIKitHost through native_app::NativeApp instead. A failure inside the
+/// UIKit launch callback is logged and exits the process with status 1.
 pub fn run<P: irui_frontends::ui::Program + 'static>(
     model: P::Model,
     title: &str,
@@ -322,7 +341,11 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
                     let running = native.pump()?;
                     Ok(crate::apple_loop::LoopStep {
                         running,
-                        deadline: native.app.wake_deadline(),
+                        deadline: if native.has_pending_input() {
+                            Some(std::time::Instant::now())
+                        } else {
+                            native.app.wake_deadline()
+                        },
                     })
                 },
                 move || window.setHidden(true),
@@ -359,13 +382,11 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
     LAUNCH.with(|slot| {
         slot.borrow_mut().take();
     });
-    let error = APPLICATION_LOOP
-        .with(|slot| {
-            slot.borrow_mut()
-                .take()
-                .and_then(|mut observer| observer.take_error())
-        })
-        .or_else(|| LAUNCH_ERROR.with(|slot| slot.borrow_mut().take()));
+    let error = APPLICATION_LOOP.with(|slot| {
+        slot.borrow_mut()
+            .take()
+            .and_then(|mut observer| observer.take_error())
+    });
     if let Some(error) = error {
         return Err(error);
     }

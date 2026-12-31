@@ -3,12 +3,10 @@
 //! only (the projector diffs; this host just applies), mirroring
 //! the Win32 host's contract. After a runloop turn,
 //! drain button and checkbox activations for `FrameInput::access_click`,
-//! committed text edits, and slider values to the app model, and mirror
+//! live text edits, and slider values to the app model, and mirror
 //! [`AppKitHost::focused_node`] into app focus.
 //!
-//! shortcut: text edits drain on commit (Enter or focus loss), not per
-//! keystroke like Win32 `EN_CHANGE`; switch the event sink to
-//! `NSTextFieldDelegate` when per-keystroke delivery is needed.
+//! Text changes are delivered while editing.
 //! Runtime behaviour is exercised on macOS; everywhere else this module
 //! is only type-checked (`cargo check --target x86_64-apple-darwin`).
 
@@ -17,14 +15,22 @@ use crate::{validate_menu, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId, Rect};
 use irui_core::tree::{Kind, NodeSnapshot};
 use objc2::rc::Retained;
-use objc2::runtime::NSObject;
+use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSButton, NSButtonType, NSControlStateValueOff,
-    NSControlStateValueOn, NSMenu, NSMenuItem, NSProgressIndicator, NSResponder, NSSlider,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
+    NSProgressIndicator, NSResponder, NSSecureTextField, NSSecureTextFieldCell, NSSlider,
     NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+pub(crate) fn field_text(field: &NSTextField) -> String {
+    field
+        .currentEditor()
+        .map_or_else(|| field.stringValue(), |editor| editor.string())
+        .to_string()
+}
 
 /// Live AppKit widget tree owned by one top-level window.
 pub struct AppKitHost {
@@ -56,12 +62,14 @@ impl AppKitHost {
         };
         // SAFETY: `Retained` owns the window lifetime, so disable release-on-close.
         unsafe { window.setReleasedWhenClosed(false) };
+        let sink = EventSink::new_sink(mtm);
+        window.setDelegate(Some(ProtocolObject::from_ref(&*sink)));
         window.setTitle(&ns(title));
         window.makeKeyAndOrderFront(None);
         Self {
             mtm,
             window,
-            sink: EventSink::new_sink(),
+            sink,
             menu: None,
             height: height as f64,
             map: FastMap::default(),
@@ -103,27 +111,14 @@ impl AppKitHost {
             })
     }
 
-    /// Drain the latest committed text for one bound NSTextField. Changes
+    /// Drain the latest edited text for one bound NSTextField. Consecutive changes
     /// coalesce per control until drained, like the Win32 host.
     pub fn next_text_edit(&mut self) -> Option<(NodeId, String)> {
-        let id = self.state(|s| s.next_edit())?;
-        Some((
-            id,
-            as_ctrl::<NSTextField>(self.map.get(&id)?)
-                .stringValue()
-                .to_string(),
-        ))
+        self.state(|s| s.next_edit())
     }
     /// Drain the latest native value (0..1) for one changed NSSlider.
     pub fn next_slider_value(&mut self) -> Option<(NodeId, f64)> {
-        let id = self.state(|s| s.next_slider())?;
-        Some((
-            id,
-            as_ctrl::<NSSlider>(self.map.get(&id)?)
-                .doubleValue()
-                .clamp(0.0, 100.0)
-                / 100.0,
-        ))
+        self.state(|s| s.next_slider())
     }
 
     /// Install one menu, mirroring the Win32 host: labels must be nonempty
@@ -190,7 +185,7 @@ impl AppKitHost {
         })
         .ok_or(HostError::NotTextInput(id))?;
         let field = as_ctrl::<NSTextField>(view);
-        if field.stringValue().to_string() != value {
+        if field_text(&field) != value {
             field.setStringValue(&ns(value));
         }
         self.state(|s| s.bind_edit(key, id));
@@ -276,14 +271,8 @@ impl AppKitHost {
             Kind::TextInput => {
                 let f = NSTextField::new(mtm);
                 f.setEditable(true);
-                if let Some(c) = f.cell() {
-                    c.setSendsActionOnEndEditing(true);
-                }
-                // SAFETY: host owns `sink` for as long as controls live.
-                unsafe {
-                    f.setTarget(Some(sink));
-                    f.setAction(Some(sel!(textEdited:)));
-                }
+                // SAFETY: the host owns the delegate for the field's lifetime.
+                unsafe { f.setDelegate(Some(ProtocolObject::from_ref(&*self.sink))) };
                 f.into_super().into_super()
             }
             Kind::Slider => {
@@ -357,7 +346,7 @@ impl crate::native_app::ControlHost for AppKitHost {
         irui_core::core::Size::new(size.width as f32, size.height as f32)
     }
     fn is_open(&self) -> bool {
-        self.window.isVisible()
+        !self.state(|s| s.close_requested)
     }
     fn focused_node(&self) -> Option<NodeId> {
         AppKitHost::focused_node(self)
@@ -370,6 +359,47 @@ impl crate::native_app::ControlHost for AppKitHost {
     }
     fn next_value(&mut self) -> Option<(NodeId, f64)> {
         self.next_slider_value()
+    }
+    fn next_input(&mut self) -> Option<crate::ControlInput> {
+        self.state(|s| s.next_input())
+    }
+    fn has_pending_input(&self) -> bool {
+        self.state(|s| s.has_pending_input())
+    }
+    fn has_pending_edit(&self, id: NodeId) -> bool {
+        self.state(|s| s.has_pending_edit(id))
+    }
+    fn set_text_masked(&mut self, id: NodeId, masked: bool) -> bool {
+        if let Some(view) = self
+            .map
+            .get(&id)
+            .filter(|view| self.state(|s| s.edits.contains_key(&key_of(view))))
+        {
+            let field = as_ctrl::<NSTextField>(view);
+            let secure = field
+                .cell()
+                .is_some_and(|cell| cell.downcast::<NSSecureTextFieldCell>().is_ok());
+            if secure != masked {
+                let key = key_of(view);
+                self.state(|s| {
+                    if let Some(edit) = s.edits.get_mut(&key) {
+                        edit.bound = false;
+                    }
+                });
+                // End the old editor before replacing its cell.
+                field.abortEditing();
+                let cell = if masked {
+                    NSSecureTextField::new(self.mtm).cell()
+                } else {
+                    NSTextField::new(self.mtm).cell()
+                };
+                field.setCell(cell.as_deref());
+                field.setEditable(true);
+            }
+            true
+        } else {
+            false
+        }
     }
     fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
         self.set_text_input_value(id, value)
@@ -401,12 +431,24 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
             let running = native.pump()?;
             Ok(crate::apple_loop::LoopStep {
                 running,
-                deadline: native.app.wake_deadline(),
+                deadline: if native.has_pending_input() {
+                    Some(std::time::Instant::now())
+                } else {
+                    native.app.wake_deadline()
+                },
             })
         },
         move || {
             stop.stop(None);
-            crate::apple_loop::stop();
+            // AppKit checks its stop flag after dispatching an event.
+            if let Some(event) = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                NSEventType::ApplicationDefined,
+                NSPoint::new(0.0, 0.0),
+                NSEventModifierFlags::empty(),
+                0.0, 0, None, 0, 0, 0,
+            ) {
+                stop.postEvent_atStart(&event, true);
+            }
         },
     )?;
     application.run();

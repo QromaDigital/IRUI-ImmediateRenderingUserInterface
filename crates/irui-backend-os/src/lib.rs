@@ -75,14 +75,14 @@ impl<H: NativeHost> Projector<H> {
             self.host.remove(id);
             self.state.remove(&id);
         }
-        let orig = |n: &NodeSnapshot| (n.rect.x, n.rect.y);
+        let parent_geometry = |n: &NodeSnapshot| (n.rect.x, n.rect.y, n.rect.h);
         let mut changed = Vec::new();
         for node in snapshot {
             let dirty = self.state.get(&node.id) != Some(node);
-            let moved = node
-                .parent
-                .is_some_and(|p| self.state.get(&p).map(orig) != cur.get(&p).map(|n| orig(n)));
-            if dirty || moved {
+            let parent_changed = node.parent.is_some_and(|p| {
+                self.state.get(&p).map(parent_geometry) != cur.get(&p).map(|n| parent_geometry(n))
+            });
+            if dirty || parent_changed {
                 self.host.upsert(node);
             }
             if dirty {
@@ -102,16 +102,34 @@ pub(crate) struct Edit {
     pub(crate) bound: bool,
 }
 
+/// Input captured from a native control.
+#[derive(Debug, PartialEq)]
+pub enum ControlInput {
+    /// A button or checkbox was activated.
+    Click(NodeId),
+    /// A text field changed to this raw value.
+    Edit(NodeId, String),
+    /// A slider changed to this normalized value.
+    Slider(NodeId, f64),
+}
+
+#[allow(dead_code)]
+impl ControlInput {
+    fn id(&self) -> NodeId {
+        match *self {
+            Self::Click(id) | Self::Edit(id, _) | Self::Slider(id, _) => id,
+        }
+    }
+}
+
 /// Shared native control event & menu bookkeeping across OS hosts.
 #[allow(dead_code)]
 #[derive(Debug, Default)]
 pub(crate) struct ControlEvents {
     buttons: FastMap<usize, NodeId>,
-    pending: VecDeque<NodeId>,
+    input: VecDeque<ControlInput>,
     pub(crate) edits: FastMap<usize, Edit>,
-    changed: VecDeque<NodeId>,
     sliders: FastMap<usize, NodeId>,
-    slider_changed: VecDeque<NodeId>,
     #[cfg(all(windows, feature = "windows"))]
     win32_input: VecDeque<windows_host::ControlInput>,
     pub(crate) menu_ids: Vec<u16>,
@@ -147,17 +165,21 @@ impl ControlEvents {
         self.buttons.remove(&key);
         self.edits.remove(&key);
         self.sliders.remove(&key);
-        self.pending.retain(|&x| x != id);
-        self.changed.retain(|&x| x != id);
-        self.slider_changed.retain(|&x| x != id);
+        self.input.retain(|event| event.id() != id);
         #[cfg(all(windows, feature = "windows"))]
         self.win32_input.retain(|event| event.id() != id);
     }
 
     pub(crate) fn click(&mut self, key: usize) {
         if let Some(&id) = self.buttons.get(&key) {
-            if self.pending.len() < MAX_PENDING {
-                self.pending.push_back(id);
+            if self
+                .input
+                .iter()
+                .filter(|event| matches!(event, ControlInput::Click(_)))
+                .count()
+                < MAX_PENDING
+            {
+                self.input.push_back(ControlInput::Click(id));
             }
         }
     }
@@ -169,7 +191,8 @@ impl ControlEvents {
     pub(crate) fn bind_edit(&mut self, key: usize, id: NodeId) {
         if let Some(e) = self.edits.get_mut(&key) {
             e.bound = true;
-            self.changed.retain(|&x| x != id);
+            self.input
+                .retain(|event| !matches!(event, ControlInput::Edit(target, _) if *target == id));
             #[cfg(all(windows, feature = "windows"))]
             self.win32_input.retain(|event| {
                 !matches!(event, windows_host::ControlInput::Edit(target, _) if *target == id)
@@ -177,20 +200,47 @@ impl ControlEvents {
         }
     }
 
-    pub(crate) fn text_edited(&mut self, key: usize) {
-        if let Some(e) = self.edits.get(&key) {
-            if e.bound && !self.changed.contains(&e.id) {
-                self.changed.push_back(e.id);
+    pub(crate) fn text_edited(&mut self, key: usize, value: String) {
+        if let Some(e) = self.edits.get(&key).filter(|e| e.bound) {
+            if let Some(ControlInput::Edit(_, previous)) =
+                self.input.back_mut().filter(|event| event.id() == e.id)
+            {
+                *previous = value;
+            } else {
+                self.input.push_back(ControlInput::Edit(e.id, value));
             }
         }
     }
 
-    pub(crate) fn slider_moved(&mut self, key: usize) {
+    pub(crate) fn slider_moved(&mut self, key: usize, value: f64) {
         if let Some(&id) = self.sliders.get(&key) {
-            if !self.slider_changed.contains(&id) {
-                self.slider_changed.push_back(id);
+            if let Some(ControlInput::Slider(_, previous)) =
+                self.input.back_mut().filter(|event| event.id() == id)
+            {
+                *previous = value;
+            } else {
+                self.input.push_back(ControlInput::Slider(id, value));
             }
         }
+    }
+
+    pub(crate) fn next_input(&mut self) -> Option<ControlInput> {
+        self.input.pop_front()
+    }
+
+    pub(crate) fn has_pending_input(&self) -> bool {
+        !self.input.is_empty()
+    }
+
+    pub(crate) fn has_pending_edit(&self, id: NodeId) -> bool {
+        self.input
+            .iter()
+            .any(|event| matches!(event, ControlInput::Edit(target, _) if *target == id))
+    }
+
+    fn take_input(&mut self, matches: impl Fn(&ControlInput) -> bool) -> Option<ControlInput> {
+        let index = self.input.iter().position(matches)?;
+        self.input.remove(index)
     }
 
     pub(crate) fn push_menu_id(&mut self, id: u16) {
@@ -200,13 +250,22 @@ impl ControlEvents {
     }
 
     pub(crate) fn next_click(&mut self) -> Option<NodeId> {
-        self.pending.pop_front()
+        match self.take_input(|event| matches!(event, ControlInput::Click(_)))? {
+            ControlInput::Click(id) => Some(id),
+            _ => unreachable!(),
+        }
     }
-    pub(crate) fn next_edit(&mut self) -> Option<NodeId> {
-        self.changed.pop_front()
+    pub(crate) fn next_edit(&mut self) -> Option<(NodeId, String)> {
+        match self.take_input(|event| matches!(event, ControlInput::Edit(..)))? {
+            ControlInput::Edit(id, value) => Some((id, value)),
+            _ => unreachable!(),
+        }
     }
-    pub(crate) fn next_slider(&mut self) -> Option<NodeId> {
-        self.slider_changed.pop_front()
+    pub(crate) fn next_slider(&mut self) -> Option<(NodeId, f64)> {
+        match self.take_input(|event| matches!(event, ControlInput::Slider(..)))? {
+            ControlInput::Slider(id, value) => Some((id, value)),
+            _ => unreachable!(),
+        }
     }
     pub(crate) fn next_menu(&mut self) -> Option<u16> {
         self.menu_pending.pop_front()
@@ -324,13 +383,24 @@ mod apple_common {
     use crate::ControlEvents;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};
-    use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass, Message};
+    use objc2::{
+        define_class, msg_send, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message,
+    };
+    #[cfg(target_os = "macos")]
+    use objc2_app_kit::{
+        NSControlTextEditingDelegate, NSSlider, NSTextField, NSTextFieldDelegate, NSWindowDelegate,
+    };
     use objc2_foundation::NSString;
+    #[cfg(target_os = "macos")]
+    use objc2_foundation::{NSNotification, NSObjectProtocol};
+    #[cfg(not(target_os = "macos"))]
+    use objc2_ui_kit::{UISlider, UITextField};
     use std::cell::RefCell;
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements; EventSink has no Drop.
         #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
         #[ivars = RefCell<ControlEvents>]
         #[derive(Debug)]
         pub(crate) struct EventSink;
@@ -340,13 +410,21 @@ mod apple_common {
             fn clicked(&self, sender: &AnyObject) {
                 self.ivars().borrow_mut().click(sender as *const AnyObject as usize);
             }
+            #[cfg(not(target_os = "macos"))]
             #[unsafe(method(textEdited:))]
-            fn text_edited(&self, sender: &AnyObject) {
-                self.ivars().borrow_mut().text_edited(sender as *const AnyObject as usize);
+            fn text_edited(&self, sender: &UITextField) {
+                let value = sender.text().map(|s| s.to_string()).unwrap_or_default();
+                self.ivars().borrow_mut().text_edited(sender as *const UITextField as usize, value);
             }
+            #[cfg(target_os = "macos")]
             #[unsafe(method(sliderMoved:))]
-            fn slider_moved(&self, sender: &AnyObject) {
-                self.ivars().borrow_mut().slider_moved(sender as *const AnyObject as usize);
+            fn slider_moved(&self, sender: &NSSlider) {
+                self.ivars().borrow_mut().slider_moved(sender as *const NSSlider as usize, sender.doubleValue().clamp(0.0, 100.0) / 100.0);
+            }
+            #[cfg(not(target_os = "macos"))]
+            #[unsafe(method(sliderMoved:))]
+            fn slider_moved(&self, sender: &UISlider) {
+                self.ivars().borrow_mut().slider_moved(sender as *const UISlider as usize, f64::from(sender.value()).clamp(0.0, 100.0) / 100.0);
             }
             #[cfg(all(feature = "appkit", target_os = "macos"))]
             #[unsafe(method(menuClicked:))]
@@ -356,11 +434,39 @@ mod apple_common {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        unsafe impl NSObjectProtocol for EventSink {}
+        #[cfg(target_os = "macos")]
+        unsafe impl NSTextFieldDelegate for EventSink {}
+        #[cfg(target_os = "macos")]
+        unsafe impl NSControlTextEditingDelegate for EventSink {
+            #[unsafe(method(controlTextDidChange:))]
+            fn control_text_did_change(&self, notification: &NSNotification) {
+                if let Some(field) = notification.object().and_then(|object| object.downcast::<NSTextField>().ok()) {
+                    self.record_field(&field);
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        unsafe impl NSWindowDelegate for EventSink {
+            #[unsafe(method(windowWillClose:))]
+            fn window_will_close(&self, _: &NSNotification) {
+                self.ivars().borrow_mut().close_requested = true;
+            }
+        }
     );
 
     impl EventSink {
-        pub(crate) fn new_sink() -> Retained<Self> {
-            let this = Self::alloc().set_ivars(RefCell::new(ControlEvents::default()));
+        #[cfg(target_os = "macos")]
+        fn record_field(&self, field: &NSTextField) {
+            let value = super::apple_host::field_text(field);
+            self.ivars()
+                .borrow_mut()
+                .text_edited(field as *const NSTextField as usize, value);
+        }
+
+        pub(crate) fn new_sink(mtm: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(mtm).set_ivars(RefCell::new(ControlEvents::default()));
             // SAFETY: `this` has initialized ivars; `init` is NSObject's designated initializer.
             unsafe { msg_send![super(this), init] }
         }
@@ -424,9 +530,10 @@ mod tests {
         p.apply_snapshot(&[r.clone(), l, b.clone()]);
         assert_eq!(p.host().0, ["upsert:2:changed"]);
         p.host().0.clear();
+        r.rect.h += 100.0;
         p.apply_snapshot(&[r, b]);
         assert_eq!(p.state().len(), 2);
-        assert_eq!(p.host().0, ["remove:2"]);
+        assert_eq!(p.host().0, ["remove:2", "upsert:1:", "upsert:3:ok"]);
 
         let mut ev = ControlEvents::default();
         ev.register(1, Kind::Checkbox, 1);
@@ -436,20 +543,20 @@ mod tests {
         assert_eq!(ev.next_click(), None);
 
         ev.register(2, Kind::TextInput, 2);
-        ev.text_edited(2);
+        ev.text_edited(2, "text".into());
         assert_eq!(ev.next_edit(), None);
         ev.bind_edit(2, 2);
-        ev.text_edited(2);
-        ev.text_edited(2);
-        assert_eq!(ev.next_edit(), Some(2));
-        ev.text_edited(2);
+        ev.text_edited(2, "text".into());
+        ev.text_edited(2, "text".into());
+        assert_eq!(ev.next_edit(), Some((2, "text".into())));
+        ev.text_edited(2, "text".into());
         ev.bind_edit(2, 2);
         assert_eq!(ev.next_edit(), None);
 
         ev.register(3, Kind::Slider, 3);
-        ev.slider_moved(3);
-        ev.slider_moved(3);
-        assert_eq!([ev.next_slider(), ev.next_slider()], [Some(3), None]);
+        ev.slider_moved(3, 0.7);
+        ev.slider_moved(3, 0.7);
+        assert_eq!([ev.next_slider(), ev.next_slider()], [Some((3, 0.7)), None]);
 
         assert!(validate_menu("File", &[(7, "A"), (7, "B")]).is_err());
         assert!(validate_menu("File", &[(0, "X")]).is_err());

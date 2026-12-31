@@ -62,6 +62,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `irui-core`: added `batch_signals`, `untracked`, and memoized `Computed<T>` derived
   signals. `batch_signals` coalesces signal wakeup callbacks to fire at most once when
   the outermost batch exits.
+- `irui-core`: added drop-guarded `Effect` (re-runs automatically when tracked
+  signals change, with re-entrancy protection).
+- `irui-frontends`: added `Task::debounce`, `Task::retry_blocking`, and
+  `Task::timeout`.
 
 ### Added
 
@@ -151,6 +155,7 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   or contains path separators/control characters are now rejected with
   `ManifestError::InvalidFileName`. Resumed HTTP 206 downloads verify that
   `Content-Range` starts at the existing partial length before appending.
+
 
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`

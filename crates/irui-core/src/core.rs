@@ -1554,6 +1554,7 @@ mod signal_tls {
     use alloc::vec::Vec;
 
     type WakerEntry = (u64, alloc::sync::Arc<dyn Fn() + Send + Sync>);
+    type EffectEntry = (u64, alloc::rc::Rc<dyn Fn()>);
 
     thread_local! {
         // Non-Drop cells can use direct TLS loads without a lazy-init guard.
@@ -1566,6 +1567,9 @@ mod signal_tls {
         pub(super) static WAKERS: RefCell<Vec<WakerEntry>> = const { RefCell::new(Vec::new()) };
         pub(super) static WAKER_COUNT: Cell<usize> = const { Cell::new(0) };
         pub(super) static NEXT_WAKER_ID: Cell<u64> = const { Cell::new(1) };
+        pub(super) static EFFECTS: RefCell<Vec<EffectEntry>> = const { RefCell::new(Vec::new()) };
+        pub(super) static EFFECT_COUNT: Cell<usize> = const { Cell::new(0) };
+        pub(super) static NEXT_EFFECT_ID: Cell<u64> = const { Cell::new(1) };
         pub(super) static BATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
         pub(super) static BATCH_DIRTY: Cell<bool> = const { Cell::new(false) };
     }
@@ -1706,6 +1710,16 @@ pub fn signal_version(id: u64) -> u64 {
 
 #[cfg(feature = "std")]
 fn fire_wakers() {
+    let ec = EFFECT_COUNT.with(Cell::get);
+    if ec == 1 {
+        if let Some((_, cb)) = EFFECTS.with(|e| e.borrow().first().cloned()) {
+            cb();
+        }
+    } else if ec > 1 {
+        for (_, cb) in EFFECTS.with(|e| e.borrow().clone()) {
+            cb();
+        }
+    }
     let wc = WAKER_COUNT.with(Cell::get);
     if wc == 1 {
         if let Some((_, cb)) = WAKERS.with(|w| w.borrow().first().cloned()) {
@@ -1820,6 +1834,80 @@ impl<T: Clone> Computed<T> {
         let st = self.cache.borrow();
         report_deps(&st.deps);
         st.value.clone().expect("initialized computed has a value")
+    }
+}
+
+/// A reactive side effect that runs once immediately and re-runs whenever any
+/// [`Signal`] read during its previous execution changes.
+///
+/// Dropping the `Effect` unregisters it and stops further runs.
+#[cfg(feature = "std")]
+pub struct Effect {
+    id: u64,
+}
+
+#[cfg(feature = "std")]
+impl Drop for Effect {
+    fn drop(&mut self) {
+        let _ = EFFECTS.try_with(|e| {
+            let mut list = e.borrow_mut();
+            list.retain(|(id, _)| *id != self.id);
+            let _ = EFFECT_COUNT.try_with(|c| c.set(list.len()));
+        });
+    }
+}
+
+#[cfg(feature = "std")]
+impl Effect {
+    /// Creates and immediately runs an effect that tracks [`Signal::get`] calls.
+    pub fn new(f: impl Fn() + 'static) -> Self {
+        let f = Rc::new(f);
+        let deps: Rc<RefCell<Vec<(u64, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+        let epoch: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+        let running: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let run_once = {
+            let f = Rc::clone(&f);
+            let deps = Rc::clone(&deps);
+            let epoch = Rc::clone(&epoch);
+            let running = Rc::clone(&running);
+            move |check: bool| {
+                if running.get() {
+                    return;
+                }
+                if check {
+                    let (cur, changed) = check_memo_deps(epoch.get(), &deps.borrow());
+                    if !changed {
+                        epoch.set(cur);
+                        return;
+                    }
+                }
+                running.set(true);
+                struct Reset<'a>(&'a Cell<bool>);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.set(false);
+                    }
+                }
+                let _reset = Reset(&running);
+                let mut recorded = Vec::new();
+                track_into(&mut recorded, || f());
+                *deps.borrow_mut() = recorded;
+                epoch.set(signal_epoch());
+            }
+        };
+        run_once(false);
+        let id = NEXT_EFFECT_ID.with(|n| {
+            let id = n.get();
+            n.set(id.wrapping_add(1).max(1));
+            id
+        });
+        let cb: Rc<dyn Fn()> = Rc::new(move || run_once(true));
+        EFFECTS.with(|e| {
+            let mut list = e.borrow_mut();
+            list.push((id, cb));
+            EFFECT_COUNT.with(|c| c.set(list.len()));
+        });
+        Self { id }
     }
 }
 /// Run `f` while recording every `Signal::get`. Returns the deps snapshot
@@ -2371,5 +2459,25 @@ mod tests {
         ed.cursor = 2;
         ed.backspace();
         assert_eq!(ed.text, "é!");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn effect_tracks_reruns_and_stops_on_drop() {
+        let count = Signal::new(1i32);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let fx = {
+            let count = count.clone();
+            let seen = Rc::clone(&seen);
+            Effect::new(move || seen.borrow_mut().push(count.get()))
+        };
+        assert_eq!(*seen.borrow(), [1]);
+        count.set(2);
+        assert_eq!(*seen.borrow(), [1, 2]);
+        count.set(2); // unchanged
+        assert_eq!(*seen.borrow(), [1, 2]);
+        drop(fx);
+        count.set(3);
+        assert_eq!(*seen.borrow(), [1, 2]);
     }
 }

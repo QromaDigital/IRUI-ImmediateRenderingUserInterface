@@ -41,7 +41,7 @@ pub use backend::{Frame, IRUIBackend};
 #[cfg(feature = "std")]
 pub use core::{
     batch_signals, deps_changed, register_wakeup, register_wakeup_guard, report_deps,
-    signal_version, track, untracked, Computed, FileDialog, WakeupGuard,
+    signal_version, track, untracked, Computed, Effect, FileDialog, WakeupGuard,
 };
 pub use core::{
     char_advance, fnv1a, mix_u64, shape_text, visual_order, wrap_lines, Align, Arena,

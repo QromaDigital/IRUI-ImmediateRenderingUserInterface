@@ -35,7 +35,7 @@ mod widgets;
 pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
 pub use pickers::{Date, Time};
-pub use widgets::ScrollAreaState;
+pub use widgets::{InputFilter, ScrollAreaState};
 pub use widgets::{required_error, ButtonVariant, CheckState};
 
 /// Persistent position and focus for one fixed-height [virtual scroll list](Ui::virtual_scroll).

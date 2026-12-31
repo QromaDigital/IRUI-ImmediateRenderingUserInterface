@@ -29,6 +29,41 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Character class filter for [`Ui::validated_text_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFilter {
+    /// Allow all characters.
+    Any,
+    /// Allow only ASCII digits (`'0'..='9'`).
+    Digits,
+    /// Allow ASCII letters and digits.
+    AsciiAlphanumeric,
+    /// Allow ASCII letters, digits, `'_'`, `'-'`, and `'.'`.
+    Identifier,
+}
+
+impl InputFilter {
+    /// Return `true` if `ch` is permitted by this filter.
+    pub fn allows(self, ch: char) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Digits => ch.is_ascii_digit(),
+            Self::AsciiAlphanumeric => ch.is_ascii_alphanumeric(),
+            Self::Identifier => ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'),
+        }
+    }
+
+    /// Filter `raw` to characters allowed by this filter, truncated to
+    /// `max_chars` Unicode scalar values if provided.
+    pub fn sanitize(self, raw: &str, max_chars: Option<usize>) -> String {
+        let iter = raw.chars().filter(|&c| self.allows(c));
+        match max_chars {
+            Some(limit) => iter.take(limit).collect(),
+            None => iter.collect(),
+        }
+    }
+}
+
 /// Interaction returned by [`Ui::split_button`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplitButtonEvent {
@@ -1909,6 +1944,64 @@ impl<M> Ui<'_, M> {
             AccessRole::ProgressBar,
             "Working",
         );
+    }
+
+    /// A text input enforcing a character-class [`InputFilter`], optional
+    /// maximum length (in characters), and an inline validator hook returning
+    /// `Err(message)` when invalid. An existing value stays intact until the
+    /// user edits the field. Returns `true` if `value` changed.
+    #[track_caller]
+    pub fn validated_text_input(
+        &mut self,
+        value: &mut String,
+        placeholder: &str,
+        filter: InputFilter,
+        max_chars: Option<usize>,
+        validate: impl FnOnce(&str) -> Result<(), &'static str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        let conforms = value
+            .chars()
+            .enumerate()
+            .all(|(index, ch)| filter.allows(ch) && max_chars.is_none_or(|limit| index < limit));
+        let error = validate(value)
+            .err()
+            .or((!conforms).then_some("Edit this value to meet the character and length limits"));
+        let border = if error.is_some() {
+            t.danger
+        } else {
+            t.border_strong
+        };
+        let mut next = value.clone();
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm),
+            |ui| {
+                let input_changed = ui.text_input(
+                    &mut next,
+                    placeholder,
+                    Style::default()
+                        .bg(t.field)
+                        .fg(t.text)
+                        .border(border)
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                );
+                if input_changed {
+                    let sanitized = filter.sanitize(&next, max_chars);
+                    if sanitized != *value {
+                        *value = sanitized;
+                        changed = true;
+                    }
+                }
+                if let Some(msg) = error {
+                    ui.label_styled(msg, Style::default().fg(t.danger));
+                }
+            },
+        );
+        changed
     }
 
     /// A split button with a primary action and a dropdown toggle showing
@@ -4406,6 +4499,57 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn input_filter_and_validated_text_input() {
+        assert_eq!(InputFilter::Digits.sanitize("a1b2c3d4", Some(3)), "123");
+        assert_eq!(
+            InputFilter::AsciiAlphanumeric.sanitize("hi_there! 42", None),
+            "hithere42"
+        );
+        assert_eq!(
+            InputFilter::Identifier.sanitize("my-app_1.0!", None),
+            "my-app_1.0"
+        );
+
+        struct State {
+            code: String,
+        }
+        struct ValidApp;
+        impl Program for ValidApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let _ = ui.validated_text_input(
+                    &mut m.code,
+                    "PIN",
+                    InputFilter::Digits,
+                    Some(4),
+                    |s| {
+                        if s.len() == 4 {
+                            Ok(())
+                        } else {
+                            Err("Enter 4 digits")
+                        }
+                    },
+                );
+            }
+        }
+        let mut h = TestHarness::<ValidApp>::new(
+            State {
+                code: "12ab345".into(),
+            },
+            VP,
+        );
+        assert_eq!(h.app.model.code, "12ab345");
+        assert!(h.click_text("12ab345"));
+        h.command(EditCommand::SelectAll);
+        h.type_text("12xy345");
+        assert_eq!(h.app.model.code, "1234");
     }
 
     #[test]

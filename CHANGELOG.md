@@ -82,6 +82,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `irui-frontends`: `Ui::map` renders a child view with its own sub-message type
   and maps queued messages into the parent's message type (Elm `Element::map`).
 
+- MCP: exposed `irui_hover` and `irui_paste` (backed by existing automation
+  commands), added `match: "contains"` (case-insensitive substring) to
+  `irui_find` and `irui_wait_for`, added `state: "idle"` to `irui_wait_for`,
+  and added `max_depth`/`offset`/`limit` filtering to `irui_tree`.
+
+### Added
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

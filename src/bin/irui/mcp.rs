@@ -25,7 +25,9 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_WAIT_MS: u64 = 30_000;
 const DEFAULT_WAIT_MS: u64 = 5_000;
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_millis(100);
-const WAIT_STATES: &[&str] = &["present", "absent", "focused", "enabled"];
+const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const WAIT_STATES: &[&str] = &["present", "absent", "focused", "enabled", "idle"];
+const MATCH_MODES: &[&str] = &["exact", "contains"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -115,16 +117,22 @@ impl Server {
         }
     }
 
-    /// Poll the tree until the widgets labelled `label` reach `state`.
+    /// Poll the tree until the widgets matching `label` reach `state` (or the app is idle).
     fn wait_for(&mut self, args: &Map<String, Value>, structured: bool) -> Value {
-        const HELP: &str = "Provide an exact accessible label, and optionally role, state \
-                            (present, absent, focused or enabled) and timeout_ms (0 to 30000)";
-        let known = ["label", "role", "state", "timeout_ms"];
-        let (Some(label), true) = (
-            args.get("label").and_then(Value::as_str),
-            args.keys().all(|k| known.contains(&k.as_str())),
-        ) else {
+        const HELP: &str = "Provide an accessible label (or state \"idle\"), and optionally role, \
+                            match (exact or contains), state (present, absent, focused, enabled or idle) \
+                            and timeout_ms (0 to 30000)";
+        let known = ["label", "role", "match", "state", "timeout_ms"];
+        if !args.keys().all(|k| known.contains(&k.as_str())) {
             return tool_error(HELP);
+        }
+        let state = match args.get("state") {
+            None => Some("present"),
+            Some(v) => v.as_str().filter(|s| WAIT_STATES.contains(s)),
+        };
+        let mode = match args.get("match") {
+            None => Some("exact"),
+            Some(v) => v.as_str().filter(|m| MATCH_MODES.contains(m)),
         };
         let role = match args.get("role") {
             None => None,
@@ -133,17 +141,17 @@ impl Server {
                 None => return tool_error(HELP),
             },
         };
-        let state = match args.get("state") {
-            None => Some("present"),
-            Some(v) => v.as_str().filter(|s| WAIT_STATES.contains(s)),
-        };
         let timeout = match args.get("timeout_ms") {
             None => Some(DEFAULT_WAIT_MS),
             Some(v) => v.as_u64().filter(|&ms| ms <= MAX_WAIT_MS),
         };
-        let (Some(state), Some(timeout)) = (state, timeout) else {
+        let (Some(state), Some(mode), Some(timeout)) = (state, mode, timeout) else {
             return tool_error(HELP);
         };
+        let label = args.get("label").and_then(Value::as_str);
+        if state != "idle" && label.is_none() {
+            return tool_error(HELP);
+        }
         let started = Instant::now();
         let deadline = started
             + if timeout == 0 {
@@ -151,12 +159,43 @@ impl Server {
             } else {
                 Duration::from_millis(timeout)
             };
+        let mut last_frames: Option<u64> = None;
         loop {
+            if state == "idle" {
+                let stats = match self.automation_until(json!({"cmd": "stats"}), Some(deadline)) {
+                    Ok(s) => s,
+                    Err(e) => return tool_error(&e),
+                };
+                let frames = stats["frames"].as_u64().unwrap_or(0);
+                if last_frames == Some(frames) {
+                    let waited = started.elapsed();
+                    return tool_result(
+                        format!(
+                            "app is idle after {} ms ({frames} frames)",
+                            waited.as_millis()
+                        ),
+                        structured.then_some(stats),
+                    );
+                }
+                last_frames = Some(frames);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if timeout == 0 || remaining <= WAIT_POLL_INTERVAL {
+                    if timeout != 0 {
+                        std::thread::sleep(remaining);
+                    }
+                    return tool_error(&format!(
+                        "app did not become idle within {timeout} ms ({frames} frames)"
+                    ));
+                }
+                std::thread::sleep(WAIT_POLL_INTERVAL);
+                continue;
+            }
+            let label = label.expect("checked above");
             let tree = match self.automation_until(json!({"cmd": "tree"}), Some(deadline)) {
                 Ok(t) => t,
                 Err(e) => return tool_error(&e),
             };
-            let found = super::cli::find_widgets(&tree, label, role);
+            let found = find_matching_widgets(&tree, label, role, mode);
             let nodes = found["nodes"]
                 .as_array()
                 .map(Vec::as_slice)
@@ -177,8 +216,7 @@ impl Server {
                 return tool_result(text, structured.then_some(found));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let interval = Duration::from_millis(50);
-            if timeout == 0 || remaining <= interval {
+            if timeout == 0 || remaining <= WAIT_POLL_INTERVAL {
                 if timeout != 0 {
                     std::thread::sleep(remaining);
                 }
@@ -187,7 +225,7 @@ impl Server {
                     tree_text(&tree["nodes"])
                 ));
             }
-            std::thread::sleep(interval);
+            std::thread::sleep(WAIT_POLL_INTERVAL);
         }
     }
 
@@ -242,7 +280,7 @@ impl Server {
             }
             "irui_find" => {
                 let Some(label) = args.get("label").and_then(Value::as_str) else {
-                    return Some(tool_error("Provide an exact accessible label"));
+                    return Some(tool_error("Provide an accessible label"));
                 };
                 let role = match args.get("role") {
                     None => None,
@@ -251,9 +289,16 @@ impl Server {
                         None => return Some(tool_error("Provide a valid accessibility role")),
                     },
                 };
+                let mode = match args.get("match") {
+                    None => "exact",
+                    Some(v) => match v.as_str().filter(|m| MATCH_MODES.contains(m)) {
+                        Some(m) => m,
+                        None => return Some(tool_error("match must be exact or contains")),
+                    },
+                };
                 return Some(match self.automation(json!({"cmd": "tree"})) {
                     Ok(tree) => {
-                        let result = super::cli::find_widgets(&tree, label, role);
+                        let result = find_matching_widgets(&tree, label, role, mode);
                         tool_result(
                             super::cli::format_matches(&result),
                             structured.then_some(result),
@@ -263,10 +308,32 @@ impl Server {
                 });
             }
             "irui_wait_for" => return Some(self.wait_for(args, structured)),
-            "irui_tree" => "tree",
+            "irui_tree" => {
+                let max_depth = args.get("max_depth").and_then(Value::as_u64);
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|l| l as usize);
+                return Some(match self.automation(json!({"cmd": "tree"})) {
+                    Ok(tree) => {
+                        let filtered = filter_tree(&tree["nodes"], max_depth, offset, limit);
+                        let reply = json!({
+                            "ok": true,
+                            "total": tree["nodes"].as_array().map_or(0, Vec::len),
+                            "offset": offset,
+                            "nodes": filtered,
+                        });
+                        tool_result(tree_text(&reply["nodes"]), structured.then_some(reply))
+                    }
+                    Err(e) => tool_error(&e),
+                });
+            }
             "irui_stats" => "stats",
             "irui_screenshot" => "screenshot",
             "irui_click" => "click",
+            "irui_hover" => "hover",
+            "irui_paste" => "paste",
             "irui_type" => "type",
             "irui_key" => "key",
             "irui_scroll" => "scroll",
@@ -501,22 +568,68 @@ fn rpc_error(id: &Value, code: i32, msg: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": msg}})
 }
 
+/// Find widgets matching `label` by exact equality or case-insensitive substring.
+fn find_matching_widgets(tree: &Value, label: &str, role: Option<&str>, mode: &str) -> Value {
+    if mode != "contains" {
+        return super::cli::find_widgets(tree, label, role);
+    }
+    let needle = label.to_lowercase();
+    let matches: Vec<Value> = tree["nodes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|n| {
+            let role_ok = role.is_none_or(|r| n["role"].as_str() == Some(r));
+            let label_ok = n["label"]
+                .as_str()
+                .is_some_and(|l| l.to_lowercase().contains(&needle));
+            role_ok && label_ok
+        })
+        .cloned()
+        .collect();
+    json!({"count": matches.len(), "nodes": matches})
+}
+
+fn node_depth(nodes: &[Value], node: &Value) -> usize {
+    let (mut depth, mut parent) = (0, node["parent"].as_str());
+    while let Some(p) = parent {
+        depth += 1;
+        parent = nodes
+            .iter()
+            .find(|m| m["id"] == p)
+            .and_then(|m| m["parent"].as_str());
+        if depth >= 100 {
+            break;
+        }
+    }
+    depth
+}
+
+fn filter_tree(
+    nodes: &Value,
+    max_depth: Option<u64>,
+    offset: usize,
+    limit: Option<usize>,
+) -> Value {
+    let all = nodes.as_array().map(Vec::as_slice).unwrap_or_default();
+    let iter = all
+        .iter()
+        .filter(|n| max_depth.is_none_or(|d| node_depth(all, n) as u64 <= d))
+        .skip(offset);
+    let out: Vec<Value> = match limit {
+        Some(l) => iter.take(l).cloned().collect(),
+        None => iter.cloned().collect(),
+    };
+    Value::Array(out)
+}
+
 /// One line per node: indentation, id, role, label, rect and state.
 fn tree_text(nodes: &Value) -> String {
     let nodes = nodes.as_array().map(Vec::as_slice).unwrap_or_default();
     let mut out = String::new();
     for n in nodes {
-        let (mut depth, mut parent) = (0, n["parent"].as_str());
-        while let Some(p) = parent {
-            depth += 1;
-            parent = nodes
-                .iter()
-                .find(|m| m["id"] == p)
-                .and_then(|m| m["parent"].as_str());
-            if depth > 64 {
-                break;
-            }
-        }
+        let depth = node_depth(nodes, n);
         let r = &n["rect"];
         out.push_str(&format!(
             "{}[{}] {} {} @({},{} {}x{})",
@@ -601,18 +714,27 @@ fn tools() -> Value {
         ("irui_attach", "Attach to a running IRUI app started with IRUI_AUTOMATION=1 (it prints its loopback address). Until then, app tools drive a built-in demo counter.",
          obj(json!({"address": {"type": "string", "description": "Loopback address, e.g. 127.0.0.1:47000"}}), &["address"]), false),
         ("irui_detach", "Detach from the running app; app tools go back to the built-in demo.", empty.clone(), false),
-        ("irui_find", "Find all widgets with an exact accessible label and optional role. Returns node ids, disabled state, ancestry, and row (labels beside the node, such as the invoice a Delete button belongs to) so you can choose the right node before acting.",
-         obj(json!({"label": target["label"], "role": target["role"]}), &["label"]), true),
-        ("irui_wait_for", "Wait until widgets with an exact accessible label are present, absent, focused or enabled, then return the tree. Use timeout_ms 0 to check the current state without waiting. Fails on timeout.",
+        ("irui_find", "Find widgets by exact accessible label or case-insensitive substring (match: \"contains\") and optional role.",
+         obj(json!({"label": target["label"], "role": target["role"], "match": {"enum": MATCH_MODES}}), &["label"]), true),
+        ("irui_wait_for", "Wait until widgets matching a label are present, absent, focused or enabled, or until the app is idle (state: \"idle\"), then return the tree. Use timeout_ms 0 to check without waiting.",
          obj(json!({
              "label": target["label"], "role": target["role"],
+             "match": {"enum": MATCH_MODES},
              "state": {"enum": WAIT_STATES},
              "timeout_ms": {"type": "integer", "minimum": 0, "maximum": MAX_WAIT_MS}
-         }), &["label"]), true),
-        ("irui_tree", "Read the app's accessibility tree: node ids, roles, labels, rects, focus and disabled state.", empty.clone(), true),
+         }), &[]), true),
+        ("irui_tree", "Read the app's accessibility tree: node ids, roles, labels, rects, focus and disabled state. Supports optional max_depth, offset and limit.",
+         obj(json!({
+             "max_depth": {"type": "integer", "minimum": 0},
+             "offset": {"type": "integer", "minimum": 0},
+             "limit": {"type": "integer", "minimum": 1, "maximum": 1000}
+         }), &[]), true),
         ("irui_stats", "Read the app's frame counters (frames, skipped frames, paint-skipped frames).", empty.clone(), true),
         ("irui_screenshot", "Take a PNG screenshot of the app's current scene.", empty, true),
         ("irui_click", "Click a node (by node id or label) or a point. Returns the updated tree.", with_target(json!({}), &[]), false),
+        ("irui_hover", "Move the pointer over a node (by node id or label) or a point without clicking. Returns the updated tree.", with_target(json!({}), &[]), false),
+        ("irui_paste", "Paste text into the focused text input. Returns the updated tree.",
+         obj(json!({"text": {"type": "string", "maxLength": 4096}}), &["text"]), false),
         ("irui_focus", "Move keyboard focus to a node (by node id or label). Returns the updated tree.", with_target(json!({}), &[]), false),
         ("irui_scroll", "Scroll by dy pixels (positive scrolls down) at a node or point. Returns the updated tree.", with_target(json!({"dy": {"type": "number"}}), &["dy"]), false),
         ("irui_type", "Type text into the focused text input. Returns the updated tree.",
@@ -700,6 +822,39 @@ pub(crate) fn serve(attach: Option<&str>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_wait_disconnects_an_app_that_misses_the_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            io::BufReader::new(&stream).read_line(&mut request).unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).unwrap()["cmd"],
+                "stats"
+            );
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = stream.write_all(b"{\"ok\":true,\"frames\":1}\n");
+        });
+        let remote = Remote::connect(&address.to_string()).unwrap();
+        let mut server = Server::new(Some(remote));
+        let args = json!({"state": "idle", "timeout_ms": 40});
+        let reply = server.wait_for(args.as_object().unwrap(), true);
+        assert_eq!(reply["isError"], true);
+        assert!(server.remote.is_none());
+        app.join().unwrap();
+    }
+
+    #[test]
+    fn idle_wait_accepts_a_stable_local_app() {
+        let mut server = Server::new(None);
+        let args = json!({"state": "idle", "timeout_ms": 1000});
+        let reply = server.wait_for(args.as_object().unwrap(), true);
+        assert_ne!(reply["isError"], true, "{reply}");
+    }
+
     #[test]
     fn framing_accepts_limit_and_drains_oversized_messages() {
         let mut bytes = vec![b' '; MAX_REQUEST_BYTES];
@@ -714,5 +869,26 @@ mod tests {
         assert_eq!(read_frame(&mut reader, &mut frame).unwrap(), Some(false));
         assert_eq!(frame, b"{}");
         assert_eq!(read_frame(&mut reader, &mut frame).unwrap(), None);
+    }
+
+    #[test]
+    fn find_contains_and_tree_pagination() {
+        let tree = json!({
+            "nodes": [
+                {"id": "1", "role": "button", "label": "Save Draft"},
+                {"id": "2", "parent": "1", "role": "label", "label": "Nested"},
+                {"id": "3", "role": "button", "label": "Cancel"},
+            ]
+        });
+        let found = find_matching_widgets(&tree, "save", Some("button"), "contains");
+        assert_eq!(found["count"], 1);
+        assert_eq!(found["nodes"][0]["id"], "1");
+
+        let shallow = filter_tree(&tree["nodes"], Some(0), 0, None);
+        assert_eq!(shallow.as_array().unwrap().len(), 2);
+
+        let paged = filter_tree(&tree["nodes"], None, 1, Some(1));
+        assert_eq!(paged.as_array().unwrap().len(), 1);
+        assert_eq!(paged[0]["id"], "2");
     }
 }

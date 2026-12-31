@@ -49,6 +49,8 @@ path = "src/bin/irui.rs"
 required-features = ["mcp"]
 
 [features]
+# QR content encoder and widget.
+qr = ["irui-frontends/qr"]
 # A real window (`irui::run`) with crisp shaped typography, OS clipboard,
 # grapheme editing, and live platform accessibility out of the box.
 # Headless, terminal, web, and embedded users opt out with
@@ -71,7 +73,7 @@ mcp = ["dep:serde_json", "dep:png", "automation"]
 png-output = ["mcp"]
 # Loopback endpoint (IRUI_AUTOMATION=1) that lets tests and AI agents click,
 # type, read the accessibility tree and take screenshots of a running app.
-automation = ["irui-frontends/automation", "irui-backend-os?/automation"]
+automation = ["irui-frontends/automation", "irui-backend-cpu/automation", "irui-backend-os?/automation"]
 # Rasterize small SVG icon assets outside the rendering loop.
 svg-icons = ["dep:resvg"]
 # OS clipboard via arboard (Ctrl+V paste in the winit runner).
@@ -93,7 +95,7 @@ grapheme = ["irui-layout/grapheme", "irui-frontends/grapheme"]
 # Taffy layout backend (flex/grid/block solver) behind the same Style.
 taffy-layout = ["irui-layout/taffy-layout", "irui-frontends/taffy-layout"]
 # CPU framebuffer presentation. Reuses the window feature’s winit runner.
-softbuffer = ["irui-backend-cpu/softbuffer", "window"]
+softbuffer = ["irui-backend-cpu/softbuffer", "irui-backend-gpu/cpu-fallback", "window"]
 # Normalized pointer/keyboard/IME input types (winit conversion in runner).
 ui-events = ["irui-frontends/ui-events"]
 # Experimental: vello_cpu software rendering prototype (prefer CpuRenderer + softbuffer).
@@ -201,3 +203,11 @@ cosmic-text = { git = "https://github.com/pop-os/cosmic-text.git", rev = "8195b1
 wayland-scanner = { path = "vendor/wayland-scanner" }
 # winit 0.30 enables the legacy title feature; the backport uses Skrifa for it.
 sctk-adwaita = { path = "vendor/sctk-adwaita" }
+
+[[example]]
+name = "qr_code"
+required-features = ["qr"]
+
+[[example]]
+name = "multi_window"
+required-features = ["softbuffer", "automation"]

@@ -6,6 +6,29 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- GTK, AppKit and UIKit native-control runners now connect Program/App input,
+  focus, resize, effects and deadlines to the platform event loop. Native
+  application builders dispatch by platform; idle apps block on OS wakeups.
+
+- Existing docking, variable-height lists, typed drag/drop, column layouts,
+  calendar/Gantt, knob/XY and node-graph models now have live frontend widgets
+  consuming input, focus and accessibility with model-owned state.
+
+- Optional `qr` feature encodes real content and renders reusable QR symbols
+  with quiet zones, accessible descriptions and content-based damage tracking.
+
+- `MultiWindowApp` connects `WindowManager` to real OS windows with independent
+  app/input/accessibility state, dynamic window commands, shared signals and
+  close interception. Optional per-window automation exercises the real surfaces.
+
+- Updater controllers apply scheduled checks, optional snooze and mandatory
+  update dismissal policy. Downloads consume bandwidth limits and can execute
+  verified multi-hop delta plans from configured historical releases.
+
+- App-integrated developer tools automatically draw inspector and paint-flash
+  overlays, trace real memo dependencies, record opt-in input and run watched
+  asset reload callbacks. Disabled tools add no polling or animation deadlines.
+
 - `irui::web::WebApp` connects normalized browser events to a shared app with
   authorized, bounded session queues and full-snapshot recovery for slow clients.
 - LiveView's browser client decodes binary patches, forwards input, and performs
@@ -16,6 +39,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   input, reconnect, keyboard activation, composition and text styling.
 
 ### Fixed
+
+- Automatic window fallback now switches the existing application to CPU
+  presentation after GPU loss or repeated surface failures. Model, input,
+  accessibility and effect state survive the transition; minimized windows
+  remain asleep. Presentation errors are returned to the caller.
 
 - Rich labels apply all span emphasis/decorations, wrap across styled runs and
   explicit newlines, and expose inline links as keyboard-operable Link nodes.

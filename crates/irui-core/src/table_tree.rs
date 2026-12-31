@@ -56,6 +56,15 @@ impl ColumnLayout {
         true
     }
 
+    /// Pin or unpin a column without changing its stable identity or order.
+    pub fn set_frozen(&mut self, id: &str, frozen: bool) -> bool {
+        let Some(column) = self.columns.iter_mut().find(|column| column.id == id) else {
+            return false;
+        };
+        column.frozen = frozen;
+        true
+    }
+
     /// Total width of all visible scrollable (non-frozen) columns.
     pub fn scrollable_width(&self) -> f32 {
         self.columns

@@ -1336,8 +1336,10 @@ impl<M> Ui<'_, M> {
                 .enabled(eligible)
                 .focusable(true),
         );
-        let over_control = control.id().is_some_and(|id| self.pointer_in(id));
-        let over = eligible && (over_control || self.pointer_in(id));
+        let over_control = control
+            .id()
+            .is_some_and(|id| self.pointer_in_drop_region(id));
+        let over = eligible && (over_control || self.pointer_in_drop_region(id));
         let dropped_on_control = over_control && self.dragging().is_some() && self.released();
         if over || control.clicked() {
             session.set_hover(id, DropPosition::Inside, DropEffect::Move);

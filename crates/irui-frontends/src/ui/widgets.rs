@@ -1774,6 +1774,13 @@ impl<M> Ui<'_, M> {
         dragging
     }
 
+    pub(super) fn pointer_in_drop_region(&self, id: NodeId) -> bool {
+        // Respect the active clip without treating the drag ghost as an occluder.
+        self.input
+            .mouse
+            .is_some_and(|point| self.inside_clip(point) && self.pointer_in(id))
+    }
+
     /// A place to drop what a [`Ui::drag_source`] carries. Highlights while
     /// a drag hovers over it and returns the payload key on the frame the
     /// button is released over it.
@@ -1782,9 +1789,7 @@ impl<M> Ui<'_, M> {
         let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Container);
         let drag = self.ext.drag.filter(|d| d.active);
-        // Plain containment: the drag ghost floats right under the pointer
-        // and must not hide the target from itself.
-        let over = drag.is_some() && self.pointer_in(id);
+        let over = drag.is_some() && self.pointer_in_drop_region(id);
         let style = if over {
             style.border(t.accent).bg(t.accent.with_alpha(40))
         } else {

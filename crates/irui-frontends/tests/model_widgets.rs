@@ -215,6 +215,82 @@ fn typed_drop_connects_keyboard_activation_to_validated_payload_delivery() {
     assert!(!harness.app.model.session.is_active());
 }
 
+#[test]
+fn typed_pointer_drop_skips_clipped_button_over_visible_target() {
+    #[derive(Default)]
+    struct Model {
+        drag: DragSession,
+        scroll: ScrollAreaState,
+        delivered: Option<&'static str>,
+    }
+    struct OverlappingTargets;
+    impl Program for OverlappingTargets {
+        type Model = Model;
+        type Msg = ();
+
+        fn update(_: &mut Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+
+        fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+            ui.typed_drag_source(
+                &mut model.drag,
+                DragPayload::new("example/item", "17"),
+                Style::default().height(44.0),
+                |ui| ui.label("Drag item"),
+            );
+            let mut target = |ui: &mut Ui<'_, ()>, label: &'static str| {
+                if ui
+                    .typed_drop_target(
+                        &mut model.drag,
+                        &["example/item"],
+                        label,
+                        Style::default(),
+                        |_| {},
+                    )
+                    .is_some()
+                {
+                    model.delivered = Some(label);
+                }
+            };
+            ui.scroll_area(&mut model.scroll, Style::default().height(24.0), |ui| {
+                ui.spacer(Style::default().height(24.0));
+                target(ui, "Clipped");
+            });
+            target(ui, "Visible");
+        }
+    }
+
+    let mut app = App::<OverlappingTargets>::new(Model::default(), Size::new(300.0, 200.0));
+    app.frame(&FrameInput::default());
+    app.frame(&FrameInput::default());
+    let center = |rect: Rect| Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    let source = center(app.find_rect("Drag item").unwrap());
+    let destination = center(app.find_rect("Drop on Visible").unwrap());
+    assert!(app
+        .find_rect("Drop on Clipped")
+        .unwrap()
+        .contains(destination));
+
+    app.frame(&FrameInput {
+        mouse: Some(source),
+        mouse_down: true,
+        click_edge: true,
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        mouse: Some(destination),
+        mouse_down: true,
+        ..Default::default()
+    });
+    assert!(app.model.delivered.is_none());
+    app.frame(&FrameInput {
+        mouse: Some(destination),
+        ..Default::default()
+    });
+    assert_eq!(app.model.delivered, Some("Visible"));
+}
+
 struct Columns;
 struct ColumnsModel {
     layout: ColumnLayout,

@@ -199,6 +199,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- Layout and accessibility lints: `App::audit_ui` and `TestHarness::audit_ui`
+  (`AuditIssue`, `AuditKind`, `AuditSeverity`) report missing labels, duplicate
+  interactive labels, tiny targets (< 24×24), zero-size controls, and viewport
+  overflow.
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

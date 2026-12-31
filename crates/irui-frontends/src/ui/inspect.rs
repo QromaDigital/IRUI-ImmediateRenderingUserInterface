@@ -213,7 +213,132 @@ impl<P: Program> App<P> {
     }
 }
 
+/// Severity of an [`AuditIssue`] reported by [`App::audit_ui`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditSeverity {
+    /// Likely broken accessibility or usability.
+    Error,
+    /// Potential layout or accessibility concern.
+    Warning,
+}
+
+/// Category of an [`AuditIssue`] reported by [`App::audit_ui`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditKind {
+    /// An interactive control has no accessible label.
+    MissingLabel,
+    /// Multiple enabled interactive controls share the same role and label.
+    DuplicateLabel,
+    /// An enabled interactive control is smaller than 24x24 logical pixels.
+    TinyTarget,
+    /// An interactive control has zero width or height.
+    ZeroSizeControl,
+    /// A node extends past the right or bottom edge of the viewport.
+    OverflowViewport,
+}
+
+/// One layout or accessibility lint issue found by [`App::audit_ui`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditIssue {
+    /// Severity level.
+    pub severity: AuditSeverity,
+    /// Issue category.
+    pub kind: AuditKind,
+    /// Offending node id.
+    pub node_id: NodeId,
+    /// Human-readable description.
+    pub message: String,
+    /// Node bounds at the time of the audit.
+    pub rect: Rect,
+}
+
+impl<P: Program> App<P> {
+    /// Runs layout and accessibility lints over the last frame's tree:
+    /// missing labels, duplicate interactive labels, tiny targets (< 24×24),
+    /// zero-size controls, and viewport overflow.
+    pub fn audit_ui(&self) -> Vec<AuditIssue> {
+        let mut issues = Vec::new();
+        let vp = self.viewport;
+        let nodes = self.accessibility_tree();
+        let mut seen: FastMap<(u8, String), NodeId> = FastMap::default();
+        let mut reported_dup: FastMap<(u8, String), bool> = FastMap::default();
+
+        for n in &nodes {
+            let interactive = matches!(
+                n.role,
+                AccessRole::Button | AccessRole::Slider | AccessRole::TextInput
+            );
+            if interactive && !n.disabled {
+                if n.label.trim().is_empty() {
+                    issues.push(AuditIssue {
+                        severity: AuditSeverity::Error,
+                        kind: AuditKind::MissingLabel,
+                        node_id: n.id,
+                        message: format!("{:?} has no accessible label", n.role),
+                        rect: n.rect,
+                    });
+                } else {
+                    let key = (n.role as u8, n.label.clone());
+                    if seen.contains_key(&key) && !reported_dup.contains_key(&key) {
+                        reported_dup.insert(key, true);
+                        issues.push(AuditIssue {
+                            severity: AuditSeverity::Warning,
+                            kind: AuditKind::DuplicateLabel,
+                            node_id: n.id,
+                            message: format!("duplicate {:?} label {:?}", n.role, n.label),
+                            rect: n.rect,
+                        });
+                    } else {
+                        seen.insert(key, n.id);
+                    }
+                }
+                if n.rect.w <= 0.0 || n.rect.h <= 0.0 {
+                    issues.push(AuditIssue {
+                        severity: AuditSeverity::Error,
+                        kind: AuditKind::ZeroSizeControl,
+                        node_id: n.id,
+                        message: format!("{:?} {:?} has zero size", n.role, n.label),
+                        rect: n.rect,
+                    });
+                } else if n.rect.w < 24.0 || n.rect.h < 24.0 {
+                    issues.push(AuditIssue {
+                        severity: AuditSeverity::Warning,
+                        kind: AuditKind::TinyTarget,
+                        node_id: n.id,
+                        message: format!(
+                            "{:?} {:?} is {:.0}x{:.0} (below 24x24)",
+                            n.role, n.label, n.rect.w, n.rect.h
+                        ),
+                        rect: n.rect,
+                    });
+                }
+            }
+            if vp.w > 0.0
+                && vp.h > 0.0
+                && (n.rect.right() > vp.w + 1.0 || n.rect.bottom() > vp.h + 1.0)
+            {
+                issues.push(AuditIssue {
+                    severity: AuditSeverity::Warning,
+                    kind: AuditKind::OverflowViewport,
+                    node_id: n.id,
+                    message: format!(
+                        "{:?} {:?} overflows viewport {}x{}",
+                        n.role, n.label, vp.w, vp.h
+                    ),
+                    rect: n.rect,
+                });
+            }
+        }
+        issues
+    }
+}
+
 impl<P: Program> TestHarness<P> {
+    /// Runs [`App::audit_ui`] on the harness's app.
+    pub fn audit_ui(&self) -> Vec<AuditIssue> {
+        self.app.audit_ui()
+    }
+
     /// Deterministic indented rendering of the accessibility tree
     /// (parent-link depth), suitable for snapshot assertions.
     pub fn a11y_snapshot(&self) -> String {

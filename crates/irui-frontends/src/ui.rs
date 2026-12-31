@@ -32,6 +32,7 @@ pub use text_view::TextView;
 pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 
 mod widgets;
+pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
 pub use pickers::{Date, Time};
 pub use widgets::ScrollAreaState;

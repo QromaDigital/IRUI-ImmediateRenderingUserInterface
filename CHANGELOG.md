@@ -220,6 +220,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - GPU fallback policy types (`FallbackPolicy`, `RecoveryDecision`,
   `decide_gpu_recovery`) for automatic CPU fallback on device loss (`P53`).
 
+- Browser incremental LiveView client `crates/irui-backend-web/js/irui_liveview.js`
+  preserving focus, selection, scroll offsets, and IME composition with
+  reconnecting WebSocket backoff (`P2`, `P3`, `P5`).
+- `irui-backend-web::session` (`no_std`): `SessionStore`, `SessionEntry` with
+  constant-time auth & coalescing backpressure queue (`P10`), and
+  `StringDictionary` interning (`P12`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

@@ -1,0 +1,234 @@
+//! Multi-session LiveView isolation, outbound coalescing queue (`P10`), and
+//! string-table interning helper for compact patches (`P12`). Pure `no_std`.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::Patch;
+
+/// Per-session state container with bounded outbound queue and auth token.
+#[derive(Clone, Debug)]
+pub struct SessionEntry {
+    /// Session identifier.
+    pub id: String,
+    /// Required session bearer token (empty disables check for local demos).
+    pub auth_token: String,
+    /// Latest coalesced outbound patch waiting to be flushed.
+    pending_patch: Option<Patch>,
+    /// Number of patches dropped/coalesced before flush.
+    pub coalesced_count: u64,
+    /// Next sequence number to assign.
+    pub next_seq: u64,
+}
+
+impl SessionEntry {
+    /// Create a new session entry.
+    pub fn new(id: impl Into<String>, auth_token: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            auth_token: auth_token.into(),
+            pending_patch: None,
+            coalesced_count: 0,
+            next_seq: 1,
+        }
+    }
+
+    /// Constant-time token comparison without early return on length mismatch.
+    pub fn authorize(&self, presented: &str) -> bool {
+        if self.auth_token.is_empty() {
+            return true;
+        }
+        let a = self.auth_token.as_bytes();
+        let b = presented.as_bytes();
+        let mut diff = (a.len() ^ b.len()) as u8;
+        let max_len = a.len().max(b.len());
+        for i in 0..max_len {
+            let x = a.get(i).copied().unwrap_or(0);
+            let y = b.get(i).copied().unwrap_or(0);
+            diff |= x ^ y;
+        }
+        diff == 0 && a.len() == b.len()
+    }
+
+    /// Enqueue an outbound patch, coalescing with any unsent patch to enforce
+    /// backpressure on slow clients.
+    pub fn enqueue_patch(&mut self, mut patch: Patch) {
+        if patch.seq.is_none() {
+            patch.seq = Some(self.next_seq);
+            self.next_seq = self.next_seq.wrapping_add(1);
+        }
+        if let Some(prev) = self.pending_patch.take() {
+            self.coalesced_count += 1;
+            let mut merged = prev;
+            merged.seq = patch.seq;
+            if patch.viewport.is_some() {
+                merged.viewport = patch.viewport;
+            }
+            merged.damage.extend(patch.damage);
+            for r in patch.removes {
+                if !merged.removes.contains(&r) {
+                    merged.removes.push(r);
+                }
+                merged.upserts.retain(|u| u.id != r);
+            }
+            for u in patch.upserts {
+                merged.removes.retain(|&r| r != u.id);
+                if let Some(slot) = merged.upserts.iter_mut().find(|x| x.id == u.id) {
+                    *slot = u;
+                } else {
+                    merged.upserts.push(u);
+                }
+            }
+            self.pending_patch = Some(merged);
+        } else {
+            self.pending_patch = Some(patch);
+        }
+    }
+
+    /// Take the coalesced outbound patch ready for transport.
+    pub fn take_pending(&mut self) -> Option<Patch> {
+        self.pending_patch.take()
+    }
+}
+
+/// Multi-session registry enforcing per-session isolation and a hard cap.
+#[derive(Clone, Debug, Default)]
+pub struct SessionStore {
+    sessions: BTreeMap<String, SessionEntry>,
+    max_sessions: usize,
+}
+
+impl SessionStore {
+    /// Create a store capped at `max_sessions` concurrent sessions.
+    pub fn new(max_sessions: usize) -> Self {
+        Self {
+            sessions: BTreeMap::new(),
+            max_sessions: max_sessions.max(1),
+        }
+    }
+
+    /// Insert a new session. Returns `false` if at capacity or already exists.
+    pub fn create(&mut self, id: impl Into<String>, auth_token: impl Into<String>) -> bool {
+        let key = id.into();
+        if self.sessions.len() >= self.max_sessions || self.sessions.contains_key(&key) {
+            return false;
+        }
+        self.sessions
+            .insert(key.clone(), SessionEntry::new(key, auth_token));
+        true
+    }
+
+    /// Look up a mutable session only if `token` authorizes access.
+    pub fn get_authorized(&mut self, id: &str, token: &str) -> Option<&mut SessionEntry> {
+        let entry = self.sessions.get_mut(id)?;
+        entry.authorize(token).then_some(entry)
+    }
+
+    /// Remove a session on disconnect.
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.sessions.remove(id).is_some()
+    }
+
+    /// Number of active sessions.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// True when no sessions are active.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+}
+
+/// Bidirectional string-interning dictionary for compact delta patches (`P12`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StringDictionary {
+    strings: Vec<String>,
+}
+
+impl StringDictionary {
+    /// Create an empty dictionary.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Intern `s` and return its compact integer symbol ID.
+    pub fn intern(&mut self, s: &str) -> u32 {
+        if let Some(idx) = self.strings.iter().position(|x| x == s) {
+            return idx as u32;
+        }
+        let id = self.strings.len() as u32;
+        self.strings.push(s.to_string());
+        id
+    }
+
+    /// Resolve a symbol ID back to its string slice.
+    pub fn resolve(&self, id: u32) -> Option<&str> {
+        self.strings.get(id as usize).map(String::as_str)
+    }
+
+    /// Number of unique interned strings.
+    pub fn len(&self) -> usize {
+        self.strings.len()
+    }
+
+    /// True when empty.
+    pub fn is_empty(&self) -> bool {
+        self.strings.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::snap;
+    use alloc::vec;
+    use irui_core::tree::Kind;
+
+    #[test]
+    fn session_store_isolates_auth_and_enforces_cap() {
+        let mut store = SessionStore::new(2);
+        assert!(store.create("s1", "tok-1"));
+        assert!(store.create("s2", "tok-2"));
+        assert!(!store.create("s3", "tok-3"));
+        assert_eq!(store.len(), 2);
+
+        assert!(store.get_authorized("s1", "wrong").is_none());
+        let s1 = store.get_authorized("s1", "tok-1").unwrap();
+        s1.enqueue_patch(Patch {
+            seq: None,
+            viewport: Some((100.0, 50.0)),
+            damage: vec![],
+            removes: vec![],
+            upserts: vec![snap(1, None, Kind::Label, "a", (0.0, 0.0, 20.0, 10.0))],
+        });
+        s1.enqueue_patch(Patch {
+            seq: None,
+            viewport: None,
+            damage: vec![],
+            removes: vec![],
+            upserts: vec![snap(1, None, Kind::Label, "b", (0.0, 0.0, 20.0, 10.0))],
+        });
+        assert_eq!(s1.coalesced_count, 1);
+        let merged = s1.take_pending().unwrap();
+        assert_eq!(merged.seq, Some(2));
+        assert_eq!(merged.upserts.len(), 1);
+        assert_eq!(merged.upserts[0].text, "b");
+        assert!(store.remove("s1"));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn string_dictionary_deduplicates_repeated_strings() {
+        let mut dict = StringDictionary::new();
+        let a = dict.intern("Save");
+        let b = dict.intern("Cancel");
+        let a2 = dict.intern("Save");
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert_eq!(dict.len(), 2);
+        assert_eq!(dict.resolve(b), Some("Cancel"));
+        assert_eq!(dict.resolve(99), None);
+    }
+}

@@ -286,6 +286,7 @@ fn recording_reports_pointer_gestures_and_repeated_keys_without_fabricating_inpu
     app.frame(&FrameInput {
         mouse: Some(Point::new(10.0, 90.0)),
         click_edge: true,
+        mouse_down: true,
         click_count: 2,
         ..Default::default()
     });
@@ -302,6 +303,79 @@ fn recording_reports_pointer_gestures_and_repeated_keys_without_fabricating_inpu
         .steps()
         .iter()
         .all(|step| matches!(step, RecordedStep::Click { .. })));
+}
+
+#[test]
+fn recording_reports_function_keys_released_clicks_and_combined_frames() {
+    let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
+    app.enable_devtools().is_recording = true;
+    app.frame(&FrameInput::default());
+    let id = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|n| n.label == "Increment")
+        .unwrap()
+        .id;
+    app.frame(&FrameInput {
+        function_key: Some(11),
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        function_key: Some(12),
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        function_key: Some(12),
+        ..Default::default()
+    });
+    assert!(app.devtools().unwrap().errors.is_empty());
+    app.frame(&FrameInput {
+        function_key: Some(5),
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        mouse: Some(Point::new(12.0, 90.0)),
+        click_edge: true,
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        access_click: Some(id),
+        text: "mixed".into(),
+        ..Default::default()
+    });
+    assert_eq!(app.model, 1);
+    let tools = app.devtools().unwrap();
+    assert!(tools.recorder.is_empty());
+    assert_eq!(tools.errors.len(), 3);
+    assert!(tools.errors[0].contains("F5"));
+    assert!(tools.errors[1].contains("released"));
+    assert!(tools.errors[2].contains("combined"));
+}
+
+#[test]
+fn paint_flash_includes_ink_only_damage() {
+    struct Ink;
+    impl Program for Ink {
+        type Model = &'static str;
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> irui_frontends::effect::Task<()> {
+            irui_frontends::effect::Task::none()
+        }
+        fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.root_style(Style::default().padding_all(20.0));
+            ui.label_styled(*model, Style::default().height(0.0));
+        }
+    }
+    let mut app = App::<Ink>::new("before", Size::new(320.0, 200.0));
+    app.set_text_system(Rc::new(DefaultTextSystem));
+    app.frame(&FrameInput::default());
+    assert_eq!(app.find_rect("before").unwrap().h, 0.0);
+    app.enable_devtools().overlay.toggle_paint_flash();
+    app.model = "after";
+    let frame = app.frame(&FrameInput::default());
+    assert!(frame.damage_area > 0.0 && frame.damage_area < 320.0 * 200.0);
+    assert!(app.devtools().unwrap().overlay.paint_flash.active_count() > 0);
+    assert!(app.wake_deadline().is_some());
 }
 
 #[test]
@@ -339,12 +413,25 @@ fn watched_asset_loaders_run_before_view_and_report_failures() {
     let observed = loaded.clone();
     let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
     app.enable_devtools().watch_reload(&path, move |_| {
+        std::thread::sleep(std::time::Duration::from_millis(20));
         observed.set(observed.get() + 1);
         Err("invalid fixture asset".into())
     });
     std::fs::write(&path, b"new").unwrap();
     app.frame(&FrameInput::default());
     assert_eq!(loaded.get(), 1);
+    assert!(app.flight_recorder().back().unwrap().duration_us >= 20_000);
+    assert!(
+        app.devtools()
+            .unwrap()
+            .overlay
+            .history
+            .iter()
+            .last()
+            .unwrap()
+            .frame_ms
+            >= 20.0
+    );
     assert!(app.devtools().unwrap().errors[0].contains("invalid fixture asset"));
     assert!(app.wake_deadline().is_some());
     app.enable_devtools().unwatch_reload(&path);

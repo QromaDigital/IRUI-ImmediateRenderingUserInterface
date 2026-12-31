@@ -89,9 +89,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   and maps queued messages into the parent's message type (Elm `Element::map`).
 
 - MCP: exposed `irui_hover` and `irui_paste` (backed by existing automation
-  commands), added `match: "contains"` (case-insensitive substring) to
-  `irui_find` and `irui_wait_for`, added `state: "idle"` to `irui_wait_for`,
-  and added `max_depth`/`offset`/`limit` filtering to `irui_tree`.
+  commands), added `match: "contains"` (case-insensitive substring) and
+  `match: "fuzzy"` (scored via `irui_core::fuzzy`) to `irui_find` and
+  `irui_wait_for`, added `state: "idle"` to `irui_wait_for`, and added
+  `max_depth`/`offset`/`limit` filtering to `irui_tree`.
 
 ### Added
 

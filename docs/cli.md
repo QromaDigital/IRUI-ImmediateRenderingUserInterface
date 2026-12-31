@@ -164,7 +164,8 @@ clicks do not activate controls), and F11 toggles fading damage highlights. The
 Win32 runner projects native controls and does not offer these visual shortcuts.
 Release apps
 can opt in explicitly with `App::enable_devtools()`; release builds ignore this
-environment variable. `disable_devtools()` removes overlays and deadlines.
+environment variable. `disable_devtools()` cancels developer tool deadlines
+and schedules one frame to erase any visible overlays.
 
 `app.devtools()` exposes frame history and the observed signal dependency graph.
 Recording is explicitly enabled through `enable_devtools().is_recording = true`

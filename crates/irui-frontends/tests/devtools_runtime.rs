@@ -393,6 +393,51 @@ fn paint_flash_expires_and_returns_to_idle_without_reflashing_its_own_overlay() 
 }
 
 #[test]
+fn disabling_devtools_after_a_flash_only_frame_wakes_once_to_erase_it() {
+    struct DisableAfterFlash;
+    impl Program for DisableAfterFlash {
+        type Model = bool;
+        type Msg = ();
+        fn update(_: &mut bool, _: ()) -> irui_frontends::effect::Task<()> {
+            irui_frontends::effect::Task::none()
+        }
+        fn view(_: &mut bool, ui: &mut Ui<'_, ()>) {
+            ui.label("Content");
+        }
+        fn after_frame(app: &mut App<Self>, _: &FrameInput) {
+            if app.model {
+                app.disable_devtools();
+            }
+        }
+    }
+
+    let size = Size::new(320.0, 200.0);
+    let input = FrameInput::default();
+    let mut app = App::<DisableAfterFlash>::new(false, size);
+    let mut clean = App::<DisableAfterFlash>::new(false, size);
+    clean.frame(&input);
+    let flash = &mut app.enable_devtools().overlay.paint_flash;
+    *flash = irui_core::debug_overlay::PaintFlashOverlay::new(60_000);
+    flash.set_enabled(true);
+    app.frame(&input);
+
+    // This frame has no application input or layout changes to schedule a wake.
+    app.model = true;
+    app.frame(&input);
+    assert!(app.devtools().is_none());
+    assert!(app.renderer.fb != clean.renderer.fb);
+    assert!(app
+        .wake_deadline()
+        .is_some_and(|wake| wake <= std::time::Instant::now()));
+
+    let cleanup = app.frame(&input);
+    assert!(cleanup.damage_area > 0.0);
+    assert!(app.renderer.fb == clean.renderer.fb);
+    assert!(app.wake_deadline().is_none());
+    assert!(app.frame(&input).skipped);
+}
+
+#[test]
 fn watched_asset_loaders_run_before_view_and_report_failures() {
     let path = std::env::temp_dir().join(format!(
         "irui-devtools-{}-{}.fixture",

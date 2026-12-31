@@ -147,6 +147,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Dynamic glyph atlas diagnostics (`AtlasStats`, `WgpuRenderer::atlas_stats()`)
   including eviction counts and row utilization.
 
+- Web LiveView reconnect/resync handshake: `ApplyOutcome`,
+  `LiveView::apply_patch_resync`, `apply_wire_resync`, `replace_snapshot`,
+  `resync_request`, and `ResyncRequest` wire encode/decode.
+- Faithful LiveView CSS emission (`border-radius`, `border`, `padding`,
+  `font-size`) and ARIA semantics (`role="progressbar"`, `aria-checked`,
+  `aria-valuemin`/`max`/`now`, `alt=""`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

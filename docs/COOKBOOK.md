@@ -2,6 +2,14 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+`NodeGraphState::ports` maps node IDs to `NodePorts { inputs, outputs }` labels.
+Missing entries retain one input/output for compatibility; explicit empty lists
+create source-only or sink-only nodes. Up to 256 sockets per direction are drawn
+and interactive. Click an output socket then an input, or use the corresponding
+focusable named buttons. Escape cancels; Disconnect buttons remove edges.
+Connections validate live port indexes and reject missing nodes/self-links with
+a visible error. Edges retain their actual port indexes and socket positions.
+
 Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
 width or the viewport. In a computed-width pane, pass its available content
 width to `ui.rich_label_wrapped(&rich, width)`. Span colours, sizes, emphasis,

@@ -220,6 +220,7 @@ impl WinitInput {
     ) {
         self.frame.mods = Self::key_modifiers(self.modifiers);
         self.frame.backspace |= key == PhysicalKey::Code(KeyCode::Backspace);
+        self.frame.key_repeat = repeat;
         self.frame.key = match key {
             PhysicalKey::Code(KeyCode::Tab) => Some(if self.modifiers.shift_key() {
                 KeyAction::BackTab
@@ -236,9 +237,7 @@ impl WinitInput {
             PhysicalKey::Code(KeyCode::PageDown) => Some(KeyAction::PageDown),
             PhysicalKey::Code(KeyCode::Delete) => Some(KeyAction::Delete),
             PhysicalKey::Code(KeyCode::Escape) if !repeat => Some(KeyAction::Escape),
-            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) if !repeat => {
-                Some(KeyAction::Enter)
-            }
+            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => Some(KeyAction::Enter),
             PhysicalKey::Code(KeyCode::Space) if !repeat => Some(KeyAction::Space),
             _ if !repeat && *logical == Key::Named(NamedKey::Escape) => Some(KeyAction::Escape),
             _ => None,
@@ -970,9 +969,11 @@ mod tests {
         inp.press(code(KeyCode::Tab), &none, true, Some("\t"), no_cb);
         let f = inp.take_frame(None, None);
         assert!(f.key == Some(KeyAction::BackTab) && f.text.is_empty());
-        for (rep, act) in [(false, Some(KeyAction::Enter)), (true, None)] {
+        for rep in [false, true] {
             inp.press(code(KeyCode::NumpadEnter), &none, rep, Some("\r"), no_cb);
-            assert_eq!(inp.take_frame(None, None).key, act);
+            let f = inp.take_frame(None, None);
+            assert_eq!(f.key, Some(KeyAction::Enter));
+            assert_eq!(f.key_repeat, rep);
         }
         inp.press(code(KeyCode::Backspace), &none, true, Some("\u{8}"), no_cb);
         inp.press(code(KeyCode::Space), &none, true, Some(" "), no_cb);

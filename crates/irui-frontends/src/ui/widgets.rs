@@ -4317,7 +4317,7 @@ impl<M> Ui<'_, M> {
     /// ```
     pub fn last_focused(&self) -> bool {
         self.last_node_id()
-            .is_some_and(|id| *self.focus == Some(id))
+            .is_some_and(|id| self.requested_focus.or(*self.focus) == Some(id))
     }
 }
 

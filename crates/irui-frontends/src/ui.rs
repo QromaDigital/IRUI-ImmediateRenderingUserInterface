@@ -555,6 +555,7 @@ impl RegionDeps {
 #[derive(Default)]
 struct RegionExtras {
     focus: Option<NodeId>,
+    requested_focus: Option<NodeId>,
     focusables: Vec<NodeId>,
     passive_focusables: Vec<NodeId>,
     has_active_focusable: bool,
@@ -832,7 +833,7 @@ pub struct Ui<'a, M> {
     pub(crate) focus: &'a mut Option<NodeId>,
     prev_focus: Option<NodeId>,
     pub(crate) focus_target: Option<NodeId>,
-    focus_requested_rebuild: bool,
+    requested_focus: Option<NodeId>,
     pub(crate) focusables: &'a mut Vec<NodeId>,
     focused_button: Option<usize>,
     /// A focused checkbox, radio or slider, to be highlighted.
@@ -1122,7 +1123,7 @@ impl<'a, M> Ui<'a, M> {
             focus,
             prev_focus,
             focus_target,
-            focus_requested_rebuild: false,
+            requested_focus: None,
             focusables,
             focused_button: None,
             focused_control: None,
@@ -1288,7 +1289,8 @@ impl<'a, M> Ui<'a, M> {
         let had_focus = self.prev_focus == Some(id);
         (has_focus, has_focus && !had_focus, !has_focus && had_focus)
     }
-    /// Moves keyboard focus to the last widget if it accepts keyboard focus.
+    /// Requests keyboard focus for the last widget if it accepts keyboard focus.
+    /// The frame applies the last request after building the view.
     pub fn request_focus_last(&mut self) {
         if let Some(id) = self
             .last_node_id()
@@ -1297,17 +1299,7 @@ impl<'a, M> Ui<'a, M> {
             if self.blocked_by_modal() {
                 return;
             }
-            if *self.focus != Some(id) {
-                if let Some(previous) = *self.focus {
-                    self.set_caret(previous, None);
-                }
-                self.ime_area = None;
-                // The new owner may already have been built without a caret.
-                self.focus_requested_rebuild = true;
-            }
-            *self.focus = Some(id);
-            self.focus_target = Some(id);
-            self.ext.suppress_autofocus = false;
+            self.requested_focus = Some(id);
         }
     }
     /// Clears keyboard focus until the user or application moves it again.
@@ -1316,6 +1308,7 @@ impl<'a, M> Ui<'a, M> {
             self.set_caret(id, None);
         }
         self.focus_target = None;
+        self.requested_focus = None;
         self.focused_button = None;
         self.focused_control = None;
         self.ime_area = None;
@@ -1504,6 +1497,8 @@ impl<'a, M> Ui<'a, M> {
     #[track_caller]
     pub fn map<N>(&mut self, f: impl FnMut(N) -> M, view: impl FnOnce(&mut Ui<'_, N>)) {
         let stack_depth = self.stack.len;
+        let region_depth = self.region_depth;
+        let nested_depth = self.region_nested_buf.len();
         let input_scope_depths = self.ext.input_scope_depths();
         let mut child: Ui<'_, N> = Ui {
             arena: self.arena,
@@ -1540,7 +1535,7 @@ impl<'a, M> Ui<'a, M> {
             focus: self.focus,
             prev_focus: self.prev_focus,
             focus_target: self.focus_target,
-            focus_requested_rebuild: self.focus_requested_rebuild,
+            requested_focus: self.requested_focus,
             focusables: self.focusables,
             focused_button: self.focused_button,
             focused_control: self.focused_control,
@@ -1593,7 +1588,7 @@ impl<'a, M> Ui<'a, M> {
         self.signal_column = child.signal_column;
         self.prev_focus = child.prev_focus;
         self.focus_target = child.focus_target;
-        self.focus_requested_rebuild = child.focus_requested_rebuild;
+        self.requested_focus = child.requested_focus;
         self.focused_button = child.focused_button;
         self.focused_control = child.focused_control;
         self.click_winner = child.click_winner;
@@ -1616,6 +1611,10 @@ impl<'a, M> Ui<'a, M> {
         }
         self.region_depth = child.region_depth;
         self.region_nested_buf = child.region_nested_buf;
+        if res.is_err() {
+            self.region_depth = region_depth;
+            self.region_nested_buf.truncate(nested_depth);
+        }
         self.next_key = child.next_key;
         self.next_motion = child.next_motion;
         self.force_damage = child.force_damage;
@@ -2115,7 +2114,15 @@ impl<'a, M> Ui<'a, M> {
             };
         let nested_start = self.region_nested_buf.len();
         self.region_depth += 1;
-        let track_start = enter_track();
+        struct TrackGuard(Option<usize>);
+        impl Drop for TrackGuard {
+            fn drop(&mut self) {
+                if let Some(token) = self.0.take() {
+                    exit_track(token, |_| ());
+                }
+            }
+        }
+        let mut tracking = TrackGuard(Some(enter_track()));
         let (idx, unwrapped, contiguous) = self.build_region(parent_idx, id, key, try_unwrap, f);
         self.region_depth -= 1;
         // Floating subtrees and custom widgets are not replayed.
@@ -2148,7 +2155,7 @@ impl<'a, M> Ui<'a, M> {
         entry.cacheable = cacheable;
         entry.unwrapped = unwrapped;
         entry.lazy_root = None;
-        exit_track(track_start, |deps| entry.deps.set_from(deps));
+        exit_track(tracking.0.take().unwrap(), |deps| entry.deps.set_from(deps));
 
         let region_nodes = if defer_capture {
             entry.capture_epoch = self.cur_arena_epoch;
@@ -2186,6 +2193,7 @@ impl<'a, M> Ui<'a, M> {
         } else {
             let extras = entry.extras.get_or_insert_with(Default::default);
             extras.focus = self.focus_target.filter(|f| focusables.contains(f));
+            extras.requested_focus = self.requested_focus.filter(|f| focusables.contains(f));
             extras.has_active_focusable = focusables.len() > passive.len();
             focusables.clone_into(&mut extras.focusables);
             passive.clone_into(&mut extras.passive_focusables);
@@ -2477,6 +2485,9 @@ impl<'a, M> Ui<'a, M> {
         self.ext
             .passive_focusables
             .extend_from_slice(&extras.passive_focusables);
+        if let Some(id) = extras.requested_focus {
+            self.requested_focus = Some(id);
+        }
         if let Some(focus) = extras.focus {
             *self.focus = Some(focus);
             if let Some(i) = entry
@@ -4595,8 +4606,34 @@ impl<P: Program> App<P> {
             ui.text_cache = Some(&d.text_cache);
             ui.signal_column = std::mem::take(&mut d.signal_column);
             P::view(&mut self.model, &mut ui);
-            d.signal_column = ui.signal_column;
             d.access_state = std::mem::take(&mut ui.access_state);
+            if ui.focus.is_some_and(|id| !ui.focusables.contains(&id)) {
+                *ui.focus = None;
+            }
+            if !ui.edit_states.is_empty() {
+                let live = &ui.focusables;
+                ui.edit_states.retain(|id, _| live.contains(id));
+            }
+            if let Some(range) = ui.ext.modal_focus.take() {
+                ui.focusables.truncate(range.end);
+                ui.focusables.drain(..range.start);
+                if ui.focus.is_none_or(|id| !ui.focusables.contains(&id)) {
+                    *ui.focus = ui.focusables.first().copied();
+                }
+            }
+            let mut focus_requested_rebuild = false;
+            if let Some(id) = ui.requested_focus.filter(|id| ui.focusables.contains(id)) {
+                if *ui.focus != Some(id) {
+                    if let Some(previous) = *ui.focus {
+                        ui.set_caret(previous, None);
+                    }
+                    ui.ime_area = None;
+                    // The new owner was built using the previous focus target.
+                    *ui.focus = Some(id);
+                    focus_requested_rebuild = true;
+                }
+                ui.ext.suppress_autofocus = false;
+            }
             if let Some(idx) = ui.focused_button {
                 let (id, sid) = {
                     let n = ui.arena.get(idx);
@@ -4637,20 +4674,7 @@ impl<P: Program> App<P> {
                 n.style = new_sid;
                 n.own_hash = 0;
             }
-            if ui.focus.is_some_and(|id| !ui.focusables.contains(&id)) {
-                *ui.focus = None;
-            }
-            if !ui.edit_states.is_empty() {
-                let live = &ui.focusables;
-                ui.edit_states.retain(|id, _| live.contains(id));
-            }
-            if let Some(range) = ui.ext.modal_focus.take() {
-                ui.focusables.truncate(range.end);
-                ui.focusables.drain(..range.start);
-                if ui.focus.is_none_or(|id| !ui.focusables.contains(&id)) {
-                    *ui.focus = ui.focusables.first().copied();
-                }
-            }
+            d.signal_column = ui.signal_column;
             d.edit_states = std::mem::take(&mut ui.edit_states);
             d.ime_area = ui.ime_area;
             if let Some(t) = ui.clipboard_out.take() {
@@ -4679,7 +4703,7 @@ impl<P: Program> App<P> {
                 std::mem::take(&mut ui.pending),
                 std::mem::take(&mut ui.force_damage),
                 ui.lazy_node_delta,
-                ui.focus_requested_rebuild,
+                focus_requested_rebuild,
             )
         };
         let has_unused_regions = d.memo.touched != d.memo.entries.len();
@@ -6522,6 +6546,78 @@ mod tests {
         assert!(app.text_caret().is_some());
         assert!(app.ime_cursor_area().unwrap().y > first_area.y);
         assert!(app.wake_deadline().is_none());
+    }
+
+    #[test]
+    fn repeated_focus_requests_settle_at_the_last_text_field() {
+        #[derive(Default)]
+        struct Both(String, String);
+        impl ImmediateApp for Both {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.text_input(&mut self.0, "First", Style::default());
+                ui.request_focus_last();
+                ui.text_input(&mut self.1, "Second", Style::default());
+                ui.request_focus_last();
+            }
+        }
+        let mut app = App::<Immediate<Both>>::new(Both::default(), Size::new(240.0, 180.0));
+        app.frame(&FrameInput::default());
+        assert!(app.wake_deadline().is_some());
+        app.frame(&FrameInput::default());
+        let second = app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.label == "Second")
+            .unwrap();
+        assert!(second.focused);
+        let ime = app.ime_cursor_area().unwrap();
+        assert!(ime.y >= second.rect.y);
+        assert!(app.text_caret().is_some());
+        assert!(app.wake_deadline().is_none());
+        app.frame(&FrameInput::default());
+        assert_eq!(app.ime_cursor_area(), Some(ime));
+        assert!(app.wake_deadline().is_none());
+    }
+
+    #[test]
+    fn caught_mapped_memo_panic_restores_region_and_signal_scopes() {
+        struct View(Signal<u32>);
+        impl ImmediateApp for View {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.memo(10, 0, |ui| {
+                    ui.memo(11, 0, |ui| ui.label("enclosing memo"));
+                    let nested_before = ui.region_nested_buf.clone();
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ui.map(
+                            |msg: NoMsg| msg,
+                            |child| {
+                                child.memo(12, 0, |child| {
+                                    self.0.get();
+                                    child.memo(13, 0, |child| child.label("inner memo"));
+                                    panic!("fixture");
+                                })
+                            },
+                        );
+                    }));
+                    assert!(caught.is_err());
+                    assert_eq!(ui.region_depth, 1);
+                    assert_eq!(ui.region_nested_buf, nested_before);
+                    ui.label("fallback");
+                });
+            }
+        }
+
+        let before = Signal::new(0);
+        let inside = Signal::new(1);
+        let after = Signal::new(2);
+        let (_, expected) = track(|| (before.get(), inside.get(), after.get()));
+        let mut app = App::<Immediate<View>>::new(View(inside), Size::new(240.0, 180.0));
+        let (_, actual) = track(|| {
+            before.get();
+            app.frame(&FrameInput::default());
+            after.get();
+        });
+        assert_eq!(actual, expected);
     }
 
     #[test]

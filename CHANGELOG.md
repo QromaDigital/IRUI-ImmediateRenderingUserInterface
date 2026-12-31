@@ -288,6 +288,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `irui-core::schedule_models` (`no_std`): `GanttTask`, `CalendarWeek` /
   `CalendarEvent`, and `QrBuffer`.
 
+- `examples/flagship_workbench.rs` (`D51`): headless workbench example with
+  tabs, search filter, task checklist, progress bar, dark/light theme PPM
+  output, and idle-frame assertion.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

@@ -26,6 +26,7 @@ pub mod anim;
 pub mod backend;
 pub mod core;
 pub mod executor;
+pub mod form;
 pub mod fuzzy;
 pub mod geom;
 pub mod history;
@@ -56,6 +57,7 @@ pub use core::{
 pub use executor::{CancelToken, Executor, FakeClock, TaskId};
 pub use keymap::{KeyBinding, ShortcutConflict, ShortcutEntry, ShortcutRegistry};
 pub use geom::{zeroize_bytes, zeroize_string, Lens};
+pub use form::FieldState;
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

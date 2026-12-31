@@ -5,6 +5,7 @@ struct Controls;
 struct Model {
     check: CheckState,
     number: f64,
+    number_range: (f64, f64),
     text: String,
     visible: bool,
 }
@@ -16,7 +17,8 @@ impl Program for Controls {
     }
     fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
         ui.tri_checkbox(&mut model.check, "Select all");
-        ui.drag_value(&mut model.number, 10.0, 100.0, 5.0, " kg", Style::default());
+        let (min, max) = model.number_range;
+        ui.drag_value(&mut model.number, min, max, 5.0, " kg", Style::default());
         if model.visible {
             ui.key(42);
             ui.text_input(&mut model.text, "Name", Style::default());
@@ -28,6 +30,7 @@ fn harness() -> TestHarness<Controls> {
         Model {
             check: CheckState::Indeterminate,
             number: 25.0,
+            number_range: (10.0, 100.0),
             text: String::new(),
             visible: true,
         },
@@ -88,6 +91,30 @@ fn numeric_access_requests_snap_and_clamp_in_the_real_range() {
             .1;
         assert_eq!(node.min_numeric_value(), Some(10.0));
         assert_eq!(node.max_numeric_value(), Some(100.0));
+    }
+}
+
+#[test]
+fn numeric_access_requests_snap_with_no_lower_bound() {
+    let mut h = harness();
+    let id = h.get_by_role(AccessRole::Slider, "25 kg").id;
+    h.app.model.number_range = (f64::NEG_INFINITY, f64::INFINITY);
+    h.frame(&FrameInput {
+        access_value: Some((id, AccessValue::Number(43.0))),
+        ..Default::default()
+    });
+    assert_eq!(h.app.model.number, 45.0);
+}
+
+#[test]
+fn numeric_access_value_matches_the_normalized_readout() {
+    let mut h = harness();
+    for (raw, label, expected) in [(43.0, "45 kg", 45.0), (f64::NAN, "10 kg", 10.0)] {
+        h.app.model.number = raw;
+        h.frame(&FrameInput::default());
+        let node = h.get_by_role(AccessRole::Slider, label);
+        assert_eq!(node.value, Some(expected));
+        assert_eq!(h.app.model.number.to_bits(), raw.to_bits());
     }
 }
 

@@ -559,7 +559,8 @@ fn number_step(step: f64) -> f64 {
     }
 }
 
-/// `value` snapped to the `step` grid anchored at `lo`, clamped to `lo..=hi`.
+/// Snap `value` to the `step` grid anchored at `lo` (or zero if unbounded),
+/// clamped to `lo..=hi`.
 fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
     if !value.is_finite() {
         return if lo.is_finite() { lo } else { 0.0 };
@@ -567,7 +568,9 @@ fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
     if value <= lo || value >= hi {
         return value.max(lo).min(hi);
     }
-    let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
+    let origin = if lo.is_finite() { lo } else { 0.0 };
+    let step = number_step(step);
+    let snapped = origin + ((value - origin) / step).round() * step;
     // Not `clamp`, which panics on a reversed or NaN range.
     snapped.max(lo).min(hi)
 }
@@ -2033,7 +2036,8 @@ impl<M> Ui<'_, M> {
             );
         });
         self.set_access(id, AccessRole::Slider, text);
-        self.access_state.entry(id).or_default().numeric = Some((*value, lo, hi, step));
+        self.access_state.entry(id).or_default().numeric =
+            Some((snap_number(*value, lo, hi, step), lo, hi, step));
         changed
     }
 

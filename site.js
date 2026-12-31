@@ -1,5 +1,7 @@
 const select = selector => document.querySelector(selector);
 const statusMessage = select("[role=status]");
+const manualCopy = select("#manual-copy");
+const manualCopyText = select("#manual-copy-text");
 let timer;
 async function handleCopy(event) {
   const {copy, source} = event.currentTarget.dataset;
@@ -10,7 +12,9 @@ async function handleCopy(event) {
     clearTimeout(timer);
     timer = setTimeout(() => statusMessage.textContent = "", 1800);
   } catch {
-    window.prompt("Clipboard unavailable. Copy this text manually.", text);
+    manualCopyText.value = text;
+    manualCopy.showModal();
+    manualCopyText.select();
   }
 }
 document.querySelectorAll("[data-copy],[data-source]").forEach(button => button.addEventListener("click", handleCopy));

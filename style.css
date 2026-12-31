@@ -8,7 +8,7 @@ header{font:var(--pixel);padding:16px 0}
 a,button{display:inline-flex;align-items:center;justify-content:center;gap:.5em;min-height:44px;color:inherit;text-decoration:none}
 a:hover{text-decoration:underline}
 :focus-visible{outline:4px solid #b41e7a;outline-offset:4px}
-.skip{position:absolute;top:-100px;background:white}
+.skip{position:absolute;top:-100px;z-index:1;background:white}
 .skip:focus{top:0}
 .logo img{width:1em;height:1em}
 .logo{display:inline-flex;align-items:center;font-size:clamp(32px,3.4vw,52px);gap:.25em}
@@ -39,6 +39,7 @@ article svg{width:5vw;flex:none;stroke:currentColor;stroke-width:1.6}
 .showcase a{color:var(--blue);font-weight:bold}
 #start{max-width:850px}
 pre{background:var(--ink);color:var(--paper);padding:1.25em;overflow:auto;font-size:16px}
+#manual-copy-text{display:block;width:100%;margin:.75em 0;font:16px monospace}
 [role=status]:not(:empty){position:fixed;bottom:24px;left:50%;transform:translateX(-50%);font:var(--pixel);padding:14px 24px;border:var(--line)}
 @media(max-width:850px){
 .columns,.showcase{grid-template-columns:1fr;gap:36px}

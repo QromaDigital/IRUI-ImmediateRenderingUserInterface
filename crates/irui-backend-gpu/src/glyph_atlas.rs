@@ -9,6 +9,34 @@ enum Slot {
     Full,
 }
 
+/// Diagnostic snapshot of the dynamic GPU glyph atlas.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtlasStats {
+    /// Cached per-character glyph entries.
+    pub entries: usize,
+    /// Cached shaped-glyph entries.
+    pub shaped_entries: usize,
+    /// Maximum combined entry count before pressure eviction triggers.
+    pub capacity: usize,
+    /// Total number of pressure clears/evictions performed so far.
+    pub evictions: u64,
+    /// Vertical rows consumed in the shelf allocator (excluding reserved bitmap rows).
+    pub used_rows: u32,
+    /// Total usable rows in the atlas texture (excluding reserved bitmap rows).
+    pub usable_rows: u32,
+}
+
+impl AtlasStats {
+    /// Fraction of usable vertical rows currently consumed, in `[0.0, 1.0]`.
+    pub fn utilization(&self) -> f32 {
+        if self.usable_rows == 0 {
+            0.0
+        } else {
+            (self.used_rows as f32 / self.usable_rows as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
 pub(super) struct DynamicAtlas {
     pub(super) texture: Texture,
     system: Rc<dyn TextSystem>,
@@ -19,6 +47,7 @@ pub(super) struct DynamicAtlas {
     /// Min x/y, max x/y of the new masks. One copy per dirty frame.
     dirty: Option<[u32; 4]>,
     pressure: bool,
+    evictions: u64,
     #[cfg(test)]
     uploads: usize,
 }
@@ -38,8 +67,20 @@ impl DynamicAtlas {
             shelf: Shelf::default(),
             dirty: None,
             pressure: false,
+            evictions: 0,
             #[cfg(test)]
             uploads: 0,
+        }
+    }
+
+    pub(super) fn stats(&self) -> AtlasStats {
+        AtlasStats {
+            entries: self.entries.len(),
+            shaped_entries: self.shaped_entries.len(),
+            capacity: MAX_ENTRIES,
+            evictions: self.evictions,
+            used_rows: self.shelf.used_rows(),
+            usable_rows: ATLAS_SIZE[1].saturating_sub(shelf::RESERVED_ROWS),
         }
     }
 
@@ -229,6 +270,7 @@ impl DynamicAtlas {
             self.shelf = Shelf::default();
             self.pixels[(shelf::ATLAS_SIZE[0] * shelf::RESERVED_ROWS) as usize..].fill(0);
             self.dirty = None;
+            self.evictions += 1;
             insts.clear();
             cmds.clear();
         }
@@ -381,6 +423,8 @@ mod tests {
         assert_eq!(insts.len(), 1);
         assert_eq!(insts[0].rect[2..], [128.0, 128.0]);
         assert_eq!(atlas.entries.len(), 1);
+        assert_eq!(atlas.stats().evictions, 1);
+        assert!(atlas.stats().utilization() > 0.0);
         for i in 0x2000..0x2000 + MAX_ENTRIES as u32 + 16 {
             assert!(atlas.glyph(char::from_u32(i).unwrap(), 14.0).is_none());
         }

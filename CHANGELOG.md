@@ -137,6 +137,16 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 - `persist::Store::save_versioned` and `Store::load_versioned` for JSON schema
   versioning, legacy/older migration hooks, and rejecting newer schemas.
+
+- Typed GPU presentation options: `PresentPreference`, `SurfaceOptions`, and
+  `WgpuRenderer::for_surface_with_options`, plus `present_mode()`.
+- Coalescing multi-range GPU instance buffer diffing with
+  `WgpuRenderer::last_frame_stats()` (`GpuFrameStats`).
+- GPU device-loss tracking (`WgpuRenderer::is_device_lost()`), `Suboptimal`
+  surface reconfiguration, and `surface_reconfigures` counter.
+- Dynamic glyph atlas diagnostics (`AtlasStats`, `WgpuRenderer::atlas_stats()`)
+  including eviction counts and row utilization.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

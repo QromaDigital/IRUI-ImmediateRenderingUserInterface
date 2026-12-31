@@ -26,6 +26,7 @@ pub mod anim;
 pub mod backend;
 pub mod core;
 pub mod error;
+pub mod debug_overlay;
 pub mod executor;
 pub mod form;
 pub mod fuzzy;
@@ -62,6 +63,7 @@ pub use core::{
     Point, Rect, ShapedText, Signal, Size, Style, TextAlign, TextCache, TextEditor, TextStyle,
     TextSystem,
 };
+pub use debug_overlay::{FrameHistory, FrameSample, PaintFlashOverlay};
 pub use error::IruiError;
 pub use executor::{CancelToken, Executor, FakeClock, TaskId};
 pub use keymap::{KeyBinding, ShortcutConflict, ShortcutEntry, ShortcutRegistry};

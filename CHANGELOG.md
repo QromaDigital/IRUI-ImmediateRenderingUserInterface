@@ -165,6 +165,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Coalesced delayed-repaint scheduler `RepaintScheduler` (`irui-core`,
   `no_std`).
 
+- Scene-level `PaintFlashOverlay` (Chrome DevTools-style fading damage
+  highlights) and bounded `FrameHistory` / `FrameSample` profiler ring in
+  `irui-core` (`no_std`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

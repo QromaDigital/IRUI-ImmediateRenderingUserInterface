@@ -26,6 +26,7 @@ pub mod anim;
 pub mod audit;
 pub mod backend;
 pub mod core;
+pub mod edit_cache;
 pub mod creative_models;
 pub mod editor_layout;
 pub mod error;
@@ -98,6 +99,7 @@ pub use editor_layout::{
     TrackSize,
 };
 pub use creative_models::{format_hex_row, CanvasCamera, KnobState, StorySpec, XyPadState};
+pub use edit_cache::{EditHistoryRetention, HiddenEditCache};
 pub use executor::{Executor, TaskId};
 pub use kit_models::{
     matches_css_selector, parse_markdown, DateRange, GraphEdge, GraphNode, KanbanBoard, KanbanCard,

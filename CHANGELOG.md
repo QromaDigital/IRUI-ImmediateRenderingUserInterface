@@ -207,6 +207,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `W36`), Fenwick-tree `VariableHeightIndex` (`W40`), `PlotBounds` + `nice_ticks`
   (N29), and `simulate_cvd` colour-vision deficiency preview.
 
+- Integration test `crates/irui-backend-web/tests/wire_compat.rs`: frozen v1
+  compatibility, full `Kind`/`Align`/`Justify`/`Direction` round-trips,
+  every-prefix truncation sweep, and all `ClientKey` variants.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

@@ -195,6 +195,11 @@ impl Slots {
         self.sibling(".part")
     }
 
+    #[cfg(feature = "delta")]
+    pub(crate) fn patch_partial_path(&self) -> PathBuf {
+        self.sibling(".patch.part")
+    }
+
     /// Reads the current slot state, returning [`State::default`] if absent.
     pub fn state(&self) -> Result<State, SlotError> {
         let path = self.state_path();

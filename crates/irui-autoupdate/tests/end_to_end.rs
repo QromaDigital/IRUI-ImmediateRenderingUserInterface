@@ -505,11 +505,60 @@ fn delta_update_succeeds_and_falls_back_to_full_on_corruption() {
     fetch2.insert(rel.url.clone(), new_bytes.clone());
     let updater2 = Updater::new(cfg.clone(), fetch2);
     assert_eq!(updater2.install(&rel).unwrap(), Installed::Swapped);
-    assert_eq!(fs::read(cfg.executable).unwrap(), new_bytes);
+    assert_eq!(fs::read(&cfg.executable).unwrap(), new_bytes);
     assert!(
         hits2.lock().unwrap().contains(&rel.url),
         "must fall back to full download when delta fails"
     );
+
+    // 3. An interrupted patch must leave an existing full download prefix intact.
+    struct InterruptedPatch<'a> {
+        patch_url: &'a str,
+        artifact: &'a [u8],
+    }
+
+    impl Fetch for InterruptedPatch<'_> {
+        fn fetch(&self, _: &str, _: u64) -> Result<Option<Vec<u8>>, UpdateError> {
+            unreachable!("installation uses resumable downloads")
+        }
+
+        fn fetch_resumable(
+            &self,
+            url: &str,
+            dest: &Path,
+            _: u64,
+            _: &dyn Fn(irui_autoupdate::DownloadProgress),
+        ) -> Result<Option<Vec<u8>>, UpdateError> {
+            if url == self.patch_url {
+                fs::write(dest, b"patch prefix").unwrap();
+                return Err(UpdateError::Network {
+                    url: url.into(),
+                    message: "interrupted patch".into(),
+                });
+            }
+            let mut prefix = fs::read(dest).unwrap_or_default();
+            assert_eq!(prefix, self.artifact[..1024]);
+            prefix.extend_from_slice(&self.artifact[prefix.len()..]);
+            Ok(Some(prefix))
+        }
+    }
+
+    cfg.executable = dir.path().join("demo-interrupted.exe");
+    fs::write(&cfg.executable, &old_bytes).unwrap();
+    let updater = Updater::new(
+        cfg,
+        InterruptedPatch {
+            patch_url: &rel.deltas[0].url,
+            artifact: &new_bytes,
+        },
+    );
+    fs::write(
+        irui_autoupdate::Slots::new(&updater.config.executable).partial_path(),
+        &new_bytes[..1024],
+    )
+    .unwrap();
+    assert_eq!(updater.install(&rel).unwrap(), Installed::Swapped);
+    assert_eq!(fs::read(&updater.config.executable).unwrap(), new_bytes);
 }
 
 #[test]

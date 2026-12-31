@@ -580,27 +580,25 @@ impl<F: Fetch> Updater<F> {
             if sha256_hex(&rebuilt) != patch.from_sha256 {
                 return None;
             }
-            let part = self.slots().partial_path();
+            let part = self.slots().patch_partial_path();
             // A partial file belongs to one URL; never resume another hop's prefix.
             if part.exists() {
                 fs::remove_file(&part).ok()?;
             }
-            let bytes = self
-                .fetch
-                .fetch_resumable_limited(
-                    &patch.url,
-                    &part,
-                    MAX_ARTIFACT_BYTES,
-                    self.config
-                        .policy
-                        .as_ref()
-                        .and_then(|policy| policy.bandwidth_limit_bps),
-                    on_progress,
-                )
-                .ok()??;
+            let result = self.fetch.fetch_resumable_limited(
+                &patch.url,
+                &part,
+                MAX_ARTIFACT_BYTES,
+                self.config
+                    .policy
+                    .as_ref()
+                    .and_then(|policy| policy.bandwidth_limit_bps),
+                on_progress,
+            );
             if part.exists() {
                 fs::remove_file(&part).ok()?;
             }
+            let bytes = result.ok()??;
             crate::verify::verify_delta_with_any(&self.config.public_keys, owner, patch, &bytes)
                 .ok()?;
             rebuilt = crate::delta::apply_patch(&rebuilt, &bytes, MAX_ARTIFACT_BYTES).ok()?;
@@ -816,7 +814,9 @@ fn make_executable(path: &Path) -> Result<(), UpdateError> {
 #[cfg(feature = "http")]
 #[derive(Debug, Clone)]
 pub struct HttpFetchConfig {
-    /// Global request timeout. Defaults to 300 seconds.
+    /// Global request timeout before adding bandwidth pacing time. Defaults to
+    /// 300 seconds. Capped downloads add enough time to pace the maximum
+    /// allowed bytes at the configured rate.
     pub timeout: std::time::Duration,
     /// Extra HTTP headers sent only to `header_origin`.
     pub headers: Vec<(String, String)>,
@@ -844,6 +844,7 @@ impl Default for HttpFetchConfig {
 #[cfg(feature = "http")]
 pub struct HttpFetch {
     agent: ureq::Agent,
+    timeout: std::time::Duration,
     headers: Vec<(String, String)>,
     header_origin: Option<(String, u16)>,
 }
@@ -901,6 +902,7 @@ impl HttpFetch {
         };
         Ok(Self {
             agent: builder.build().new_agent(),
+            timeout: config.timeout,
             headers: config.headers,
             header_origin,
         })
@@ -996,7 +998,21 @@ impl Fetch for HttpFetch {
             message,
         };
         let existing_len = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-        let mut req = self.request(url);
+        let request = || {
+            let req = self.request(url);
+            match limit_bps {
+                Some(rate) => {
+                    // ureq counts time between body reads against the global deadline.
+                    // Budget for a full transfer even when a Range request is ignored.
+                    let pacing = std::time::Duration::from_secs(max_bytes.div_ceil(rate));
+                    req.config()
+                        .timeout_global(Some(self.timeout.saturating_add(pacing)))
+                        .build()
+                }
+                None => req,
+            }
+        };
+        let mut req = request();
         if existing_len > 0 && existing_len < max_bytes {
             req = req.header("Range", &format!("bytes={existing_len}-"));
         }
@@ -1015,10 +1031,7 @@ impl Fetch for HttpFetch {
                 } else {
                     // Server returned an unexpected Content-Range; restart cleanly from byte 0.
                     let _ = fs::remove_file(dest);
-                    response = self
-                        .request(url)
-                        .call()
-                        .map_err(|e| network(e.to_string()))?;
+                    response = request().call().map_err(|e| network(e.to_string()))?;
                     match response.status().as_u16() {
                         204 | 404 => return Ok(None),
                         200 => (0u64, false),
@@ -1030,10 +1043,7 @@ impl Fetch for HttpFetch {
             416 => {
                 // Stale partial file; restart from byte 0.
                 let _ = fs::remove_file(dest);
-                response = self
-                    .request(url)
-                    .call()
-                    .map_err(|e| network(e.to_string()))?;
+                response = request().call().map_err(|e| network(e.to_string()))?;
                 match response.status().as_u16() {
                     204 | 404 => return Ok(None),
                     200 => (0u64, false),

@@ -222,6 +222,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 - Complete index of all 33 examples in `examples/README.md`.
 
+- CLI `irui completions <bash|zsh|fish|powershell>` subcommand generating
+  zero-dependency shell completions.
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

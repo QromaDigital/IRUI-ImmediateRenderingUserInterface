@@ -919,3 +919,21 @@ fn cli_attach_inspect_tree_and_screenshot_drive_live_app() {
     stop.store(true, Ordering::Relaxed);
     server.join().unwrap();
 }
+
+#[test]
+fn cli_completions_for_supported_shells() {
+    for (shell, marker) in [
+        ("bash", "complete -F _irui_completions irui"),
+        ("zsh", "#compdef irui"),
+        ("fish", "complete -c irui"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ] {
+        let out = run_in(None, &["completions", shell]);
+        assert!(out.status.success(), "{shell}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(marker), "{shell}: {stdout}");
+        assert!(stdout.contains("inspect"), "{shell}: {stdout}");
+    }
+    let bad = run_in(None, &["completions", "tcsh"]);
+    assert_eq!(bad.status.code(), Some(2));
+}

@@ -282,6 +282,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `Theme::from_seed` generates a contrast-checked light or dark theme from a
   single brand accent color, and `StateColors` / `Theme::state_colors` /
   `Theme::pressed` expose complete resting/hover/pressed/disabled color sets.
+
+- `irui_core::keymap` adds `KeyBinding`, `ShortcutRegistry`, `ShortcutEntry`,
+  and `ShortcutConflict` with scope-aware conflict detection and hint formatting.
 - The new `irui-bundle` CLI packages installers, creates delta patches and
   signs update feeds. `irui new my-app --updatable` scaffolds an updatable app.
 - `irui::kit::update_banner` shows update progress with Install, Restart and

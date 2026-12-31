@@ -249,14 +249,24 @@ impl SessionRecorder {
                     if let Some(l) = label {
                         let _ = writeln!(out, "    // click {l:?}");
                     }
-                    let _ = writeln!(out, "    harness.click({x:?}, {y:?});");
+                    pointer = (x, y);
+                    let _ = writeln!(out, "    harness.click_at(irui::Point::new({x:?}, {y:?}));");
                 }
                 RecordedStep::Type { text } => {
                     let _ = writeln!(out, "    harness.type_text({text:?});");
                 }
-                RecordedStep::Key { key } => {
-                    let _ = writeln!(out, "    harness.press_key({key:?});");
-                }
+                RecordedStep::Key { key } => match key.as_str() {
+                    "Backspace" => {
+                        let _ = writeln!(out, "    harness.backspace();");
+                    }
+                    "Left" | "Right" | "Home" | "End" | "Delete" | "Tab" | "BackTab" | "Enter"
+                    | "Space" | "PageUp" | "PageDown" | "Up" | "Down" | "Escape" => {
+                        let _ = writeln!(out, "    harness.press(irui::KeyAction::{key});");
+                    }
+                    _ => {
+                        let _ = writeln!(out, "    // unsupported key: {key:?}");
+                    }
+                },
                 RecordedStep::Scroll { dx, dy } => {
                     let (dx, dy) = (fin(*dx), fin(*dy));
                     let (x, y) = pointer;
@@ -346,7 +356,7 @@ fn write_json_escaped(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if (c as u32) < 0x20 || c == '\u{85}' => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -357,6 +367,41 @@ fn write_json_escaped(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_scroll_uses_the_latest_click_position() {
+        let mut rec = SessionRecorder::new();
+        rec.record(RecordedStep::Hover { x: 10.0, y: 10.0 });
+        rec.record(RecordedStep::Click {
+            x: 100.0,
+            y: 100.0,
+            label: None,
+        });
+        rec.record(RecordedStep::Scroll { dx: 0.0, dy: 20.0 });
+        rec.record(RecordedStep::Key {
+            key: "Backspace".into(),
+        });
+        let rust = rec.to_rust_test("flow");
+        assert!(rust.contains("harness.scroll(irui::Point::new(100.0, 100.0), 0.0, 20.0);"));
+        assert!(rust.contains("harness.backspace();"));
+    }
+
+    #[test]
+    fn yaml_native_text_escapes_next_line() {
+        let mut rec = SessionRecorder::new();
+        rec.record(RecordedStep::AccessValue {
+            id: 12,
+            value: AccessValue::Text("a\u{85}b".into()),
+        });
+        assert_eq!(
+            rec.to_yaml_flow(),
+            concat!(
+                "steps:\n  - ",
+                r#"{"access_value":{"id":"12","text":"a\u0085b"}}"#,
+                "\n"
+            )
+        );
+    }
 
     #[test]
     fn recorder_exports_trace_json_rust_test_and_yaml() {
@@ -384,8 +429,8 @@ mod tests {
         let rust = rec.to_rust_test("save-flow");
         assert!(rust.contains("fn save_flow()"));
         assert!(rust.contains("// click \"Save\""));
-        assert!(rust.contains("harness.click(12.5, 24.0);"));
-        assert!(rust.contains("harness.press_key(\"Tab\");"));
+        assert!(rust.contains("harness.click_at(irui::Point::new(12.5, 24.0));"));
+        assert!(rust.contains("harness.press(irui::KeyAction::Tab);"));
 
         let yaml = rec.to_yaml_flow();
         assert!(yaml.starts_with("steps:\n"));

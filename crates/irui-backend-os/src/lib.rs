@@ -137,7 +137,7 @@ impl ControlEvents {
         self.changed.retain(|&x| x != id);
         self.slider_changed.retain(|&x| x != id);
         #[cfg(all(windows, feature = "windows"))]
-        self.win32_input.retain(|event| event.id() != Some(id));
+        self.win32_input.retain(|event| event.id() != id);
     }
 
     pub(crate) fn click(&mut self, key: usize) {

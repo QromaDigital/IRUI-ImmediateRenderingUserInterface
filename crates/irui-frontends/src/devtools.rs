@@ -203,6 +203,7 @@ pub struct DevTools {
     pub(crate) next_reload: std::time::Instant,
     pub(crate) tracker: ReloadTracker,
     pub(crate) reloads: BTreeMap<PathBuf, ReloadCallback>,
+    recorded_press: Option<(Option<irui_core::core::Point>, bool)>,
     omitted_signal_edges: usize,
     versions: BTreeMap<(u64, u64), u64>,
     pub(crate) overlay_was_visible: bool,
@@ -224,6 +225,7 @@ impl Default for DevTools {
             next_reload: std::time::Instant::now(),
             tracker: ReloadTracker::new(),
             reloads: BTreeMap::new(),
+            recorded_press: None,
             omitted_signal_edges: 0,
             versions: BTreeMap::new(),
             overlay_was_visible: false,
@@ -321,7 +323,7 @@ impl DevTools {
         changed
     }
 
-    pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput) {
+    pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput, inspecting: bool) {
         if self.is_recording {
             use crate::recorder::RecordedStep;
             let mut steps = Vec::new();
@@ -346,6 +348,32 @@ impl DevTools {
                     });
                 }
             }
+            if inspecting {
+                self.recorded_press = None;
+            }
+            let multi_click = input.click_edge && input.click_count > 1;
+            let moved = self.recorded_press.is_some_and(|(start, warned)| {
+                !warned && !input.click_edge && input.mouse.is_some() && start != input.mouse
+            });
+            if multi_click || moved {
+                self.error("session recording omitted part of a primary pointer gesture".into());
+            }
+            self.recorded_press = if input.mouse_down {
+                let (start, warned) = if input.click_edge {
+                    (input.mouse, false)
+                } else {
+                    self.recorded_press.unwrap_or((input.mouse, false))
+                };
+                Some((start, warned || multi_click || moved))
+            } else {
+                None
+            };
+            if input.right_click || input.middle_click {
+                self.error("session recording omitted a secondary or middle click".into());
+            }
+            if input.key_repeat && (input.key.is_some() || input.backspace) {
+                self.error("session recording omitted a repeated key action".into());
+            }
             if let Some(mouse) = input.mouse.filter(|_| input.click_edge && !modified) {
                 steps.push(RecordedStep::Click {
                     x: mouse.x,
@@ -353,15 +381,18 @@ impl DevTools {
                     label: None,
                 });
             }
-            if let Some(key) = input
-                .key
-                .filter(|_| !modified && input.shortcut_key.is_none() && input.command.is_none())
-            {
+            if let Some(key) = input.key.filter(|_| {
+                !input.key_repeat
+                    && !modified
+                    && input.shortcut_key.is_none()
+                    && input.command.is_none()
+            }) {
                 steps.push(RecordedStep::Key {
                     key: format!("{key:?}"),
                 });
             }
             if input.backspace
+                && !input.key_repeat
                 && !modified
                 && input.command.is_none()
                 && input.shortcut_key.is_none()
@@ -405,6 +436,8 @@ impl DevTools {
             for step in steps {
                 self.recorder.record(step);
             }
+        } else {
+            self.recorded_press = None;
         }
     }
 }

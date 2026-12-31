@@ -261,6 +261,50 @@ fn recording_preserves_native_clicks_and_scroll_position_and_reports_omissions()
 }
 
 #[test]
+fn recording_reports_pointer_gestures_and_repeated_keys_without_fabricating_input() {
+    let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
+    app.enable_devtools().is_recording = true;
+    for (x, click_edge, mouse_down) in [
+        (10., true, true),
+        (90., false, true),
+        (100., false, true),
+        (110., false, false),
+    ] {
+        app.frame(&FrameInput {
+            mouse: Some(Point::new(x, 90.0)),
+            click_edge,
+            mouse_down,
+            ..Default::default()
+        });
+    }
+    assert_eq!(app.devtools().unwrap().errors.len(), 1);
+    app.frame(&FrameInput {
+        right_click: true,
+        middle_click: true,
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        mouse: Some(Point::new(10.0, 90.0)),
+        click_edge: true,
+        click_count: 2,
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        key: Some(KeyAction::Enter),
+        key_repeat: true,
+        ..Default::default()
+    });
+    let tools = app.devtools().unwrap();
+    assert_eq!(tools.errors.len(), 4);
+    assert_eq!(tools.recorder.steps().len(), 2);
+    assert!(tools
+        .recorder
+        .steps()
+        .iter()
+        .all(|step| matches!(step, RecordedStep::Click { .. })));
+}
+
+#[test]
 fn paint_flash_expires_and_returns_to_idle_without_reflashing_its_own_overlay() {
     let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
     app.enable_devtools().overlay.toggle_paint_flash();

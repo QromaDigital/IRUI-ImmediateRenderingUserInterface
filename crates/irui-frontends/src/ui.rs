@@ -4560,7 +4560,10 @@ impl<P: Program> App<P> {
                 selected.access_value = None;
                 inspected_input = Some(selected);
             }
-            tools.record_input(inspected_input.as_ref().unwrap_or(input));
+            tools.record_input(
+                inspected_input.as_ref().unwrap_or(input),
+                inspected_input.is_some(),
+            );
             self.inner.devtools = Some(tools);
         }
         let input = inspected_input.as_ref().unwrap_or(input);

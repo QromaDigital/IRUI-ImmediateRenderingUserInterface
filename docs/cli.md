@@ -158,9 +158,11 @@ and text rendering.
 
 ## In-app developer tools
 
-Debug applications can set `IRUI_DEVTOOLS=1` before startup. The winit, TUI,
-and Win32 app runners use the app frame hooks: F12 toggles inspector selection (selection clicks do
-not activate controls), and F11 toggles fading damage highlights. Release apps
+Debug applications can set `IRUI_DEVTOOLS=1` before startup. The winit and TUI
+runners present diagnostic overlays: F12 toggles inspector selection (selection
+clicks do not activate controls), and F11 toggles fading damage highlights. The
+Win32 runner projects native controls and does not offer these visual shortcuts.
+Release apps
 can opt in explicitly with `App::enable_devtools()`; release builds ignore this
 environment variable. `disable_devtools()` removes overlays and deadlines.
 
@@ -171,9 +173,11 @@ source; it stops at 4096 steps and reports the limit instead of growing forever.
 Inspector selection actions are excluded. Native actions retain node IDs for
 replay in the same application; the built-in counter CLI only accepts its
 documented click and key subset. Wheel steps include the pointer position.
-Modified editing keys and clicks, editing commands, application shortcuts, and
-wheel input without a pointer position are omitted and reported in
-`devtools().errors`. Nothing is written or uploaded automatically.
+Modified editing keys and clicks, repeated key actions, editing commands,
+application shortcuts, and wheel input without a pointer position are omitted
+and reported in `devtools().errors`. Primary drags are recorded only as the
+initial click and reported once per gesture; secondary, middle, and multi-click
+input is also reported when it cannot be reproduced. Nothing is written or uploaded automatically.
 
 Register asset loaders with `enable_devtools().watch_reload(path, loader)`.
 Watched files are checked every 250 ms and loaders run before the next view;

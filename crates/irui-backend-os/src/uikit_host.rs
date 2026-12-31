@@ -305,7 +305,7 @@ objc2::define_class!(
 /// lifecycle and suspension; call once on the process main thread, in an app
 /// bundle without a separate UIScene delegate. Existing scene-based apps can
 /// embed UIKitHost through native_app::NativeApp instead. A failure inside the
-/// UIKit launch callback is logged and exits the process with status 1.
+/// UIKit launch callback or native loop is logged and exits with status 1.
 pub fn run<P: irui_frontends::ui::Program + 'static>(
     model: P::Model,
     title: &str,
@@ -328,7 +328,6 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
     LAUNCH.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
             let host = UIKitHost::new(&title, size.w.max(1.0) as u32, size.h.max(1.0) as u32);
-            let window = host._window.clone();
             let mut native = crate::native_app::NativeApp::<P, _>::new(
                 model,
                 &title,
@@ -355,7 +354,12 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
                         },
                     })
                 },
-                move || window.setHidden(true),
+                || {
+                    // Normal request_exit is cancelled above. A stopped native
+                    // loop cannot serve an otherwise running UIKit application.
+                    eprintln!("irui: UIKit native loop stopped; exiting with status 1");
+                    std::process::exit(1);
+                },
             )
         }))
     });

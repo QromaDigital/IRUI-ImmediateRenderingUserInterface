@@ -1,9 +1,8 @@
 //! # irui-backend-os — **Experimental** IRUI Layer 4 native OS projector
 //!
 //! Platform-neutral [`Projector`] diffs arena snapshots onto a [`NativeHost`]
-//! (Win32, AppKit, GTK4, or UIKit). Only the Win32 host currently ships a
-//! complete message loop (`windows_host::run`). GTK, AppKit and UIKit now
-//! provide event-loop runners over the same Program/App lifecycle; native
+//! (Win32, AppKit, GTK4, or UIKit). Each host provides an event-loop runner
+//! over the same Program/App lifecycle; native
 //! projection remains experimental and Apple runtime verification is manual.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]

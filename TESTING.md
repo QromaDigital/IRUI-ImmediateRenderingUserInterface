@@ -113,6 +113,10 @@ AppKit and UIKit runner code can be checked with `cargo check` / `cargo clippy`
 for `x86_64-apple-darwin --features appkit` and
 `aarch64-apple-ios --features uikit`. These checks do not establish native
 behavior on an Apple device, and no macOS jobs are enabled by this change.
+On a macOS desktop, `cargo test --locked -p irui-backend-os --features appkit`
+also checks live text edits, hidden-versus-closed window state, and a real
+AppKit runner exiting from a delayed task without keyboard or mouse input.
+The exit regression has a ten-second watchdog to bound a stalled native loop.
 
 ## Runtime GPU recovery
 

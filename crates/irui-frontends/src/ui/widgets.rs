@@ -29,6 +29,40 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// An entry in [`Ui::command_palette_grouped`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry<'a> {
+    /// Stable command identifier returned when selected.
+    pub id: &'a str,
+    /// Optional section heading (e.g. `"File"`, `"View"`).
+    pub group: &'a str,
+    /// Human-readable command label.
+    pub label: &'a str,
+    /// Optional shortcut hint (e.g. `"Ctrl+S"`).
+    pub shortcut: Option<&'a str>,
+    /// Whether this command was recently executed (sorted to the top).
+    pub recent: bool,
+}
+
+impl<'a> CommandEntry<'a> {
+    /// Create a grouped command palette entry.
+    pub const fn new(
+        id: &'a str,
+        group: &'a str,
+        label: &'a str,
+        shortcut: Option<&'a str>,
+        recent: bool,
+    ) -> Self {
+        Self {
+            id,
+            group,
+            label,
+            shortcut,
+            recent,
+        }
+    }
+}
+
 /// Preferred placement for [`Ui::tooltip_placed`]. Flips to the opposite side
 /// when the tooltip would clip outside the viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1988,6 +2022,80 @@ impl<M> Ui<'_, M> {
             AccessRole::ProgressBar,
             "Working",
         );
+    }
+
+    /// A grouped command palette with case-insensitive filtering, recents
+    /// promoted to the top, and right-aligned shortcut hints. Returns the
+    /// chosen command `id` when clicked.
+    #[track_caller]
+    pub fn command_palette_grouped<'b>(
+        &mut self,
+        query: &mut String,
+        entries: &[CommandEntry<'b>],
+    ) -> Option<&'b str> {
+        let t = self.ext.theme;
+        let q = query.trim().to_ascii_lowercase();
+        let mut matched: Vec<&CommandEntry<'b>> = entries
+            .iter()
+            .filter(|e| {
+                q.is_empty()
+                    || e.label.to_ascii_lowercase().contains(&q)
+                    || e.group.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+        matched.sort_by_key(|e| (!e.recent, e.group));
+
+        let mut picked: Option<&'b str> = None;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_md))
+                .bg(t.surface_raised)
+                .border(t.border_strong)
+                .radius(t.radius_md)
+                .shadow(Shadow::elevated()),
+            |ui| {
+                ui.text_input(
+                    query,
+                    "Type a command...",
+                    Style::default()
+                        .bg(t.field)
+                        .fg(t.text)
+                        .border(t.border_strong)
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                );
+                let mut last_group: Option<&str> = None;
+                for entry in matched {
+                    let heading = if entry.recent { "Recent" } else { entry.group };
+                    if last_group != Some(heading) && !heading.is_empty() {
+                        ui.label_styled(heading, Style::default().fg(t.text_muted));
+                        last_group = Some(heading);
+                    }
+                    let text = match entry.shortcut {
+                        Some(sc) => format!("{}  [{}]", entry.label, sc),
+                        None => entry.label.to_string(),
+                    };
+                    if ui
+                        .add(
+                            Button::new(text).style(
+                                Style::default()
+                                    .bg(t.surface)
+                                    .fg(t.text)
+                                    .border(t.border)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        picked = Some(entry.id);
+                    }
+                }
+            },
+        );
+        picked
     }
 
     /// A clickable hyperlink button styled with the theme's accent color and
@@ -4680,6 +4788,53 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn command_palette_grouped_filters_and_picks() {
+        struct State {
+            query: String,
+            picked: Option<String>,
+        }
+        struct CmdApp;
+        impl Program for CmdApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let entries = [
+                    CommandEntry::new("file.save", "File", "Save File", Some("Ctrl+S"), false),
+                    CommandEntry::new("view.zoom", "View", "Zoom In", Some("Ctrl++"), true),
+                ];
+                if let Some(id) = ui.command_palette_grouped(&mut m.query, &entries) {
+                    m.picked = Some(id.to_owned());
+                }
+            }
+        }
+        let mut h = TestHarness::<CmdApp>::new(
+            State {
+                query: String::new(),
+                picked: None,
+            },
+            VP,
+        );
+        assert!(h
+            .find_access(AccessRole::Button, "Save File  [Ctrl+S]")
+            .is_some());
+        let zoom = h
+            .find_access(AccessRole::Button, "Zoom In  [Ctrl++]")
+            .unwrap()
+            .rect;
+        h.click_at(center(zoom));
+        assert_eq!(h.app.model.picked.as_deref(), Some("view.zoom"));
+        // Filter excludes Save File.
+        h.app.model.query = "zoom".into();
+        h.frame(&FrameInput::default());
+        assert!(h
+            .find_access(AccessRole::Button, "Save File  [Ctrl+S]")
+            .is_none());
     }
 
     #[test]

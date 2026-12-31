@@ -904,7 +904,7 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        if let Some(state) = &mut scheduled {
+        if let Some(state) = scheduled.as_deref_mut().filter(|state| !state.stopped) {
             let snoozed_until = state.snoozed_until;
             record_check(&mut state.schedule, snoozed_until, result.is_ok());
             persist_schedule(
@@ -1499,6 +1499,8 @@ mod tests {
             dir.path().join("app"),
         );
         cfg.check_interval_secs = Some(3600);
+        let path = dir.path().join("schedule.json");
+        cfg.schedule_state_path = Some(path.clone());
         let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (release_check, wait_for_release) = std::sync::mpsc::channel();
         let (handle, _) = ImmediateUpdater::new(Updater::new(
@@ -1534,7 +1536,20 @@ mod tests {
             assert!(state.schedule.next_check_at < old_deadline);
             assert_eq!(state.schedule.consecutive_failures, 0);
         }
+        // Let another owner write the checkpoint before the old check completes.
+        handle.check(true);
+        let status = handle.status.clone();
         drop(handle);
         assert!(schedule.0.lock().unwrap().stopped);
+        let replacement = ScheduleCheckpoint::new(&UpdateSchedule::new(60), now_secs() + 60);
+        replacement.save(&path).unwrap();
+        release_check.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while status.lock().unwrap().checking && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!status.lock().unwrap().checking);
+        assert_eq!(hits.load(Ordering::Acquire), 3);
+        assert_eq!(ScheduleCheckpoint::load(&path).unwrap(), Some(replacement));
     }
 }

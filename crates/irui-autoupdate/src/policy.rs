@@ -106,6 +106,23 @@ impl ScheduleCheckpoint {
                 "unsupported update schedule version",
             ));
         }
+        // Both restored deadlines can determine the next timer delay.
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let deadline = value.next_check_at.max(value.snoozed_until);
+        let delay = Duration::from_secs(deadline.saturating_sub(now_secs));
+        // Windows condition variables reserve the maximum millisecond timeout for
+        // an infinite wait, even when the Elm timer can represent the deadline.
+        let infinite_wait_on_windows = cfg!(windows) && delay.as_millis() >= u128::from(u32::MAX);
+        if infinite_wait_on_windows || Instant::now().checked_add(delay).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "update schedule deadline cannot be represented by the timer",
+            ));
+        }
         Ok(Some(value))
     }
     /// Restore deadlines and failure count into the application's current configuration.
@@ -209,6 +226,23 @@ mod tests {
         for data in [br#"{"version":2,"next_check_at":0,"consecutive_failures":0,"snoozed_until":0}"#.as_slice(), br#"{"version":1,"next_check_at":0,"consecutive_failures":0,"snoozed_until":0,"extra":true}"#.as_slice(), &[b' ';1025]] {
             std::fs::write(&path, data).unwrap();
             assert!(ScheduleCheckpoint::load(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn checkpoints_reject_unrepresentable_check_and_snooze_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule");
+        for (next_check_at, snoozed_until) in [(u64::MAX, 0), (0, u64::MAX)] {
+            let mut schedule = UpdateSchedule::new(60);
+            schedule.next_check_at = next_check_at;
+            ScheduleCheckpoint::new(&schedule, snoozed_until)
+                .save(&path)
+                .unwrap();
+            assert_eq!(
+                ScheduleCheckpoint::load(&path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
         }
     }
 

@@ -3,6 +3,8 @@
 // while applying HTML snapshots or node-level updates over a reconnecting
 // WebSocket transport. Zero external dependencies.
 
+import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync } from "./irui_wire.js";
+
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
@@ -15,6 +17,10 @@ export class IruiLiveViewClient {
     this.pendingHtml = null;
     this.closed = false;
     this.reconnectTimer = null;
+    this.nodes = new Map();
+    this.lastSeq = null;
+    this.awaitingSnapshot = true;
+    this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
 
     this.root.addEventListener("compositionstart", () => {
       this.composing = true;
@@ -26,7 +32,66 @@ export class IruiLiveViewClient {
         this.pendingHtml = null;
         this.applyHtml(html, event.target);
       }
+      this.sendInput(event.target);
     });
+    this.root.addEventListener("click", event => {
+      const control = event.target.closest?.("button[data-irui-id]");
+      if (control && this.root.contains(control) && !control.disabled) {
+        this.send({ tag: 0, id: control.dataset.iruiId });
+      }
+    });
+    this.root.addEventListener("input", event => {
+      if (!this.composing && !event.isComposing) this.sendInput(event.target);
+    });
+    this.root.addEventListener("keydown", event => {
+      if (this.composing || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+      const keys = ["ArrowLeft", "ArrowRight", "Home", "End", "Delete", "Backspace", "Enter", "Tab", "BackTab", " ", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "Escape"];
+      const key = keys.indexOf(event.key === "Tab" && event.shiftKey ? "BackTab" : event.key);
+      const control = event.target.closest?.("[data-irui-id]");
+      // Editable controls use browser editing and send their complete value.
+      // Tab stays native, preserving DOM focus traversal without round trips.
+      if (!control || (control.tagName === "BUTTON" && (key === 6 || key === 9)) || key < 0 || key === 7 || key === 8 || control.tagName === "INPUT" || control.tagName === "TEXTAREA") return;
+      if (this.send({ tag: 4, id: control.dataset.iruiId, key })) event.preventDefault();
+    });
+  }
+
+  send(event) {
+    if (this.closed || this.awaitingSnapshot || this.ws?.readyState !== 1) return false;
+    try { this.ws.send(encodeEvent(event)); return true; }
+    catch (error) { this.onError(error); return false; }
+  }
+
+  sendInput(control) {
+    const id = control?.getAttribute?.("data-irui-id");
+    if (id == null || control.disabled) return;
+    if (control.type === "checkbox") this.send({ tag: 2, id, checked: control.checked });
+    else if (control.type === "range") this.send({ tag: 3, id, value: Number(control.value) });
+    else if (control.tagName === "TEXTAREA" || (control.tagName === "INPUT" && control.type !== "file")) this.send({ tag: 1, id, value: control.value });
+  }
+
+  requestResync() {
+    this.awaitingSnapshot = true;
+    if (this.ws?.readyState === 1) this.ws.send(encodeResync(this.lastSeq));
+  }
+
+  applyWire(bytes) {
+    const wire = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    if (wire.length >= 4 && String.fromCharCode(...wire.subarray(0, 4)) === "IRUX") {
+      this.onError(new Error(new TextDecoder().decode(wire.subarray(4)))); return;
+    }
+    const snapshot = wire.length >= 4 && String.fromCharCode(...wire.subarray(0, 4)) === "IRUS";
+    const patch = decodePatch(snapshot ? wire.subarray(4) : wire);
+    if (this.awaitingSnapshot && !snapshot) return;
+    const next = applyPatch(this.nodes, patch, this.lastSeq, snapshot);
+    const html = sceneHtml(next);
+    this.nodes = next;
+    this.lastSeq = patch.seq ?? this.lastSeq;
+    this.awaitingSnapshot = false;
+    if (patch.viewport) {
+      this.root.style.width = `${Math.max(0, patch.viewport[0])}px`;
+      this.root.style.height = `${Math.max(0, patch.viewport[1])}px`;
+    }
+    this.applyHtml(html);
   }
 
   connect() {
@@ -46,12 +111,15 @@ export class IruiLiveViewClient {
 
     ws.onopen = () => {
       this.backoffMs = this.initialBackoffMs;
+      this.requestResync();
     };
 
     ws.onmessage = (ev) => {
-      if (!this.closed && this.ws === ws && typeof ev.data === "string") {
-        this.applyHtml(ev.data);
-      }
+      if (this.closed || this.ws !== ws) return;
+      try {
+        if (typeof ev.data === "string") this.applyHtml(ev.data);
+        else this.applyWire(ev.data);
+      } catch (error) { this.onError(error); this.requestResync(); }
     };
 
     ws.onclose = () => {
@@ -65,6 +133,7 @@ export class IruiLiveViewClient {
   close() {
     this.closed = true;
     this.pendingHtml = null;
+    this.awaitingSnapshot = true;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -4,6 +4,17 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- `irui::web::WebApp` connects normalized browser events to a shared app with
+  authorized, bounded session queues and full-snapshot recovery for slow clients.
+- LiveView's browser client decodes binary patches, forwards input, and performs
+  reconnect/resync handshakes while preserving focus, selection and IME text.
+- Wire v3 carries text styles; Rust and browser projectors emit alignment,
+  emphasis, decoration, wrapping, line-height and overflow CSS. v1/v2 still decode.
+- A same-origin WebSocket example and real Chromium regression cover shared
+  input, reconnect, keyboard activation, composition and text styling.
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

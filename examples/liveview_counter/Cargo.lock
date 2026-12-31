@@ -17,6 +17,7 @@ version = "0.2.3"
 name = "irui-frontends"
 version = "0.2.3"
 dependencies = [
+ "irui-backend-web",
  "irui-core",
  "irui-layout",
 ]

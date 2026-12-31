@@ -98,9 +98,9 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
             r.frames_presented != before
         });
         if !stats.skipped {
-            let needs_first_frame = !app.has_presented();
-            self.retry.after_present(!needs_first_frame);
-            if needs_first_frame {
+            let redraw = !app.has_presented() || std::mem::take(&mut r.surface_lost);
+            self.retry.after_present(!redraw);
+            if redraw {
                 // The scene itself may be unchanged when the surface is available again.
                 app.resize(app.viewport);
             }

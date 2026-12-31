@@ -1707,6 +1707,7 @@ dependencies = [
  "irui-core",
  "irui-frontends",
  "unicode-linebreak",
+ "unicode-width",
 ]
 
 [[package]]

@@ -785,6 +785,8 @@ pub struct WgpuRenderer {
     linearize: bool,
     /// Frames submitted so far.
     pub frames_presented: u64,
+    /// The last frame was dropped to reconfigure the surface.
+    pub(crate) surface_lost: bool,
     profiler: Option<TimestampProfiler>,
     last_gpu_us: Option<f64>,
     bind_layout: BindGroupLayout,
@@ -994,6 +996,7 @@ impl WgpuRenderer {
             adapter_name,
             linearize: format.has_srgb_suffix(),
             frames_presented: 0,
+            surface_lost: false,
             profiler: None,
             last_gpu_us: None,
             bind_layout,
@@ -1512,13 +1515,14 @@ impl GpuDevice for WgpuRenderer {
         let Some(st) = self.surface.take() else {
             return;
         };
-        present_surface(
+        let lost = present_surface(
             &st.surface,
             &self.device.clone(),
             &self.queue.clone(),
             Some(&st.config),
             |v| self.draw_into(v),
         );
+        self.surface_lost = lost;
         self.surface = Some(st);
     }
 }

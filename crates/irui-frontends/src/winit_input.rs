@@ -69,6 +69,19 @@ impl WinitInput {
         let scale = valid_scale(self.scale);
         let f = &mut self.frame;
         match event {
+            // The release of a held button or modifier goes to whichever
+            // window has focus, so forget both when this one loses it.
+            WindowEvent::Focused(false) => {
+                let had_state =
+                    f.mouse_down || f.ime_composition.is_some() || f.mods != KeyMods::default();
+                self.modifiers = ModifiersState::default();
+                f.mods = KeyMods::default();
+                (f.ime_composition, f.ime_cursor) = (None, None);
+                f.mouse_down = false;
+                if had_state {
+                    return InputResponse::Redraw;
+                }
+            }
             WindowEvent::CursorLeft { .. } => {
                 if f.mouse.take().is_some() {
                     return InputResponse::Redraw;
@@ -671,6 +684,11 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
             }
         }
         fn resumed(&mut self, el: &ActiveEventLoop) {
+            // Mobile platforms resume again after every suspend.
+            if self.window.is_some() {
+                self.request_redraw("resume");
+                return;
+            }
             if !self.waker_registered {
                 self.waker_registered = true;
                 if let Some(p) = self.proxy.clone() {
@@ -913,6 +931,11 @@ mod tests {
             InputResponse::NoRedraw
         );
         assert!(inp.take_frame(None, None).mouse.is_none());
+
+        inp.on_event(btn(ElementState::Pressed), || None);
+        assert!(inp.take_frame(None, None).mouse_down);
+        inp.on_event(WindowEvent::Focused(false), || None);
+        assert!(!inp.take_frame(None, None).mouse_down, "no stuck drag");
 
         // HiDPI: physical cursor positions and pixel deltas become logical.
         inp.set_scale_factor(2.0);

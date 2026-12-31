@@ -2024,6 +2024,33 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// Arrange `count` items into rows of `columns` cells separated by `gap`.
+    #[track_caller]
+    pub fn flow_grid(
+        &mut self,
+        columns: usize,
+        count: usize,
+        gap: f32,
+        mut cell: impl FnMut(&mut Self, usize),
+    ) {
+        let cols = columns.max(1);
+        let mut idx = 0;
+        self.column(
+            Style::default().direction(Direction::Column).gap(gap),
+            |ui| {
+                while idx < count {
+                    let end = (idx + cols).min(count);
+                    ui.row(Style::default().direction(Direction::Row).gap(gap), |ui| {
+                        while idx < end {
+                            cell(ui, idx);
+                            idx += 1;
+                        }
+                    });
+                }
+            },
+        );
+    }
+
     /// A grouped command palette with case-insensitive filtering, recents
     /// promoted to the top, and right-aligned shortcut hints. Returns the
     /// chosen command `id` when clicked.
@@ -4788,6 +4815,31 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn flow_grid_renders_all_cells() {
+        struct GridApp;
+        impl Program for GridApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.flow_grid(2, 5, 4.0, |ui, i| {
+                    ui.label(format!("C{i}"));
+                });
+            }
+        }
+        let h = TestHarness::<GridApp>::new((), VP);
+        let c0 = h.app.find_rect("C0").unwrap();
+        let c1 = h.app.find_rect("C1").unwrap();
+        let c2 = h.app.find_rect("C2").unwrap();
+        let c4 = h.app.find_rect("C4").unwrap();
+        assert!((c0.y - c1.y).abs() < 1.0);
+        assert!(c2.y > c0.y);
+        assert!(c4.y > c2.y);
     }
 
     #[test]

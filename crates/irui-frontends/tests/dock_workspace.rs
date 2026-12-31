@@ -5,6 +5,7 @@ struct Model {
     state: DockState,
     windows: Vec<TileTree>,
     reject: bool,
+    deferred: bool,
 }
 struct Workspace;
 impl Program for Workspace {
@@ -14,22 +15,23 @@ impl Program for Workspace {
         Task::none()
     }
     fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
-        ui.dock_workspace(
-            &mut model.tree,
-            &mut model.state,
-            Style::default().size(600.0, 300.0),
-            |tree| {
-                if model.reject {
-                    Err("Window capacity reached".into())
-                } else {
-                    model.windows.push(tree);
-                    Ok(())
-                }
-            },
-            |ui, _, title| {
-                ui.label(format!("Content {title}"));
-            },
-        );
+        let detach = |tree| {
+            if model.reject {
+                Err("Window capacity reached".into())
+            } else {
+                model.windows.push(tree);
+                Ok(())
+            }
+        };
+        fn pane(ui: &mut Ui<'_, ()>, _: TileId, title: &str) {
+            ui.label(format!("Content {title}"));
+        }
+        let style = Style::default().size(600.0, 300.0);
+        if model.deferred {
+            ui.dock_workspace_deferred(&mut model.tree, &mut model.state, style, detach, pane);
+        } else {
+            ui.dock_workspace(&mut model.tree, &mut model.state, style, detach, pane);
+        }
     }
 }
 fn model() -> Model {
@@ -56,6 +58,7 @@ fn model() -> Model {
         state: Default::default(),
         windows: vec![],
         reject: false,
+        deferred: false,
     }
 }
 fn click(app: &mut App<Workspace>, label: &str) {
@@ -148,5 +151,37 @@ fn pointer_drop_moves_a_pane_onto_visible_tab_and_group_controls() {
             ),
             "pointer release over {target} should move A"
         );
+    }
+}
+
+#[test]
+fn detaching_dragged_pane_cancels_drag_only_after_removal() {
+    for deferred in [false, true] {
+        let mut model = model();
+        model.deferred = deferred;
+        let mut app = App::<Workspace>::new(model, Size::new(900.0, 1400.0));
+        app.frame(&FrameInput::default());
+        click(&mut app, "Pick up pane A");
+        assert!(app.model.state.drag.is_active());
+
+        app.model.reject = true;
+        click(&mut app, "Undock A");
+        assert!(app.model.tree.get(TileId(0)).is_some());
+        assert!(app.model.state.drag.is_active());
+
+        app.model.reject = false;
+        click(&mut app, "Undock A");
+        if deferred {
+            assert!(app.model.tree.get(TileId(0)).is_some());
+            assert!(app.model.state.drag.is_active());
+            // The host confirms creation and removes the pane between frames.
+            app.model.tree.detach_pane(TileId(0)).unwrap();
+            // A drop against the previous frame's controls must already be ignored.
+            click(&mut app, "Drop on After C");
+        }
+        assert!(app.model.tree.get(TileId(0)).is_none());
+        assert!(!app.model.state.drag.is_active(), "deferred: {deferred}");
+        click(&mut app, "Drop on After C");
+        assert!(app.model.state.error.is_none());
     }
 }

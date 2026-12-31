@@ -324,7 +324,7 @@ pub(crate) struct ContextMenuState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Drag {
     key: u64,
-    source: NodeId,
+    pub(super) source: NodeId,
     start: Point,
     grab: Point,
     size: Size,

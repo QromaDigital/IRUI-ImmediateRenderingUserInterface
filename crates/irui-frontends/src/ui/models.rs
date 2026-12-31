@@ -32,6 +32,8 @@ use irui_core::schedule_models::{CalendarWeek, GanttTask};
 use irui_core::tile_layout::{TileId, TileNode, TileTree};
 use std::cell::Cell;
 
+const DOCK_PANE_PAYLOAD: &str = "irui/dock-pane";
+
 /// Persistent calendar selection and keyboard/pointer drag payload.
 #[derive(Default, Debug)]
 pub struct CalendarState {
@@ -1021,6 +1023,8 @@ impl<M> Ui<'_, M> {
         mut detach: impl FnMut(TileTree) -> Result<bool, String>,
         pane: impl for<'ui> FnMut(&mut Ui<'ui, M>, TileId, &str),
     ) {
+        // A deferred detach can remove the source between frames.
+        self.cancel_missing_dock_drag(tree, &mut state.drag);
         let panes: Vec<_> = tree
             .nodes()
             .filter_map(|(id, node)| match node {
@@ -1036,7 +1040,7 @@ impl<M> Ui<'_, M> {
             self.scope(&format!("dock-pane-{}", id.0), |ui| {
                 ui.typed_drag_source(
                     &mut state.drag,
-                    DragPayload::new("irui/dock-pane", id.0.to_string())
+                    DragPayload::new(DOCK_PANE_PAYLOAD, id.0.to_string())
                         .with_label(format!("pane {title}")),
                     Style::default().height(44.0),
                     |ui| {
@@ -1049,7 +1053,7 @@ impl<M> Ui<'_, M> {
                 ] {
                     if let Some(drop) = ui.typed_drop_target(
                         &mut state.drag,
-                        &["irui/dock-pane"],
+                        &[DOCK_PANE_PAYLOAD],
                         &label,
                         Style::default(),
                         |_| {},
@@ -1075,6 +1079,7 @@ impl<M> Ui<'_, M> {
                             Ok(remove_now) => {
                                 if remove_now {
                                     *tree = detached;
+                                    ui.cancel_missing_dock_drag(tree, &mut state.drag);
                                 }
                                 state.error = None;
                             }
@@ -1088,7 +1093,7 @@ impl<M> Ui<'_, M> {
             self.scope(&format!("dock-group-{}", group.0), |ui| {
                 if let Some(drop) = ui.typed_drop_target(
                     &mut state.drag,
-                    &["irui/dock-pane"],
+                    &[DOCK_PANE_PAYLOAD],
                     &format!("Tab group {}", group.0),
                     Style::default(),
                     |_| {},
@@ -1106,6 +1111,31 @@ impl<M> Ui<'_, M> {
             self.label(error);
         }
         self.dock_tree(tree, style, pane);
+    }
+
+    fn cancel_missing_dock_drag(&mut self, tree: &TileTree, drag: &mut DragSession) {
+        let Some(pane) = drag
+            .payload
+            .as_ref()
+            .filter(|payload| payload.type_tag == DOCK_PANE_PAYLOAD)
+            .and_then(|payload| payload.data.parse::<u32>().ok())
+        else {
+            return;
+        };
+        if matches!(tree.get(TileId(pane)), Some(TileNode::Pane { .. })) {
+            return;
+        }
+        if let Some(source) = drag.source {
+            self.ext.typed_keyboard.remove(&source);
+            if self
+                .ext
+                .drag
+                .is_some_and(|pointer_drag| pointer_drag.source == source)
+            {
+                self.ext.drag = None;
+            }
+        }
+        drag.cancel();
     }
 
     fn dock_node(

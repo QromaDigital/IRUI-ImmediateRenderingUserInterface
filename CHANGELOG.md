@@ -90,6 +90,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `Ui::button_variant` (`ButtonVariant::Primary`/`Secondary`/`Ghost`/`Danger`),
   and `Ui::icon_button` (mandatory accessibility label).
 
+- Added `Ui::battery_indicator`, `Ui::signal_strength`, and `Ui::sparkline`.
+
 - Label text styles: `Style::text_align`, `underline`, `strikethrough` and
   `ellipsis` (one line ending in `...`), and the CSS properties `text-align`,
   `text-decoration` and `text-overflow` in the HTML frontend. `Style` has a new

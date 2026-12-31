@@ -62,6 +62,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   a signal waker on drop so closed windows stop receiving notifications.
 - `irui-core`: `Style::fg_explicit` tracks when `Style::fg(...)` was called, so
   themes preserve an explicit `Style::DEFAULT_FG` instead of treating it as unset.
+
+- `date_picker` with a `Date` type, `time_picker` with a `Time` type,
+  `duration_picker`, and `color_picker` with RGB numeric fields.
 - Form widgets: password fields, number inputs, a form-field wrapper with help
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.

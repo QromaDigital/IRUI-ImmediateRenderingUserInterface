@@ -286,7 +286,7 @@ pub use irui_frontends::table::{Column, RowUi, SortOrder, Table, TableResponse, 
 pub use irui_frontends::ui::{
     required_error, AccessValue, App, BoundValue, Date, FlightRecord, FrameInput, FrameProfile,
     FrameStats, MemoCache, Program, ScrollAreaState, ScrollController, Stats, TestHarness,
-    TextView, Ui, INTERNER_COMPACT_BYTES, ROOT_ID,
+    TextView, Time, Ui, INTERNER_COMPACT_BYTES, ROOT_ID,
 };
 pub use irui_frontends::widget::{
     Button, Checkbox, Label, Response, ScrollArea, ScrollAreaOutput, Slider, TextEdit, Widget,

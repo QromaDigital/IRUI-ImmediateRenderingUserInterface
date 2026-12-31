@@ -9,6 +9,21 @@ use crate::Patch;
 use irui_core::geom::Rect;
 
 const MAX_DAMAGE_RECTS: usize = 64;
+/// Maximum combined upserts and removals retained in a session's pending patch.
+pub const MAX_PENDING_CHANGES: usize = 1024;
+
+/// An outbound patch rejected without changing the session's pending patch.
+#[derive(Debug, PartialEq)]
+pub enum EnqueueError {
+    /// Flush the pending patch before retrying this patch.
+    FlushRequired(Patch),
+    /// This patch alone exceeds the change budget. Split it or resynchronize.
+    PatchTooLarge(Patch),
+}
+
+fn change_count(patch: &Patch) -> usize {
+    patch.upserts.len().saturating_add(patch.removes.len())
+}
 
 fn append_damage(damage: &mut Vec<Rect>, incoming: Vec<Rect>) {
     if damage.len().saturating_add(incoming.len()) <= MAX_DAMAGE_RECTS {
@@ -85,7 +100,21 @@ impl SessionEntry {
 
     /// Enqueue an outbound patch, coalescing with any unsent patch to enforce
     /// backpressure on slow clients.
-    pub fn enqueue_patch(&mut self, mut patch: Patch) {
+    ///
+    /// Before merging, conservatively budget the combined change counts.
+    /// Either error returns the original patch and leaves the queue untouched.
+    pub fn enqueue_patch(&mut self, mut patch: Patch) -> Result<(), EnqueueError> {
+        let incoming = change_count(&patch);
+        if incoming > MAX_PENDING_CHANGES {
+            return Err(EnqueueError::PatchTooLarge(patch));
+        }
+        if self
+            .pending_patch
+            .as_ref()
+            .is_some_and(|pending| change_count(pending) > MAX_PENDING_CHANGES - incoming)
+        {
+            return Err(EnqueueError::FlushRequired(patch));
+        }
         if let Some(prev) = self.pending_patch.take() {
             self.coalesced_count += 1;
             let mut merged = prev;
@@ -116,6 +145,7 @@ impl SessionEntry {
             }
             self.pending_patch = Some(patch);
         }
+        Ok(())
     }
 
     /// Take the coalesced outbound patch ready for transport. Explicit sequence
@@ -238,20 +268,22 @@ mod tests {
             damage: vec![],
             removes: vec![],
             upserts: vec![snap(1, None, Kind::Label, "a", (0.0, 0.0, 20.0, 10.0))],
-        });
+        })
+        .unwrap();
         s1.enqueue_patch(Patch {
             seq: None,
             viewport: None,
             damage: vec![],
             removes: vec![],
             upserts: vec![snap(1, None, Kind::Label, "b", (0.0, 0.0, 20.0, 10.0))],
-        });
+        })
+        .unwrap();
         assert_eq!(s1.coalesced_count, 1);
         let merged = s1.take_pending().unwrap();
         assert_eq!(merged.seq, Some(1));
         let mut next = merged.clone();
         next.seq = None;
-        s1.enqueue_patch(next);
+        s1.enqueue_patch(next).unwrap();
         assert_eq!(s1.take_pending().unwrap().seq, Some(2));
         assert_eq!(merged.upserts.len(), 1);
         assert_eq!(merged.upserts[0].text, "b");
@@ -266,13 +298,15 @@ mod tests {
         for i in 0..(MAX_DAMAGE_RECTS * 5) {
             let rect = Rect::new((i % 100) as f32, (i / 100) as f32, 1.0, 1.0);
             expected = expected.union(rect);
-            session.enqueue_patch(Patch {
-                seq: None,
-                viewport: None,
-                damage: vec![rect],
-                removes: vec![],
-                upserts: vec![],
-            });
+            session
+                .enqueue_patch(Patch {
+                    seq: None,
+                    viewport: None,
+                    damage: vec![rect],
+                    removes: vec![],
+                    upserts: vec![],
+                })
+                .unwrap();
             assert!(session.pending_patch.as_ref().unwrap().damage.len() <= MAX_DAMAGE_RECTS);
         }
         let patch = session.take_pending().unwrap();
@@ -295,6 +329,62 @@ mod tests {
         let bound = damage[0];
         assert!(bound.x <= first.x && bound.y <= first.y);
         assert!(bound.right() >= last.right() && bound.bottom() >= last.bottom());
+    }
+
+    #[test]
+    fn slow_session_requires_a_flush_without_losing_removals() {
+        let mut session = SessionEntry::new("s1", "");
+        let empty = || Patch {
+            seq: None,
+            viewport: None,
+            damage: vec![],
+            removes: vec![],
+            upserts: vec![],
+        };
+        for id in 0..(MAX_PENDING_CHANGES as u64 - 1) {
+            let mut upsert = empty();
+            upsert.upserts.push(snap(
+                id,
+                None,
+                Kind::Label,
+                "transient",
+                (0.0, 0.0, 1.0, 1.0),
+            ));
+            session.enqueue_patch(upsert).unwrap();
+            let mut remove = empty();
+            remove.removes.push(id);
+            session.enqueue_patch(remove).unwrap();
+        }
+        let mut last = empty();
+        last.removes.push(MAX_PENDING_CHANGES as u64 - 1);
+        session.enqueue_patch(last).unwrap();
+
+        let mut overflow = empty();
+        overflow.removes.push(MAX_PENDING_CHANGES as u64);
+        let Err(EnqueueError::FlushRequired(retry)) = session.enqueue_patch(overflow.clone())
+        else {
+            panic!("expected an unchanged patch back for retry");
+        };
+        assert_eq!(retry, overflow);
+        let first = session.take_pending().unwrap();
+        assert_eq!(first.seq, Some(1));
+        assert_eq!(
+            first.removes,
+            (0..MAX_PENDING_CHANGES as u64).collect::<Vec<_>>()
+        );
+        assert!(first.upserts.is_empty());
+        session.enqueue_patch(retry).unwrap();
+        let second = session.take_pending().unwrap();
+        assert_eq!(second.seq, Some(2));
+        assert_eq!(second.removes, overflow.removes);
+
+        let mut oversized = empty();
+        oversized.removes.extend(0..=MAX_PENDING_CHANGES as u64);
+        assert_eq!(
+            session.enqueue_patch(oversized.clone()),
+            Err(EnqueueError::PatchTooLarge(oversized))
+        );
+        assert!(session.take_pending().is_none());
     }
 
     #[test]

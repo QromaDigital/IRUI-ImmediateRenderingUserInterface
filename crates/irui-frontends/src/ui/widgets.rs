@@ -300,6 +300,17 @@ pub(crate) struct WidgetState {
     close_popup: bool,
 }
 
+impl WidgetState {
+    pub(super) fn input_scope_depths(&self) -> (usize, usize) {
+        (self.clip_stack.len(), self.floating_layers.len())
+    }
+
+    pub(super) fn restore_input_scopes(&mut self, (clips, layers): (usize, usize)) {
+        self.clip_stack.truncate(clips);
+        self.floating_layers.truncate(layers);
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ContextMenuState {
     pub(crate) target: NodeId,

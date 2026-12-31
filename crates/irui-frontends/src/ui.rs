@@ -832,6 +832,7 @@ pub struct Ui<'a, M> {
     pub(crate) focus: &'a mut Option<NodeId>,
     prev_focus: Option<NodeId>,
     pub(crate) focus_target: Option<NodeId>,
+    focus_requested_rebuild: bool,
     pub(crate) focusables: &'a mut Vec<NodeId>,
     focused_button: Option<usize>,
     /// A focused checkbox, radio or slider, to be highlighted.
@@ -1069,7 +1070,7 @@ impl<'a, M> Ui<'a, M> {
         let prev_focus = *focus;
         let clicked = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
             if let Some(winner) = click_winner {
-                winner.filter(|w| !passive_focusables.contains(w))
+                winner.filter(|w| focusables.contains(w) && !passive_focusables.contains(w))
             } else {
                 focusables.iter().rev().copied().find(|&id| {
                     !passive_focusables.contains(&id)
@@ -1121,6 +1122,7 @@ impl<'a, M> Ui<'a, M> {
             focus,
             prev_focus,
             focus_target,
+            focus_requested_rebuild: false,
             focusables,
             focused_button: None,
             focused_control: None,
@@ -1294,6 +1296,14 @@ impl<'a, M> Ui<'a, M> {
         {
             if self.blocked_by_modal() {
                 return;
+            }
+            if *self.focus != Some(id) {
+                if let Some(previous) = *self.focus {
+                    self.set_caret(previous, None);
+                }
+                self.ime_area = None;
+                // The new owner may already have been built without a caret.
+                self.focus_requested_rebuild = true;
             }
             *self.focus = Some(id);
             self.focus_target = Some(id);
@@ -1494,6 +1504,7 @@ impl<'a, M> Ui<'a, M> {
     #[track_caller]
     pub fn map<N>(&mut self, f: impl FnMut(N) -> M, view: impl FnOnce(&mut Ui<'_, N>)) {
         let stack_depth = self.stack.len;
+        let input_scope_depths = self.ext.input_scope_depths();
         let mut child: Ui<'_, N> = Ui {
             arena: self.arena,
             styles: self.styles,
@@ -1529,6 +1540,7 @@ impl<'a, M> Ui<'a, M> {
             focus: self.focus,
             prev_focus: self.prev_focus,
             focus_target: self.focus_target,
+            focus_requested_rebuild: self.focus_requested_rebuild,
             focusables: self.focusables,
             focused_button: self.focused_button,
             focused_control: self.focused_control,
@@ -1581,6 +1593,7 @@ impl<'a, M> Ui<'a, M> {
         self.signal_column = child.signal_column;
         self.prev_focus = child.prev_focus;
         self.focus_target = child.focus_target;
+        self.focus_requested_rebuild = child.focus_requested_rebuild;
         self.focused_button = child.focused_button;
         self.focused_control = child.focused_control;
         self.click_winner = child.click_winner;
@@ -1607,6 +1620,9 @@ impl<'a, M> Ui<'a, M> {
         self.next_motion = child.next_motion;
         self.force_damage = child.force_damage;
         self.ext = child.ext;
+        if res.is_err() {
+            self.ext.restore_input_scopes(input_scope_depths);
+        }
         self.edit_states = child.edit_states;
         self.clipboard_out = child.clipboard_out;
         self.ime_area = child.ime_area;
@@ -4526,7 +4542,7 @@ impl<P: Program> App<P> {
         let click_winner = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
             (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
         });
-        let (pending, forced, lazy_node_delta) = {
+        let (pending, forced, lazy_node_delta, focus_requested_rebuild) = {
             let mut ui = Ui::new_inner(
                 &mut d.arena,
                 &mut d.styles,
@@ -4663,6 +4679,7 @@ impl<P: Program> App<P> {
                 std::mem::take(&mut ui.pending),
                 std::mem::take(&mut ui.force_damage),
                 ui.lazy_node_delta,
+                ui.focus_requested_rebuild,
             )
         };
         let has_unused_regions = d.memo.touched != d.memo.entries.len();
@@ -4673,7 +4690,7 @@ impl<P: Program> App<P> {
         let flow_children = attach_floating(d, root);
 
         let had_msgs = !pending.is_empty();
-        self.inner.settle = had_msgs || input.has_edge_events();
+        self.inner.settle = had_msgs || input.has_edge_events() || focus_requested_rebuild;
         for m in pending {
             self.update(m);
         }
@@ -6398,6 +6415,113 @@ mod tests {
             App::<Immediate<ShadowedButton>>::new(ShadowedButton, Size::new(100.0, 100.0));
         app.frame(&FrameInput::default());
         assert_ne!(app.renderer.pixel(25, 25), app.renderer.clear);
+    }
+
+    #[test]
+    fn caught_mapped_view_panic_restores_scroll_clip_and_floating_depth() {
+        #[derive(Default)]
+        struct View {
+            scroll: ScrollAreaState,
+            panic_inside: bool,
+        }
+        impl ImmediateApp for View {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.floating(Point::new(0.0, 0.0), Style::default(), |ui| {
+                    let enclosing = ui.ext.input_scope_depths();
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ui.map(
+                            |msg: NoMsg| msg,
+                            |child| {
+                                child.scroll_area(
+                                    &mut self.scroll,
+                                    Style::default().size(100.0, 50.0),
+                                    |child| {
+                                        child.floating(
+                                            Point::new(10.0, 10.0),
+                                            Style::default(),
+                                            |child| {
+                                                if self.panic_inside {
+                                                    let (clips, layers) =
+                                                        child.ext.input_scope_depths();
+                                                    assert_eq!(
+                                                        (clips, layers),
+                                                        (enclosing.0 + 1, enclosing.1 + 1)
+                                                    );
+                                                    std::panic::panic_any(42_u32);
+                                                }
+                                                child.label("popup");
+                                            },
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    }));
+                    if self.panic_inside {
+                        assert_eq!(caught.unwrap_err().downcast_ref::<u32>(), Some(&42));
+                    } else {
+                        assert!(caught.is_ok());
+                    }
+                    assert_eq!(ui.ext.input_scope_depths(), enclosing);
+                });
+                assert_eq!(ui.ext.input_scope_depths(), (0, 0));
+            }
+        }
+        let mut app = App::<Immediate<View>>::new(View::default(), Size::new(240.0, 180.0));
+        app.frame(&FrameInput::default());
+        app.model.panic_inside = true;
+        app.frame(&FrameInput::default());
+    }
+
+    #[test]
+    fn caret_survives_click_on_nonfocusable_button_and_settles_after_focus_request() {
+        #[derive(Default)]
+        struct Fields {
+            first: String,
+            second: String,
+            transfer: bool,
+        }
+        impl ImmediateApp for Fields {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.text_input(&mut self.first, "First", Style::default());
+                ui.text_input(&mut self.second, "Second", Style::default());
+                if self.transfer {
+                    ui.request_focus_last();
+                }
+                ui.button("Save");
+            }
+        }
+        let mut app = App::<Immediate<Fields>>::new(Fields::default(), Size::new(240.0, 180.0));
+        app.frame(&FrameInput::default());
+        app.frame(&FrameInput::default());
+        let first_area = app.ime_cursor_area().unwrap();
+        let button = app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.label == "Save")
+            .unwrap();
+        app.frame(&FrameInput {
+            mouse: Some(Point::new(
+                button.rect.x + button.rect.w / 2.0,
+                button.rect.y + button.rect.h / 2.0,
+            )),
+            click_edge: true,
+            ..FrameInput::default()
+        });
+        assert_eq!(app.ime_cursor_area(), Some(first_area));
+        assert!(app.text_caret().is_some());
+
+        app.frame(&FrameInput::default());
+        assert!(app.wake_deadline().is_none());
+        app.model.transfer = true;
+        app.frame(&FrameInput::default());
+        assert!(app.text_caret().is_none());
+        assert!(app.ime_cursor_area().is_none());
+        assert!(app.wake_deadline().is_some());
+        app.frame(&FrameInput::default());
+        assert!(app.text_caret().is_some());
+        assert!(app.ime_cursor_area().unwrap().y > first_area.y);
+        assert!(app.wake_deadline().is_none());
     }
 
     #[test]

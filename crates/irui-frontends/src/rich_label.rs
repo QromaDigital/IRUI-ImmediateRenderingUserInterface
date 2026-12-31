@@ -84,7 +84,19 @@ impl<M> Ui<'_, M> {
                     } else {
                         append_wrapped(&mut lines, &mut line, space, empty_height, width, &measure);
                     }
-                    append_wrapped(&mut lines, &mut line, token, empty_height, width, &measure);
+                    // The last indentation fragment can still share a line with the
+                    // word. If it cannot, move a fitting word as a whole.
+                    if !line.is_empty() && measure(token) <= width {
+                        let indent = line.len();
+                        line.extend_from_slice(token);
+                        if measure(&line) > width {
+                            line.truncate(indent);
+                            lines.push((std::mem::take(&mut line), empty_height));
+                            line.extend_from_slice(token);
+                        }
+                    } else {
+                        append_wrapped(&mut lines, &mut line, token, empty_height, width, &measure);
+                    }
                 }
                 space = &[];
             }
@@ -244,6 +256,29 @@ mod tests {
 
     use crate::ui::{App, FrameInput, Program};
     use irui_core::core::Size;
+
+    #[test]
+    fn leading_whitespace_does_not_split_a_word_that_fits() {
+        struct Paragraph;
+        impl Program for Paragraph {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.rich_label_wrapped(&RichText::new().plain(" abc"), 25.3);
+                ui.rich_label_wrapped(&RichText::new().plain("    abc"), 25.3);
+                ui.rich_label_wrapped(&RichText::new().plain("    a"), 25.3);
+            }
+        }
+        let mut app = App::<Paragraph>::new((), Size::new(100.0, 160.0));
+        app.frame(&FrameInput::default());
+        assert_eq!(
+            app.scene_texts(),
+            [" ", "abc", "   ", " ", "abc", "   ", " a"]
+        );
+    }
 
     #[test]
     fn non_breaking_spaces_keep_their_words_together() {

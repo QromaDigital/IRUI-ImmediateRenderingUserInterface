@@ -2,6 +2,14 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+Use `ui.dock_workspace` with `DockState` for pointer and keyboard pane movement.
+Pick up a pane and drop before/after another tab or into a tab group. Undock calls
+the host callback with an independent pane tree; only successful window creation
+removes the pane from the source. The `docking_windows` example connects that
+callback to `WindowCommands::open`, so tearing off a pane creates a real OS window.
+Stable TileId values remain application content keys; share pane data explicitly
+between windows using signals or your existing model store.
+
 Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
 width or the viewport. In a computed-width pane, pass its available content
 width to `ui.rich_label_wrapped(&rich, width)`. Span colours, sizes, emphasis,

@@ -41,6 +41,16 @@ pub struct CalendarState {
     pub drag: DragSession,
 }
 
+/// Dock rearrangement state. Detaching delegates creation to the caller before
+/// removing a pane, so a failed OS-window creation does not lose user content.
+#[derive(Default, Debug)]
+pub struct DockState {
+    /// Shared pointer/keyboard drag session.
+    pub drag: DragSession,
+    /// Last failed detach operation, displayed in the workspace.
+    pub error: Option<String>,
+}
+
 /// Node-graph interaction state; edges are connected by selecting an output
 /// then an input. Position controls also expose dragging to keyboard users.
 #[derive(Default, Debug)]
@@ -959,6 +969,103 @@ impl<M> Ui<'_, M> {
         });
     }
 
+    /// A dock tree with draggable pane tabs, before/after/group drop targets and
+    /// focusable detach controls. The host callback opens the detached tree in
+    /// an OS window; returning Err keeps the original pane in place.
+    #[track_caller]
+    pub fn dock_workspace(
+        &mut self,
+        tree: &mut TileTree,
+        state: &mut DockState,
+        style: Style,
+        mut detach: impl FnMut(TileTree) -> Result<(), String>,
+        pane: impl for<'ui> FnMut(&mut Ui<'ui, M>, TileId, &str),
+    ) {
+        let panes: Vec<_> = tree
+            .nodes()
+            .filter_map(|(id, node)| match node {
+                TileNode::Pane { title } => Some((id, title.clone())),
+                _ => None,
+            })
+            .collect();
+        let groups: Vec<_> = tree
+            .nodes()
+            .filter_map(|(id, node)| matches!(node, TileNode::Tabs { .. }).then_some(id))
+            .collect();
+        for (id, title) in panes {
+            self.scope(&format!("dock-pane-{}", id.0), |ui| {
+                ui.typed_drag_source(
+                    &mut state.drag,
+                    DragPayload::new("irui/dock-pane", id.0.to_string())
+                        .with_label(format!("pane {title}")),
+                    Style::default().height(44.0),
+                    |ui| {
+                        ui.label(&title);
+                    },
+                );
+                for (after, label) in [
+                    (false, format!("Before {title}")),
+                    (true, format!("After {title}")),
+                ] {
+                    if let Some(drop) = ui.typed_drop_target(
+                        &mut state.drag,
+                        &["irui/dock-pane"],
+                        &label,
+                        Style::default(),
+                        |_| {},
+                    ) {
+                        match drop.payload.data.parse::<u32>() {
+                            Ok(source) if tree.move_pane(TileId(source), id, after) => {
+                                state.error = None
+                            }
+                            _ => {
+                                state.error =
+                                    Some("Cannot move that pane to this tab position".into())
+                            }
+                        }
+                    }
+                }
+                if ui
+                    .add(crate::widget::Button::new(format!("Undock {title}")).focusable(true))
+                    .clicked()
+                {
+                    let mut detached = tree.clone();
+                    if let Some(window) = detached.detach_pane(id) {
+                        match detach(window) {
+                            Ok(()) => {
+                                *tree = detached;
+                                state.error = None;
+                            }
+                            Err(error) => state.error = Some(error),
+                        }
+                    }
+                }
+            });
+        }
+        for group in groups {
+            self.scope(&format!("dock-group-{}", group.0), |ui| {
+                if let Some(drop) = ui.typed_drop_target(
+                    &mut state.drag,
+                    &["irui/dock-pane"],
+                    &format!("Tab group {}", group.0),
+                    Style::default(),
+                    |_| {},
+                ) {
+                    match drop.payload.data.parse::<u32>() {
+                        Ok(source) if tree.move_pane(TileId(source), group, true) => {
+                            state.error = None
+                        }
+                        _ => state.error = Some("Cannot move that pane to this group".into()),
+                    }
+                }
+            });
+        }
+        if let Some(error) = &state.error {
+            self.label(error);
+        }
+        self.dock_tree(tree, style, pane);
+    }
+
     fn dock_node(
         &mut self,
         tree: &mut TileTree,
@@ -1151,7 +1258,10 @@ impl<M> Ui<'_, M> {
             session.cancel();
         }
         let label = payload.label.as_deref().unwrap_or(&payload.type_tag);
-        if self.button(format!("Pick up {label}")) {
+        if self
+            .add(crate::widget::Button::new(format!("Pick up {label}")).focusable(true))
+            .clicked()
+        {
             session.begin(id, payload);
             self.ext.typed_keyboard.clear();
             self.ext.typed_keyboard.insert(id, true);

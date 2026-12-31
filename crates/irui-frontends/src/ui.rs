@@ -4449,11 +4449,13 @@ impl<P: Program> App<P> {
     }
 
     fn finish_frame(&mut self, input: &FrameInput, presented: bool) {
+        let mouse_down =
+            input.mouse_down && !self.devtools().is_some_and(|tools| tools.inspector.enabled);
         let ext = &mut self.inner.ext;
-        if !input.mouse_down {
+        if !mouse_down {
             ext.drag = None;
         }
-        ext.prev_mouse_down = input.mouse_down;
+        ext.prev_mouse_down = mouse_down;
         if let Some(cb) = &mut self.inner.clipboard {
             if let Some(t) = self.inner.copied.take() {
                 cb.set_text(&t);
@@ -4499,21 +4501,13 @@ impl<P: Program> App<P> {
                     total_px: (self.viewport.w * self.viewport.h).max(0.0) as u64,
                     skipped: s.skipped,
                 });
-            for entry in &d.memo.entries {
-                for &(signal, version) in entry.deps.as_slice() {
-                    let key = (signal, entry.id);
-                    if tools.versions.get(&key) != Some(&version) {
-                        if tools.versions.len() >= 4096 {
-                            tools.versions.clear();
-                            tools.signals.clear();
-                        }
-                        tools.versions.insert(key, version);
-                        tools
-                            .signals
-                            .record(signal.to_string(), entry.id.to_string());
-                    }
-                }
-            }
+            tools.record_dependencies(d.memo.entries.iter().flat_map(|entry| {
+                entry
+                    .deps
+                    .as_slice()
+                    .iter()
+                    .map(|&(signal, version)| ((signal, entry.id), version))
+            }));
         }
         d.flight.push_back(rec);
         if let Some(t) = &mut d.perfetto {
@@ -4525,16 +4519,20 @@ impl<P: Program> App<P> {
         let mut inspected_input = None;
         if let Some(mut tools) = self.inner.devtools.take() {
             let changed = tools.begin_frame(input);
-            if tools.inspector.enabled && input.click_edge {
-                if let Some(point) = input.mouse {
-                    if let Some(node) = self
-                        .accessibility_tree()
-                        .into_iter()
-                        .rev()
-                        .find(|node| node.rect.contains(point))
-                    {
-                        tools.inspector.select(node.id, node.rect, Edges::all(0.0));
-                    }
+            if tools.inspector.enabled && (input.click_edge || input.access_click.is_some()) {
+                let nodes = self.accessibility_tree();
+                let hit = if let Some(id) = input.access_click {
+                    nodes.into_iter().find(|node| node.id == id)
+                } else {
+                    input.mouse.and_then(|point| {
+                        nodes
+                            .into_iter()
+                            .rev()
+                            .find(|node| node.rect.contains(point))
+                    })
+                };
+                if let Some(node) = hit {
+                    tools.inspector.selected = Some(node.id);
                 }
             }
             let overlays = tools.inspector.enabled
@@ -4546,8 +4544,15 @@ impl<P: Program> App<P> {
                 self.inner.last_root_hash = None;
             }
             if tools.inspector.enabled {
+                // Cancel active gestures before filtering the press or release.
+                self.inner.capture = None;
+                self.inner.ext.drag = None;
+                self.inner.ext.prev_mouse_down = false;
                 let mut selected = input.clone();
                 selected.click_edge = false;
+                selected.mouse_down = false;
+                selected.right_click = false;
+                selected.middle_click = false;
                 selected.access_click = None;
                 inspected_input = Some(selected);
             }
@@ -5127,6 +5132,14 @@ impl<P: Program> App<P> {
         }
         (stats.damage_rects, stats.damage_area) = (damage.rects.len(), damage.bounds().area());
 
+        let selection = d.devtools.as_ref().and_then(|tools| {
+            let id = tools
+                .inspector
+                .selected
+                .filter(|_| tools.inspector.enabled)?;
+            d.inspector_box(id)
+                .map(|(rect, padding)| (id, rect, padding))
+        });
         if let Some(tools) = &mut d.devtools {
             let now = tools.started.elapsed().as_millis() as u64;
             tools
@@ -5134,8 +5147,17 @@ impl<P: Program> App<P> {
                 .paint_flash
                 .push_damage(content_damage.as_deref().unwrap_or(&[]), now);
             let before = d.scene.len();
+            if let Some((id, rect, padding)) = selection {
+                tools.inspector.select(id, rect, padding);
+            } else {
+                tools.inspector.clear_selection();
+            }
             tools.inspector.emit_overlay(&mut d.scene);
+            let before_flash = d.scene.len();
             tools.overlay.emit_overlay(now, &mut d.scene);
+            // A drawn flash needs another frame even if it expires before the host wakes.
+            tools.flash_wake_at =
+                (d.scene.len() != before_flash).then(|| Instant::now() + Duration::from_millis(16));
             tools.overlay_was_visible = d.scene.len() != before;
         }
         let sys = d.text_cache.system();

@@ -7,11 +7,11 @@
 //! - [`ReloadTracker`]: zero-dependency file modification-time watcher for
 //!   live-reloading themes, i18n catalogs, fonts, and assets.
 
-use std::collections::BTreeMap;
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use irui_core::core::{Color, Edges, NodeId, Rect};
 use irui_core::render::DisplayItem;
@@ -39,10 +39,15 @@ impl InspectorState {
     pub fn toggle(&mut self) -> bool {
         self.enabled = !self.enabled;
         if !self.enabled {
-            self.selected = None;
-            self.selected_rect = None;
+            self.clear_selection();
         }
         self.enabled
+    }
+
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected = None;
+        self.selected_rect = None;
+        self.selected_padding = Edges::default();
     }
 
     /// Select a node and its layout box for overlay rendering.
@@ -198,8 +203,10 @@ pub struct DevTools {
     pub(crate) next_reload: std::time::Instant,
     pub(crate) tracker: ReloadTracker,
     pub(crate) reloads: BTreeMap<PathBuf, ReloadCallback>,
-    pub(crate) versions: BTreeMap<(u64, u64), u64>,
+    omitted_signal_edges: usize,
+    versions: BTreeMap<(u64, u64), u64>,
     pub(crate) overlay_was_visible: bool,
+    pub(crate) flash_wake_at: Option<Instant>,
 }
 
 type ReloadCallback = Box<dyn FnMut(&Path) -> Result<(), String>>;
@@ -217,8 +224,10 @@ impl Default for DevTools {
             next_reload: std::time::Instant::now(),
             tracker: ReloadTracker::new(),
             reloads: BTreeMap::new(),
+            omitted_signal_edges: 0,
             versions: BTreeMap::new(),
             overlay_was_visible: false,
+            flash_wake_at: None,
         }
     }
 }
@@ -252,14 +261,40 @@ impl DevTools {
     }
 
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
-        let animation = self
-            .overlay
-            .needs_redraw(self.started.elapsed().as_millis() as u64)
-            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(16));
-        animation
+        self.flash_wake_at
             .into_iter()
             .chain((!self.reloads.is_empty()).then_some(self.next_reload))
             .min()
+    }
+
+    /// Number of dependency edges omitted in the last frame because the graph is full.
+    pub fn omitted_signal_edges(&self) -> usize {
+        self.omitted_signal_edges
+    }
+
+    pub(crate) fn record_dependencies(
+        &mut self,
+        dependencies: impl Iterator<Item = ((u64, u64), u64)>,
+    ) {
+        const MAX_EDGES: usize = 4096;
+        self.omitted_signal_edges = 0;
+        for (key, version) in dependencies {
+            let full = self.versions.len() >= MAX_EDGES;
+            match self.versions.entry(key) {
+                Entry::Occupied(mut prev) if *prev.get() != version => {
+                    prev.insert(version);
+                }
+                Entry::Vacant(prev) if !full => {
+                    prev.insert(version);
+                }
+                Entry::Vacant(_) => {
+                    self.omitted_signal_edges += 1;
+                    continue;
+                }
+                Entry::Occupied(_) => continue,
+            }
+            self.signals.record(key.0.to_string(), key.1.to_string());
+        }
     }
 
     pub(crate) fn begin_frame(&mut self, input: &crate::ui::FrameInput) -> bool {
@@ -353,6 +388,26 @@ mod tests {
         items.clear();
         insp.emit_overlay(&mut items);
         assert!(items.is_empty());
+    }
+
+    #[test]
+    fn dependency_overflow_preserves_retained_history() {
+        let mut tools = DevTools::default();
+        let dependencies = || (0..4097).map(|signal| ((signal, 1), 0));
+        tools.record_dependencies(dependencies());
+        let initial = tools.signals.to_dot();
+        for _ in 0..2 {
+            tools.record_dependencies(dependencies().rev());
+            assert_eq!(tools.signals.to_dot(), initial);
+            assert_eq!(tools.signals.edge_count(), 4096);
+            assert_eq!(tools.omitted_signal_edges(), 1);
+        }
+
+        tools.record_dependencies([((0, 1), 1)].into_iter());
+        assert_eq!(tools.signals.edge_count(), 4096);
+        assert_eq!(tools.signals.count("0", "1"), 2);
+        assert_eq!(tools.signals.count("1", "1"), 1);
+        assert_eq!(tools.omitted_signal_edges(), 0);
     }
 
     #[test]

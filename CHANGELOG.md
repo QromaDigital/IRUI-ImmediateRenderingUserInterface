@@ -165,6 +165,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Coalesced delayed-repaint scheduler `RepaintScheduler` (`irui-core`,
   `no_std`).
 
+- `irui-frontends::paint_flash::DebugOverlayController` connecting
+  `PaintFlashOverlay` and `FrameHistory` (stacked on `#245`).
+
 - Scene-level `PaintFlashOverlay` (Chrome DevTools-style fading damage
   highlights) and bounded `FrameHistory` / `FrameSample` profiler ring in
   `irui-core` (`no_std`).

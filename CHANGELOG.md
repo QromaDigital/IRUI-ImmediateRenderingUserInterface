@@ -41,6 +41,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   eviction instead of clearing every cached entry on overflow, keeping hot
   strings and subtrees warm when a ticking label or clock fills the cache.
 
+### Changed
+
+- CI: expanded the `feature-combinations` job to check per-crate
+  `--no-default-features` and individual optional feature sets across `irui`,
+  `irui-core`, `irui-layout`, and `irui-autoupdate`.
+- `deny.toml`: removed the stale `RUSTSEC-2026-0724` advisory ignore entry.
+
 ### Added
 
 - `date_picker` with a `Date` type, and `color_picker`.

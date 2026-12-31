@@ -52,10 +52,13 @@ export function decodePatch(bytes) {
   const reader = new Reader(bytes);
   const magic = decoder.decode(reader.take(4));
   if (magic === "IRUF") {
-    if (reader.byte() !== 1) throw new Error("Unsupported browser frame version");
+    const version = reader.byte();
+    if (version !== 1 && version !== 2) throw new Error("Unsupported browser frame version");
+    const passwordAck = version === 2 ? reader.u64() : null;
     const embedded = reader.take(reader.count(4 * 1024 * 1024));
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUI") throw new Error("Invalid embedded patch");
     const patch = decodePatch(embedded);
+    patch.passwordAck = passwordAck;
     const ids = new Set();
     patch.controls = Array.from({ length: reader.count() }, () => {
       const id = reader.u64().toString();
@@ -190,7 +193,7 @@ export function sceneHtml(nodes) {
       const value = control.value ?? node.value;
       attrs += ` type="${node.kind === 5 ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;
       if (control.range) attrs += ` min="${control.range[0]}" max="${control.range[1]}" step="${control.range[2]}" aria-valuemin="${control.range[0]}" aria-valuemax="${control.range[1]}"`;
-      else attrs += ' step="any"';
+      else attrs += node.kind === 5 ? ' min="0" max="1" step="any"' : ' step="any"';
     } else if (node.kind === 5) attrs += ` type="range" min="0" max="1" step="any" value="${node.value}" aria-valuenow="${node.value}"`;
     if (node.kind === 6) attrs += ` role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="${node.value}"`;
     if (tag === "input") return `<input${attrs}>`;
@@ -218,7 +221,13 @@ export function encodeResync(lastSeq = null, observedSeq = null) {
   const writer = new Writer("IRUR"); writer.optional(lastSeq); writer.optional(observedSeq); return writer.finish();
 }
 export function encodeEvent(event) {
-  const writer = new Writer("IRUE"); writer.bytes.push(1, event.tag);
+  const writer = new Writer("IRUE");
+  if (event.passwordEdit !== undefined) {
+    if (event.tag !== 1) throw new Error("Expected password text edit");
+    writer.bytes[4] = 2;
+    writer.u64(event.passwordEdit);
+  }
+  writer.bytes.push(1, event.tag);
   if (event.tag === 4) { if (!Number.isInteger(event.key) || event.key < 0 || event.key > 14) throw new Error("Unknown key"); writer.optional(event.id ?? null); writer.bytes.push(event.key); }
   else {
     writer.u64(event.id);

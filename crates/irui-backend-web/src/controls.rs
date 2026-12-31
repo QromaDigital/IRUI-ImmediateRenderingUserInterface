@@ -11,7 +11,7 @@ pub const FOCUSABLE: u16 = 2;
 pub const MIXED: u16 = 4;
 /// The field obscures its value; raw text is never transported.
 pub const PASSWORD: u16 = 8;
-/// The password model is empty; discard any old local editor contents.
+/// The password model is empty.
 pub const PASSWORD_EMPTY: u16 = 16;
 
 const ROLES: [AccessRole; 19] = [
@@ -111,8 +111,18 @@ fn number(c: &mut Cursor<'_>) -> Result<f64, DecodeError> {
 impl BrowserFrame {
     /// Encode IRUF v1: embedded IRUI patch followed by a complete control snapshot.
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_password_ack(None)
+    }
+
+    /// Encode IRUF v2 with the recipient's last processed password edit number,
+    /// or the original v1 frame if the recipient has not sent a numbered edit.
+    pub fn encode_with_password_ack(&self, ack: Option<u64>) -> Vec<u8> {
         let patch = self.patch.encode();
-        let mut out = b"IRUF\x01".to_vec();
+        let mut out = b"IRUF".to_vec();
+        out.push(if ack.is_some() { 2 } else { 1 });
+        if let Some(ack) = ack {
+            out.extend_from_slice(&ack.to_le_bytes());
+        }
         put_uvarint(&mut out, patch.len() as u64);
         out.extend(patch);
         put_uvarint(&mut out, self.controls.len() as u64);
@@ -160,7 +170,10 @@ impl BrowserFrame {
             return Err(DecodeError::InvalidData("browser frame exceeds 4 MiB"));
         }
         let mut c = Cursor { bytes, pos: 0 };
-        c.header(b"IRUF", &[1])?;
+        let version = c.header(b"IRUF", &[1, 2])?;
+        if version == 2 {
+            c.u64()?; // Acknowledgements are only used by the browser editor.
+        }
         let length = usize::try_from(c.uvarint()?).map_err(|_| DecodeError::Truncated)?;
         let bytes = c.bytes(length)?;
         if !bytes.starts_with(b"IRUI") {

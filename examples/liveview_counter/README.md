@@ -13,16 +13,23 @@ uses empty tokens and validates Host/Origin. Its Python standard-library
 transport caps clients at 16, bounds frames, and times out stalled connections
 and Rust replies. It is a local example rather than a production deployment.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:820443206ab59040a8e176df8e5bb681d0b2f639373016466d8458f3f48d22f6 -->
+
 The optional frontend `web` feature exposes `WebApp`; `irui` reexports it as
 `irui::web::WebApp`. An embedding transport calls `connect`, `handle`, and
 `take_pending` for each client, then `disconnect` on close. App-side mutations
 go through `update`. Drain every client's queue after an event. Normal replies
-are IRUI patches; full snapshots start with `IRUS` followed by a complete IRUI
-patch. The browser treats snapshots as a new sequence baseline. Slow-client
-queue overflow requests a snapshot instead of silently dropping removals.
+are IRUF frames; full snapshots start with `IRUS` followed by an IRUF frame.
+Each IRUF frame contains an IRUI patch. The browser treats snapshots as a new
+sequence baseline. Slow-client queue overflow requests a snapshot instead of
+silently dropping removals.
 Scenes are limited to 4096 nodes, 1 MiB per text/input and 4 MiB per reply.
 Applications supply authentication tokens and transport origin checks outside
 the loopback example. Wire v3 adds text styles and retains v1/v2 decoding.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Run JavaScript and real-browser regressions (Playwright/Chromium required only
 for the second command):
@@ -34,7 +41,11 @@ python3 -m unittest discover -s examples/liveview_counter -p test_socket.py -v
 
 The original HTTP counter remains available below.
 
-The WebSocket driver wraps arena patches in bounded IRUF v1 frames containing
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0befc2042734076a0eb1175c3d5716115c25df63e07f9166eeae527d9fecffc5 -->
+
+The WebSocket driver wraps arena patches in bounded IRUF frames containing
 the current control semantics. Mixed checkboxes, numeric domains and disabled
 states survive projection even when their layout nodes are containers. Raw
 password values are never included: server-filled password inputs start empty,
@@ -47,6 +58,13 @@ application deadline. A reserved bridge notification wakes Python's publisher,
 which drains the bounded client queues without a periodic polling timer.
 The **Increase later** button demonstrates a delayed result reaching both
 browsers without further input. Reader, worker and publisher shutdown is bounded.
+
+A client can send a numbered password edit using IRUE v2, with a little endian
+u64 edit number before the event list. Subsequent replies to that client use
+IRUF v2, with its last processed edit number before the embedded patch length.
+This lets the editor distinguish stale empty snapshots from model clears.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Run from the repository root with Rust (1.96 or newer) and Python 3:
 

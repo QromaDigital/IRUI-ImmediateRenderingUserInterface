@@ -1,10 +1,8 @@
 //! GPU rendering with optional CPU fallback.
 //!
 //! Enable `softbuffer` for windowed apps or `tiny-skia` for offscreen
-//! rendering. With `softbuffer`, [`run`] probes GPU device creation before
-//! opening the window, while it can still pass the model to the CPU runner.
-//! If the probe succeeds but surface creation fails, the GPU runner returns
-//! an error instead of switching to CPU rendering.
+//! rendering. Windowed fallback preserves the current window and App across
+//! GPU startup failures, device loss and repeated surface presentation failures.
 //!
 #![cfg_attr(
     feature = "softbuffer",
@@ -15,7 +13,7 @@
     doc = "- Offscreen fallback: [`FallbackDevice`]."
 )]
 
-#[cfg(all(feature = "window", any(feature = "tiny-skia", feature = "softbuffer")))]
+#[cfg(all(feature = "window", feature = "tiny-skia"))]
 use irui_backend_gpu::gpu::WgpuRenderer;
 #[cfg(all(feature = "window", feature = "tiny-skia"))]
 use irui_backend_gpu::GpuError;
@@ -122,20 +120,21 @@ pub fn run<P: irui_frontends::ui::Program>(
     }
 }
 
-/// Run the windowed app using a GPU when an offscreen device can be opened.
-/// If adapter or device creation fails, use the softbuffer CPU runner.
-/// The probe avoids constructing a renderer, pipeline, or textures.
+/// Run a window with in-place CPU fallback after GPU initialization failure,
+/// device loss or three consecutive failed presentations. The same model,
+/// effects, input pipeline and native window remain alive.
 #[cfg(all(feature = "window", feature = "softbuffer"))]
 pub fn run_windowed_auto<P: irui_frontends::ui::Program>(
     model: P::Model,
     title: &str,
     size: Size,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if WgpuRenderer::probe_offscreen_device().is_ok() {
-        irui_backend_gpu::runner::run_windowed::<P>(model, title, size)
-    } else {
-        irui_backend_cpu::softbuffer_runner::run_windowed_cpu::<P>(model, title, size)
-    }
+    irui_backend_gpu::runner::run_windowed_with_policy::<P>(
+        model,
+        title,
+        size,
+        irui_backend_gpu::gpu::FallbackPolicy::AutoFallbackToCpu,
+    )
 }
 
 #[cfg(all(test, feature = "window", feature = "tiny-skia"))]

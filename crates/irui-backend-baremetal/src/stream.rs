@@ -257,6 +257,8 @@ mod tests {
                 text: inr.get_or_intern("IRUI"),
                 size: 14.0,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             }),
         ]
     }

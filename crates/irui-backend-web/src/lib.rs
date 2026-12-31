@@ -11,9 +11,9 @@
 //! embedding app. The `no_std` build stays pure (`irui-core` with
 //! default features off).
 //!
-//! Wire format v2 (all integers little-endian, IEEE floats in little-endian order):
+//! Wire format v3 (all integers little-endian, IEEE floats in little-endian order):
 //! ```text
-//! magic "IRUI" | version u8 = 2 | flags u8 (bit0: viewport present, bit1: sequence present)
+//! magic "IRUI" | version u8 = 3 | flags u8 (bit0: viewport present, bit1: sequence present)
 //! [sequence: u64 LE]
 //! [viewport: w f32, h f32]
 //! damage:  uvarint count, then count × (x, y, w, h) f32
@@ -28,6 +28,9 @@
 //!          width: tag u8 + f32? | height: tag u8 + f32?
 //!          fg: 4×u8 | bg: tag + 4×u8 | border: tag + 4×u8
 //!          grid_cols: tag u8 + uvarint?
+//!          text: flags u8 (align bits0-1, underline2, strike3, ellipsis4, nowrap5, bold6, italic7)
+//!                max_lines u16 | line_height_pct u16
+//! Readers also accept v1/v2 nodes without the text-style suffix.
 //! ```
 //! Kind map: 0 Container, 1 Label, 2 Button, 3 TextInput, 4 Checkbox,
 //! 5 Slider, 6 Progress, 7 Image, 8 Custom. Unknown bytes are a
@@ -131,9 +134,9 @@ pub fn to_state(snapshot: &[NodeSnapshot]) -> BTreeMap<u64, NodeSnapshot> {
     snapshot.iter().map(|n| (n.id, n.clone())).collect()
 }
 
-/// Wire version emitted by [`Patch::encode`]. Version 1 (no sequence field)
-/// still decodes, yielding `seq: None`.
-pub const WIRE_VERSION: u8 = 2;
+/// Wire version emitted by [`Patch::encode`]. Readers also accept version 1
+/// (no sequence field) and version 2 (no text-style suffix).
+pub const WIRE_VERSION: u8 = 3;
 const MAGIC: &[u8; 4] = b"IRUI";
 const FLAG_VIEWPORT: u8 = 1 << 0;
 const FLAG_SEQUENCE: u8 = 1 << 1;
@@ -186,7 +189,7 @@ impl fmt::Display for DecodeError {
 }
 
 impl Patch {
-    /// Encodes to wire format v2 (see the crate docs).
+    /// Encodes to wire format v3 (see the crate docs).
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
@@ -215,10 +218,10 @@ impl Patch {
         out
     }
 
-    /// Decodes wire format v1 or v2.
+    /// Decodes wire formats v1, v2 and v3.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut c = Cursor { bytes, pos: 0 };
-        let version = c.header(MAGIC, &[1, WIRE_VERSION])?;
+        let version = c.header(MAGIC, &[1, 2, WIRE_VERSION])?;
         let flags = c.byte()?;
         let allowed = if version == 1 {
             FLAG_VIEWPORT
@@ -234,7 +237,7 @@ impl Patch {
             .transpose()?;
         let damage = c.list(Cursor::rect)?;
         let removes = c.list(Cursor::u64)?;
-        let upserts = c.list(Cursor::node)?;
+        let upserts = c.list(|cursor| cursor.node(version))?;
         c.eof()?;
         Ok(Self {
             seq,
@@ -322,6 +325,23 @@ fn put_node(out: &mut Vec<u8>, n: &NodeSnapshot) {
         o.extend_from_slice(&[c.r, c.g, c.b, c.a])
     });
     put_opt(out, s.grid_cols, |o, cols| put_uvarint(o, cols as u64));
+    let text = s.text;
+    let align = match text.align {
+        irui_core::core::TextAlign::Start => 0,
+        irui_core::core::TextAlign::Center => 1,
+        irui_core::core::TextAlign::End => 2,
+    };
+    out.push(
+        align
+            | (u8::from(text.underline) << 2)
+            | (u8::from(text.strikethrough) << 3)
+            | (u8::from(text.ellipsis) << 4)
+            | (u8::from(text.no_wrap) << 5)
+            | (u8::from(text.bold) << 6)
+            | (u8::from(text.italic) << 7),
+    );
+    out.extend_from_slice(&text.max_lines.to_le_bytes());
+    out.extend_from_slice(&text.line_height_pct.to_le_bytes());
 }
 
 pub(crate) struct Cursor<'a> {
@@ -445,7 +465,7 @@ impl Cursor<'_> {
             left: self.f32()?,
         })
     }
-    fn node(&mut self) -> Result<NodeSnapshot, DecodeError> {
+    fn node(&mut self, version: u8) -> Result<NodeSnapshot, DecodeError> {
         let id = self.u64()?;
         let parent_raw = self.u64()?;
         let parent = (parent_raw != u64::MAX).then_some(parent_raw);
@@ -461,7 +481,7 @@ impl Cursor<'_> {
             self.tag(&ALIGNS, "bad align")?,
             self.tag(&JUSTIFIES, "bad justify")?,
         );
-        let style = Style {
+        let mut style = Style {
             font_size: self.f32()?,
             gap: self.f32()?,
             grow: self.f32()?,
@@ -482,6 +502,23 @@ impl Cursor<'_> {
             justify,
             ..Style::default()
         };
+        if version >= 3 {
+            let flags = self.byte()?;
+            style.text.align = match flags & 3 {
+                0 => irui_core::core::TextAlign::Start,
+                1 => irui_core::core::TextAlign::Center,
+                2 => irui_core::core::TextAlign::End,
+                _ => return Err(DecodeError::InvalidData("bad text align")),
+            };
+            style.text.underline = flags & 4 != 0;
+            style.text.strikethrough = flags & 8 != 0;
+            style.text.ellipsis = flags & 16 != 0;
+            style.text.no_wrap = flags & 32 != 0;
+            style.text.bold = flags & 64 != 0;
+            style.text.italic = flags & 128 != 0;
+            style.text.max_lines = u16::from_le_bytes(self.bytes(2)?.try_into().unwrap());
+            style.text.line_height_pct = u16::from_le_bytes(self.bytes(2)?.try_into().unwrap());
+        }
         Ok(NodeSnapshot {
             id,
             parent,

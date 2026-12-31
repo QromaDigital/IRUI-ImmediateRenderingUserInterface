@@ -478,6 +478,10 @@ pub trait WinitBackend<P: Program, E: 'static> {
     /// The window surface was resized; `size` is in physical pixels.
     fn on_resize(&mut self, _size: Size) {}
     fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput);
+    /// Fatal presentation errors are returned to the caller after the loop exits.
+    fn take_error(&mut self) -> Option<Box<dyn std::error::Error>> {
+        None
+    }
     fn wake_deadline(&self, app: Option<Instant>) -> Option<Instant> {
         app
     }
@@ -805,6 +809,11 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
             }
         }
         fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+            if let Some(error) = self.backend.take_error() {
+                self.init_error = Some(error);
+                el.exit();
+                return;
+            }
             if self.app.as_ref().is_some_and(App::exit_requested) {
                 el.exit();
                 return;

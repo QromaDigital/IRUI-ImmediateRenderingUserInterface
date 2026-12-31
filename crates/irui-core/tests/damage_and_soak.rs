@@ -41,6 +41,8 @@ fn make_scene(rng: &mut Lcg, inr: &mut Interner, step: usize) -> Vec<DisplayItem
         text: inr.get_or_intern(&format!("s{step}")),
         size: 12.0,
         color: Color::WHITE,
+        bold: false,
+        italic: false,
     }));
     items
 }
@@ -113,6 +115,8 @@ fn identical_scenes_render_deterministically_and_idle_stays_zero() {
             text: inr.get_or_intern("IRUI"),
             size: 14.0,
             color: Color::WHITE,
+            bold: false,
+            italic: false,
         }),
     ];
     let mut full = Damage::default();

@@ -1,0 +1,392 @@
+//! Shared app lifecycle used by native-control event-loop hosts.
+use crate::{ControlInput, HostError, NativeHost, Projector, MAX_PENDING};
+use irui_core::core::{register_wakeup_guard, NodeId, Size, WakeupGuard};
+use irui_frontends::ui::{AccessValue, App, FrameInput, Program};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+
+/// Operations a native-control event loop needs in addition to projection.
+pub trait ControlHost: NativeHost {
+    /// Current logical client size.
+    fn client_size(&mut self) -> Size;
+    /// False after the user closes the host window.
+    fn is_open(&self) -> bool;
+    /// Focused native control, if any.
+    fn focused_node(&self) -> Option<NodeId>;
+    /// Next native activation.
+    fn next_click(&mut self) -> Option<NodeId>;
+    /// Next committed text edit.
+    fn next_edit(&mut self) -> Option<(NodeId, String)>;
+    /// Next normalized slider position.
+    fn next_value(&mut self) -> Option<(NodeId, f64)>;
+    /// Next native event in delivery order. The default supports legacy hosts
+    /// with separate drains; hosts with an ordered queue should override it.
+    fn next_input(&mut self) -> Option<ControlInput> {
+        self.next_click()
+            .map(ControlInput::Click)
+            .or_else(|| {
+                self.next_edit()
+                    .map(|(id, value)| ControlInput::Edit(id, value))
+            })
+            .or_else(|| {
+                self.next_value()
+                    .map(|(id, value)| ControlInput::Slider(id, value))
+            })
+    }
+    /// Whether a further pump is needed to drain native events.
+    fn has_pending_input(&self) -> bool {
+        false
+    }
+    /// Whether model synchronization should wait for a queued edit.
+    fn has_pending_edit(&self, _id: NodeId) -> bool {
+        false
+    }
+    /// Configure whether the native editor obscures its text. Return false
+    /// when a field cannot safely accept the raw value in that mode.
+    fn set_text_masked(&mut self, _id: NodeId, masked: bool) -> bool {
+        !masked
+    }
+    /// Synchronize the model's raw value after projection, preserving placeholders.
+    fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError>;
+}
+
+/// A Program connected to a live native-control projector. Platform loops call
+/// pump after native events, signal/effect wakeups and scheduled deadlines.
+pub struct NativeApp<P: Program, H: ControlHost> {
+    _wakeup_guard: WakeupGuard,
+    /// Independent application model, effects and accessibility tree.
+    pub app: App<P>,
+    projector: Projector<H>,
+    native_focus: Option<NodeId>,
+    woke: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(feature = "automation")]
+    automation: Option<irui_frontends::automation::Automation>,
+}
+
+impl<P: Program, H: ControlHost> NativeApp<P, H> {
+    /// Connect a host and a thread-safe callback that wakes its sleeping OS loop.
+    pub fn new(
+        model: P::Model,
+        title: &str,
+        size: Size,
+        host: H,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, HostError> {
+        let woke = Arc::new(AtomicBool::new(true));
+        let callback = Arc::new(wake);
+        let post = {
+            let (woke, callback) = (woke.clone(), callback.clone());
+            move || {
+                woke.store(true, Ordering::Release);
+                callback();
+            }
+        };
+        let wakeup_guard = register_wakeup_guard(post.clone());
+        let mut app = App::new(model, size);
+        app.set_title(title);
+        app.set_cpu_render(false);
+        app.collect_native_text_bindings();
+        app.set_waker(post.clone());
+        let mut native = Self {
+            app,
+            projector: Projector::new(host, (size.w, size.h)),
+            native_focus: None,
+            woke,
+            wake: callback,
+            #[cfg(feature = "automation")]
+            automation: match irui_frontends::automation::Automation::from_env(post) {
+                Some(result) => {
+                    Some(result.map_err(|error| HostError::Runtime(error.to_string()))?)
+                }
+                None => None,
+            },
+            _wakeup_guard: wakeup_guard,
+        };
+        native.app.frame(&FrameInput::default());
+        native.project()?;
+        Ok(native)
+    }
+
+    /// Access the native host, for menus and embedding into an existing app.
+    pub fn host(&mut self) -> &mut H {
+        self.projector.host()
+    }
+
+    /// Drain bounded native input, synchronize size/focus, and project model
+    /// changes. Returns false when the window or app requests a clean exit.
+    pub fn pump(&mut self) -> Result<bool, HostError> {
+        if !self.projector.host().is_open() || self.app.exit_requested() {
+            return Ok(false);
+        }
+        let host = self.projector.host();
+        let size = host.client_size();
+        let resized = size.w > 0.0 && size.h > 0.0 && size != self.app.viewport;
+        if resized {
+            self.app.resize(size);
+        }
+        let focus = host.focused_node();
+        let focus_changed = std::mem::replace(&mut self.native_focus, focus) != focus;
+        self.app.set_focus_by_id(focus);
+        let due = self
+            .app
+            .wake_deadline()
+            .is_some_and(|deadline| deadline <= std::time::Instant::now());
+        let woke = self.woke.swap(false, Ordering::AcqRel);
+        let mut changed = resized || focus_changed || woke || due;
+        let mut frames = 0;
+        for _ in 0..MAX_PENDING {
+            let host = self.projector.host();
+            let mut input = FrameInput::default();
+            match host.next_input() {
+                Some(ControlInput::Click(id)) => input.access_click = Some(id),
+                Some(ControlInput::Edit(id, value)) => {
+                    input.access_value = Some((id, AccessValue::Text(value)))
+                }
+                Some(ControlInput::Slider(id, value)) => {
+                    input.access_value = Some((id, AccessValue::Number(value)))
+                }
+                None => break,
+            }
+            self.app.frame(&input);
+            changed = true;
+            frames += 1;
+        }
+        #[cfg(feature = "automation")]
+        if let Some(automation) = &self.automation {
+            automation.poll_with(&mut self.app, |app, input| {
+                changed |= !app.frame(input).skipped;
+                frames += 1;
+            });
+        }
+        if changed && frames == 0 {
+            self.app.frame(&FrameInput::default());
+        }
+        if changed {
+            self.project()?;
+        }
+        if self.has_pending_input() {
+            (self.wake)();
+        }
+        Ok(!self.app.exit_requested())
+    }
+
+    pub(crate) fn has_pending_input(&mut self) -> bool {
+        self.projector.host().has_pending_input()
+    }
+
+    fn project(&mut self) -> Result<(), HostError> {
+        let snapshot = self.app.arena_snapshot();
+        self.projector.apply_snapshot(&snapshot);
+        for node in &snapshot {
+            if let Some((value, masked)) = self.app.native_text_binding(node.id) {
+                let host = self.projector.host();
+                if !host.has_pending_edit(node.id) && host.set_text_masked(node.id, masked) {
+                    host.bind_text(node.id, value)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ControlEvents;
+    use irui_core::tree::Kind;
+    use irui_frontends::{effect::Task, ui::Ui};
+
+    struct Demo;
+    struct Model {
+        count: u32,
+        text: String,
+        submitted: String,
+    }
+    impl Program for Demo {
+        type Model = Model;
+        type Msg = ();
+        fn update(model: &mut Model, _: ()) -> Task<()> {
+            model.count += 1;
+            model.submitted.clone_from(&model.text);
+            Task::none()
+        }
+        fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+            if ui.button("Increment") {
+                ui.pending.push(());
+            }
+            ui.label(format!("Count {}", model.count));
+            ui.memo(1, 0, |ui| {
+                ui.password_input(&mut model.text, "Placeholder", Default::default());
+                if ui.last_focused() {
+                    ui.label("Native focus is active");
+                }
+            });
+            ui.text_input(&mut String::new(), "Second field", Default::default());
+        }
+    }
+    struct Host {
+        size: Size,
+        events: ControlEvents,
+        masked: std::collections::BTreeMap<NodeId, bool>,
+        values: std::collections::BTreeMap<NodeId, String>,
+        is_open: bool,
+        focus: Option<NodeId>,
+    }
+    impl NativeHost for Host {
+        fn upsert(&mut self, _: &irui_core::tree::NodeSnapshot) {}
+        fn remove(&mut self, _: NodeId) {}
+    }
+    impl ControlHost for Host {
+        fn client_size(&mut self) -> Size {
+            self.size
+        }
+        fn is_open(&self) -> bool {
+            self.is_open
+        }
+        fn focused_node(&self) -> Option<NodeId> {
+            self.focus
+        }
+        fn next_click(&mut self) -> Option<NodeId> {
+            self.events.next_click()
+        }
+        fn next_edit(&mut self) -> Option<(NodeId, String)> {
+            self.events.next_edit()
+        }
+        fn next_value(&mut self) -> Option<(NodeId, f64)> {
+            None
+        }
+        fn next_input(&mut self) -> Option<ControlInput> {
+            self.events.next_input()
+        }
+        fn has_pending_input(&self) -> bool {
+            self.events.has_pending_input()
+        }
+        fn has_pending_edit(&self, id: NodeId) -> bool {
+            self.events.has_pending_edit(id)
+        }
+        fn set_text_masked(&mut self, id: NodeId, masked: bool) -> bool {
+            self.masked.insert(id, masked);
+            true
+        }
+        fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
+            self.values.insert(id, value.into());
+            self.events.bind_edit(2, id);
+            Ok(())
+        }
+    }
+    #[test]
+    fn native_app_drains_controls_preserves_raw_text_resizes_and_sleeps() {
+        let size = Size::new(400.0, 240.0);
+        let host = Host {
+            size,
+            events: ControlEvents::default(),
+            masked: Default::default(),
+            values: Default::default(),
+            is_open: true,
+            focus: None,
+        };
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = wakes.clone();
+        let mut native = NativeApp::<Demo, _>::new(
+            Model {
+                count: 0,
+                text: "secret".into(),
+                submitted: String::new(),
+            },
+            "Fixture",
+            size,
+            host,
+            move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        native.pump().unwrap();
+        native.pump().unwrap();
+        let frames = native.app.stats.frames;
+        native.pump().unwrap();
+        assert_eq!(native.app.stats.frames, frames);
+        let nodes = native.app.accessibility_tree();
+        let button = nodes
+            .iter()
+            .find(|node| node.label == "Increment")
+            .unwrap()
+            .id;
+        let field = nodes
+            .iter()
+            .find(|node| node.role == irui_core::tree::AccessRole::TextInput)
+            .unwrap()
+            .id;
+        native.host().focus = Some(field);
+        native.pump().unwrap();
+        assert!(native
+            .app
+            .arena_snapshot()
+            .iter()
+            .any(|node| node.text == "Native focus is active"));
+        let frames = native.app.stats.frames;
+        native.pump().unwrap();
+        assert_eq!(native.app.stats.frames, frames);
+        let second = nodes
+            .iter()
+            .find(|node| node.label == "Second field")
+            .unwrap()
+            .id;
+        native.host().focus = Some(second);
+        native.pump().unwrap();
+        assert!(!native
+            .app
+            .arena_snapshot()
+            .iter()
+            .any(|node| node.text == "Native focus is active"));
+        assert!(native.host().masked[&field]);
+        assert_eq!(native.host().values[&field], "secret");
+        assert_eq!(
+            native
+                .app
+                .arena_snapshot()
+                .into_iter()
+                .find(|node| node.id == field)
+                .unwrap()
+                .text,
+            "••••••"
+        );
+        let host = native.host();
+        host.events.register(1, Kind::Button, button);
+        host.events.register(2, Kind::TextInput, field);
+        host.events.bind_edit(2, field);
+        for _ in 0..MAX_PENDING {
+            host.events.click(1);
+        }
+        host.events.text_edited(2, "secret日".into());
+        native.pump().unwrap();
+        assert_eq!(native.app.model.count, MAX_PENDING as u32);
+        assert_eq!(native.app.model.text, "secret");
+        assert!(native.has_pending_input());
+        assert!(wakes.load(Ordering::Relaxed) > 0);
+
+        native.host().events.click(1);
+        native.host().events.text_edited(2, "secret日本".into());
+        native.pump().unwrap();
+        assert_eq!(native.app.model.count, MAX_PENDING as u32 + 1);
+        assert_eq!(native.app.model.submitted, "secret日");
+        assert_eq!(native.app.model.text, "secret日本");
+        assert_eq!(native.host().values[&field], "secret日本");
+        native.host().size = Size::new(600.0, 300.0);
+        native.pump().unwrap();
+        assert_eq!(native.app.viewport, Size::new(600.0, 300.0));
+        native.host().is_open = false;
+        assert!(!native.pump().unwrap());
+
+        let signal = irui_core::core::Signal::new(0);
+        let before = wakes.load(Ordering::Relaxed);
+        signal.set(1);
+        assert_eq!(wakes.load(Ordering::Relaxed), before + 1);
+        drop(native);
+        signal.set(2);
+        assert_eq!(wakes.load(Ordering::Relaxed), before + 1);
+    }
+}

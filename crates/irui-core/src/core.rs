@@ -606,13 +606,22 @@ fn maybe_rtl(text: &str) -> bool {
 /// returns the input unallocated.
 #[inline]
 pub fn visual_order(text: &str) -> Cow<'_, str> {
-    if text.is_ascii() || !maybe_rtl(text) || !text.chars().any(|c| rtl_class(c).is_some()) {
+    let Some(indices) = visual_order_indices(text) else {
         return Cow::Borrowed(text);
-    }
+    };
     let chars: Vec<char> = text.chars().collect();
-    let cls: Vec<BidiClass> = chars
-        .iter()
-        .map(|&ch| {
+    Cow::Owned(indices.into_iter().map(|i| chars[i]).collect())
+}
+
+/// Logical character indices in visual order, or `None` for unchanged LTR text.
+#[doc(hidden)]
+pub fn visual_order_indices(text: &str) -> Option<Vec<usize>> {
+    if text.is_ascii() || !maybe_rtl(text) || !text.chars().any(|c| rtl_class(c).is_some()) {
+        return None;
+    }
+    let cls: Vec<BidiClass> = text
+        .chars()
+        .map(|ch| {
             rtl_class(ch).unwrap_or(match ch {
                 '0'..='9' => BidiClass::EN,
                 _ if ch.is_alphabetic() => BidiClass::L,
@@ -666,7 +675,7 @@ pub fn visual_order(text: &str) -> Cow<'_, str> {
             _ => para * 2,
         })
         .collect();
-    let mut ord: Vec<usize> = (0..chars.len()).collect();
+    let mut ord: Vec<usize> = (0..cls.len()).collect();
     if let Some(low) = lvls.iter().copied().filter(|l| l % 2 == 1).min() {
         for lvl in (low..=lvls.iter().copied().max().unwrap_or(0)).rev() {
             let mut s = 0;
@@ -684,7 +693,7 @@ pub fn visual_order(text: &str) -> Cow<'_, str> {
             }
         }
     }
-    Cow::Owned(ord.into_iter().map(|i| chars[i]).collect())
+    Some(ord)
 }
 
 /// Zero-allocation size measurement for the built-in advance model.

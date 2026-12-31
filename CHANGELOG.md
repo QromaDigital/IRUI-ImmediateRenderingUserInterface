@@ -154,6 +154,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `font-size`) and ARIA semantics (`role="progressbar"`, `aria-checked`,
   `aria-valuemin`/`max`/`now`, `alt=""`).
 
+- Bare-metal `format` module: native/big-endian RGB565 strip packing
+  (`pack_strip_rgb565`, `pack_strip_rgb565_be`), RGB332, 4-bit grayscale, 1-bit
+  monochrome (threshold and 4×4 Bayer ordered dither), and transport-aware
+  damage merging (`TransportCost`, `merge_damage_for_transport`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

@@ -2042,6 +2042,28 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// Rounded placeholder box shown while an image is loading or unavailable,
+    /// exposing `alt` to accessibility tools.
+    #[track_caller]
+    pub fn image_placeholder(&mut self, width: f32, height: f32, alt: &str, radius: f32) {
+        let t = self.ext.theme;
+        self.container(
+            Style::default()
+                .size(width.max(0.0), height.max(0.0))
+                .bg(t.surface_raised)
+                .border(t.border)
+                .radius(radius.max(0.0))
+                .align(Align::Center)
+                .justify(Justify::Center),
+            |ui| {
+                ui.label_styled(alt, Style::default().fg(t.text_muted));
+            },
+        );
+        if let Some(id) = self.last_node_id() {
+            self.set_access(id, AccessRole::Generic, alt);
+        }
+    }
+
     /// Snap a scroll `offset` to the nearest multiple of `step`, clamped to
     /// `0.0..=max_offset`.
     pub fn snap_scroll_offset(offset: f32, step: f32, max_offset: f32) -> f32 {
@@ -4949,6 +4971,27 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn image_placeholder_exposes_alt_text() {
+        struct ImgApp;
+        impl Program for ImgApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.image_placeholder(120.0, 80.0, "Avatar preview", 8.0);
+            }
+        }
+        let h = TestHarness::<ImgApp>::new((), VP);
+        let node = h
+            .find_access(AccessRole::Generic, "Avatar preview")
+            .expect("placeholder in a11y tree");
+        assert!((node.rect.w - 120.0).abs() < 1.0);
+        assert!((node.rect.h - 80.0).abs() < 1.0);
     }
 
     #[test]

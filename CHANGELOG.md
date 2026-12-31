@@ -44,6 +44,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `ComboBox`, `Tab`, `Menu`, `MenuItem`, `Dialog`, `Heading`, `Link`, `List`,
   `Tree`, `Table`) and state export (`expanded`, `selected`, `invalid`,
   `required`, `live`) to AccessKit and automation JSON.
+- Exported AccessKit actions for sliders (`Increment`, `Decrement`, `SetValue`),
+  text inputs (`SetValue`), expandable controls (`Expand`, `Collapse`), and
+  lists (`ScrollUp`, `ScrollDown`).
 
 ### Changed
 

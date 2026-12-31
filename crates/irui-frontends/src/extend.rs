@@ -105,6 +105,25 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
         if n.role.is_clickable() {
             node.add_action(accesskit::Action::Click);
         }
+        if n.role == irui_core::tree::AccessRole::Slider {
+            node.add_action(accesskit::Action::Increment);
+            node.add_action(accesskit::Action::Decrement);
+            node.add_action(accesskit::Action::SetValue);
+        }
+        if n.role == irui_core::tree::AccessRole::TextInput {
+            node.add_action(accesskit::Action::SetValue);
+        }
+        if let Some(expanded) = n.expanded {
+            node.add_action(if expanded {
+                accesskit::Action::Collapse
+            } else {
+                accesskit::Action::Expand
+            });
+        }
+        if n.role == irui_core::tree::AccessRole::List {
+            node.add_action(accesskit::Action::ScrollUp);
+            node.add_action(accesskit::Action::ScrollDown);
+        }
         if n.focusable {
             node.add_action(accesskit::Action::Focus);
         }
@@ -304,5 +323,44 @@ mod tests {
         assert!(
             xh.click_text("inc") && xh.app.model.n == 1 && xh.texts().iter().any(|t| t == "n=1")
         );
+    }
+
+    #[cfg(feature = "accesskit")]
+    #[test]
+    fn accesskit_exports_slider_text_expand_and_list_actions() {
+        use irui_core::tree::{AccessLive, AccessNode, AccessRole};
+        let node = |role, expanded| AccessNode {
+            id: 1,
+            parent: None,
+            role,
+            label: "x".into(),
+            rect: Rect::new(0.0, 0.0, 40.0, 20.0),
+            focused: false,
+            disabled: false,
+            focusable: true,
+            checked: None,
+            value: None,
+            expanded,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: AccessLive::Off,
+        };
+        let s = live_accesskit_node(&node(AccessRole::Slider, None));
+        assert!(s.supports_action(accesskit::Action::Increment));
+        assert!(s.supports_action(accesskit::Action::Decrement));
+        assert!(s.supports_action(accesskit::Action::SetValue));
+
+        let t = live_accesskit_node(&node(AccessRole::TextInput, None));
+        assert!(t.supports_action(accesskit::Action::SetValue));
+
+        let closed = live_accesskit_node(&node(AccessRole::ComboBox, Some(false)));
+        assert!(closed.supports_action(accesskit::Action::Expand));
+        let open = live_accesskit_node(&node(AccessRole::ComboBox, Some(true)));
+        assert!(open.supports_action(accesskit::Action::Collapse));
+
+        let list = live_accesskit_node(&node(AccessRole::List, None));
+        assert!(list.supports_action(accesskit::Action::ScrollUp));
+        assert!(list.supports_action(accesskit::Action::ScrollDown));
     }
 }

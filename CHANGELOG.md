@@ -271,6 +271,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   SHA-pinned Actions), signing-key, loopback DNS-rebinding, and archive
   extraction hardening checklist.
 
+- Integration test `crates/irui-autoupdate/tests/fault_matrix.rs` covering
+  malformed/wrong-channel feeds, invalid RFC-3339 timestamps, SHA-256
+  tampering, and unknown channels.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

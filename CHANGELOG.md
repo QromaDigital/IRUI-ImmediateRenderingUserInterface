@@ -234,6 +234,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   (`AuditIssue`, `AuditKind`, `AuditSeverity`) report missing labels, duplicate
   interactive labels, tiny targets (< 24×24), zero-size controls, and viewport
   overflow.
+- `TestHarness` helpers: `double_click`, `right_click`, `middle_click`,
+  `scroll`, `resize`, `set_theme`, and `assert_a11y_clean`.
 
 - Testing-Library-style query and assertion helpers on `TestHarness`:
   `get_by_role`, `try_get_by_role`, `get_by_label`, `try_get_by_label`,

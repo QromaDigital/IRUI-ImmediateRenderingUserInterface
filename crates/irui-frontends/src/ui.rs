@@ -5127,6 +5127,76 @@ impl<P: Program> TestHarness<P> {
             ..Default::default()
         });
     }
+    /// Double-clicks at `p`.
+    pub fn double_click(&mut self, p: Point) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            click_edge: true,
+            click_count: 2,
+            mouse_down: true,
+            ..Default::default()
+        });
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            ..Default::default()
+        });
+    }
+    /// Right-clicks at `p`.
+    pub fn right_click(&mut self, p: Point) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            right_click: true,
+            ..Default::default()
+        });
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            ..Default::default()
+        });
+    }
+    /// Middle-clicks at `p`.
+    pub fn middle_click(&mut self, p: Point) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            middle_click: true,
+            ..Default::default()
+        });
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            ..Default::default()
+        });
+    }
+    /// Scrolls by `(dx, dy)` logical pixels at `p`.
+    pub fn scroll(&mut self, p: Point, dx: f32, dy: f32) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            scroll_x: dx,
+            scroll_y: dy,
+            ..Default::default()
+        });
+    }
+    /// Resizes the viewport to `(width, height)` logical pixels and runs one frame.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        self.app.resize(Size::new(width.max(0.0), height.max(0.0)));
+        self.app.frame(&FrameInput::default());
+    }
+    /// Switches the active theme and runs one frame.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.app.set_theme(theme);
+        self.app.frame(&FrameInput::default());
+    }
+    /// Asserts that [`TestHarness::audit_ui`] reports no `AuditSeverity::Error` issues.
+    #[track_caller]
+    pub fn assert_a11y_clean(&self) {
+        let errors: Vec<_> = self
+            .audit_ui()
+            .into_iter()
+            .filter(|i| i.severity == AuditSeverity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "accessibility audit reported errors: {errors:?}"
+        );
+    }
     /// Types `s` into the focused field.
     pub fn type_text(&mut self, s: &str) {
         self.app.frame(&FrameInput {

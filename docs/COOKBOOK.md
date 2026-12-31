@@ -2,6 +2,14 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
+width or the viewport. In a computed-width pane, pass its available content
+width to `ui.rich_label_wrapped(&rich, width)`. Span colours, sizes, emphasis,
+underlines and strikethroughs are preserved across line breaks. Links return
+`Some(url)` when clicked or activated by keyboard; the app decides how to open
+it. Bold and italic are portable synthetic emphasis, with unchanged advances,
+rather than automatic selection of another font face.
+
 To preserve a text field's undo history across tab switches, give it a stable
 `ui.key(...)` before rendering it and configure the built app with
 `app.set_edit_history_retention(irui::EditHistoryRetention::KeepFrames(60))`.
@@ -137,3 +145,31 @@ The frontend now consumes the existing core models directly:
 Keep widget state in the app model and scope repeated widget instances with
 stable `Ui::key`/`scope` identities. These APIs update only the model passed into
 that widget in response to input; they do not persist or migrate application data.
+
+## QR content
+
+Enable the optional `qr` feature. Encode content once with
+`irui::qr::QrCode::encode_text(content, accessible_description)?`, store the result
+in the model, and render `ui.qr_code(&code, Style::default().size(240.0, 240.0))`.
+The encoder uses QR Model 2 with medium error correction; the widget supplies a
+four-module white quiet zone and black modules. Re-encode when content changes,
+handle capacity errors, and provide at least `code.modules().size() + 8` logical
+pixels in each dimension. Keep the description useful without repeating secrets
+encoded in the payload. `examples/qr_code.rs` writes a complete CPU frame.
+The optional qrcodegen dependency is MIT licensed; core QrBuffer stays dependency free.
+
+## Coordinated native windows
+
+With `softbuffer`, construct `MultiWindowApp::<Program>::new()` and clone its
+`commands()` handle into models. `commands.open(WindowConfig, model)` reserves a
+stable `window::WindowId`; `run(on_close)` creates the queued OS windows and
+processes later open, close, focus and resize requests on the UI thread. Return
+`CloseDecision::Prevent` from the close callback to keep a window open.
+
+Each window owns an independent `App`, focus, clipboard/IME bridge, accessibility
+adapter and software surface. Models can share `Signal`s for coordinated views.
+Closing one window keeps its siblings running; the final close ends the event
+loop. Commands are capped at 64 and windows at 16. Handles are weak references
+and stop accepting commands after the host exits. The existing single-window
+GPU/CPU runners remain available; this multi-window API uses CPU presentation.
+See `examples/multi_window.rs` for dynamic tool windows and close confirmation.

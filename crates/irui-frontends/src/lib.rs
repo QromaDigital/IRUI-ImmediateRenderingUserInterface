@@ -26,6 +26,8 @@ pub mod kit;
 pub mod paint_flash;
 pub mod panels;
 mod perfetto;
+#[cfg(feature = "qr")]
+pub mod qr;
 pub mod recorder;
 mod rich_label;
 pub mod snapshot;
@@ -33,6 +35,9 @@ pub mod stubs;
 pub mod table;
 pub mod test_fakes;
 pub mod ui;
+/// Stateful browser sessions, bounded outbound patches, and input delivery.
+#[cfg(feature = "web")]
+pub mod web;
 pub mod widget;
 #[cfg(feature = "winit-input")]
 #[doc(hidden)]

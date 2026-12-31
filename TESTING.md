@@ -45,6 +45,19 @@ snapshots of the default bitmap text are identical on every OS; with system
 fonts, snapshot the accessibility tree and layout instead of pixels.
 [tests/snapshots.rs](tests/snapshots.rs) runs on every CI platform.
 
+## LiveView browser integration
+
+`node --test crates/irui-backend-web/js/irui_wire.test.mjs` checks the browser
+codec, u64 precision, bounded decoding, sequence/cycle rejection and reconnect
+handling. `cargo test --locked -p irui-frontends --features web` covers session
+authorization, shared input, slow-client resync and viewport changes.
+
+For the real WebSocket flow, install Playwright and Chromium, then run
+`python -m unittest discover -s examples/liveview_counter -p test_socket.py -v`.
+It builds the example and checks two browser clients, text/checkbox/slider
+input, IME composition, reconnect, keyboard actions and style projection.
+The Linux LiveView job runs this separately from headless Rust tests.
+
 ## GPU and window smoke runs
 
 Run `cargo run --locked --release --features window,shaped-text --example gpu_smoke`
@@ -86,3 +99,29 @@ Custom hosts can call `App::enable_perfetto_trace()` and then write to any
 `std::io::Write` with `App::write_perfetto_trace()`. The capture keeps the
 latest 256 frames and records timings, counts and source categories, not
 text or input payloads. Tracing is off by default.
+
+## Runtime GPU recovery
+
+Build `happy_path` with `softbuffer,automation`, then run
+`python scripts/runtime_fallback_smoke.py target/debug/examples/happy_path`
+(on Windows append `.exe`; on headless Linux use `xvfb-run -a`). The test
+opens a real window, injects a debug-only device-loss signal after three
+presentations, verifies that model and input survive CPU recovery on the same
+window, and checks that the runner returns to idle. The signal does not alter
+the graphics driver. Release builds do not read `IRUI_TEST_GPU_LOSS_AFTER`.
+
+`run_windowed_auto` uses in-place software presentation on initialization
+failure, device loss or repeated presentation failures when `softbuffer` is
+enabled. Direct GPU runners retain retry behavior unless explicitly passed
+`FallbackPolicy::AutoFallbackToCpu`. Minimized windows do not trigger recovery.
+Actual hardware device loss remains distinct from the injected recovery test.
+
+## Multiple native windows
+
+Build `cargo build --locked --example multi_window --features softbuffer,automation`,
+then run `python scripts/multi_window_smoke.py target/debug/examples/multi_window`
+(append `.exe` on Windows; prefix `xvfb-run -a` on headless Linux).
+The smoke opens two actual OS windows with separate automation ports and verifies
+independent input, shared signals, resizing, close interception, continued
+operation of the remaining window, and return to idle. Ports are opt-in through
+`IRUI_MULTI_AUTOMATION_DIR`; each address file is created once and never overwritten.

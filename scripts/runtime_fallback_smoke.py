@@ -68,12 +68,22 @@ def main():
             # The model and node identities must survive the transition.
             request(cmd="click", node=increment["id"])
             wait_text("count: 2")
-            time.sleep(0.3)
-            before = request(cmd="stats")
-            time.sleep(0.3)
-            after = request(cmd="stats")
-            if after["frames"] != before["frames"]:
-                raise RuntimeError("software recovery did not return to idle")
+            # Native accessibility/window events can arrive after the counter
+            # settles. Require a full quiet interval within a bounded deadline.
+            until = time.monotonic() + 5
+            stable_since = time.monotonic()
+            previous = request(cmd="stats")["frames"]
+            samples = [previous]
+            while time.monotonic() < until:
+                time.sleep(0.1)
+                current = request(cmd="stats")["frames"]
+                samples.append(current)
+                if current != previous:
+                    previous, stable_since = current, time.monotonic()
+                elif time.monotonic() - stable_since >= 0.5:
+                    break
+            else:
+                raise RuntimeError(f"software recovery did not return to idle: {samples}")
             print("PASS GPU loss switched the existing window to CPU; model/input survived; idle resumed")
         except Exception:
             log.seek(0)

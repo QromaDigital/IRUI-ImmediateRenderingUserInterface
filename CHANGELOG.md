@@ -267,6 +267,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Integration test `crates/irui-core/tests/ime_and_layout_corpus.rs` covering
   IME preedit/commit/cancel and multi-script UTF-8 wrap safety.
 
+- `docs/SECURITY_HARDENING.md`: supply-chain (`cargo-vet`, `cargo-deny`,
+  SHA-pinned Actions), signing-key, loopback DNS-rebinding, and archive
+  extraction hardening checklist.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

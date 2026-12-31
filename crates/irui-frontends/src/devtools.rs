@@ -326,6 +326,35 @@ impl DevTools {
     pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput, inspecting: bool) {
         if self.is_recording {
             use crate::recorder::RecordedStep;
+            let application_function_key = input.function_key.filter(|key| !matches!(key, 11 | 12));
+            let scroll = input.scroll_x != 0.0 || input.scroll_y != 0.0;
+            // Wheel position and deltas describe one action, as do a key and its
+            // modifier flags. Never split distinct actions across replay frames.
+            let actions = [
+                application_function_key.is_some(),
+                input.access_click.is_some(),
+                input.access_value.is_some(),
+                input.click_edge,
+                input.right_click,
+                input.middle_click,
+                input.key.is_some() || input.command.is_some() || input.shortcut_key.is_some(),
+                input.backspace,
+                !input.text.is_empty(),
+                input.ime_composition.is_some() && input.ime_commit.is_none(),
+                input.ime_commit.is_some(),
+                input.paste.is_some(),
+                scroll,
+            ];
+            if let Some(key) = application_function_key {
+                self.error(format!(
+                    "session recording omitted application function key F{key}"
+                ));
+            }
+            if actions.into_iter().filter(|&present| present).count() > 1 {
+                self.recorded_press = None;
+                self.error("session recording omitted a frame with combined actions".into());
+                return;
+            }
             let mut steps = Vec::new();
             let modified =
                 input.mods != Default::default() || input.shortcut_mods != Default::default();
@@ -355,7 +384,12 @@ impl DevTools {
             let moved = self.recorded_press.is_some_and(|(start, warned)| {
                 !warned && !input.click_edge && input.mouse.is_some() && start != input.mouse
             });
-            if multi_click || moved {
+            let released_click = input.click_edge && !input.mouse_down;
+            if released_click {
+                self.error(
+                    "session recording omitted a primary click with the button released".into(),
+                );
+            } else if multi_click || moved {
                 self.error("session recording omitted part of a primary pointer gesture".into());
             }
             self.recorded_press = if input.mouse_down {
@@ -374,7 +408,10 @@ impl DevTools {
             if input.key_repeat && (input.key.is_some() || input.backspace) {
                 self.error("session recording omitted a repeated key action".into());
             }
-            if let Some(mouse) = input.mouse.filter(|_| input.click_edge && !modified) {
+            if let Some(mouse) = input
+                .mouse
+                .filter(|_| input.click_edge && input.mouse_down && !modified)
+            {
                 steps.push(RecordedStep::Click {
                     x: mouse.x,
                     y: mouse.y,
@@ -412,7 +449,7 @@ impl DevTools {
             if let Some(text) = &input.paste {
                 steps.push(RecordedStep::Paste { text: text.clone() });
             }
-            if input.scroll_x != 0.0 || input.scroll_y != 0.0 {
+            if scroll {
                 if let Some(mouse) = input.mouse {
                     steps.push(RecordedStep::Hover {
                         x: mouse.x,

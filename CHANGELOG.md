@@ -50,6 +50,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `App::remove_image` forgets a registered image. The GPU backend frees its
   texture; before, textures stayed for the life of the window.
 
+- The `irui` package now has `html`, `web`, `baremetal`, `appkit`, `gtk` and
+  `uikit` features, so those parts no longer need their own crates listed. With
+  all features on Linux, linking needs libgtk-4.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

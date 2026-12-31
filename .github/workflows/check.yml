@@ -159,7 +159,9 @@ jobs:
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libfontconfig1-dev libwayland-dev
       # People installing from crates.io never see [patch.crates-io], so
       # drop it and resolve the patched crates from crates.io, then run the
-      # suite. irui-backend-os has no patched dependencies and needs GTK to link.
+      # suite. irui-backend-os has no patched dependencies and is tested in its
+      # own jobs, but irui's `gtk` feature still needs libgtk-4 to link.
+      - run: sudo apt-get install -y -qq libgtk-4-dev
       - name: Remove the patch section
         run: python3 -c "import pathlib; p = pathlib.Path('Cargo.toml'); s = p.read_text(); p.write_text(s[:s.index('[patch.crates-io]')])"
       - run: cargo +stable test --workspace --all-features --exclude irui-backend-os --exclude irui-backend-gpu

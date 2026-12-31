@@ -40,10 +40,9 @@ impl QrCode {
             }
         }
         let label = label.into();
-        let hash = fnv1a(
-            fnv1a(0x5152_434f_4445, content.as_bytes()),
-            label.as_bytes(),
-        );
+        // Frame the content so different splits of the same bytes hash differently.
+        let hash = fnv1a(0x5152_434f_4445, &(content.len() as u64).to_le_bytes());
+        let hash = fnv1a(fnv1a(hash, content.as_bytes()), label.as_bytes());
         Ok(Self {
             grid: Rc::new(grid),
             label,
@@ -123,6 +122,14 @@ impl<M> Ui<'_, M> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn damage_identity_distinguishes_content_from_label() {
+        let first = QrCode::encode_text("a", "bc").unwrap();
+        let second = QrCode::encode_text("ab", "c").unwrap();
+        assert_ne!(first.damage_key(), second.damage_key());
+    }
+
     #[test]
     fn encoded_content_draws_quiet_zone_and_changes_damage_identity() {
         let code = QrCode::encode_text("IRUI offline QR", "Scan IRUI link").unwrap();

@@ -215,6 +215,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   insertion indicators (`W41`), plus schema-driven `FieldRule` /
   `validate_field` validation (List 4 #59 / `W9`).
 
+- GPU damage-scoped scissor rendering via `WgpuRenderer::draw_offscreen_damage`
+  (`P50`) using `LoadOp::Load` and clipped scissor passes.
+- GPU fallback policy types (`FallbackPolicy`, `RecoveryDecision`,
+  `decide_gpu_recovery`) for automatic CPU fallback on device loss (`P53`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

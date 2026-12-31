@@ -1679,6 +1679,7 @@ dependencies = [
  "accesskit_winit",
  "arboard",
  "bytemuck",
+ "irui-backend-cpu",
  "irui-core",
  "irui-frontends",
  "irui-layout",

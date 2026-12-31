@@ -4,6 +4,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Fixed
+
+- Automatic window fallback now switches the existing application to CPU
+  presentation after GPU loss or repeated surface failures. Model, input,
+  accessibility and effect state survive the transition; minimized windows
+  remain asleep. Presentation errors are returned to the caller.
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

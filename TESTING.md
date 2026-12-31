@@ -86,3 +86,19 @@ Custom hosts can call `App::enable_perfetto_trace()` and then write to any
 `std::io::Write` with `App::write_perfetto_trace()`. The capture keeps the
 latest 256 frames and records timings, counts and source categories, not
 text or input payloads. Tracing is off by default.
+
+## Runtime GPU recovery
+
+Build `happy_path` with `softbuffer,automation`, then run
+`python scripts/runtime_fallback_smoke.py target/debug/examples/happy_path`
+(on Windows append `.exe`; on headless Linux use `xvfb-run -a`). The test
+opens a real window, injects a debug-only device-loss signal after three
+presentations, verifies that model and input survive CPU recovery on the same
+window, and checks that the runner returns to idle. The signal does not alter
+the graphics driver. Release builds do not read `IRUI_TEST_GPU_LOSS_AFTER`.
+
+`run_windowed_auto` uses in-place software presentation on initialization
+failure, device loss or repeated presentation failures when `softbuffer` is
+enabled. Direct GPU runners retain retry behavior unless explicitly passed
+`FallbackPolicy::AutoFallbackToCpu`. Minimized windows do not trigger recovery.
+Actual hardware device loss remains distinct from the injected recovery test.

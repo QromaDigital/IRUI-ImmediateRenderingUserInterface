@@ -93,7 +93,7 @@ grapheme = ["irui-layout/grapheme", "irui-frontends/grapheme"]
 # Taffy layout backend (flex/grid/block solver) behind the same Style.
 taffy-layout = ["irui-layout/taffy-layout", "irui-frontends/taffy-layout"]
 # CPU framebuffer presentation. Reuses the window feature’s winit runner.
-softbuffer = ["irui-backend-cpu/softbuffer", "window"]
+softbuffer = ["irui-backend-cpu/softbuffer", "irui-backend-gpu/cpu-fallback", "window"]
 # Normalized pointer/keyboard/IME input types (winit conversion in runner).
 ui-events = ["irui-frontends/ui-events"]
 # Experimental: vello_cpu software rendering prototype (prefer CpuRenderer + softbuffer).

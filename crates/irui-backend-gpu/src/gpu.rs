@@ -1310,6 +1310,17 @@ impl WgpuRenderer {
         self.surface.as_ref().map(|s| s.config.present_mode)
     }
 
+    /// Wake a sleeping host when its device reports loss. Also retains the
+    /// loss flag used by `is_device_lost` and the recovery policy.
+    pub fn set_device_lost_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        let lost = self.device_lost.clone();
+        self.device
+            .set_device_lost_callback(move |_reason, _message| {
+                lost.store(true, Ordering::Release);
+                wake();
+            });
+    }
+
     /// Returns `true` if the underlying GPU device has reported loss.
     pub fn is_device_lost(&self) -> bool {
         self.device_lost.load(Ordering::Acquire)

@@ -33,6 +33,9 @@ pub mod stubs;
 pub mod table;
 pub mod test_fakes;
 pub mod ui;
+/// Stateful browser sessions, bounded outbound patches, and input delivery.
+#[cfg(feature = "web")]
+pub mod web;
 pub mod widget;
 #[cfg(feature = "winit-input")]
 #[doc(hidden)]

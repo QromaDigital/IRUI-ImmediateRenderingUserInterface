@@ -94,6 +94,10 @@ impl AppInner {
         if let Some(info) = self.access_info.get(&node.id) {
             return Some((info.role, info.label.clone()));
         }
+        // Only the representative fragment has a logical link name.
+        if node.is_inline_link() {
+            return None;
+        }
         let text = || self.interner.resolve(node.text).to_owned();
         Some(match node.kind {
             Kind::Button => (AccessRole::Button, text()),
@@ -137,7 +141,8 @@ impl AppInner {
             let id = node.id;
             let focusable = node.is_keyboard_button()
                 || node.kind == Kind::TextInput
-                || (matches!(node.kind, Kind::Container | Kind::Checkbox | Kind::Slider)
+                || ((role == AccessRole::Link
+                    || matches!(node.kind, Kind::Container | Kind::Checkbox | Kind::Slider))
                     && in_focus_ring(id))
                 || self
                     .customs
@@ -154,13 +159,19 @@ impl AppInner {
                     focused: self.focus == Some(id),
                     disabled: node.is_disabled(),
                     focusable,
-                    checked: (node.kind == Kind::Checkbox).then_some(node.checked),
-                    value: matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
-                        if node.value.is_finite() {
-                            node.value.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
+                    checked: st
+                        .checked
+                        .or_else(|| (node.kind == Kind::Checkbox).then_some(node.checked)),
+                    checked_mixed: st.checked_mixed,
+                    value_range: st.numeric.map(|(_, min, max, step)| (min, max, step)),
+                    value: st.numeric.map(|(value, _, _, _)| value).or_else(|| {
+                        matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
+                            if node.value.is_finite() {
+                                node.value.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                        })
                     }),
                     expanded: st.expanded,
                     selected: st.selected,

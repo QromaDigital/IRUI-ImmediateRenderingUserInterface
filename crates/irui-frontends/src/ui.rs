@@ -802,8 +802,11 @@ impl ImageFit {
 }
 
 /// Extra accessibility state exported alongside a node's role and label.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct AccessState {
+    checked: Option<bool>,
+    checked_mixed: bool,
+    numeric: Option<(f64, f64, f64, f64)>,
     scrollable: bool,
     expanded: Option<bool>,
     selected: Option<bool>,
@@ -870,7 +873,7 @@ pub struct Ui<'a, M> {
     /// structural hash is unchanged (custom-widget internal state changes).
     pub force_damage: Vec<NodeId>,
     pub(crate) ext: widgets::WidgetState,
-    edit_states: FastMap<NodeId, EditState>,
+    edit_states: irui_core::HiddenEditCache<EditState>,
     clipboard_out: Option<String>,
     ime_area: Option<Rect>,
     text_cache: Option<&'a TextCache>,
@@ -1154,7 +1157,7 @@ impl<'a, M> Ui<'a, M> {
             pending: Vec::new(),
             force_damage: Vec::new(),
             ext: Default::default(),
-            edit_states: FastMap::default(),
+            edit_states: irui_core::HiddenEditCache::default(),
             clipboard_out: None,
             ime_area: None,
             text_cache: None,
@@ -1189,6 +1192,57 @@ impl<'a, M> Ui<'a, M> {
     pub fn motion(&mut self, key: u64, spring: Spring) {
         self.next_motion = Some((key, spring));
     }
+    pub(crate) fn inline_width(&self) -> f32 {
+        let parent = self
+            .arena
+            .get(self.stack.last().expect("UI root").arena_idx);
+        let style = self.styles.get(parent.style);
+        let viewport = self.viewport.map_or(640.0, |size| size.w);
+        let width = style.width.unwrap_or(viewport);
+        let width = style.max_width.map_or(width, |max| width.min(max));
+        (width - style.padding.horizontal()).max(1.0)
+    }
+
+    pub(crate) fn inline_measure(&self, text: &str, size: f32) -> f32 {
+        self.text_cache.map_or_else(
+            || measure_text_size(text, size).w,
+            |cache| cache.measure_any(text, size),
+        )
+    }
+
+    pub(crate) fn inline_link_id(&self, span: usize) -> NodeId {
+        let root = self.stack.last().expect("rich label root").parent_id;
+        mix_u64(mix_u64(root, 0x7269_6368_6c69_6e6b), span as u64)
+    }
+
+    pub(crate) fn inline_link_fragment(
+        &mut self,
+        link: NodeId,
+        name: Option<&str>,
+        text: &str,
+        mut style: Style,
+    ) -> bool {
+        if self.focus_state_for(link).0 {
+            style.fg = self.theme().focus;
+            style.text.underline = true;
+        }
+        let idx = self.push_node(Kind::Label, text, style, 0.0, false);
+        let node = self.arena.get_mut(idx);
+        node.mark_inline_link();
+        if name.is_some() {
+            node.id = link;
+        }
+        let id = node.id;
+        if let Some(name) = name {
+            self.set_access(id, AccessRole::Link, name);
+        }
+        self.activated(id)
+    }
+
+    pub(crate) fn inline_link_key(&mut self, id: NodeId) -> bool {
+        self.key_activated(id)
+    }
+
     /// Current viewport when the view is driven by an `App`.
     pub fn viewport(&self) -> Option<Size> {
         self.viewport
@@ -3561,7 +3615,7 @@ struct AppInner {
     hit_index_valid: bool,
     cpu_render: bool,
     clipboard: Option<Box<dyn Clipboard>>,
-    edit_states: FastMap<NodeId, EditState>,
+    edit_states: irui_core::HiddenEditCache<EditState>,
     copied: Option<String>,
     ime_area: Option<Rect>,
     file_dialog: Option<Box<dyn FileDialog>>,
@@ -3588,9 +3642,10 @@ struct AppInner {
     last_root_hash: Option<u64>,
     wake_at: Option<Instant>,
     motion_wake_at: Option<Instant>,
-    /// The last frame handled input or messages, so the view may have read
-    /// state before it changed: run one more frame to show the result.
+    /// Input or focus changes may need one more frame to show their result.
     settle: bool,
+    /// Messages ran after building the view, so its snapshot may be stale.
+    settle_after_messages: bool,
     last_root: usize,
     last_hover: Option<NodeId>,
     last_mouse: Option<Point>,
@@ -3609,7 +3664,7 @@ struct AppInner {
 
 impl AppInner {
     fn settle_at(&self) -> Option<Instant> {
-        self.settle.then(Instant::now)
+        (self.settle || self.settle_after_messages).then(Instant::now)
     }
     #[inline]
     fn prev_nodes(&self) -> &[Node] {
@@ -3862,6 +3917,17 @@ impl<P: Program> App<P> {
         d.invalidate_layout();
     }
 
+    /// Choose how long temporarily hidden fields preserve cursor and undo history.
+    /// The default drops state immediately; stable widget keys are required on reappearance.
+    pub fn set_edit_history_retention(&mut self, policy: irui_core::EditHistoryRetention) {
+        self.inner.edit_states.set_policy(policy);
+    }
+
+    /// Current policy for hidden field editing state.
+    pub fn edit_history_retention(&self) -> irui_core::EditHistoryRetention {
+        self.inner.edit_states.policy()
+    }
+
     /// Register an RGBA8 image under `path` so `ui.image(path, ...)` renders its
     /// actual pixels on both CPU and GPU backends.
     pub fn register_image(&mut self, path: &str, image: ImageData) {
@@ -3938,6 +4004,11 @@ impl<P: Program> App<P> {
             self.inner.last_root_hash = None;
             self.inner.pending_force.push(ROOT_ID);
         }
+    }
+    /// Whether hosts should refresh the view before using the tree for another action.
+    #[doc(hidden)]
+    pub fn needs_message_settle(&self) -> bool {
+        self.inner.settle_after_messages
     }
     /// Spawn a cooperative task stepped once per frame (before the view).
     pub fn spawn_task(
@@ -4713,7 +4784,7 @@ impl<P: Program> App<P> {
             }
             if !ui.edit_states.is_empty() {
                 let live = &ui.focusables;
-                ui.edit_states.retain(|id, _| live.contains(id));
+                ui.edit_states.sweep(live);
             }
             if let Some(range) = ui.ext.modal_focus.take() {
                 ui.focusables.truncate(range.end);
@@ -4815,7 +4886,8 @@ impl<P: Program> App<P> {
         let flow_children = attach_floating(d, root);
 
         let had_msgs = !pending.is_empty();
-        self.inner.settle = had_msgs || input.has_edge_events() || focus_requested_rebuild;
+        self.inner.settle = input.has_edge_events() || focus_requested_rebuild;
+        self.inner.settle_after_messages = had_msgs;
         for m in pending {
             self.update(m);
         }
@@ -4967,12 +5039,14 @@ impl<P: Program> App<P> {
         let refresh_effects_scene = !identical
             && damage.is_empty()
             && (!d.previous_shadows.is_empty()
-                || d.scene
-                    .iter()
-                    .any(|item| matches!(item, DisplayItem::PushClip { .. }))
+                || d.scene.iter().any(|item| match item {
+                    DisplayItem::PushClip { .. } => true,
+                    DisplayItem::Text(t) => t.bold || t.italic,
+                    _ => false,
+                })
                 || d.arena.as_slice().iter().any(|node| {
                     let style = d.styles.get(node.style);
-                    style.clip || style.shadow.is_some()
+                    style.clip || style.shadow.is_some() || style.text.bold || style.text.italic
                 }));
         if damage.is_empty()
             && !refresh_shaped_scene
@@ -5137,6 +5211,9 @@ impl<P: Program> App<P> {
         if let Some(sys) = d.text_cache.system().filter(|_| track_ink) {
             d.ink_damage.update(&d.scene, &d.interner, sys, &mut damage);
             snap(&mut damage.rects, 1.0, vp_rect);
+        } else if d.cpu_render && !has_shaped_text {
+            d.ink_damage
+                .update_bitmap(&d.scene, &d.interner, &mut damage);
         }
         (stats.damage_rects, stats.damage_area) = (damage.rects.len(), damage.bounds().area());
 
@@ -5936,7 +6013,8 @@ fn topmost_click_target(d: &AppInner, pt: Point) -> Option<NodeId> {
                 && (matches!(
                     node.kind,
                     Kind::Button | Kind::TextInput | Kind::Checkbox | Kind::Slider
-                ) || d.focusables.contains(&node.id))
+                ) || node.is_inline_link()
+                    || d.focusables.contains(&node.id))
             {
                 return Some(node.id);
             }

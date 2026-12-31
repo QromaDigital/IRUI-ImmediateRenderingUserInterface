@@ -1,0 +1,259 @@
+//! One app shared by bounded browser sessions. A transport feeds binary IRUE
+//! events or IRUR resync requests into `handle`, then drains `take_pending` for
+//! each connection. Full snapshots have an `IRUS` prefix followed by an IRUI
+//! patch. Ordinary updates are IRUI patches. IDs remain u64 end to end.
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use crate::ui::{AccessValue, App, FrameInput, Program};
+use irui_backend_web::{diff, liveview::*, session::SessionStore};
+use irui_core::{
+    core::*,
+    tree::{AccessRole, NodeSnapshot},
+};
+
+/// Rejected connection, input or scene operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebError {
+    /// The session is unknown, unauthorized, duplicated, or capacity is reached.
+    Session,
+    /// Invalid, oversized or unsupported input. No unchecked event is delivered.
+    Input(String),
+}
+impl fmt::Display for WebError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session => f.write_str("session unavailable or unauthorized"),
+            Self::Input(message) => write!(f, "invalid browser input: {message}"),
+        }
+    }
+}
+impl std::error::Error for WebError {}
+
+/// App driver for WebSocket or another binary transport. The transport owns
+/// origin validation, connection limits/timeouts, and its credential storage.
+pub struct WebApp<P: Program> {
+    app: App<P>,
+    sessions: SessionStore,
+    resync: BTreeSet<String>,
+    previous: Vec<NodeSnapshot>,
+    viewport: (f32, f32),
+}
+impl<P: Program> WebApp<P> {
+    /// Build the initial scene, with no redundant CPU framebuffer.
+    pub fn new(model: P::Model, viewport: Size, max_sessions: usize) -> Self {
+        let mut app = App::<P>::new(model, viewport);
+        app.set_cpu_render(false);
+        app.frame(&FrameInput::default());
+        let previous = app.arena_snapshot();
+        Self {
+            app,
+            sessions: SessionStore::new(max_sessions),
+            resync: BTreeSet::new(),
+            previous,
+            viewport: (viewport.w, viewport.h),
+        }
+    }
+
+    /// Read app state for diagnostics. Mutations should go through `update`.
+    pub fn app(&self) -> &App<P> {
+        &self.app
+    }
+
+    /// Run an application mutation, settle its view, and publish the difference.
+    pub fn update(&mut self, update: impl FnOnce(&mut App<P>)) {
+        update(&mut self.app);
+        self.app.frame(&FrameInput::default());
+        self.app.frame(&FrameInput::default());
+        self.publish();
+    }
+
+    /// Register one authorized client. Its first delivery is a full snapshot.
+    pub fn connect(&mut self, id: &str, token: &str) -> Result<(), WebError> {
+        if self.previous.len() > 4096 {
+            return Err(WebError::Input(
+                "scene exceeds 4096-node browser budget".into(),
+            ));
+        }
+        if id.len() > 256 || token.len() > 1024 || !self.sessions.create(id, token) {
+            return Err(WebError::Session);
+        }
+        self.resync.insert(id.into());
+        Ok(())
+    }
+
+    /// Remove a session and its pending queue.
+    pub fn disconnect(&mut self, id: &str, token: &str) -> Result<(), WebError> {
+        self.authorize(id, token)?;
+        self.sessions.remove(id);
+        self.resync.remove(id);
+        Ok(())
+    }
+
+    fn authorize(&mut self, id: &str, token: &str) -> Result<(), WebError> {
+        self.sessions
+            .get_authorized(id, token)
+            .map(|_| ())
+            .ok_or(WebError::Session)
+    }
+
+    /// Handle a resync request or up to 64 input events. Invalid node IDs, roles,
+    /// disabled controls, non-finite slider values and oversized input are errors.
+    pub fn handle(&mut self, id: &str, token: &str, bytes: &[u8]) -> Result<(), WebError> {
+        self.authorize(id, token)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(WebError::Input("message exceeds 1 MiB".into()));
+        }
+        if bytes.starts_with(b"IRUR") {
+            decode_resync_request(bytes).map_err(|error| WebError::Input(error.to_string()))?;
+            self.resync.insert(id.into());
+            return Ok(());
+        }
+        let events = decode_events(bytes).map_err(|error| WebError::Input(error.to_string()))?;
+        if events.len() > 64 {
+            return Err(WebError::Input("event batch exceeds 64 steps".into()));
+        }
+        // Validate the whole batch against the current tree before delivering input.
+        for event in &events {
+            self.frame_input(event)?;
+        }
+        for event in events {
+            let input = self.frame_input(&event)?;
+            if let ClientEvent::Key {
+                node: Some(node), ..
+            } = event
+            {
+                self.app.set_focus_by_id(Some(node));
+            }
+            self.app.frame(&input);
+            self.app.frame(&FrameInput::default());
+        }
+        self.publish();
+        Ok(())
+    }
+
+    fn frame_input(&self, event: &ClientEvent) -> Result<FrameInput, WebError> {
+        let nodes = self.app.accessibility_tree();
+        let target = event
+            .node_id()
+            .and_then(|id| nodes.iter().find(|node| node.id == id && !node.disabled));
+        if event.node_id().is_some() && target.is_none() {
+            return Err(WebError::Input("control is absent or disabled".into()));
+        }
+        let mut input = FrameInput::default();
+        match event {
+            ClientEvent::Click { id } if target.is_some_and(|node| node.role.is_clickable()) => {
+                input.access_click = Some(*id)
+            }
+            ClientEvent::Input { id, value }
+                if target.is_some_and(|node| node.role == AccessRole::TextInput) =>
+            {
+                input.access_value = Some((*id, AccessValue::Text(value.clone())))
+            }
+            ClientEvent::Toggle { id, checked }
+                if target.is_some_and(|node| {
+                    matches!(node.role, AccessRole::CheckBox | AccessRole::Switch)
+                }) =>
+            {
+                if target.and_then(|node| node.checked) != Some(*checked) {
+                    input.access_click = Some(*id);
+                }
+            }
+            ClientEvent::Slider { id, value }
+                if value.is_finite()
+                    && target.is_some_and(|node| {
+                        node.role == AccessRole::Slider && node.value.is_some()
+                    }) =>
+            {
+                let (minimum, maximum, _) = target
+                    .and_then(|node| node.value_range)
+                    .unwrap_or((0.0, 1.0, 0.01));
+                input.access_value = Some((*id, AccessValue::Number(value.clamp(minimum, maximum))))
+            }
+            ClientEvent::Key { key, .. } if target.is_none_or(|node| node.focusable) => {
+                input.key = Some(match key {
+                    ClientKey::Left => KeyAction::Left,
+                    ClientKey::Right => KeyAction::Right,
+                    ClientKey::Home => KeyAction::Home,
+                    ClientKey::End => KeyAction::End,
+                    ClientKey::Delete => KeyAction::Delete,
+                    ClientKey::Backspace => {
+                        input.backspace = true;
+                        return Ok(input);
+                    }
+                    ClientKey::Enter => KeyAction::Enter,
+                    ClientKey::Tab => KeyAction::Tab,
+                    ClientKey::BackTab => KeyAction::BackTab,
+                    ClientKey::Space => KeyAction::Space,
+                    ClientKey::PageUp => KeyAction::PageUp,
+                    ClientKey::PageDown => KeyAction::PageDown,
+                    ClientKey::Up => KeyAction::Up,
+                    ClientKey::Down => KeyAction::Down,
+                    ClientKey::Escape => KeyAction::Escape,
+                });
+            }
+            _ => {
+                return Err(WebError::Input(
+                    "event is unsupported by this control".into(),
+                ))
+            }
+        }
+        Ok(input)
+    }
+
+    fn publish(&mut self) {
+        let next = self.app.arena_snapshot();
+        let patch = diff(
+            &self.previous,
+            &next,
+            (self.app.viewport.w, self.app.viewport.h),
+        );
+        if !patch.is_empty() || self.viewport != (self.app.viewport.w, self.app.viewport.h) {
+            for (id, _) in self.sessions.broadcast(&patch) {
+                self.resync.insert(id);
+            }
+        }
+        self.previous = next;
+        self.viewport = (self.app.viewport.w, self.app.viewport.h);
+    }
+
+    /// Drain one client's coalesced update. A slow client's budget overflow
+    /// becomes a full snapshot rather than dropping required removals.
+    pub fn take_pending(&mut self, id: &str, token: &str) -> Result<Option<Vec<u8>>, WebError> {
+        self.authorize(id, token)?;
+        if self.previous.len() > 4096
+            || self
+                .previous
+                .iter()
+                .any(|node| node.text.len() > 1024 * 1024)
+        {
+            return Err(WebError::Input(
+                "scene exceeds the browser decoding budget".into(),
+            ));
+        }
+        let session = self
+            .sessions
+            .get_authorized(id, token)
+            .ok_or(WebError::Session)?;
+        if self.resync.remove(id) {
+            session.take_pending();
+            let seq = session.next_seq;
+            session.next_seq = seq.wrapping_add(1);
+            let patch = diff(
+                &[],
+                &self.previous,
+                (self.app.viewport.w, self.app.viewport.h),
+            )
+            .with_seq(seq);
+            let mut bytes = b"IRUS".to_vec();
+            bytes.extend(patch.encode());
+            if bytes.len() > 4 * 1024 * 1024 {
+                return Err(WebError::Input("snapshot exceeds 4 MiB".into()));
+            }
+            Ok(Some(bytes))
+        } else {
+            Ok(session.take_pending().map(|patch| patch.encode()))
+        }
+    }
+}

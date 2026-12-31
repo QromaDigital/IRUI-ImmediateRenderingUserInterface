@@ -45,6 +45,19 @@ snapshots of the default bitmap text are identical on every OS; with system
 fonts, snapshot the accessibility tree and layout instead of pixels.
 [tests/snapshots.rs](tests/snapshots.rs) runs on every CI platform.
 
+## LiveView browser integration
+
+`node --test crates/irui-backend-web/js/irui_wire.test.mjs` checks the browser
+codec, u64 precision, bounded decoding, sequence/cycle rejection and reconnect
+handling. `cargo test --locked -p irui-frontends --features web` covers session
+authorization, shared input, slow-client resync and viewport changes.
+
+For the real WebSocket flow, install Playwright and Chromium, then run
+`python -m unittest discover -s examples/liveview_counter -p test_socket.py -v`.
+It builds the example and checks two browser clients, text/checkbox/slider
+input, IME composition, reconnect, keyboard actions and style projection.
+The Linux LiveView job runs this separately from headless Rust tests.
+
 ## GPU and window smoke runs
 
 Run `cargo run --locked --release --features window,shaped-text --example gpu_smoke`

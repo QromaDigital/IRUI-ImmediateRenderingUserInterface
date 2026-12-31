@@ -10,6 +10,34 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   overlays, trace real memo dependencies, record opt-in input and run watched
   asset reload callbacks. Disabled tools add no polling or animation deadlines.
 
+- `irui::web::WebApp` connects normalized browser events to a shared app with
+  authorized, bounded session queues and full-snapshot recovery for slow clients.
+- LiveView's browser client decodes binary patches, forwards input, and performs
+  reconnect/resync handshakes while preserving focus, selection and IME text.
+- Wire v3 carries text styles; Rust and browser projectors emit alignment,
+  emphasis, decoration, wrapping, line-height and overflow CSS. v1/v2 still decode.
+- A same-origin WebSocket example and real Chromium regression cover shared
+  input, reconnect, keyboard activation, composition and text styling.
+
+### Fixed
+
+- Rich labels apply all span emphasis/decorations, wrap across styled runs and
+  explicit newlines, and expose inline links as keyboard-operable Link nodes.
+  `rich_label_wrapped` accepts an explicit width for nested layouts.
+- CPU and GPU scene text now renders synthetic bold and oblique emphasis with
+  unchanged text advances. `TextItem` literals must add `bold` and `italic`
+  (both false for normal text). Styling participates in ink-damage invalidation.
+
+
+- Tri-state checkboxes export the CheckBox role and mixed state to AccessKit
+  and automation. Numeric drag controls export their actual range and step;
+  native accessibility increment, decrement and set-value actions update them.
+- `App::set_edit_history_retention` connects `HiddenEditCache` to text fields.
+  The default still drops hidden field state; `KeepFrames` and `KeepAlways`
+  preserve cursor and undo state when a field with a stable key returns.
+- `AccessNode` adds `checked_mixed` and `value_range`; manual struct literals
+  must supply these fields (`false` and `None` for non-applicable nodes).
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

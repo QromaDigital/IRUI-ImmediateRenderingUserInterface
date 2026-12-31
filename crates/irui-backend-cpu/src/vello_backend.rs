@@ -134,6 +134,8 @@ mod tests {
                 text: inr.get_or_intern("hi"),
                 size: 14.0,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             }),
         ];
         let mut dev = VelloCpuDevice::new(40, 20);

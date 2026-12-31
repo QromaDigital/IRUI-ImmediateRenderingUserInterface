@@ -65,15 +65,64 @@ fn rounded_box_sdf(p: vec2<f32>, rect: vec4<f32>, radius: f32) -> f32 {
 }
 
 @vertex fn vs(v: Vi) -> Vo {
-    let p = v.r.xy + v.c * v.r.zw;
+    var p = v.r.xy + v.c * v.r.zw;
+    let text_kind = abs(v.rk.y);
+    if text_kind > 0.5 && text_kind < 1.5 {
+        p.x += v.c.x * v.rk.x;
+        if text_kind > 1.125 {
+            p.x += (1.0 - v.c.y) * v.r.w * 0.2;
+        }
+    }
     let ndc = vec4<f32>(p.x / u.vp.x * 2.0 - 1.0, 1.0 - p.y / u.vp.y * 2.0, 0.0, 1.0);
     return Vo(ndc, mix(v.uv.xy, v.uv.zw, v.c), v.col, v.r, v.rk, p, v.uv);
 }
 
+fn glyph_coverage(f: Vo, x: f32) -> f32 {
+    if x < 0.0 || x > f.r.z {
+        return 0.0;
+    }
+    if f.rk.y < 0.0 {
+        let y = f.fp.y - f.r.y;
+        let edge = min(min(x, f.r.z - x), min(y, f.r.w - y));
+        return 1.0 - smoothstep(0.5, 1.5, edge);
+    }
+    let uv = vec2<f32>(mix(f.param.x, f.param.z, x / f.r.z), f.uv.y);
+    // Filter within this glyph's texels; adjacent atlas entries aren't coverage
+    // for either copy of the mask.
+    let half_texel = 0.5 / vec2<f32>(textureDimensions(atlas));
+    return textureSampleLevel(atlas, samp, clamp(uv, f.param.xy + half_texel, f.param.zw - half_texel), 0.0).r;
+}
+
 @fragment fn fs(f: Vo) -> @location(0) vec4<f32> {
     let kind = f.rk.y;
-    if kind > 0.5 && kind < 1.5 {
-        return vec4<f32>(f.col.rgb, f.col.a * textureSampleLevel(atlas, samp, f.uv, 0.0).r);
+    if abs(kind) > 0.5 && abs(kind) < 1.5 {
+        if kind == 1.0 && f.rk.x == 0.0 {
+            return vec4<f32>(f.col.rgb, f.col.a * textureSampleLevel(atlas, samp, f.uv, 0.0).r);
+        }
+        var x = f.fp.x - f.r.x;
+        if abs(kind) > 1.125 {
+            x -= (f.r.y + f.r.w - f.fp.y) * 0.2;
+        }
+        var coverage = glyph_coverage(f, x);
+        if f.rk.x > 0.0 {
+            let lo = max(x - f.rk.x, 0.0);
+            let hi = min(x, f.r.z);
+            if lo <= hi {
+                coverage = max(glyph_coverage(f, lo), glyph_coverage(f, hi));
+                if kind > 0.0 {
+                    // Between texel centers, a filtered mask is linear or nearest.
+                    // The maximum lies at an endpoint or a center in the interval.
+                    let count = round((f.param.z - f.param.x) * f32(textureDimensions(atlas).x));
+                    let step = f.r.z / max(count, 1.0);
+                    var center = ceil(lo / step - 0.5) + 0.5;
+                    while center * step < hi && coverage < 1.0 {
+                        coverage = max(coverage, glyph_coverage(f, center * step));
+                        center += 1.0;
+                    }
+                }
+            }
+        }
+        return vec4<f32>(f.col.rgb, f.col.a * coverage);
     }
     if kind >= 1.5 && kind < 2.5 {
         let a = f.param.xy;
@@ -517,12 +566,12 @@ fn emit_bitmap_fallback(
     ch: char,
     x: f32,
     y: f32,
-    size: f32,
+    t: &TextItem,
     lh: f32,
     text_rgba: [f32; 4],
     bsize: [u32; 2],
 ) {
-    let adv = char_advance(ch, size);
+    let adv = char_advance(ch, t.size);
     if ch == ' ' {
         return;
     }
@@ -539,6 +588,16 @@ fn emit_bitmap_fallback(
             text_rgba,
             0.0,
             1.0,
+        );
+    } else if t.bold || t.italic {
+        push_quad_rgba(
+            insts,
+            Rect::new(x, y, adv * 0.8, lh),
+            [0.0; 2],
+            [0.0; 2],
+            text_rgba,
+            0.0,
+            -1.0,
         );
     } else {
         for br in border_rects(Rect::new(x, y, adv * 0.8, lh)) {
@@ -588,7 +647,7 @@ fn emit_char_text(
             x += ag.advance;
             continue;
         }
-        emit_bitmap_fallback(insts, ch, x, t.origin.y, t.size, lh, text_rgba, bsize);
+        emit_bitmap_fallback(insts, ch, x, t.origin.y, t, lh, text_rgba, bsize);
         x += char_advance(ch, t.size);
     }
 }
@@ -672,7 +731,23 @@ fn build_instances_with_text(
                 push_line(insts, *a, *b, *width, *color, lin);
             }
             DisplayItem::Text(t) => {
+                let first = insts.len();
                 emit_text(t, inr.resolve(t.text), insts);
+                if t.bold || t.italic {
+                    for glyph in &mut insts[first..] {
+                        let kind = glyph.radius_kind[1];
+                        // Signed kinds distinguish atlas glyphs from placeholders;
+                        // the fractional part selects oblique geometry.
+                        glyph.radius_kind = [
+                            if t.bold {
+                                (t.size * 0.04).max(1.0)
+                            } else {
+                                0.0
+                            },
+                            if t.italic { kind * 1.25 } else { kind },
+                        ];
+                    }
+                }
             }
             DisplayItem::Image {
                 rect,
@@ -1968,6 +2043,78 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "shaped-text")]
+    #[test]
+    fn bold_covers_the_gap_between_narrow_glyph_samples() {
+        struct Narrow;
+        impl TextSystem for Narrow {
+            fn measure(&self, _: &str, _: f32) -> Size {
+                Size::new(3.0, 50.0)
+            }
+            fn glyph(&self, _: char, _: f32) -> Option<GlyphImage> {
+                Some(GlyphImage {
+                    width: 1,
+                    height: 5,
+                    left: 0,
+                    top: 45,
+                    advance: 3.0,
+                    alpha: vec![255; 5],
+                })
+            }
+        }
+        let Some(mut gpu) = test_offscreen(32, 32) else {
+            return;
+        };
+        gpu.set_clear_color(Color::BLACK);
+        gpu.set_dynamic_text_system(std::rc::Rc::new(Narrow));
+        let mut inr = Interner::new();
+        let t = TextItem {
+            origin: Point::new(4.0, 4.0),
+            text: inr.get_or_intern("I"),
+            size: 50.0,
+            color: Color::WHITE.with_alpha(128),
+            bold: true,
+            italic: false,
+        };
+        gpu.draw(&[], &[DisplayItem::Text(t)], &inr);
+        let rgba = gpu.read_offscreen().unwrap().2;
+        let red = |x: usize| rgba[(5 * 32 + x) * 4];
+        assert!(red(4) > 0);
+        assert_eq!(red(5), red(4));
+        assert_eq!(red(6), red(4));
+        assert_eq!(red(7), 0);
+    }
+
+    #[test]
+    fn bold_glyph_does_not_blend_text_opacity_twice() {
+        let Some(mut gpu) = test_offscreen(64, 64) else {
+            return;
+        };
+        gpu.set_clear_color(Color::BLACK);
+        let mut inr = Interner::new();
+        let mut t = TextItem {
+            origin: Point::new(4.0, 4.0),
+            text: inr.get_or_intern("T"),
+            size: 36.0,
+            color: Color::WHITE.with_alpha(128),
+            bold: false,
+            italic: false,
+        };
+        let mut render = |text| {
+            gpu.draw(&[], &[DisplayItem::Text(text)], &inr);
+            gpu.read_offscreen().unwrap().2
+        };
+        let plain = render(t);
+        t.bold = true;
+        let bold = render(t);
+        let max_red = |rgba: &[u8]| rgba.as_chunks::<4>().0.iter().map(|p| p[0]).max().unwrap();
+        assert_eq!(max_red(&bold), max_red(&plain));
+        // A pixel in the top bar, just past the original quad's right edge.
+        let overhang = (6 * 64 + 23) * 4;
+        assert_eq!(plain[overhang], 0);
+        assert!(bold[overhang] > 0);
+    }
+
     #[test]
     fn offscreen_damage_scissor_matches_full_redraw() {
         let Some(mut gpu) = test_offscreen(64, 48) else {
@@ -2145,6 +2292,8 @@ mod tests {
                 text: inr.get_or_intern("hi"),
                 size: 14.0,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             }),
         ];
         let mut insts = Vec::new();
@@ -2211,6 +2360,8 @@ mod tests {
                 text: s,
                 size: 12.0,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             })
         };
         let (small, large) = (
@@ -2394,5 +2545,32 @@ mod tests {
         gpu.draw(&[], &faded, &inr);
         let (_, _, pixels) = gpu.read_offscreen().unwrap();
         assert!(pixels[i + 1] > 20 && pixels[i + 1] < bg.g);
+    }
+    #[test]
+    fn emphasis_reaches_the_gpu_shader_and_changes_readback() {
+        let Some(mut gpu) = test_offscreen(160, 50) else {
+            return;
+        };
+        let mut interner = Interner::new();
+        let text = interner.get_or_intern("Emphasis");
+        let render = |gpu: &mut WgpuRenderer, bold, italic| {
+            gpu.draw(
+                &[],
+                &[DisplayItem::Text(TextItem {
+                    origin: Point::new(4.0, 4.0),
+                    text,
+                    size: 20.0,
+                    color: Color::WHITE,
+                    bold,
+                    italic,
+                })],
+                &interner,
+            );
+            gpu.read_offscreen().unwrap().2
+        };
+        let plain = render(&mut gpu, false, false);
+        assert_ne!(plain, render(&mut gpu, true, false));
+        assert_ne!(plain, render(&mut gpu, false, true));
+        assert_ne!(plain, render(&mut gpu, true, true));
     }
 }

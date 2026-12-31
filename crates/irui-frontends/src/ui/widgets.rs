@@ -559,7 +559,8 @@ fn number_step(step: f64) -> f64 {
     }
 }
 
-/// `value` snapped to the `step` grid anchored at `lo`, clamped to `lo..=hi`.
+/// Snap `value` to the `step` grid anchored at `lo` (or zero if unbounded),
+/// clamped to `lo..=hi`.
 fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
     if !value.is_finite() {
         return if lo.is_finite() {
@@ -572,7 +573,8 @@ fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
         return value.max(lo).min(hi);
     }
     let origin = if lo.is_finite() { lo } else { 0.0 };
-    let snapped = origin + ((value - origin) / number_step(step)).round() * number_step(step);
+    let step = number_step(step);
+    let snapped = origin + ((value - origin) / step).round() * step;
     // Overflow in the grid calculation must not turn finite input infinite.
     // Not `clamp`, which panics on a reversed or NaN range.
     (if snapped.is_finite() { snapped } else { value })

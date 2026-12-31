@@ -426,9 +426,7 @@ impl Win32Host {
     }
 
     /// Report this host's focused projected control on the owning UI thread.
-    /// Call after a native focus change and pass the result to the app's
-    /// `set_focus_by_id` or `clear_keyboard_focus`. No focus, foreign windows,
-    /// and unmapped HWNDs return `None`.
+    /// No focus, foreign windows, and unmapped HWNDs return `None`.
     pub fn focused_node(&self) -> Option<NodeId> {
         // SAFETY: GetFocus queries the calling thread's focused window.
         let h = unsafe { GetFocus() };
@@ -864,11 +862,7 @@ impl<P: Program> Win32App<P> {
         let focus = host.focused_node();
         let focus_changed = core::mem::replace(&mut self.native_focus, focus) != focus;
         if focus_changed {
-            // Some native controls, such as default buttons, are outside the app focus ring.
-            self.app.clear_keyboard_focus();
-            if let Some(id) = focus {
-                self.app.set_focus_by_id(Some(id));
-            }
+            self.app.queue_native_focus(focus);
         }
         if resized {
             self.sync_size();

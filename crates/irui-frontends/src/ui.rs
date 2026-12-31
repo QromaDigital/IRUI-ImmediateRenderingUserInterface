@@ -3664,6 +3664,7 @@ struct AppInner {
     next_shadows: Vec<DisplayItem>,
     context: Option<Box<dyn Any + Send>>,
     focus: Option<NodeId>,
+    pending_native_focus: Option<Option<NodeId>>,
     focusables: Vec<NodeId>,
     memo: MemoCache,
     loc_counts: FastMap<(NodeId, u64, u8), u32>,
@@ -4065,6 +4066,13 @@ impl<P: Program> App<P> {
     pub fn clear_keyboard_focus(&mut self) {
         self.inner.focus = None;
         self.inner.ext.suppress_autofocus = true;
+    }
+    /// Apply native keyboard focus in the next frame so widgets can observe
+    /// the transition from the previous focus. A missing or non-focusable
+    /// target clears focus and suppresses automatic text field focus.
+    #[doc(hidden)]
+    pub fn queue_native_focus(&mut self, target: Option<NodeId>) {
+        self.inner.pending_native_focus = Some(target);
     }
     /// Store a typed ambient context readable via `Ui::context::<T>()`.
     pub fn set_context<T: Any + Send + 'static>(&mut self, ctx: T) {
@@ -4783,6 +4791,10 @@ impl<P: Program> App<P> {
         let click_winner = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
             (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
         });
+        let native_focus = d
+            .pending_native_focus
+            .take()
+            .map(|target| target.filter(|id| d.focusables.contains(id)));
         let (pending, forced, lazy_node_delta, focus_requested_rebuild) = {
             let mut ui = Ui::new_inner(
                 &mut d.arena,
@@ -4829,6 +4841,13 @@ impl<P: Program> App<P> {
             ui.viewport = Some(self.viewport);
             ui.scale_factor = d.scale;
             ui.ext = std::mem::take(&mut d.ext);
+            if let Some(target) = native_focus {
+                // Ui has already captured the previous focus for widget responses.
+                *ui.focus = target;
+                ui.focus_target = target;
+                // A widget that accepts the target can re-enable autofocus.
+                ui.ext.suppress_autofocus = true;
+            }
             ui.ext.floating.clear();
             ui.ext.passive_focusables.clear();
             ui.ext.previous_modal = ui.ext.modal.take();
@@ -7426,6 +7445,67 @@ mod tests {
         h.app.set_focus_by_id(Some(second));
         h.frame(&FrameInput::default());
         assert_eq!(h.focused_access().map(|n| n.id), Some(second));
+    }
+
+    #[test]
+    fn native_focus_reports_text_edit_transitions() {
+        use crate::widget::TextEdit;
+
+        #[derive(Default)]
+        struct Model {
+            text: [String; 2],
+            gained: [u32; 2],
+            lost: [u32; 2],
+        }
+
+        struct Fields;
+        impl Program for Fields {
+            type Model = Model;
+            type Msg = ();
+
+            fn update(_: &mut Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+
+            fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+                for (i, label) in ["First", "Second"].into_iter().enumerate() {
+                    let response =
+                        ui.add(TextEdit::singleline(&mut model.text[i]).hint_text(label));
+                    model.gained[i] += u32::from(response.gained_focus());
+                    model.lost[i] += u32::from(response.lost_focus());
+                }
+                ui.button("Done");
+            }
+        }
+
+        let mut h = TestHarness::<Fields>::new(Model::default(), Size::new(240.0, 120.0));
+        assert_eq!(h.focused_access().unwrap().label, "First");
+        let nodes = h.access_nodes();
+        let id = |label| nodes.iter().find(|n| n.label == label).unwrap().id;
+        h.app.model.gained = [0, 0];
+
+        // Moving between editors reports both edges in the same frame.
+        h.app.queue_native_focus(Some(id("Second")));
+        h.frame(&FrameInput::default());
+        assert_eq!(h.focused_access().unwrap().id, id("Second"));
+        assert_eq!(h.app.model.gained, [0, 1]);
+        assert_eq!(h.app.model.lost, [1, 0]);
+
+        // A native button outside the app focus ring clears the editor's focus.
+        h.app.queue_native_focus(Some(id("Done")));
+        h.frame(&FrameInput::default());
+        assert!(h.focused_access().is_none());
+        assert_eq!(h.app.model.lost, [1, 1]);
+
+        h.app.queue_native_focus(Some(id("First")));
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.gained, [1, 1]);
+        h.app.queue_native_focus(None);
+        h.frame(&FrameInput::default());
+        h.frame(&FrameInput::default());
+        assert!(h.focused_access().is_none());
+        assert_eq!(h.app.model.gained, [1, 1]);
+        assert_eq!(h.app.model.lost, [2, 1]);
     }
 
     #[test]

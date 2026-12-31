@@ -256,6 +256,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `NodeGraph`, `SignaturePad`, `parse_markdown` (`MarkdownBlock`), and
   `matches_css_selector`.
 
+- Bare-metal `screen::Ui` widgets (`P41`): `radio`, `tabs`, and `banner`.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

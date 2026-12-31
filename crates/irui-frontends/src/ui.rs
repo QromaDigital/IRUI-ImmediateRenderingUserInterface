@@ -151,7 +151,7 @@ fn visible_rows(total: usize, start: f64, end: f64) -> std::ops::Range<usize> {
 }
 
 /// Everything the platform reports for one frame: pointer, keys, text and assistive-technology actions. `Default` is an idle frame.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrameInput {
     /// Pointer position, or `None` when the pointer is outside the window.
     pub mouse: Option<Point>,

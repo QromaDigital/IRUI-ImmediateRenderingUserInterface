@@ -209,7 +209,7 @@ fn inspector_ignores_a_clipped_label_over_a_visible_label() {
 }
 
 #[test]
-fn recording_preserves_native_clicks_and_scroll_position_and_reports_omissions() {
+fn recording_preserves_native_clicks_scroll_and_modified_commands() {
     let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
     app.enable_devtools().is_recording = true;
     app.frame(&FrameInput::default());
@@ -242,14 +242,14 @@ fn recording_preserves_native_clicks_and_scroll_position_and_reports_omissions()
         ..Default::default()
     });
     let tools = app.devtools().unwrap();
-    assert_eq!(
-        tools.recorder.steps(),
-        &[
-            RecordedStep::AccessClick { id },
-            RecordedStep::Hover { x: 10.0, y: 12.0 },
-            RecordedStep::Scroll { dx: 0.0, dy: 20.0 },
-        ]
-    );
+    assert_eq!(tools.recorder.len(), 4);
+    let frames: Vec<_> = tools.recorder.steps()[1..]
+        .iter()
+        .map(|step| step.native_input().unwrap())
+        .collect();
+    assert_eq!(frames[0].command, Some(EditCommand::SelectAll));
+    assert!(frames[1].mods.shift);
+    assert_eq!(frames[2].scroll_y, 20.0);
     assert_eq!(
         tools.recorder.steps()[0]
             .native_input()
@@ -257,11 +257,11 @@ fn recording_preserves_native_clicks_and_scroll_position_and_reports_omissions()
             .access_click,
         Some(id)
     );
-    assert_eq!(tools.errors.len(), 2);
+    assert!(tools.errors.is_empty());
 }
 
 #[test]
-fn recording_reports_pointer_gestures_and_repeated_keys_without_fabricating_input() {
+fn recording_preserves_pointer_gestures_and_repeated_keys() {
     let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
     app.enable_devtools().is_recording = true;
     for (x, click_edge, mouse_down) in [
@@ -277,7 +277,7 @@ fn recording_reports_pointer_gestures_and_repeated_keys_without_fabricating_inpu
             ..Default::default()
         });
     }
-    assert_eq!(app.devtools().unwrap().errors.len(), 1);
+    assert!(app.devtools().unwrap().errors.is_empty());
     app.frame(&FrameInput {
         right_click: true,
         middle_click: true,
@@ -296,17 +296,17 @@ fn recording_reports_pointer_gestures_and_repeated_keys_without_fabricating_inpu
         ..Default::default()
     });
     let tools = app.devtools().unwrap();
-    assert_eq!(tools.errors.len(), 4);
-    assert_eq!(tools.recorder.steps().len(), 2);
+    assert!(tools.errors.is_empty());
+    assert_eq!(tools.recorder.steps().len(), 7);
     assert!(tools
         .recorder
         .steps()
         .iter()
-        .all(|step| matches!(step, RecordedStep::Click { .. })));
+        .all(|step| matches!(step, RecordedStep::Frame { .. })));
 }
 
 #[test]
-fn recording_reports_function_keys_released_clicks_and_combined_frames() {
+fn recording_preserves_function_keys_released_clicks_and_combined_frames() {
     let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
     app.enable_devtools().is_recording = true;
     app.frame(&FrameInput::default());
@@ -345,11 +345,18 @@ fn recording_reports_function_keys_released_clicks_and_combined_frames() {
     });
     assert_eq!(app.model, 1);
     let tools = app.devtools().unwrap();
-    assert!(tools.recorder.is_empty());
-    assert_eq!(tools.errors.len(), 3);
-    assert!(tools.errors[0].contains("F5"));
-    assert!(tools.errors[1].contains("released"));
-    assert!(tools.errors[2].contains("combined"));
+    assert_eq!(tools.recorder.len(), 3);
+    assert!(tools.errors.is_empty());
+    let frames: Vec<_> = tools
+        .recorder
+        .steps()
+        .iter()
+        .map(|step| step.native_input().unwrap())
+        .collect();
+    assert_eq!(frames[0].function_key, Some(5));
+    assert!(frames[1].click_edge && !frames[1].mouse_down);
+    assert_eq!(frames[2].access_click, Some(id));
+    assert_eq!(frames[2].text, "mixed");
 }
 
 #[test]

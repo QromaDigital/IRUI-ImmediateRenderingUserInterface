@@ -324,6 +324,9 @@ impl DevTools {
     }
 
     pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput, inspecting: bool) {
+        if inspecting {
+            return;
+        }
         if self.is_recording {
             use crate::recorder::RecordedStep;
             let application_function_key = input.function_key.filter(|key| !matches!(key, 11 | 12));
@@ -345,6 +348,48 @@ impl DevTools {
                 input.paste.is_some(),
                 scroll,
             ];
+            let exact = actions.into_iter().filter(|present| *present).count() > 1
+                || input.mouse.is_some()
+                || input.mouse_down
+                || self.recorded_press.is_some()
+                || input.right_click
+                || input.middle_click
+                || input.click_edge
+                || input.click_count > 1
+                || input.key_repeat
+                || input.mods != Default::default()
+                || input.shortcut_mods != Default::default()
+                || input.command.is_some()
+                || input.shortcut_key.is_some()
+                || application_function_key.is_some()
+                || input.ime_composition.is_some()
+                || input.ime_cursor.is_some();
+            if exact {
+                if self.recorder.len() >= 4096 {
+                    self.is_recording = false;
+                    self.error("session recording reached its 4096 step limit; export or clear it before resuming".into());
+                    return;
+                }
+                let finite = input
+                    .mouse
+                    .is_none_or(|point| point.x.is_finite() && point.y.is_finite())
+                    && input.scroll_x.is_finite()
+                    && input.scroll_y.is_finite()
+                    && !matches!(input.access_value,Some((_,crate::ui::AccessValue::Number(value))) if !value.is_finite());
+                if !finite {
+                    self.error("session recording rejected a non-finite input frame".into());
+                    return;
+                }
+                let mut frame = input.clone();
+                if frame.function_key.is_some_and(|key| matches!(key, 11 | 12)) {
+                    frame.function_key = None;
+                }
+                self.recorded_press = frame.mouse_down.then_some((frame.mouse, false));
+                self.recorder.record(RecordedStep::Frame {
+                    input: Box::new(frame),
+                });
+                return;
+            }
             if let Some(key) = application_function_key {
                 self.error(format!(
                     "session recording omitted application function key F{key}"

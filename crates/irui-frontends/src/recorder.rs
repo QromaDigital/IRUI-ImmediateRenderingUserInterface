@@ -9,10 +9,19 @@
 use crate::ui::{AccessValue, FrameInput};
 use irui_core::core::NodeId;
 use std::fmt::Write as _;
+mod frame;
+#[cfg(feature = "automation")]
+pub use frame::decode_frame;
+use frame::{rust_frame, write_frame_json};
 
 /// One recorded user or automation step.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordedStep {
+    /// Exact effective application input, retaining simultaneous actions.
+    Frame {
+        /// One frame, including pointer state, modifiers, IME and shortcuts.
+        input: Box<FrameInput>,
+    },
     /// Primary click at logical coordinates, with optional target label comment.
     Click {
         /// Horizontal logical coordinate.
@@ -80,6 +89,7 @@ impl RecordedStep {
     pub fn native_input(&self) -> Option<FrameInput> {
         let mut input = FrameInput::default();
         match self {
+            Self::Frame { input } => return Some((**input).clone()),
             Self::AccessClick { id } => input.access_click = Some(*id),
             Self::AccessValue { id, value } => input.access_value = Some((*id, value.clone())),
             _ => return None,
@@ -163,6 +173,7 @@ impl SessionRecorder {
                 out.push(',');
             }
             match step {
+                RecordedStep::Frame { input } => write_frame_json(&mut out, input),
                 RecordedStep::AccessClick { .. } | RecordedStep::AccessValue { .. } => {
                     step.write_native_json(&mut out);
                 }
@@ -233,6 +244,9 @@ impl SessionRecorder {
         let mut pointer = (0.0, 0.0);
         for step in &self.steps {
             match step {
+                RecordedStep::Frame { input } => {
+                    let _ = writeln!(out, "    harness.frame(&{});", rust_frame(input));
+                }
                 RecordedStep::AccessClick { id } => {
                     let _ = writeln!(out, "    harness.frame(&irui::FrameInput {{ access_click: Some({id}), ..Default::default() }});");
                 }
@@ -300,6 +314,11 @@ impl SessionRecorder {
         let mut out = String::from("steps:\n");
         for step in &self.steps {
             match step {
+                RecordedStep::Frame { input } => {
+                    let mut json = String::new();
+                    write_frame_json(&mut json, input);
+                    let _ = writeln!(out, "  - input_frame: '{}'", json.replace('\'', "''"));
+                }
                 RecordedStep::AccessClick { .. } | RecordedStep::AccessValue { .. } => {
                     out.push_str("  - ");
                     step.write_native_json(&mut out);

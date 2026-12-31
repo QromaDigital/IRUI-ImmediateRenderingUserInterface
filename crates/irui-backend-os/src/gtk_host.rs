@@ -45,6 +45,10 @@ mod ffi {
         pub fn gtk_window_destroy(w: Widget);
         #[cfg(test)]
         pub fn gtk_window_close(w: Widget);
+        pub fn gtk_overlay_new() -> Widget;
+        pub fn gtk_overlay_add_overlay(o: Widget, child: Widget);
+        pub fn gtk_overlay_set_measure_overlay(o: Widget, child: Widget, measure: c_int);
+        pub fn gtk_overlay_set_clip_overlay(o: Widget, child: Widget, clip: c_int);
         pub fn gtk_fixed_new() -> Widget;
         pub fn gtk_fixed_put(f: Widget, w: Widget, x: c_double, y: c_double);
         pub fn gtk_fixed_move(f: Widget, w: Widget, x: c_double, y: c_double);
@@ -57,6 +61,7 @@ mod ffi {
         pub fn gtk_check_button_set_label(b: Widget, t: *const c_char);
         pub fn gtk_check_button_set_active(b: Widget, a: c_int);
         pub fn gtk_entry_new() -> Widget;
+        pub fn gtk_entry_set_visibility(e: Widget, visible: c_int);
         pub fn gtk_editable_set_text(e: Widget, t: *const c_char);
         pub fn gtk_editable_get_text(e: Widget) -> *const c_char;
         pub fn gtk_scale_new(o: c_int, adj: *mut c_void) -> Widget;
@@ -161,16 +166,36 @@ fn with_input<T>(w: Widget, f: impl FnOnce(&mut ControlEvents) -> Option<T>) -> 
     (!root.is_null()).then(|| INPUT.with(|m| f(m.borrow_mut().get_mut(&(root as usize))?)))?
 }
 
-macro_rules! gtk_cb {
-    ($($name:ident => $method:ident;)*) => {$(
-        unsafe extern "C" fn $name(w: Widget, _: *mut c_void) {
-            if SUPPRESS.with(|s| s.get() == 0) {
-                with_input(w, |i| { i.$method(w as usize); Some(()) });
-            }
-        }
-    )*};
+unsafe extern "C" fn on_clicked(w: Widget, _: *mut c_void) {
+    if SUPPRESS.with(|s| s.get() == 0) {
+        with_input(w, |i| {
+            i.click(w as usize);
+            Some(())
+        });
+    }
 }
-gtk_cb! { on_clicked => click; on_entry_changed => text_edited; on_value_changed => slider_moved; }
+
+unsafe extern "C" fn on_entry_changed(w: Widget, _: *mut c_void) {
+    if SUPPRESS.with(|s| s.get() == 0) {
+        if let Some(value) = read_entry(w) {
+            with_input(w, |i| {
+                i.text_edited(w as usize, value);
+                Some(())
+            });
+        }
+    }
+}
+
+unsafe extern "C" fn on_value_changed(w: Widget, _: *mut c_void) {
+    if SUPPRESS.with(|s| s.get() == 0) {
+        // SAFETY: this callback is connected to the value-changed signal on a GtkScale.
+        let value = unsafe { ffi::gtk_range_get_value(w) }.clamp(0.0, 100.0) / 100.0;
+        with_input(w, |i| {
+            i.slider_moved(w as usize, value);
+            Some(())
+        });
+    }
+}
 
 unsafe extern "C" fn on_action_activate(act: *mut c_void, _: *mut c_void, _: *mut c_void) {
     INPUT.with(|m| {
@@ -211,6 +236,7 @@ fn read_entry(e: Widget) -> Option<String> {
 pub struct GtkHost {
     window: Widget,
     root_fixed: Widget,
+    viewport: Widget,
     menu_box: Widget,
     map: FastMap<NodeId, Widget>,
     origins: FastMap<NodeId, (f32, f32)>,
@@ -228,17 +254,23 @@ impl GtkHost {
         });
         assert_eq!(tid, *owner, "GTK hosts must use the GTK owning thread");
         // SAFETY: called on the GTK owning thread; all created widgets are non-null and live.
-        let (window, root_fixed, menu_box) = unsafe {
+        let (window, root_fixed, viewport, menu_box) = unsafe {
             let w = ffi::gtk_window_new();
             assert!(!w.is_null(), "gtk_window_new returned null");
             ffi::gtk_window_set_title(w, cstr(title).as_ptr());
             ffi::gtk_window_set_default_size(w, width as c_int, height as c_int);
             ffi::gtk_window_set_hide_on_close(w, 1);
             let (rf, mb) = (ffi::gtk_fixed_new(), ffi::gtk_box_new(1, 0));
-            ffi::gtk_widget_set_vexpand(rf, 1);
-            ffi::gtk_box_append(mb, rf);
+            // Size requests describe the projected layout inside the viewport.
+            // Keep the whole fixed tree out of the window's minimum measurement.
+            let viewport = ffi::gtk_overlay_new();
+            ffi::gtk_overlay_add_overlay(viewport, rf);
+            ffi::gtk_overlay_set_measure_overlay(viewport, rf, 0);
+            ffi::gtk_overlay_set_clip_overlay(viewport, rf, 1);
+            ffi::gtk_widget_set_vexpand(viewport, 1);
+            ffi::gtk_box_append(mb, viewport);
             ffi::gtk_window_set_child(w, mb);
-            (w, rf, mb)
+            (w, rf, viewport, mb)
         };
         INPUT.with(|m| {
             m.borrow_mut()
@@ -249,6 +281,7 @@ impl GtkHost {
         Self {
             window,
             root_fixed,
+            viewport,
             menu_box,
             map: FastMap::default(),
             origins: FastMap::default(),
@@ -325,15 +358,9 @@ impl GtkHost {
     }
 
     /// Drain the latest native value (0..1) for one changed GtkScale.
-    /// Changes coalesce per control until drained after a main-loop turn.
+    /// Consecutive changes coalesce per control until drained after a main-loop turn.
     pub fn next_slider_value(&mut self) -> Option<(NodeId, f64)> {
-        let id = self.with_root(|i| i.next_slider())?;
-        let w = self.widget_of(id)?;
-        // SAFETY: `w` is a live GtkScale owned by this host.
-        Some((
-            id,
-            unsafe { ffi::gtk_range_get_value(w) }.clamp(0.0, 100.0) / 100.0,
-        ))
+        self.with_root(|s| s.next_slider())
     }
 
     /// Bind a GtkEntry to its raw app value, not its snapshot display text.
@@ -357,15 +384,10 @@ impl GtkHost {
     }
 
     /// Drain the latest text for one changed bound GtkEntry. Forward the
-    /// value to the app model by node ID before syncing it back. Changes
+    /// value to the app model by node ID before syncing it back. Consecutive changes
     /// coalesce per control until drained after a main-loop turn.
     pub fn next_text_edit(&mut self) -> Option<(NodeId, String)> {
-        loop {
-            let id = self.with_root(|i| i.next_edit())?;
-            if let Some(t) = self.widget_of(id).and_then(read_entry) {
-                return Some((id, t));
-            }
-        }
+        self.with_root(|s| s.next_edit())
     }
 
     fn with_root<T>(&self, f: impl FnOnce(&mut ControlEvents) -> Option<T>) -> Option<T> {
@@ -517,9 +539,49 @@ mod tests {
     use super::*;
     use crate::test_snap as s;
 
+    fn test_viewport_shrinks() {
+        use crate::native_app::ControlHost;
+        use irui_core::core::Size;
+        use std::time::{Duration, Instant};
+
+        let mut host = GtkHost::new("resize fixture", 320, 200);
+        let wait_for_size = |host: &mut GtkHost, w, h| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                // SAFETY: GTK's default context belongs to this test thread.
+                unsafe { main_loop::g_main_context_iteration(std::ptr::null_mut(), 0) };
+                if host.client_size() == Size::new(w as f32, h as f32) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {w}×{h}, got {:?}",
+                    host.client_size()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_for_size(&mut host, 320, 200);
+        // SAFETY: the window is live and owned by this test thread.
+        unsafe { ffi::gtk_window_set_default_size(host.window, 640, 400) };
+        wait_for_size(&mut host, 640, 400);
+        host.upsert(&s(1, None, Kind::Container, "", [0.0, 0.0, 640.0, 400.0]));
+        host.upsert(&s(
+            2,
+            Some(1),
+            Kind::Button,
+            "Large child",
+            [0.0, 0.0, 640.0, 400.0],
+        ));
+        // SAFETY: the window is live and owned by this test thread.
+        unsafe { ffi::gtk_window_set_default_size(host.window, 320, 200) };
+        wait_for_size(&mut host, 320, 200);
+    }
+
     #[test]
     fn gtk_native_runtime() {
         test_app_pump_and_loop();
+        test_viewport_shrinks();
         let mut h = GtkHost::new("irui projector test", 320, 200);
         h.upsert(&s(1, None, Kind::Container, "", [0.0, 0.0, 300.0, 150.0]));
         h.upsert(&s(2, Some(1), Kind::TextInput, "", [8.0, 8.0, 100.0, 20.0]));
@@ -622,11 +684,11 @@ mod tests {
 
 impl crate::native_app::ControlHost for GtkHost {
     fn client_size(&mut self) -> irui_core::core::Size {
-        // SAFETY: root_fixed remains a live widget owned by this GTK-thread host.
+        // SAFETY: viewport remains a live widget owned by this GTK-thread host.
         unsafe {
             irui_core::core::Size::new(
-                ffi::gtk_widget_get_width(self.root_fixed).max(0) as f32,
-                ffi::gtk_widget_get_height(self.root_fixed).max(0) as f32,
+                ffi::gtk_widget_get_width(self.viewport).max(0) as f32,
+                ffi::gtk_widget_get_height(self.viewport).max(0) as f32,
             )
         }
     }
@@ -645,6 +707,28 @@ impl crate::native_app::ControlHost for GtkHost {
     }
     fn next_value(&mut self) -> Option<(NodeId, f64)> {
         self.next_slider_value()
+    }
+    fn next_input(&mut self) -> Option<crate::ControlInput> {
+        self.with_root(|s| s.next_input())
+    }
+    fn has_pending_input(&self) -> bool {
+        self.with_root(|s| Some(s.has_pending_input()))
+            .unwrap_or(false)
+    }
+    fn has_pending_edit(&self, id: NodeId) -> bool {
+        self.with_root(|s| Some(s.has_pending_edit(id)))
+            .unwrap_or(false)
+    }
+    fn set_text_masked(&mut self, id: NodeId, masked: bool) -> bool {
+        if let Some(entry) = self.widget_of(id).filter(|w| {
+            self.with_root(|s| Some(s.edits.contains_key(&(*w as usize)))) == Some(true)
+        }) {
+            // SAFETY: the registered widget is a live GtkEntry on the owning thread.
+            unsafe { ffi::gtk_entry_set_visibility(entry, i32::from(!masked)) };
+            true
+        } else {
+            false
+        }
     }
     fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
         self.set_text_input_value(id, value)
@@ -702,19 +786,25 @@ pub fn run<P: irui_frontends::ui::Program>(
         if !native.pump()? {
             break;
         }
-        let timer = native.app.wake_deadline().map(|deadline| {
-            let elapsed = deadline.saturating_duration_since(std::time::Instant::now());
-            let millis = elapsed.as_millis().max(1).min(u128::from(u32::MAX)) as u32;
-            let fired = Arc::new(AtomicBool::new(false));
-            let data = Box::into_raw(Box::new(fired.clone())).cast();
-            // SAFETY: callbacks own data until GLib runs release; context is on
-            // the owning thread. Timeout removal is checked with the fired flag.
-            let id = unsafe { main_loop::g_timeout_add_full(0, millis, timeout, data, release) };
-            (id, fired)
-        });
+        let pending = native.has_pending_input();
+        let timer = native
+            .app
+            .wake_deadline()
+            .filter(|_| !pending)
+            .map(|deadline| {
+                let elapsed = deadline.saturating_duration_since(std::time::Instant::now());
+                let millis = elapsed.as_millis().max(1).min(u128::from(u32::MAX)) as u32;
+                let fired = Arc::new(AtomicBool::new(false));
+                let data = Box::into_raw(Box::new(fired.clone())).cast();
+                // SAFETY: callbacks own data until GLib runs release; context is on
+                // the owning thread. Timeout removal is checked with the fired flag.
+                let id =
+                    unsafe { main_loop::g_timeout_add_full(0, millis, timeout, data, release) };
+                (id, fired)
+            });
         // SAFETY: iterate only the owning context; it blocks for native events,
         // explicit wakeups or the next app deadline, never a periodic idle tick.
-        unsafe { main_loop::g_main_context_iteration(context as *mut c_void, 1) };
+        unsafe { main_loop::g_main_context_iteration(context as *mut c_void, i32::from(!pending)) };
         if let Some((id, fired)) = timer {
             if !fired.load(Ordering::Acquire) {
                 // SAFETY: an unfired source from this iteration still owns data.

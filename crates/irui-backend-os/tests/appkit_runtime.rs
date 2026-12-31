@@ -7,11 +7,11 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 mod tests {
-    use irui_backend_os::{apple_host::AppKitHost, NativeHost};
+    use irui_backend_os::{apple_host::AppKitHost, native_app::ControlHost, NativeHost};
     use irui_core::core::{Rect, Style};
     use irui_core::tree::{Kind, NodeSnapshot};
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSButton, NSSlider, NSTextField};
+    use objc2_app_kit::{NSApplication, NSButton, NSSlider, NSTextField, NSTextView};
     use objc2_foundation::NSString;
 
     fn snap(id: u64, parent: Option<u64>, kind: Kind, text: &str, rect: Rect) -> NodeSnapshot {
@@ -78,14 +78,23 @@ mod tests {
         h.set_text_input_value(3, "initial").unwrap();
         unsafe { ed.selectText(None) };
         assert_eq!(h.focused_node(), Some(3));
-        ed.currentEditor()
+        let editor = ed
+            .currentEditor()
             .unwrap()
-            .setString(&NSString::from_str("updated"));
-        assert!(win.makeFirstResponder(None));
-        assert_eq!(
-            (h.next_text_edit(), h.next_text_edit()),
-            (Some((3, "updated".into())), None)
-        );
+            .downcast::<NSTextView>()
+            .unwrap();
+        editor.setString(&NSString::from_str("updated"));
+        editor.didChangeText();
+        assert_eq!(h.next_text_edit(), Some((3, "updated".into())));
+        // An edit the app rejects should restore the model's value.
+        h.set_text_input_value(3, "initial").unwrap();
+        assert_eq!(ed.stringValue().to_string(), "initial");
+        assert_eq!(h.next_text_edit(), None);
+
+        win.orderOut(None);
+        assert!(h.is_open());
+        win.close();
+        assert!(!h.is_open());
 
         let mut ah = AppKitHost::new("Actions", 320, 200);
         ah.upsert(&snap(

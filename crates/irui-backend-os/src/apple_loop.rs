@@ -16,8 +16,6 @@ struct Context {
 unsafe extern "C" {
     fn CFRunLoopGetMain() -> *mut c_void;
     fn CFRunLoopWakeUp(loop_ref: *mut c_void);
-    #[cfg(target_os = "macos")]
-    fn CFRunLoopStop(loop_ref: *mut c_void);
     fn CFRunLoopObserverCreate(
         allocator: *const c_void,
         activities: usize,
@@ -192,16 +190,6 @@ impl Drop for AppleLoop {
 pub(crate) fn wake() {
     // SAFETY: the process main run loop has process lifetime and WakeUp is thread-safe.
     unsafe {
-        CFRunLoopWakeUp(CFRunLoopGetMain());
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn stop() {
-    // SAFETY: called on the main thread after NSApplication::stop so an observer
-    // closing the last window cannot leave AppKit waiting for another event.
-    unsafe {
-        CFRunLoopStop(CFRunLoopGetMain());
         CFRunLoopWakeUp(CFRunLoopGetMain());
     }
 }

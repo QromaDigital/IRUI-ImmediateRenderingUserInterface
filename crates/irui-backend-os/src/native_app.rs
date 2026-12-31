@@ -1,8 +1,7 @@
 //! Shared app lifecycle used by native-control event-loop hosts.
-use crate::{HostError, NativeHost, Projector, MAX_PENDING};
-use irui_core::core::{Color, NodeId, Size};
-use irui_core::tree::Kind;
-use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
+use crate::{ControlInput, HostError, NativeHost, Projector, MAX_PENDING};
+use irui_core::core::{NodeId, Size};
+use irui_frontends::ui::{AccessValue, App, FrameInput, Program};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -22,6 +21,33 @@ pub trait ControlHost: NativeHost {
     fn next_edit(&mut self) -> Option<(NodeId, String)>;
     /// Next normalized slider position.
     fn next_value(&mut self) -> Option<(NodeId, f64)>;
+    /// Next native event in delivery order. The default supports legacy hosts
+    /// with separate drains; hosts with an ordered queue should override it.
+    fn next_input(&mut self) -> Option<ControlInput> {
+        self.next_click()
+            .map(ControlInput::Click)
+            .or_else(|| {
+                self.next_edit()
+                    .map(|(id, value)| ControlInput::Edit(id, value))
+            })
+            .or_else(|| {
+                self.next_value()
+                    .map(|(id, value)| ControlInput::Slider(id, value))
+            })
+    }
+    /// Whether a further pump is needed to drain native events.
+    fn has_pending_input(&self) -> bool {
+        false
+    }
+    /// Whether model synchronization should wait for a queued edit.
+    fn has_pending_edit(&self, _id: NodeId) -> bool {
+        false
+    }
+    /// Configure whether the native editor obscures its text. Return false
+    /// when a field cannot safely accept the raw value in that mode.
+    fn set_text_masked(&mut self, _id: NodeId, masked: bool) -> bool {
+        !masked
+    }
     /// Synchronize the model's raw value after projection, preserving placeholders.
     fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError>;
 }
@@ -33,6 +59,7 @@ pub struct NativeApp<P: Program, H: ControlHost> {
     pub app: App<P>,
     projector: Projector<H>,
     woke: Arc<AtomicBool>,
+    wake: Arc<dyn Fn() + Send + Sync>,
     #[cfg(feature = "automation")]
     automation: Option<irui_frontends::automation::Automation>,
 }
@@ -59,11 +86,13 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         let mut app = App::new(model, size);
         app.set_title(title);
         app.set_cpu_render(false);
+        app.collect_native_text_bindings();
         app.set_waker(post.clone());
         let mut native = Self {
             app,
             projector: Projector::new(host, (size.w, size.h)),
             woke,
+            wake: callback,
             #[cfg(feature = "automation")]
             automation: match irui_frontends::automation::Automation::from_env(post) {
                 Some(result) => {
@@ -105,14 +134,15 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         for _ in 0..MAX_PENDING {
             let host = self.projector.host();
             let mut input = FrameInput::default();
-            if let Some(id) = host.next_click() {
-                input.access_click = Some(id);
-            } else if let Some((id, value)) = host.next_edit() {
-                input.access_value = Some((id, AccessValue::Text(value)));
-            } else if let Some((id, value)) = host.next_value() {
-                input.access_value = Some((id, AccessValue::Number(value)));
-            } else {
-                break;
+            match host.next_input() {
+                Some(ControlInput::Click(id)) => input.access_click = Some(id),
+                Some(ControlInput::Edit(id, value)) => {
+                    input.access_value = Some((id, AccessValue::Text(value)))
+                }
+                Some(ControlInput::Slider(id, value)) => {
+                    input.access_value = Some((id, AccessValue::Number(value)))
+                }
+                None => break,
             }
             self.app.frame(&input);
             changed = true;
@@ -131,19 +161,26 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         if changed {
             self.project()?;
         }
+        if self.has_pending_input() {
+            (self.wake)();
+        }
         Ok(!self.app.exit_requested())
+    }
+
+    pub(crate) fn has_pending_input(&mut self) -> bool {
+        self.projector.host().has_pending_input()
     }
 
     fn project(&mut self) -> Result<(), HostError> {
         let snapshot = self.app.arena_snapshot();
         self.projector.apply_snapshot(&snapshot);
-        for node in snapshot.iter().filter(|node| node.kind == Kind::TextInput) {
-            let value = if node.style.fg == Color::from_hex(PLACEHOLDER_FG) {
-                ""
-            } else {
-                &node.text
-            };
-            self.projector.host().bind_text(node.id, value)?;
+        for node in &snapshot {
+            if let Some((value, masked)) = self.app.native_text_binding(node.id) {
+                let host = self.projector.host();
+                if !host.has_pending_edit(node.id) && host.set_text_masked(node.id, masked) {
+                    host.bind_text(node.id, value)?;
+                }
+            }
         }
         Ok(())
     }
@@ -152,19 +189,22 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ControlEvents;
+    use irui_core::tree::Kind;
     use irui_frontends::{effect::Task, ui::Ui};
-    use std::collections::VecDeque;
 
     struct Demo;
     struct Model {
         count: u32,
         text: String,
+        submitted: String,
     }
     impl Program for Demo {
         type Model = Model;
         type Msg = ();
         fn update(model: &mut Model, _: ()) -> Task<()> {
             model.count += 1;
+            model.submitted.clone_from(&model.text);
             Task::none()
         }
         fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
@@ -172,13 +212,15 @@ mod tests {
                 ui.pending.push(());
             }
             ui.label(format!("Count {}", model.count));
-            ui.text_input(&mut model.text, "Placeholder", Default::default());
+            ui.memo(1, 0, |ui| {
+                ui.password_input(&mut model.text, "Placeholder", Default::default());
+            });
         }
     }
     struct Host {
         size: Size,
-        clicks: VecDeque<NodeId>,
-        edits: VecDeque<(NodeId, String)>,
+        events: ControlEvents,
+        masked: bool,
         values: std::collections::BTreeMap<NodeId, String>,
         is_open: bool,
     }
@@ -197,16 +239,30 @@ mod tests {
             None
         }
         fn next_click(&mut self) -> Option<NodeId> {
-            self.clicks.pop_front()
+            self.events.next_click()
         }
         fn next_edit(&mut self) -> Option<(NodeId, String)> {
-            self.edits.pop_front()
+            self.events.next_edit()
         }
         fn next_value(&mut self) -> Option<(NodeId, f64)> {
             None
         }
+        fn next_input(&mut self) -> Option<ControlInput> {
+            self.events.next_input()
+        }
+        fn has_pending_input(&self) -> bool {
+            self.events.has_pending_input()
+        }
+        fn has_pending_edit(&self, id: NodeId) -> bool {
+            self.events.has_pending_edit(id)
+        }
+        fn set_text_masked(&mut self, _: NodeId, masked: bool) -> bool {
+            self.masked = masked;
+            true
+        }
         fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
             self.values.insert(id, value.into());
+            self.events.bind_edit(2, id);
             Ok(())
         }
     }
@@ -215,20 +271,25 @@ mod tests {
         let size = Size::new(400.0, 240.0);
         let host = Host {
             size,
-            clicks: VecDeque::new(),
-            edits: VecDeque::new(),
+            events: ControlEvents::default(),
+            masked: false,
             values: Default::default(),
             is_open: true,
         };
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_count = wakes.clone();
         let mut native = NativeApp::<Demo, _>::new(
             Model {
                 count: 0,
-                text: String::new(),
+                text: "secret".into(),
+                submitted: String::new(),
             },
             "Fixture",
             size,
             host,
-            || {},
+            move || {
+                wake_count.fetch_add(1, Ordering::Relaxed);
+            },
         )
         .unwrap();
         native.pump().unwrap();
@@ -247,14 +308,39 @@ mod tests {
             .find(|node| node.role == irui_core::tree::AccessRole::TextInput)
             .unwrap()
             .id;
-        assert_eq!(native.host().values[&field], "");
-        native.host().clicks.extend([button, button]);
-        native.host().edits.push_back((field, "日本語".into()));
+        assert!(native.host().masked);
+        assert_eq!(native.host().values[&field], "secret");
+        assert_eq!(
+            native
+                .app
+                .arena_snapshot()
+                .into_iter()
+                .find(|node| node.id == field)
+                .unwrap()
+                .text,
+            "••••••"
+        );
+        let host = native.host();
+        host.events.register(1, Kind::Button, button);
+        host.events.register(2, Kind::TextInput, field);
+        host.events.bind_edit(2, field);
+        for _ in 0..MAX_PENDING {
+            host.events.click(1);
+        }
+        host.events.text_edited(2, "secret日".into());
         native.pump().unwrap();
+        assert_eq!(native.app.model.count, MAX_PENDING as u32);
+        assert_eq!(native.app.model.text, "secret");
+        assert!(native.has_pending_input());
+        assert!(wakes.load(Ordering::Relaxed) > 0);
+
+        native.host().events.click(1);
+        native.host().events.text_edited(2, "secret日本".into());
         native.pump().unwrap();
-        assert_eq!(native.app.model.count, 2);
-        assert_eq!(native.app.model.text, "日本語");
-        assert_eq!(native.host().values[&field], "日本語");
+        assert_eq!(native.app.model.count, MAX_PENDING as u32 + 1);
+        assert_eq!(native.app.model.submitted, "secret日");
+        assert_eq!(native.app.model.text, "secret日本");
+        assert_eq!(native.host().values[&field], "secret日本");
         native.host().size = Size::new(600.0, 300.0);
         native.pump().unwrap();
         assert_eq!(native.app.viewport, Size::new(600.0, 300.0));

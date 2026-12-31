@@ -38,6 +38,11 @@ pub enum Kind {
 /// was measured to fit exactly.
 const WRAP_SLACK: f32 = 0.01;
 
+/// Thickness of an underline or strike-through.
+fn decoration_width(font_size: f32) -> f32 {
+    (font_size / 14.0).max(1.0)
+}
+
 #[doc(hidden)]
 pub fn measure_label(
     cache: &mut TextCache,
@@ -645,8 +650,21 @@ impl LayoutCtx<'_> {
         let s = match n.kind {
             Kind::Label => {
                 let aw = avail.w - pad.horizontal();
-                let ts = measure_label(self.text, self.interner, n.text, st.font_size, aw);
-                sz(ts.w + pad.horizontal(), ts.h + pad.vertical())
+                let ts = if st.text.ellipsis {
+                    // One line, never wider than the space it has.
+                    let full = self.text.measure_size(self.interner, n.text, st.font_size);
+                    let w = if aw > 0.0 { full.w.min(aw) } else { full.w };
+                    sz(w, st.font_size * 1.25)
+                } else {
+                    measure_label(self.text, self.interner, n.text, st.font_size, aw)
+                };
+                // Room for the underline, which sits below the line box.
+                let under = if st.text.underline {
+                    2.0 * decoration_width(st.font_size)
+                } else {
+                    0.0
+                };
+                sz(ts.w + pad.horizontal(), ts.h + under + pad.vertical())
             }
             Kind::Button | Kind::TextInput => {
                 let ts = self.text.measure_size(self.interner, n.text, st.font_size);
@@ -1933,7 +1951,9 @@ pub fn build_scene_flat<F>(
                                 .text
                                 .measure_size(self.interner, cn.text, st.font_size)
                                 .w;
-                            if max_w <= 0.0 || sw <= max_w + WRAP_SLACK {
+                            if st.text == TextStyle::default()
+                                && (max_w <= 0.0 || sw <= max_w + WRAP_SLACK)
+                            {
                                 self.items.push(DisplayItem::Text(TextItem {
                                     origin: Point::new(
                                         cr.x + st.padding.left,
@@ -2496,6 +2516,39 @@ impl SceneCtx<'_> {
         }));
     }
 
+    /// One line of a label, aligned within `max_w` and decorated.
+    fn push_label_line(&mut self, x: f32, y: f32, text: InternId, st: &Style, max_w: f32) {
+        let t = st.text;
+        if t.align == TextAlign::Start && !t.underline && !t.strikethrough {
+            self.push_text(x, y, text, st);
+            return;
+        }
+        let w = self.text.measure_size(self.interner, text, st.font_size).w;
+        let slack = (max_w - w).max(0.0);
+        let x = x + match t.align {
+            TextAlign::Start => 0.0,
+            TextAlign::Center => slack / 2.0,
+            TextAlign::End => slack,
+        };
+        self.push_text(x, y, text, st);
+        let (fs, width) = (st.font_size, decoration_width(st.font_size));
+        // The built-in font fills its whole line box, so the underline goes
+        // just below it and the strike through its middle.
+        let under = (t.underline, fs * 1.25 + width / 2.0);
+        for (on, at) in [under, (t.strikethrough, fs * 0.625)] {
+            if on && w > 0.0 {
+                // On a pixel centre, so a one-pixel line stays solid.
+                let y = floorf(y + at) + 0.5;
+                self.items.push(DisplayItem::Line {
+                    a: Point::new(x, y),
+                    b: Point::new(x + w, y),
+                    width,
+                    color: self.tint(st.fg),
+                });
+            }
+        }
+    }
+
     fn emit_bar(&mut self, track: Rect, st: &Style, value: f64) -> f32 {
         self.push_rect(
             track,
@@ -2722,21 +2775,26 @@ impl SceneCtx<'_> {
                     .measure_size(self.interner, node.text, st.font_size)
                     .w;
                 let (x, y0) = (rect.x + st.padding.left, rect.y + st.padding.top);
-                if max_w <= 0.0 || sw <= max_w + WRAP_SLACK {
-                    self.push_text(x, y0, node.text, st);
+                let fits = max_w <= 0.0 || sw <= max_w + WRAP_SLACK;
+                let fs = st.font_size;
+                if st.text.ellipsis {
+                    let multiline = self.interner.resolve(node.text).contains('\n');
+                    let id = if max_w <= 0.0 || (fits && !multiline) {
+                        node.text
+                    } else {
+                        self.text
+                            .ellipsize_cached(self.interner, node.text, fs, max_w)
+                    };
+                    self.push_label_line(x, y0, id, st, max_w);
+                } else if fits {
+                    self.push_label_line(x, y0, node.text, st, max_w);
                 } else {
-                    let color = self.tint(st.fg);
-                    let fs = st.font_size;
                     let lines = self
                         .text
-                        .wrap_lines_cached(self.interner, node.text, fs, max_w);
-                    for (i, &id) in lines.iter().enumerate() {
-                        self.items.push(DisplayItem::Text(TextItem {
-                            origin: Point::new(x, y0 + i as f32 * fs * 1.25),
-                            text: id,
-                            size: fs,
-                            color,
-                        }));
+                        .wrap_lines_cached(self.interner, node.text, fs, max_w)
+                        .to_vec();
+                    for (i, id) in lines.into_iter().enumerate() {
+                        self.push_label_line(x, y0 + i as f32 * fs * 1.25, id, st, max_w);
                     }
                 }
             }

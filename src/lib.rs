@@ -213,7 +213,7 @@ pub use irui_core::core::{
     Color, CursorIcon, DefaultTextSystem, Direction, Edges, FastHasher, FastMap, FileDialog,
     GenHandle, Glyph, GlyphImage, InternId, Interner, Justify, KeyAction, KeyModifiers, NodeId,
     OutlineCmd, Point, Rect, Shadow, ShapedText, Signal, Size, Style, StyleId, StyleTable,
-    TextCache, TextEditor, TextSystem,
+    TextAlign, TextCache, TextEditor, TextStyle, TextSystem,
 };
 pub use irui_core::executor::{Executor, TaskId};
 pub use irui_core::fuzzy::{fuzzy_filter, fuzzy_match, FuzzyMatch};

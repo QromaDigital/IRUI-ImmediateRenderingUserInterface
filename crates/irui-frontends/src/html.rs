@@ -16,7 +16,7 @@
 
 use crate::ui::Ui;
 use crate::widget::Button;
-use irui_core::core::{Color, Direction, Edges, FastMap, Style};
+use irui_core::core::{Color, Direction, Edges, FastMap, Style, TextAlign};
 use std::fmt::Write as _;
 
 /// One parsed HTML node.
@@ -749,6 +749,21 @@ fn apply_decls(s: &mut Style, decls: &[(String, String)]) -> (bool, bool) {
                     font = true;
                 }
             }
+            "text-align" => {
+                let align = match v.to_ascii_lowercase().as_str() {
+                    "left" | "start" => Some(TextAlign::Start),
+                    "center" => Some(TextAlign::Center),
+                    "right" | "end" => Some(TextAlign::End),
+                    _ => None,
+                };
+                s.text.align = align.unwrap_or(s.text.align);
+            }
+            "text-decoration" | "text-decoration-line" => {
+                let has = |name| v.split_whitespace().any(|w| w.eq_ignore_ascii_case(name));
+                s.text.underline = has("underline");
+                s.text.strikethrough = has("line-through");
+            }
+            "text-overflow" => s.text.ellipsis = v.eq_ignore_ascii_case("ellipsis"),
             _ => {}
         }
     }
@@ -770,6 +785,8 @@ fn style_from(
         style.height = Some(1.0);
     }
     let (mut fg_set, mut font_set) = (false, false);
+    // Alignment is inherited unless a rule below sets it.
+    style.text.align = parent.text.align;
     for rule in rules {
         if matches_from(
             &rule.selector.parts,
@@ -791,6 +808,9 @@ fn style_from(
     if !fg_set {
         style.fg = parent.fg;
     }
+    // As in CSS, a parent's line also runs under its children's text.
+    style.text.underline |= parent.text.underline;
+    style.text.strikethrough |= parent.text.strikethrough;
     if !font_set {
         style.font_size = match pos.element.tag.as_str() {
             "h1" => 28.0,
@@ -905,6 +925,7 @@ fn render_nodes<'a, M>(
                 Style {
                     fg: ctx.parent_style.fg,
                     font_size: ctx.parent_style.font_size,
+                    text: ctx.parent_style.text,
                     ..Style::default()
                 },
             ),
@@ -1384,6 +1405,23 @@ mod tests {
             ),
             (c(0xff0000), c(0x0000ff))
         );
+    }
+
+    #[test]
+    fn css_text_styles_are_read_and_inherited() {
+        let mut parent = Style::default();
+        apply_decls(
+            &mut parent,
+            &parse_decls("text-align: Center; text-decoration: underline line-through; text-overflow: ellipsis"),
+        );
+        assert_eq!(parent.text.align, TextAlign::Center);
+        assert!(parent.text.underline && parent.text.strikethrough && parent.text.ellipsis);
+        apply_decls(
+            &mut parent,
+            &parse_decls("text-decoration: none; text-align: right"),
+        );
+        assert!(!parent.text.underline && !parent.text.strikethrough);
+        assert_eq!(parent.text.align, TextAlign::End);
     }
 
     #[test]

@@ -27,6 +27,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.
 
+- Label text styles: `Style::text_align`, `underline`, `strikethrough` and
+  `ellipsis` (one line ending in `...`), and the CSS properties `text-align`,
+  `text-decoration` and `text-overflow` in the HTML frontend. `Style` has a new
+  `text` field, so a `Style { .. }` literal without `..Style::default()` no
+  longer compiles. LiveView does not send text styles yet.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

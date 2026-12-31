@@ -64,7 +64,9 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode, scrollable: bool) -> acc
     let mut node = accesskit::Node::default();
     node.set_role(accesskit_role(n.role));
     node.set_label(n.label.clone());
-    if let Some(checked) = n.checked {
+    if n.checked_mixed {
+        node.set_toggled(accesskit::Toggled::Mixed);
+    } else if let Some(checked) = n.checked {
         node.set_toggled(if checked {
             accesskit::Toggled::True
         } else {
@@ -73,8 +75,10 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode, scrollable: bool) -> acc
     }
     if let Some(value) = n.value {
         node.set_numeric_value(value);
-        node.set_min_numeric_value(0.0);
-        node.set_max_numeric_value(1.0);
+        let (min, max, step) = n.value_range.unwrap_or((0.0, 1.0, 0.05));
+        node.set_min_numeric_value(min);
+        node.set_max_numeric_value(max);
+        node.set_numeric_value_step(step);
     }
     if let Some(expanded) = n.expanded {
         node.set_expanded(expanded);
@@ -160,8 +164,12 @@ pub fn accesskit_widget_action<P: Program>(
         .into_iter()
         .find(|node| node.id == id && !node.disabled)?;
     let value = match (node.role, request.action, request.data) {
-        (AccessRole::Slider, Action::Increment, _) => AccessValue::Number(node.value? + 0.05),
-        (AccessRole::Slider, Action::Decrement, _) => AccessValue::Number(node.value? - 0.05),
+        (AccessRole::Slider, Action::Increment, _) => {
+            AccessValue::Number(node.value? + node.value_range.map_or(0.05, |range| range.2))
+        }
+        (AccessRole::Slider, Action::Decrement, _) => {
+            AccessValue::Number(node.value? - node.value_range.map_or(0.05, |range| range.2))
+        }
         (AccessRole::Slider, Action::SetValue, Some(ActionData::NumericValue(value)))
             if node.value.is_some() && value.is_finite() =>
         {
@@ -481,7 +489,9 @@ mod tests {
             disabled: false,
             focusable: true,
             checked: None,
+            checked_mixed: false,
             value: (role == AccessRole::Slider).then_some(0.5),
+            value_range: None,
             expanded,
             selected: None,
             invalid: false,

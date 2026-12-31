@@ -1,0 +1,119 @@
+use irui_core::{core::*, tree::AccessRole, EditHistoryRetention};
+use irui_frontends::{effect::Task, ui::*};
+
+struct Controls;
+struct Model {
+    check: CheckState,
+    number: f64,
+    text: String,
+    visible: bool,
+}
+impl Program for Controls {
+    type Model = Model;
+    type Msg = ();
+    fn update(_: &mut Model, _: ()) -> Task<()> {
+        Task::none()
+    }
+    fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+        ui.tri_checkbox(&mut model.check, "Select all");
+        ui.drag_value(&mut model.number, 10.0, 100.0, 5.0, " kg", Style::default());
+        if model.visible {
+            ui.key(42);
+            ui.text_input(&mut model.text, "Name", Style::default());
+        }
+    }
+}
+fn harness() -> TestHarness<Controls> {
+    let mut harness = TestHarness::new(
+        Model {
+            check: CheckState::Indeterminate,
+            number: 25.0,
+            text: String::new(),
+            visible: true,
+        },
+        Size::new(400.0, 240.0),
+    );
+    harness.frame(&FrameInput::default());
+    harness
+}
+
+#[test]
+fn mixed_checkbox_is_keyboard_operable_and_exports_its_state() {
+    let mut h = harness();
+    let node = h.get_by_role(AccessRole::CheckBox, "Select all");
+    assert!(node.checked_mixed && node.focusable);
+    h.app.set_focus_by_id(Some(node.id));
+    h.press(KeyAction::Space);
+    assert_eq!(h.app.model.check, CheckState::Checked);
+    let node = h.get_by_role(AccessRole::CheckBox, "Select all");
+    assert_eq!(node.checked, Some(true));
+    assert!(!node.checked_mixed);
+    h.press(KeyAction::Space);
+    assert_eq!(h.app.model.check, CheckState::Unchecked);
+}
+
+#[test]
+fn numeric_access_requests_snap_and_clamp_in_the_real_range() {
+    let mut h = harness();
+    let node = h.get_by_role(AccessRole::Slider, "25 kg");
+    assert_eq!(node.value, Some(25.0));
+    assert_eq!(node.value_range, Some((10.0, 100.0, 5.0)));
+    for (request, expected) in [(43.0, 45.0), (999.0, 100.0), (-5.0, 10.0)] {
+        h.frame(&FrameInput {
+            access_value: Some((node.id, AccessValue::Number(request))),
+            ..Default::default()
+        });
+        assert_eq!(h.app.model.number, expected);
+    }
+    #[cfg(feature = "accesskit")]
+    {
+        let request = accesskit::ActionRequest {
+            action: accesskit::Action::Increment,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: accesskit::NodeId(node.id),
+            data: None,
+        };
+        let access_value = irui_frontends::extend::accesskit_widget_action(&h.app, request);
+        h.frame(&FrameInput {
+            access_value,
+            ..Default::default()
+        });
+        assert_eq!(h.app.model.number, 15.0);
+        let update = irui_frontends::extend::build_accesskit_tree_update(&h.app);
+        let node = &update
+            .nodes
+            .iter()
+            .find(|(id, _)| id.0 == node.id)
+            .unwrap()
+            .1;
+        assert_eq!(node.min_numeric_value(), Some(10.0));
+        assert_eq!(node.max_numeric_value(), Some(100.0));
+    }
+}
+
+#[test]
+fn undo_survives_hiding_only_with_an_explicit_retention_policy() {
+    for (policy, expected) in [
+        (EditHistoryRetention::DropImmediately, "typed"),
+        (EditHistoryRetention::KeepFrames(3), ""),
+        (EditHistoryRetention::KeepAlways, ""),
+    ] {
+        let mut h = harness();
+        h.app.set_edit_history_retention(policy);
+        h.type_text("typed");
+        assert_eq!(h.app.model.text, "typed");
+        h.app.model.visible = false;
+        h.frame(&FrameInput::default());
+        h.app.model.visible = true;
+        h.frame(&FrameInput::default());
+        let field = h
+            .app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.role == AccessRole::TextInput)
+            .unwrap();
+        h.app.set_focus_by_id(Some(field.id));
+        h.command(irui_core::text_edit::EditCommand::Undo);
+        assert_eq!(h.app.model.text, expected, "{policy:?}");
+    }
+}

@@ -1951,6 +1951,15 @@ impl<M> Ui<'_, M> {
         let focused = enabled && self.focus_register_passive(id);
         let mut changed = false;
         if enabled {
+            if let Some((target, AccessValue::Number(requested))) = self.input.access_value {
+                if target == id && requested.is_finite() && !self.blocked_by_modal() {
+                    let next = snap_number(requested, lo, hi, step);
+                    if next != *value {
+                        *value = next;
+                        changed = true;
+                    }
+                }
+            }
             if self.focus_target == Some(id) && focused {
                 let target = match self.input.key {
                     Some(KeyAction::Right | KeyAction::Up) => Some(*value + step),
@@ -2024,6 +2033,7 @@ impl<M> Ui<'_, M> {
             );
         });
         self.set_access(id, AccessRole::Slider, text);
+        self.access_state.entry(id).or_default().numeric = Some((*value, lo, hi, step));
         changed
     }
 
@@ -3563,12 +3573,10 @@ impl<M> Ui<'_, M> {
             });
             ui.label(label);
         });
-        let desc = match *state {
-            CheckState::Unchecked => "unchecked",
-            CheckState::Checked => "checked",
-            CheckState::Indeterminate => "mixed",
-        };
-        self.set_access(id, AccessRole::Button, format!("{label} ({desc})"));
+        self.set_access(id, AccessRole::CheckBox, label);
+        let access = self.access_state.entry(id).or_default();
+        access.checked = Some(*state == CheckState::Checked);
+        access.checked_mixed = *state == CheckState::Indeterminate;
         hit
     }
 
@@ -6037,9 +6045,7 @@ mod tests {
         assert!(h.app.model.query.is_empty());
 
         // Tri-state checkbox: Indeterminate -> Checked -> Unchecked -> Checked.
-        assert!(h
-            .find_access(AccessRole::Button, "Select all (mixed)")
-            .is_some());
+        assert!(h.find_access(AccessRole::CheckBox, "Select all").is_some());
         assert!(h.click_text("Select all"));
         assert_eq!(h.app.model.state, CheckState::Checked);
         assert!(h.click_text("Select all"));

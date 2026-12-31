@@ -985,8 +985,15 @@ pub fn tree_json(nodes: &[AccessNode]) -> Value {
                 "disabled": n.disabled,
                 "focusable": n.focusable,
             });
-            if let Some(checked) = n.checked {
+            if n.checked_mixed {
+                node["checked"] = "mixed".into();
+            } else if let Some(checked) = n.checked {
                 node["checked"] = checked.into();
+            }
+            if let Some((min, max, step)) = n.value_range {
+                node["value_min"] = min.into();
+                node["value_max"] = max.into();
+                node["value_step"] = step.into();
             }
             if let Some(value) = n.value {
                 node["value"] = value.into();

@@ -745,6 +745,9 @@ pub struct Ui<'a, M> {
     prev_arena_rects: &'a [Rect],
     prev_arena_epoch: u64,
     cur_arena_epoch: u64,
+    /// Topmost interactive control under the pointer on a `click_edge` frame,
+    /// respecting paint order, container clips, and an active modal.
+    click_winner: Option<NodeId>,
     label_theme_text: Color,
     label_style_id: StyleId,
     label_style_hash: u64,
@@ -936,6 +939,7 @@ impl<'a, M> Ui<'a, M> {
             memo,
             root,
             UiFrameStack::default(),
+            None,
         )
     }
 
@@ -960,13 +964,18 @@ impl<'a, M> Ui<'a, M> {
         memo: &'a mut MemoCache,
         root: usize,
         mut stack: UiFrameStack,
+        click_winner: Option<Option<NodeId>>,
     ) -> Self {
         let prev_focus = *focus;
         let clicked = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
-            focusables.iter().rev().copied().find(|&id| {
-                !passive_focusables.contains(&id)
-                    && prev_rects.get(id).is_some_and(|r| r.contains(pt))
-            })
+            if let Some(winner) = click_winner {
+                winner.filter(|w| !passive_focusables.contains(w))
+            } else {
+                focusables.iter().rev().copied().find(|&id| {
+                    !passive_focusables.contains(&id)
+                        && prev_rects.get(id).is_some_and(|r| r.contains(pt))
+                })
+            }
         });
         let focus_target = if let Some(id) = clicked {
             Some(id)
@@ -1023,6 +1032,7 @@ impl<'a, M> Ui<'a, M> {
             prev_arena_rects: &[],
             prev_arena_epoch: 0,
             cur_arena_epoch: 0,
+            click_winner: click_winner.flatten(),
             label_theme_text,
             label_style_id,
             label_style_hash,
@@ -1105,7 +1115,10 @@ impl<'a, M> Ui<'a, M> {
             && (self.input.access_click == Some(id)
                 || (self.input.click_edge
                     && self.input.mouse.is_some()
-                    && self.prev_rect(id).is_some_and(|r| self.hovered_rect(r))))
+                    && self.prev_rect(id).is_some_and(|r| self.hovered_rect(r))
+                    && self
+                        .click_winner
+                        .is_none_or(|w| w == id || is_ancestor(self.prev_arena_nodes, w, id))))
     }
     /// True if the application shortcut `mods + key` (case-insensitive ASCII
     /// character) was pressed this frame.
@@ -4292,6 +4305,20 @@ impl<P: Program> App<P> {
                 }
             }
         }
+        let click_winner = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
+            let nodes = d.prev_arena.as_slice();
+            (!nodes.is_empty()).then(|| {
+                topmost_click_target(
+                    nodes,
+                    &d.prev_rects,
+                    &d.styles,
+                    &d.focusables,
+                    &d.ext.prev_floating,
+                    d.ext.modal,
+                    pt,
+                )
+            })
+        });
         let (pending, forced, lazy_node_delta) = {
             let mut ui = Ui::new_inner(
                 &mut d.arena,
@@ -4319,6 +4346,7 @@ impl<P: Program> App<P> {
                 &mut d.memo,
                 root,
                 std::mem::take(&mut d.ui_stack),
+                click_winner,
             );
             ui.lazy_slots = std::mem::take(&mut d.cur_lazy);
             ui.lazy_slots.clear();
@@ -5229,6 +5257,91 @@ fn materialize_built_regions(d: &mut AppInner, has_rects: bool) {
 /// every tree walk (hashing, painting, accessibility) sees them on top.
 /// Returns the root's last in-flow child and in-flow child count, which
 /// layout needs to lay the floating part out separately.
+fn is_ancestor(nodes: &[Node], ancestor: NodeId, target: NodeId) -> bool {
+    let Some(start) = nodes.iter().position(|n| n.id == ancestor) else {
+        return false;
+    };
+    let mut stack = Vec::new();
+    let mut child = nodes[start].first_child();
+    while let Some(ci) = child {
+        stack.push(ci);
+        child = nodes.get(ci).and_then(Node::next_sibling);
+    }
+    while let Some(idx) = stack.pop() {
+        let Some(n) = nodes.get(idx) else { continue };
+        if n.id == target {
+            return true;
+        }
+        let mut c = n.first_child();
+        while let Some(ci) = c {
+            stack.push(ci);
+            c = nodes.get(ci).and_then(Node::next_sibling);
+        }
+    }
+    false
+}
+
+/// Finds the topmost interactive control containing `pt` in reverse paint
+/// order, respecting container clips, floating layers, and an active modal.
+fn topmost_click_target(
+    nodes: &[Node],
+    rects: &[Rect],
+    styles: &StyleTable,
+    focusables: &[NodeId],
+    floating: &[(NodeId, Rect)],
+    modal: Option<NodeId>,
+    pt: Point,
+) -> Option<NodeId> {
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut stack: Vec<(usize, bool, Option<Rect>, bool)> = vec![(0, modal.is_none(), None, false)];
+    while let Some((idx, in_modal, clip, post)) = stack.pop() {
+        let Some(node) = nodes.get(idx) else {
+            continue;
+        };
+        let Some(&r) = rects.get(idx) else {
+            continue;
+        };
+        if post {
+            if in_modal
+                && clip.is_none_or(|c| c.contains(pt))
+                && r.contains(pt)
+                && (matches!(
+                    node.kind,
+                    Kind::Button | Kind::TextInput | Kind::Checkbox | Kind::Slider
+                ) || focusables.contains(&node.id))
+            {
+                return Some(node.id);
+            }
+            continue;
+        }
+        let style = styles.get(node.style);
+        let next_clip = if style.clip {
+            Some(match clip {
+                Some(c) => c.intersect(r),
+                None => r,
+            })
+        } else {
+            clip
+        };
+        if style.clip && next_clip.is_none_or(|c| !c.contains(pt)) {
+            continue;
+        }
+        // Floating layers (e.g. a combo-box popup opened from inside a dialog)
+        // are attached directly to the root rather than inside the modal node.
+        let is_floating = floating.iter().any(|&(fid, _)| fid == node.id);
+        let next_in_modal = in_modal || is_floating || modal == Some(node.id);
+        stack.push((idx, next_in_modal, next_clip, true));
+        let mut child = node.first_child();
+        while let Some(ci) = child {
+            stack.push((ci, next_in_modal, next_clip, false));
+            child = nodes.get(ci).and_then(Node::next_sibling);
+        }
+    }
+    None
+}
+
 fn attach_floating(d: &mut AppInner, root: usize) -> (Option<usize>, u32) {
     let bg = d.ext.theme.background;
     let sid = d.arena.get(root).style;

@@ -125,6 +125,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - A click on a drop-down or popup that covers part of a dialog or another
   floating panel no longer also presses the control underneath, or moves the
   keyboard to a text field under it.
+- Overlapping controls inside the same layer now arbitrate clicks in reverse
+  paint order, respecting container clips and active modals, so a single click
+  only activates or focuses the topmost control under the pointer.
 
 ### Fixed
 

@@ -34,7 +34,7 @@ fn start() -> TestHarness<Dialog> {
     h
 }
 
-fn click(h: &mut TestHarness<Dialog>, at: Point) {
+fn click<P: Program>(h: &mut TestHarness<P>, at: Point) {
     h.frame(&FrameInput {
         mouse: Some(at),
         click_edge: true,
@@ -50,9 +50,10 @@ fn click(h: &mut TestHarness<Dialog>, at: Point) {
 
 /// The middle of the area two widgets share.
 fn shared(a: Rect, b: Rect) -> Point {
+    let (left, right) = (a.x.max(b.x), a.right().min(b.right()));
     let (top, bottom) = (a.y.max(b.y), a.bottom().min(b.bottom()));
-    assert!(top < bottom, "{a:?} and {b:?} must overlap");
-    Point::new(a.x + a.w / 2.0, (top + bottom) / 2.0)
+    assert!(left < right && top < bottom, "{a:?} and {b:?} must overlap");
+    Point::new((left + right) / 2.0, (top + bottom) / 2.0)
 }
 
 #[test]
@@ -83,5 +84,76 @@ fn picking_from_a_drop_down_does_not_press_what_is_under_it() {
         (h.app.model.first.as_str(), h.app.model.name.as_str()),
         ("x", ""),
         "the keyboard stayed with the first field"
+    );
+}
+
+#[test]
+fn overlapping_controls_in_same_layer_activate_only_the_topmost() {
+    #[derive(Default)]
+    struct Overlap {
+        bottom: u32,
+        top: u32,
+        field: String,
+        other: String,
+    }
+    view_app!(SameLayer, Overlap, |m, ui| {
+        ui.column(Style::default(), |ui| {
+            // Pull the second button up so it overlaps the first in the same layer.
+            if ui
+                .add(Button::new("Bottom").style(Style::default().size(140.0, 40.0)))
+                .clicked()
+            {
+                m.bottom += 1;
+            }
+            if ui
+                .add(
+                    Button::new("Top").style(Style::default().size(140.0, 40.0).margin(Edges {
+                        top: -28.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })),
+                )
+                .clicked()
+            {
+                m.top += 1;
+            }
+            ui.text_input(&mut m.other, "other", Style::default());
+            ui.text_input(&mut m.field, "under", Style::default());
+            if ui
+                .add(
+                    Button::new("Cover").style(Style::default().size(140.0, 40.0).margin(Edges {
+                        top: -32.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    })),
+                )
+                .clicked()
+            {
+                m.top += 10;
+            }
+        });
+    });
+
+    let mut h = TestHarness::<SameLayer>::new(Overlap::default(), Size::new(400.0, 300.0));
+    h.frame(&FrameInput::default());
+    let bottom = h.app.find_rect("Bottom").expect("bottom button");
+    let top = h.app.find_rect("Top").expect("top button");
+    let both = shared(bottom, top);
+    click(&mut h, both);
+    assert_eq!(h.app.model.top, 1, "topmost button received the click");
+    assert_eq!(h.app.model.bottom, 0, "covered button stayed unpressed");
+
+    let field = h.app.find_rect("under").expect("covered field");
+    let cover = h.app.find_rect("Cover").expect("covering button");
+    let over_field = shared(field, cover);
+    click(&mut h, over_field);
+    assert_eq!(h.app.model.top, 11, "covering button received the click");
+    h.type_text("z");
+    assert_eq!(
+        (h.app.model.other.as_str(), h.app.model.field.as_str()),
+        ("z", ""),
+        "covered text field did not steal keyboard focus"
     );
 }

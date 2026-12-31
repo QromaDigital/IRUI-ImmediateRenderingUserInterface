@@ -319,7 +319,14 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
             )?;
             crate::apple_loop::AppleLoop::install(
                 move || {
-                    let running = native.pump()?;
+                    let mut running = native.pump()?;
+                    if !running && native.app.exit_requested() {
+                        // UIKit owns process lifetime. Keep its only window
+                        // visible after a desktop-style exit request.
+                        native.app.cancel_exit_request();
+                        eprintln!("irui: UIKit owns app termination; keeping the window open after request_exit");
+                        running = true;
+                    }
                     Ok(crate::apple_loop::LoopStep {
                         running,
                         deadline: native.app.wake_deadline(),

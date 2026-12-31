@@ -16,7 +16,9 @@ Overview of IRUI's native control projection hosts:
   is enabled. GTK/AppKit run on the owning UI thread; UIKit starts from process
   main through UIApplicationMain in a bundle without a separate scene delegate.
   Scene-based Apple applications can embed `native_app::NativeApp<_, UIKitHost>`
-  and call its pump from their existing lifecycle instead.
+  and call its pump from their existing lifecycle instead. UIKit owns process
+  termination: the standalone runner logs and cancels desktop-style request_exit
+  rather than leaving an active app with its only window hidden.
 - **GTK bindings (`P28`):** replacing hand-written GTK FFI with maintained
   `gtk4-rs` bindings is planned as an optional follow-up once the open PR
   stack lands.

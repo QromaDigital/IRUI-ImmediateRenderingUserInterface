@@ -31,9 +31,11 @@ pub use text_view::TextView;
 /// Node ID of the root container every view builds into.
 pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 
+mod models;
 mod widgets;
 pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
+pub use models::{CalendarState, ColumnTableState, NodeGraphState, TypedDrop, VariableScrollState};
 pub use pickers::{Date, Time};
 pub use widgets::{required_error, ButtonVariant, CheckState};
 pub use widgets::{InputFilter, ScrollAreaState};
@@ -552,6 +554,8 @@ impl RegionDeps {
     }
 }
 
+type NativeTextBinding = (String, bool);
+
 #[derive(Default)]
 struct RegionExtras {
     focus: Option<NodeId>,
@@ -563,6 +567,7 @@ struct RegionExtras {
     motions: Vec<(u64, Spring)>,
     access: Vec<(NodeId, AccessInfo)>,
     access_state: Vec<(NodeId, AccessState)>,
+    native_text: Vec<(NodeId, NativeTextBinding)>,
     nested: Vec<NodeId>,
 }
 
@@ -830,6 +835,7 @@ pub struct Ui<'a, M> {
     customs: &'a mut WidgetRegistry,
     access: &'a mut FastMap<NodeId, AccessInfo>,
     access_state: FastMap<NodeId, AccessState>,
+    native_text: Option<FastMap<NodeId, NativeTextBinding>>,
     pub(crate) capture: &'a mut Option<NodeId>,
     bindings: &'a mut Vec<(NodeId, BoundValue)>,
     signal_column: SignalColumn,
@@ -1121,6 +1127,7 @@ impl<'a, M> Ui<'a, M> {
             customs,
             access,
             access_state: FastMap::default(),
+            native_text: None,
             capture,
             bindings,
             signal_column: SignalColumn::default(),
@@ -1585,6 +1592,7 @@ impl<'a, M> Ui<'a, M> {
             customs: self.customs,
             access: self.access,
             access_state: std::mem::take(&mut self.access_state),
+            native_text: self.native_text.take(),
             capture: self.capture,
             bindings: self.bindings,
             signal_column: std::mem::take(&mut self.signal_column),
@@ -1650,6 +1658,7 @@ impl<'a, M> Ui<'a, M> {
         self.focused_control = child.focused_control;
         self.click_winner = child.click_winner;
         self.access_state = child.access_state;
+        self.native_text = child.native_text;
         self.lazy_slots = child.lazy_slots;
         self.built_regions = child.built_regions;
         self.lazy_node_delta = child.lazy_node_delta;
@@ -2245,6 +2254,10 @@ impl<'a, M> Ui<'a, M> {
             && nested.is_empty()
             && self.access.is_empty()
             && self.access_state.is_empty()
+            && self
+                .native_text
+                .as_ref()
+                .is_none_or(|fields| fields.is_empty())
         {
             entry.extras = None;
         } else {
@@ -2257,6 +2270,14 @@ impl<'a, M> Ui<'a, M> {
             bindings.clone_into(&mut extras.bindings);
             motions.clone_into(&mut extras.motions);
             nested.clone_into(&mut extras.nested);
+            extras.native_text.clear();
+            if let Some(fields) = &self.native_text {
+                extras.native_text.extend(
+                    region_nodes
+                        .iter()
+                        .filter_map(|n| fields.get(&n.id).map(|binding| (n.id, binding.clone()))),
+                );
+            }
             extras.access_state.clear();
             if !self.access_state.is_empty() {
                 extras.access_state.extend(
@@ -2562,6 +2583,9 @@ impl<'a, M> Ui<'a, M> {
         }
         self.access_state
             .extend(extras.access_state.iter().copied());
+        if let Some(fields) = &mut self.native_text {
+            fields.extend(extras.native_text.iter().cloned());
+        }
         // Reuse the nesting buffer while marking descendants of a skipped region.
         let start = self.region_nested_buf.len();
         self.region_nested_buf.extend_from_slice(&extras.nested);
@@ -3138,6 +3162,9 @@ impl<'a, M> Ui<'a, M> {
         self.release_capture(id);
         let moved = (st.cursor(), st.anchor()) != before;
         let text = buf.text();
+        if let Some(fields) = &mut self.native_text {
+            fields.insert(id, (text.to_string(), masked));
+        }
         let (shown, caret) = match (focused, comp) {
             (true, Some(c)) => {
                 let (p, at, r) = st.preedit_preview(&text, c, inp.ime_cursor);
@@ -3614,6 +3641,7 @@ struct AppInner {
     customs: WidgetRegistry,
     access_info: FastMap<NodeId, AccessInfo>,
     access_state: FastMap<NodeId, AccessState>,
+    native_text: Option<FastMap<NodeId, NativeTextBinding>>,
     hit_index: FlatSpatialIndex,
     hit_index_valid: bool,
     cpu_render: bool,
@@ -4420,6 +4448,21 @@ impl<P: Program> App<P> {
         }
     }
 
+    /// Collect editable text bindings on subsequent frames for native hosts.
+    /// Raw text (including passwords) is kept out of snapshots and accessibility.
+    /// Enable before the first frame.
+    #[doc(hidden)]
+    pub fn collect_native_text_bindings(&mut self) {
+        self.inner.native_text.get_or_insert_with(FastMap::default);
+    }
+
+    /// Raw model text and whether a native field should obscure it.
+    #[doc(hidden)]
+    pub fn native_text_binding(&self, id: NodeId) -> Option<(&str, bool)> {
+        let (text, masked) = self.inner.native_text.as_ref()?.get(&id)?;
+        Some((text.as_str(), *masked))
+    }
+
     /// Whether the built-in CPU software framebuffer is active (true by default).
     pub fn cpu_render(&self) -> bool {
         self.inner.cpu_render
@@ -4532,6 +4575,7 @@ impl<P: Program> App<P> {
             input.mouse_down && !self.devtools().is_some_and(|tools| tools.inspector.enabled);
         let ext = &mut self.inner.ext;
         if !mouse_down {
+            ext.graph_drags.clear();
             ext.drag = None;
         }
         ext.prev_mouse_down = mouse_down;
@@ -4786,7 +4830,12 @@ impl<P: Program> App<P> {
             ui.edit_states = std::mem::take(&mut d.edit_states);
             ui.text_cache = Some(&d.text_cache);
             ui.signal_column = std::mem::take(&mut d.signal_column);
+            ui.native_text = d.native_text.take();
+            if let Some(fields) = &mut ui.native_text {
+                fields.clear();
+            }
             P::view(&mut self.model, &mut ui);
+            d.native_text = ui.native_text.take();
             d.access_state = std::mem::take(&mut ui.access_state);
             if ui.focus.is_some_and(|id| !ui.focusables.contains(&id)) {
                 *ui.focus = None;

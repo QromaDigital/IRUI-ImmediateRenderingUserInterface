@@ -10,27 +10,21 @@
 set -euo pipefail
 
 bin=target/debug/examples
-background='#1A1A24' # the `windowed` example's own background colour
 tmp=$(mktemp -d)
 weston_pid=
+app=
 cleanup() {
+  [[ -z $app ]] || kill "$app" 2>/dev/null || true
   [[ -z $weston_pid ]] || kill "$weston_pid" 2>/dev/null || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
-export IRUI_SMOKE_SECONDS=5
+# Leave time for driver initialization and the bounded screenshot wait.
+export IRUI_SMOKE_SECONDS=15
 
 fail() {
   echo "FAIL $*"
   exit 1
-}
-
-# painted IMAGE: fail unless the window's background fills a good part of it.
-painted() {
-  local pixels
-  pixels=$(convert "$1" -depth 8 -alpha off -fill black +opaque "$background" \
-    -fill white -opaque "$background" -format '%[fx:int(mean*w*h+0.5)]' info:)
-  ((pixels > 50000)) || fail "only $pixels pixels of the window were drawn"
 }
 
 if compgen -G '/usr/share/vulkan/icd.d/*.json' >/dev/null; then
@@ -53,10 +47,9 @@ opengl)
   export bin tmp
   env -u WAYLAND_DISPLAY xvfb-run -a bash -euo pipefail -c '
     "$bin/windowed" & app=$!
-    sleep 3
-    import -window root "$tmp/x11.png"
+    trap '\''kill "$app" 2>/dev/null || true'\'' EXIT
+    python3 scripts/wait_for_window.py x11 "$app" "$tmp/x11.png"
     wait "$app"'
-  painted "$tmp/x11.png"
   echo "PASS OpenGL window drawn on X11"
 
   export XDG_RUNTIME_DIR=$tmp/run
@@ -72,10 +65,9 @@ opengl)
   export WAYLAND_DISPLAY=irui-smoke
   env -u DISPLAY "$bin/windowed" &
   app=$!
-  sleep 3
-  (cd "$tmp" && weston-screenshooter)
+  python3 scripts/wait_for_window.py wayland "$app" "$tmp/wayland.png"
   wait "$app"
-  painted "$(compgen -G "$tmp/wayland-screenshot-*.png")"
+  app=
   echo "PASS OpenGL window drawn on Wayland"
   ;;
 *)

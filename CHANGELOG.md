@@ -21,6 +21,13 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   mid-request or mid-reply, and cannot hold the event loop with a stream of
   requests.
 
+### Changed
+
+- Radio buttons are Tab stops; Space or Enter selects them.
+- With a tab focused, Left, Right, Home and End move between tabs. With a
+  drop-down focused, Up, Down, Home and End change the choice.
+- A focused checkbox, radio button or slider is drawn in the focus colour.
+
 ### Added
 
 - Form widgets: password fields, number inputs, a form-field wrapper with help

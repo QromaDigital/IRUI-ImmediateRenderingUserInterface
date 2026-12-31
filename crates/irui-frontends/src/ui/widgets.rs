@@ -259,6 +259,23 @@ pub fn required_error(value: &str) -> Option<&'static str> {
     }
 }
 
+/// The entry an arrow, Home or End key moves to from `at` among `count`.
+/// `across` uses Left and Right and wraps round; otherwise Up and Down stop
+/// at the ends.
+fn arrow_target(key: Option<KeyAction>, at: usize, count: usize, across: bool) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let at = at.min(last);
+    match (key?, across) {
+        (KeyAction::Left, true) => Some(if at == 0 { last } else { at - 1 }),
+        (KeyAction::Right, true) => Some(if at == last { 0 } else { at + 1 }),
+        (KeyAction::Up, false) => Some(at.saturating_sub(1)),
+        (KeyAction::Down, false) => Some((at + 1).min(last)),
+        (KeyAction::Home, _) => Some(0),
+        (KeyAction::End, _) => Some(last),
+        _ => None,
+    }
+}
+
 fn number_step(step: f64) -> f64 {
     if step.is_finite() && step > 0.0 {
         step
@@ -858,7 +875,8 @@ impl<M> Ui<'_, M> {
     pub fn radio_enabled(&mut self, text: impl AsRef<str>, selected: bool, enabled: bool) -> bool {
         let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Checkbox);
-        let hit = enabled && self.activated(id);
+        // Registers the Tab stop too, so only while enabled.
+        let hit = enabled && (self.activated(id) | self.key_activated(id));
         let mut s = Style::default().radius(9.0);
         if !enabled {
             s = s
@@ -867,6 +885,9 @@ impl<M> Ui<'_, M> {
         }
         let idx = self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, selected);
         self.arena.get_mut(idx).set_disabled(!enabled);
+        if enabled && *self.focus == Some(id) {
+            self.focused_control = Some(idx);
+        }
         hit
     }
 
@@ -978,7 +999,26 @@ impl<M> Ui<'_, M> {
         enabled: bool,
     ) -> bool {
         let t = self.ext.theme;
+        let bar_id = self.node_id_peek(Kind::Container);
         let mut changed = false;
+        // With a tab focused, the arrows, Home and End move along the bar.
+        // The tabs' node ids come from the last frame.
+        let tab_id = |i: usize| mix_u64(bar_id, i as u64);
+        let count = labels.len();
+        let focused_tab = (enabled && self.focus_target.is_some())
+            .then(|| (0..count).find(|&i| self.focus_target == Some(self.mem(tab_id(i)))))
+            .flatten();
+        if let Some(at) = focused_tab {
+            if let Some(to) = arrow_target(self.input.key, at, count, true) {
+                changed = *selected != to;
+                *selected = to;
+                let id = self.mem(tab_id(to));
+                if id != 0 {
+                    self.focus_target = Some(id);
+                    *self.focus = Some(id);
+                }
+            }
+        }
         let bar = Style::default()
             .row()
             .gap(2.0)
@@ -1001,6 +1041,9 @@ impl<M> Ui<'_, M> {
                 {
                     *selected = i;
                     changed = true;
+                }
+                if let Some(id) = ui.last_node_id() {
+                    ui.set_mem(tab_id(i), id);
                 }
             }
         });
@@ -1154,6 +1197,15 @@ impl<M> Ui<'_, M> {
             self.set_mem(id, 0);
             open = false;
         }
+        let mut changed = false;
+        // As in a native drop-down, the arrows change the choice while the
+        // field has focus, open or closed.
+        if enabled && self.focus_target == Some(id) && !self.blocked_by_modal() {
+            if let Some(to) = arrow_target(self.input.key, *selected, options.len(), false) {
+                changed = *selected != to;
+                *selected = to;
+            }
+        }
         let current = options.get(*selected).map_or("", AsRef::as_ref);
         let trigger = Style::default()
             .row()
@@ -1193,13 +1245,12 @@ impl<M> Ui<'_, M> {
             );
         });
         self.set_access(id, AccessRole::Button, current);
-        let mut changed = false;
         self.popup_below(id, &mut open, 0.0, |ui, open| {
             for (i, opt) in options.iter().enumerate() {
                 ui.key(i as u64);
                 let s = ui.item_style(i == *selected);
                 if ui.add(Button::new(opt.as_ref()).style(s)).clicked() {
-                    changed = *selected != i;
+                    changed |= *selected != i;
                     *selected = i;
                     *open = false;
                 }

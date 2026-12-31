@@ -125,6 +125,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- `persist::Store::save_versioned` and `Store::load_versioned` for JSON schema
+  versioning, legacy/older migration hooks, and rejecting newer schemas.
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

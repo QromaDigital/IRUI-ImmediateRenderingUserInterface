@@ -10,6 +10,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   set request timeouts, extra headers (e.g. `Authorization`), and an HTTP/HTTPS
   proxy. Appcast parsing now reads optional `sparkle:expiresAt`/`irui:expiresAt`,
   `sparkle:rolloutPercent`/`irui:rolloutPercent`, and `irui:minVersion`.
+- MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
+  enabled, or check it without waiting (`timeout_ms: 0`).
 
 ### Fixed
 

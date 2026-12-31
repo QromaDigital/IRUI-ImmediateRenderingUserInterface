@@ -242,12 +242,12 @@ impl Theme {
     /// Fill in what `style` leaves unset for a widget of `kind`.
     ///
     /// Only "unset" values change: `bg`/`border` that are `None`, and an
-    /// `fg` still equal to [`Style::DEFAULT_FG`]. Layout fields are never
-    /// touched. Sliders and progress bars read `border` as their track
-    /// color.
+    /// `fg` still equal to [`Style::DEFAULT_FG`] unless set via [`Style::fg`].
+    /// Layout fields are never touched. Sliders and progress bars read
+    /// `border` as their track color.
     #[inline]
     pub fn resolve(&self, kind: Kind, mut s: Style) -> Style {
-        if s.fg == Style::DEFAULT_FG {
+        if !s.fg_explicit && s.fg == Style::DEFAULT_FG {
             s.fg = if kind == Kind::Button {
                 self.on_accent
             } else {
@@ -333,6 +333,12 @@ mod tests {
         assert_eq!((s.bg, s.fg), (Some(red), red));
         let s = t.resolve(Kind::Button, Style::default());
         assert_eq!((s.bg, s.fg), (Some(t.accent), t.on_accent));
+        let explicit_default = t.resolve(Kind::Label, Style::default().fg(Style::DEFAULT_FG));
+        assert_eq!(explicit_default.fg, Style::DEFAULT_FG);
+        assert_ne!(
+            t.resolve(Kind::Label, Style::default()).fg,
+            Style::DEFAULT_FG
+        );
         let s = t.resolve(Kind::TextInput, Style::default());
         assert_eq!((s.bg, s.border), (Some(t.field), Some(t.border_strong)));
         let s = t.resolve(Kind::Slider, Style::default());

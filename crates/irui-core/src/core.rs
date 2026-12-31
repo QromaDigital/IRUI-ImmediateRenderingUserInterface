@@ -1391,6 +1391,7 @@ impl TextEditor {
 #[cfg(feature = "std")]
 struct SignalState {
     versions: Vec<u64>,
+    free_ids: Vec<u64>,
     track_buf: Vec<(u64, u64)>,
     track_starts: Vec<usize>,
 }
@@ -1400,6 +1401,7 @@ impl SignalState {
     const fn new() -> Self {
         Self {
             versions: Vec::new(),
+            free_ids: Vec::new(),
             track_buf: Vec::new(),
             track_starts: Vec::new(),
         }
@@ -1427,6 +1429,8 @@ mod signal_tls {
     use super::{Cell, RefCell, SignalState};
     use alloc::vec::Vec;
 
+    type WakerEntry = (u64, alloc::sync::Arc<dyn Fn() + Send + Sync>);
+
     thread_local! {
         // Non-Drop cells can use direct TLS loads without a lazy-init guard.
         pub(super) static SIGNAL_CHANGE: Cell<(u64, u64)> = const { Cell::new((1, 0)) };
@@ -1435,8 +1439,9 @@ mod signal_tls {
         pub(super) static FAST_ID: Cell<u64> = const { Cell::new(0) };
         pub(super) static FAST_VER: Cell<u64> = const { Cell::new(0) };
         pub(super) static SIGNAL_STATE: RefCell<SignalState> = const { RefCell::new(SignalState::new()) };
-        pub(super) static WAKERS: RefCell<Vec<alloc::sync::Arc<dyn Fn() + Send + Sync>>> = const { RefCell::new(Vec::new()) };
+        pub(super) static WAKERS: RefCell<Vec<WakerEntry>> = const { RefCell::new(Vec::new()) };
         pub(super) static WAKER_COUNT: Cell<usize> = const { Cell::new(0) };
+        pub(super) static NEXT_WAKER_ID: Cell<u64> = const { Cell::new(1) };
     }
 }
 
@@ -1479,6 +1484,27 @@ fn record_tracked_dep(id: u64, ver: u64) {
     }
 }
 
+/// Guard returned by [`register_wakeup_guard`] that unregisters the callback
+/// when dropped so closed windows stop receiving signal wakeups.
+#[cfg(feature = "std")]
+#[derive(Debug)]
+pub struct WakeupGuard {
+    id: u64,
+}
+
+#[cfg(feature = "std")]
+impl Drop for WakeupGuard {
+    fn drop(&mut self) {
+        let _ = WAKERS.try_with(|w| {
+            let mut w = w.borrow_mut();
+            if let Some(pos) = w.iter().position(|(id, _)| *id == self.id) {
+                w.swap_remove(pos);
+                let _ = WAKER_COUNT.try_with(|c| c.set(w.len()));
+            }
+        });
+    }
+}
+
 /// Register a callback invoked whenever any `Signal` actually changes value.
 /// This is the idle-wakeup trigger: a platform loop (see `run_windowed`)
 /// registers a waker that requests a redraw, so the event loop can sleep
@@ -1487,11 +1513,33 @@ fn record_tracked_dep(id: u64, ver: u64) {
 /// *when* to wake, the structural hash decides *what* to repaint.
 #[cfg(feature = "std")]
 pub fn register_wakeup<F: Fn() + Send + Sync + 'static>(f: F) {
+    let id = NEXT_WAKER_ID.with(|c| {
+        let id = c.get();
+        c.set(id.wrapping_add(1).max(1));
+        id
+    });
     WAKERS.with(|w| {
         let mut w = w.borrow_mut();
-        w.push(alloc::sync::Arc::new(f));
+        w.push((id, alloc::sync::Arc::new(f)));
         WAKER_COUNT.with(|c| c.set(w.len()));
     });
+}
+
+/// Like [`register_wakeup`], returning a [`WakeupGuard`] that removes the
+/// callback when dropped.
+#[cfg(feature = "std")]
+pub fn register_wakeup_guard<F: Fn() + Send + Sync + 'static>(f: F) -> WakeupGuard {
+    let id = NEXT_WAKER_ID.with(|c| {
+        let id = c.get();
+        c.set(id.wrapping_add(1).max(1));
+        id
+    });
+    WAKERS.with(|w| {
+        let mut w = w.borrow_mut();
+        w.push((id, alloc::sync::Arc::new(f)));
+        WAKER_COUNT.with(|c| c.set(w.len()));
+    });
+    WakeupGuard { id }
 }
 /// Monotonic thread-local epoch bumped whenever any signal changes value.
 #[doc(hidden)]
@@ -1664,6 +1712,21 @@ pub struct Signal<T> {
     id: u64,
     inner: Rc<RefCell<(T, u64)>>,
 }
+#[cfg(feature = "std")]
+impl<T> Drop for Signal<T> {
+    fn drop(&mut self) {
+        if Rc::strong_count(&self.inner) == 1 && self.id != 0 {
+            let id = self.id;
+            let _ = SIGNAL_STATE.try_with(|s| {
+                if let Ok(mut st) = s.try_borrow_mut() {
+                    if (id as usize) < st.versions.len() {
+                        st.free_ids.push(id);
+                    }
+                }
+            });
+        }
+    }
+}
 impl<T> Clone for Signal<T> {
     fn clone(&self) -> Self {
         Self {
@@ -1677,19 +1740,34 @@ impl<T: Clone + PartialEq> Signal<T> {
     /// A signal holding `initial`.
     pub fn new(initial: T) -> Self {
         #[cfg(feature = "std")]
-        let id = SIGNAL_STATE.with(|s| {
-            let vers = &mut s.borrow_mut().versions;
-            if vers.is_empty() {
-                vers.push(0); // reserve id 0 as sentinel
+        let (id, initial_ver) = SIGNAL_STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.versions.is_empty() {
+                st.versions.push(0); // reserve id 0 as sentinel
             }
-            let id = vers.len() as u64;
-            vers.push(0);
-            id
+            if let Some(reused) = st.free_ids.pop() {
+                // Bump the recycled slot's version and global epoch instead of
+                // resetting to 0 so stale `(id, old_ver)` snapshots and memo
+                // epochs never collide with the new signal (ABA protection).
+                let slot = &mut st.versions[reused as usize];
+                *slot = slot.wrapping_add(1);
+                let _ = SIGNAL_CHANGE.try_with(|c| {
+                    let (epoch, _) = c.get();
+                    c.set((epoch.wrapping_add(1), reused));
+                });
+                (reused, *slot)
+            } else {
+                let id = st.versions.len() as u64;
+                st.versions.push(0);
+                (id, 0)
+            }
         });
+        #[cfg(not(feature = "std"))]
+        let initial_ver = 0;
         Self {
             #[cfg(feature = "std")]
             id,
-            inner: Rc::new(RefCell::new((initial, 0))),
+            inner: Rc::new(RefCell::new((initial, initial_ver))),
         }
     }
     /// The current value, recording a dependency when called inside [`track`].
@@ -1744,11 +1822,11 @@ impl<T: Clone + PartialEq> Signal<T> {
             });
             let wc = WAKER_COUNT.with(Cell::get);
             if wc == 1 {
-                if let Some(cb) = WAKERS.with(|w| w.borrow().first().cloned()) {
+                if let Some((_, cb)) = WAKERS.with(|w| w.borrow().first().cloned()) {
                     cb();
                 }
             } else if wc > 1 {
-                for cb in WAKERS.with(|w| w.borrow().clone()) {
+                for (_, cb) in WAKERS.with(|w| w.borrow().clone()) {
                     cb();
                 }
             }
@@ -1787,6 +1865,42 @@ impl<T: Clone + PartialEq> Signal<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn wakeup_guard_unregisters_and_signal_slots_reuse_safely() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_cb = Arc::clone(&hits);
+        let guard = register_wakeup_guard(move || {
+            hits_cb.fetch_add(1, SeqCst);
+        });
+        let s = Signal::new(1);
+        s.set(2);
+        assert_eq!(hits.load(SeqCst), 1);
+        drop(guard);
+        s.set(3);
+        assert_eq!(hits.load(SeqCst), 1);
+
+        let before = SIGNAL_STATE.with(|st| st.borrow().versions.len());
+        let old_id;
+        let old_ver;
+        {
+            let temp = Signal::new(10);
+            temp.set(20);
+            old_id = temp.id();
+            old_ver = temp.version();
+        }
+        let reused = Signal::new(30);
+        let after = SIGNAL_STATE.with(|st| st.borrow().versions.len());
+        assert_eq!(reused.id(), old_id);
+        assert_eq!(reused.version(), old_ver.wrapping_add(1));
+        assert!(deps_changed(&[(old_id, old_ver)]));
+        assert!(after <= before + 1);
+    }
 
     #[cfg(feature = "std")]
     #[test]
@@ -1892,6 +2006,19 @@ mod tests {
         );
         s.set(2);
         assert!(deps_changed(&deps) && n.load(SeqCst) > before);
+    }
+
+    #[test]
+    fn signal_slot_reuse_bumps_memo_epoch() {
+        let s1 = Signal::new(10i32);
+        let (_, deps) = track(|| s1.get());
+        let epoch_before = signal_epoch();
+        drop(s1);
+        let s2 = Signal::new(10i32);
+        let (epoch_after, changed) = check_memo_deps(epoch_before, &deps);
+        assert_ne!(epoch_after, epoch_before);
+        assert!(changed);
+        drop(s2);
     }
 
     #[test]

@@ -124,6 +124,80 @@ impl<W: std::io::Write> TerminalDevice<W> {
             cl((r.bottom() / self.cell_h).ceil(), self.rows),
         )
     }
+
+    fn hide_covered_glyphs(&mut self, mut item: DisplayItem, clip: Rect, inr: &Interner) {
+        // Black over white encodes effective coverage: only fully covered pixels
+        // become black. Use the same rasterizer that will paint the backgrounds.
+        let black = |color: &mut Color| *color = Color::BLACK.with_alpha(color.a);
+        let area = match &mut item {
+            DisplayItem::Rect {
+                rect,
+                color,
+                border,
+                ..
+            } => {
+                black(color);
+                if let Some(edge) = border {
+                    black(edge);
+                }
+                *rect
+            }
+            DisplayItem::Border { rect, color, .. } if color.a == 255 => {
+                black(color);
+                *rect
+            }
+            DisplayItem::Shadow {
+                rect, color, blur, ..
+            } if color.a == 255 => {
+                black(color);
+                rect.inflate((*blur).max(1.0))
+            }
+            DisplayItem::Line { a, b, width, color } if color.a == 255 => {
+                black(color);
+                Rect::new(
+                    a.x.min(b.x),
+                    a.y.min(b.y),
+                    (a.x - b.x).abs(),
+                    (a.y - b.y).abs(),
+                )
+                .inflate(*width * 0.5 + 1.0)
+            }
+            _ => return,
+        };
+        let area = area.intersect(clip);
+        if area.is_empty() {
+            return;
+        }
+        let (x0, x1) = (area.x.floor() as usize, area.right().ceil() as usize);
+        let (y0, y1) = (area.y.floor() as usize, area.bottom().ceil() as usize);
+        let cols = usize::from(self.cols);
+        let spans = || {
+            (y0..y1.min(usize::from(self.rows)))
+                .map(|y| y * cols + x0.min(cols)..y * cols + x1.min(cols))
+        };
+        if !spans().any(|span| self.grid[span].iter().any(|cell| cell.ch != ' ')) {
+            return;
+        }
+        let mut damage = Damage::default();
+        damage.add(area);
+        let clear = self.shapes.clear;
+        self.shapes.clear = Color::WHITE;
+        self.shapes.render_with_assets(
+            &[DisplayItem::PushClip { rect: clip }, item],
+            inr,
+            &damage,
+            None,
+            None,
+        );
+        self.shapes.clear = clear;
+        for span in spans() {
+            for i in span {
+                if self.shapes.fb[i] == Color::BLACK.to_argb() {
+                    self.grid[i] = TermCell::default();
+                }
+            }
+        }
+    }
 }
 
 // Match the cell-center sampling and rounded coverage used by the CPU image rasterizer.
@@ -160,16 +234,72 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
             f32::from(cols) * self.cell_w,
             f32::from(self.rows) * self.cell_h,
         );
-        let rect = |r: Rect| {
-            Rect::new(
-                r.x / self.cell_w,
-                r.y / self.cell_h,
-                r.w / self.cell_w,
-                r.h / self.cell_h,
-            )
+        let (cell_w, cell_h) = (self.cell_w, self.cell_h);
+        let rect = |r: Rect| Rect::new(r.x / cell_w, r.y / cell_h, r.w / cell_w, r.h / cell_h);
+        let point = |p: Point| Point::new(p.x / cell_w, p.y / cell_h);
+        let unit = cell_w.max(cell_h).max(1.0);
+        let raster_item = |item: &DisplayItem| {
+            Some(match item {
+                DisplayItem::Text(_) => return None,
+                DisplayItem::Line { width, .. } | DisplayItem::Border { width, .. }
+                    if *width <= 0.0 =>
+                {
+                    return None
+                }
+                DisplayItem::Rect {
+                    rect: r,
+                    color,
+                    radius,
+                    border,
+                } => DisplayItem::Rect {
+                    rect: rect(*r),
+                    color: *color,
+                    radius: *radius / unit,
+                    border: *border,
+                },
+                DisplayItem::Image {
+                    rect: r,
+                    path,
+                    radius,
+                    opacity,
+                } => DisplayItem::Image {
+                    rect: rect(*r),
+                    path: *path,
+                    radius: *radius / unit,
+                    opacity: *opacity,
+                },
+                DisplayItem::Border {
+                    rect: r,
+                    color,
+                    radius,
+                    width,
+                } => DisplayItem::Border {
+                    rect: rect(*r),
+                    color: *color,
+                    radius: *radius / unit,
+                    width: (*width / unit).max(1.0),
+                },
+                DisplayItem::Shadow {
+                    rect: r,
+                    color,
+                    radius,
+                    blur,
+                } => DisplayItem::Shadow {
+                    rect: rect(*r),
+                    color: *color,
+                    radius: *radius / unit,
+                    blur: *blur / unit,
+                },
+                DisplayItem::Line { a, b, width, color } => DisplayItem::Line {
+                    a: point(*a),
+                    b: point(*b),
+                    width: (*width / unit).max(1.0),
+                    color: *color,
+                },
+                DisplayItem::PushClip { rect: r } => DisplayItem::PushClip { rect: rect(*r) },
+                DisplayItem::PopClip => DisplayItem::PopClip,
+            })
         };
-        let point = |p: Point| Point::new(p.x / self.cell_w, p.y / self.cell_h);
-        let unit = self.cell_w.max(self.cell_h).max(1.0);
         let mut clips = vec![bounds];
         for item in items {
             match item {
@@ -181,7 +311,12 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                         clips.pop();
                     }
                 }
-                DisplayItem::Rect { rect, color, .. } => {
+                DisplayItem::Rect {
+                    rect,
+                    color,
+                    radius,
+                    border: None,
+                } if *radius <= 0.0 && color.a == 255 => {
                     let clipped = rect.intersect(*clips.last().expect("base clip"));
                     let (x0, y0, x1, y1) = self.cell_range(clipped);
                     if x0 >= x1 {
@@ -304,90 +439,35 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                         };
                     }
                 }
-                DisplayItem::Border { .. }
+                DisplayItem::Rect { .. }
+                | DisplayItem::Border { .. }
                 | DisplayItem::Shadow { .. }
-                | DisplayItem::Line { .. } => {}
+                | DisplayItem::Line { .. } => {
+                    if let Some(item) = raster_item(item) {
+                        self.hide_covered_glyphs(
+                            item,
+                            rect(*clips.last().expect("base clip")),
+                            inr,
+                        );
+                    }
+                }
             }
         }
         // Quantize geometric operations into terminal cells through the same
         // renderer. Text remains real terminal text, preserving copy/search.
         let complex = items.iter().any(|item| match item {
-            DisplayItem::Image { .. }
-            | DisplayItem::Rect {
-                border: Some(_), ..
-            }
-            | DisplayItem::Shadow { .. } => true,
+            DisplayItem::Image { .. } | DisplayItem::Shadow { .. } => true,
+            DisplayItem::Rect {
+                radius,
+                border,
+                color,
+                ..
+            } => border.is_some() || *radius > 0.0 || color.a < 255,
             DisplayItem::Line { width, .. } | DisplayItem::Border { width, .. } => *width > 0.0,
             _ => false,
         });
         if complex {
-            let scene: Vec<_> = items
-                .iter()
-                .filter_map(|item| {
-                    Some(match item {
-                        DisplayItem::Text(_) => return None,
-                        DisplayItem::Line { width, .. } | DisplayItem::Border { width, .. }
-                            if *width <= 0.0 =>
-                        {
-                            return None
-                        }
-                        DisplayItem::Rect {
-                            rect: r,
-                            color,
-                            radius,
-                            border,
-                        } => DisplayItem::Rect {
-                            rect: rect(*r),
-                            color: *color,
-                            radius: *radius / unit,
-                            border: *border,
-                        },
-                        DisplayItem::Image {
-                            rect: r,
-                            path,
-                            radius,
-                            opacity,
-                        } => DisplayItem::Image {
-                            rect: rect(*r),
-                            path: *path,
-                            radius: *radius / unit,
-                            opacity: *opacity,
-                        },
-                        DisplayItem::Border {
-                            rect: r,
-                            color,
-                            radius,
-                            width,
-                        } => DisplayItem::Border {
-                            rect: rect(*r),
-                            color: *color,
-                            radius: *radius / unit,
-                            width: (*width / unit).max(1.0),
-                        },
-                        DisplayItem::Shadow {
-                            rect: r,
-                            color,
-                            radius,
-                            blur,
-                        } => DisplayItem::Shadow {
-                            rect: rect(*r),
-                            color: *color,
-                            radius: *radius / unit,
-                            blur: *blur / unit,
-                        },
-                        DisplayItem::Line { a, b, width, color } => DisplayItem::Line {
-                            a: point(*a),
-                            b: point(*b),
-                            width: (*width / unit).max(1.0),
-                            color: *color,
-                        },
-                        DisplayItem::PushClip { rect: r } => {
-                            DisplayItem::PushClip { rect: rect(*r) }
-                        }
-                        DisplayItem::PopClip => DisplayItem::PopClip,
-                    })
-                })
-                .collect();
+            let scene: Vec<_> = items.iter().filter_map(raster_item).collect();
             let mut damage = Damage::default();
             damage.add(Rect::new(0.0, 0.0, f32::from(cols), f32::from(self.rows)));
             self.shapes.fb.fill(Color::TRANSPARENT.to_argb());
@@ -544,6 +624,69 @@ mod tests {
         assert_eq!(terminal.prev[0].bg, None);
         assert_eq!(terminal.prev[5].bg, None);
         assert!(terminal.prev.iter().all(|cell| cell.ch != '['));
+    }
+
+    #[test]
+    fn opaque_lines_cover_earlier_text_but_respect_clips_and_later_text() {
+        let mut inr = Interner::new();
+        let mut terminal = TerminalDevice::new(Vec::new(), 4, 1);
+        let red = Color::rgb(255, 0, 0);
+        let line = |color| DisplayItem::Line {
+            a: Point::new(0.0, 8.0),
+            b: Point::new(32.0, 8.0),
+            width: 16.0,
+            color,
+        };
+        terminal.draw(
+            &[],
+            &[
+                text_item(&mut inr, "ABCD", 0.0),
+                line(red.with_alpha(128)),
+                DisplayItem::PushClip {
+                    rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+                },
+                line(red),
+                DisplayItem::PopClip,
+                text_item(&mut inr, "Z", 8.0),
+            ],
+            &inr,
+        );
+        assert_eq!(
+            terminal.prev.iter().map(|cell| cell.ch).collect::<String>(),
+            " ZCD"
+        );
+        assert_eq!(terminal.prev[0].bg, Some((255, 0, 0)));
+        assert_eq!(terminal.prev[2].bg, Some((128, 0, 0)));
+    }
+
+    #[test]
+    fn opaque_border_covers_text_on_the_ring_only() {
+        let mut inr = Interner::new();
+        let mut terminal = TerminalDevice::new(Vec::new(), 5, 5);
+        let mut text = text_item(&mut inr, "ABCDE", 0.0);
+        if let DisplayItem::Text(text) = &mut text {
+            text.origin.y = 32.0;
+        }
+        terminal.draw(
+            &[],
+            &[
+                text,
+                DisplayItem::Border {
+                    rect: Rect::new(0.0, 0.0, 40.0, 80.0),
+                    color: Color::WHITE,
+                    radius: 0.0,
+                    width: 16.0,
+                },
+            ],
+            &inr,
+        );
+        assert_eq!(
+            terminal.prev[10..15]
+                .iter()
+                .map(|cell| cell.ch)
+                .collect::<String>(),
+            " BCD "
+        );
     }
 
     #[test]

@@ -1990,6 +1990,57 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// An anchored popover triggered by a button labeled `trigger`. When
+    /// `*open` is true, renders `f` inside a floating surface below the trigger
+    /// and closes on Escape or clicking the trigger again. Returns `true` while
+    /// open.
+    #[track_caller]
+    pub fn popover(&mut self, open: &mut bool, trigger: &str, f: impl FnOnce(&mut Self)) -> bool {
+        let t = self.ext.theme;
+        if self
+            .add(
+                Button::new(trigger).style(
+                    Style::default()
+                        .bg(if *open { t.accent } else { t.surface_raised })
+                        .fg(if *open { t.on_accent } else { t.text })
+                        .border(if *open { t.accent } else { t.border })
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                ),
+            )
+            .clicked()
+        {
+            *open = !*open;
+        }
+        let anchor_id = self.last_node_id();
+        if *open && self.input.key == Some(KeyAction::Escape) {
+            *open = false;
+        }
+        if *open {
+            let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+            let anchor = anchor_id
+                .and_then(|id| self.prev_rect(id))
+                .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+            let pos = Point::new(
+                anchor.x.clamp(0.0, (vp.w - 160.0).max(0.0)),
+                (anchor.y + anchor.h + t.space_sm).clamp(0.0, (vp.h - 40.0).max(0.0)),
+            );
+            let key = fnv1a(0x706f_706f_7665, trigger.as_bytes());
+            self.floating_keyed(
+                key,
+                pos,
+                Style::default()
+                    .bg(t.surface_raised)
+                    .border(t.border_strong)
+                    .radius(t.radius_md)
+                    .shadow(Shadow::elevated())
+                    .padding(Edges::all(t.space_md)),
+                f,
+            );
+        }
+        *open
+    }
+
     /// Show a floating tooltip with automatic edge-flipping `placement` when
     /// the widget added immediately before this call is hovered OR has keyboard
     /// focus.
@@ -4582,6 +4633,45 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn popover_toggles_and_closes_on_escape() {
+        struct State {
+            open: bool,
+            action: usize,
+        }
+        struct PopApp;
+        impl Program for PopApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.popover(&mut m.open, "Info", |ui| {
+                    if ui.button("Apply") {
+                        m.action += 1;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<PopApp>::new(
+            State {
+                open: false,
+                action: 0,
+            },
+            VP,
+        );
+        assert!(h.find_access(AccessRole::Button, "Apply").is_none());
+        let trigger = h.find_access(AccessRole::Button, "Info").unwrap().rect;
+        h.click_at(center(trigger));
+        assert!(h.app.model.open);
+        let apply = h.find_access(AccessRole::Button, "Apply").unwrap().rect;
+        h.click_at(center(apply));
+        assert_eq!(h.app.model.action, 1);
+        h.press(KeyAction::Escape);
+        assert!(!h.app.model.open);
     }
 
     #[test]

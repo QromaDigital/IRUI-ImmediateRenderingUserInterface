@@ -28,6 +28,7 @@ pub mod backend;
 pub mod core;
 pub mod error;
 pub mod debug_overlay;
+pub mod data_view;
 pub mod executor;
 pub mod form;
 pub mod fuzzy;
@@ -79,6 +80,9 @@ pub use form::FieldState;
 pub use key::WidgetKey;
 pub use input_filter::{Debouncer, RotaryAccel};
 pub use panel::{ColorOrder, PanelConfig, PanelRotation};
+pub use data_view::{
+    nice_ticks, simulate_cvd, CvdKind, PlotBounds, TableSelection, VariableHeightIndex,
+};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

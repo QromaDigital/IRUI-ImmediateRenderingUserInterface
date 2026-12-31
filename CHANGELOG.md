@@ -203,6 +203,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   bandwidth limit), and `validate_archive_entry_path` extraction-escape guard
   (`D46`, `D47`).
 
+- `irui-core::data_view` (`no_std`): `TableSelection` (single/toggle/range/all,
+  `W36`), Fenwick-tree `VariableHeightIndex` (`W40`), `PlotBounds` + `nice_ticks`
+  (N29), and `simulate_cvd` colour-vision deficiency preview.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

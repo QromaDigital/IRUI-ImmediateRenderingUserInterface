@@ -6,6 +6,7 @@
 - Run `TestHarness::audit_ui()` in tests to catch missing labels, duplicate interactive labels, tiny click targets (< 24×24 logical px), zero-size controls, and viewport overflow.
 - Verify keyboard-only operation with `Tab` / `BackTab`, arrow keys, `Home` / `End`, `Enter` / `Space`, and `Escape`.
 - Use real roles and states (`CheckBox`, `Switch`, `ComboBox`, `Tab`, `Menu`, `MenuItem`, `expanded`, `selected`, `invalid`, `required`, `live`).
+- `Ui::map` shares focus, pointer routing, and accessibility states with its parent, including through nested child views. Mark required or invalid fields inside the child view as usual.
 
 ## Theming
 

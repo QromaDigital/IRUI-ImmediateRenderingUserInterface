@@ -557,9 +557,7 @@ fn run<P: Program>(
                     Err(format!("node {} ({:?}) is disabled", n.id, n.label))
                 }
                 Target::Node(n)
-                    if plain_left
-                        && n.role.is_clickable()
-                        && !app.is_custom_widget(n.id) =>
+                    if plain_left && n.role.is_clickable() && !app.is_custom_widget(n.id) =>
                 {
                     send_frames(
                         app,

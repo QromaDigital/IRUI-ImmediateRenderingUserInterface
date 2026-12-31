@@ -413,19 +413,6 @@ pub struct AccessNode {
     pub disabled: bool,
     /// Whether the control can take keyboard focus.
     pub focusable: bool,
-}
-
-/// Return every accessibility node whose bounds contain `point`, from smallest
-/// area to largest. Equal-area nodes use reverse input order, so a child listed
-/// after its parent takes precedence when their bounds are identical.
-pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode> {
-    let mut hits: Vec<&AccessNode> = nodes
-        .iter()
-        .rev()
-        .filter(|n| n.rect.contains(point))
-        .collect();
-    hits.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
-    hits
     /// Whether a checkbox or radio button is ticked; `None` for anything else.
     pub checked: Option<bool>,
     /// How far a slider or progress bar is filled, from 0 to 1.
@@ -440,6 +427,19 @@ pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode>
     pub required: bool,
     /// Live-region politeness for screen-reader announcements.
     pub live: AccessLive,
+}
+
+/// Return every accessibility node whose bounds contain `point`, from smallest
+/// area to largest. Equal-area nodes use reverse input order, so a child listed
+/// after its parent takes precedence when their bounds are identical.
+pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode> {
+    let mut hits: Vec<&AccessNode> = nodes
+        .iter()
+        .rev()
+        .filter(|n| n.rect.contains(point))
+        .collect();
+    hits.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
+    hits
 }
 
 /// Incremental delta between two accessibility tree snapshots.
@@ -3251,6 +3251,13 @@ mod tests {
             focused,
             disabled: false,
             focusable: true,
+            checked: None,
+            value: None,
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: AccessLive::Off,
         };
         let prev = vec![
             mk(1, "Keep", false),
@@ -3281,6 +3288,13 @@ mod tests {
             focused: false,
             disabled: false,
             focusable: false,
+            checked: None,
+            value: None,
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: AccessLive::Off,
         };
         let inner = AccessNode {
             id: 2,
@@ -3291,6 +3305,13 @@ mod tests {
             focused: false,
             disabled: false,
             focusable: true,
+            checked: None,
+            value: None,
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: AccessLive::Off,
         };
         let mut equal_bounds = inner.clone();
         equal_bounds.rect = outer.rect;

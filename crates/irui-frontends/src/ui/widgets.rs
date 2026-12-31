@@ -3462,8 +3462,8 @@ impl<M> Ui<'_, M> {
         });
     }
 
-    /// A search text input with an inline clear button (`Ãƒâ€”`). Clears on
-    /// Escape or clicking `Ãƒâ€”`. Returns `(changed, submitted)` where `submitted`
+    /// A search text input with an inline clear button (`×`). Clears on
+    /// Escape or clicking `×`. Returns `(changed, submitted)` where `submitted`
     /// is true when Enter is pressed while focused.
     #[track_caller]
     pub fn search_field(
@@ -3487,7 +3487,7 @@ impl<M> Ui<'_, M> {
                 query.clear();
                 changed = true;
             }
-            if !query.is_empty() && ui.icon_button("Ãƒâ€”", "Clear search") {
+            if !query.is_empty() && ui.icon_button("×", "Clear search") {
                 query.clear();
                 changed = true;
             }
@@ -3530,8 +3530,8 @@ impl<M> Ui<'_, M> {
             ui.container(box_style, |ui| {
                 let mark = match *state {
                     CheckState::Unchecked => "",
-                    CheckState::Checked => "Ã¢Å“â€œ",
-                    CheckState::Indeterminate => "Ã¢Ë†â€™",
+                    CheckState::Checked => "✓",
+                    CheckState::Indeterminate => "−",
                 };
                 if !mark.is_empty() {
                     ui.label_styled(mark, Style::default().fg(t.on_accent).font_size(12.0));
@@ -3624,7 +3624,7 @@ impl<M> Ui<'_, M> {
         self.set_access(id, AccessRole::Button, current);
         let mut changed = false;
         self.popup_below(id, &mut open, 180.0, |ui, open| {
-            ui.text_input(filter, "FilterÃ¢â‚¬Â¦", Style::default().width(160.0));
+            ui.text_input(filter, "Filter…", Style::default().width(160.0));
             let needle = filter.trim().to_lowercase();
             for (i, opt) in options.iter().enumerate() {
                 let text = opt.as_ref();
@@ -3841,7 +3841,7 @@ impl<M> Ui<'_, M> {
             if removable {
                 removed = ui
                     .add(
-                        Button::new("Ã—")
+                        Button::new("×")
                             .accessibility_label(format!("Remove {}", text.as_ref()))
                             .style(
                                 Style::default()
@@ -3927,7 +3927,7 @@ impl<M> Ui<'_, M> {
                     .padding(Edges::symmetric(2.0, 2.0));
                 if ui
                     .add(
-                        Button::new(if filled { "â˜…" } else { "â˜†" })
+                        Button::new(if filled { "★" } else { "☆" })
                             .accessibility_label(format!("{i} of {max} stars"))
                             .style(s),
                     )
@@ -4801,20 +4801,20 @@ mod tests {
             VP,
         );
         h.frame(&FrameInput::default());
-        assert!(h.texts().contains(&"Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢".to_owned()), "masked bullets");
+        assert!(h.texts().contains(&"•••••••".to_owned()), "masked bullets");
         assert!(!h.texts().contains(&"s3cret!".to_owned()));
         let pw = h
             .app
             .accessibility_tree()
             .into_iter()
-            .find(|n| n.role == AccessRole::TextInput && n.label == "Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢")
+            .find(|n| n.role == AccessRole::TextInput && n.label == "•••••••")
             .expect("password node in a11y tree");
         assert!(!pw.disabled);
         assert!(h.click_text("Show password"));
         assert!(h.texts().contains(&"s3cret!".to_owned()), "revealed text");
         // Typing into the masked field edits the real buffer at the caret.
         assert!(h.click_text("Show password"));
-        h.click_text("Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢");
+        h.click_text("•••••••");
         h.type_text("x");
         assert_eq!(h.app.model.password.len(), 8);
         assert!(!h.texts().contains(&"s3cret!x".to_owned()));
@@ -4830,7 +4830,7 @@ mod tests {
             VP,
         );
         h.frame(&FrameInput::default());
-        h.click_text("Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢Ã¢â‚¬Â¢");
+        h.click_text("•••••••");
         h.command(EditCommand::SelectAll);
         for command in [EditCommand::Copy, EditCommand::Cut] {
             h.command(command);

@@ -35,8 +35,8 @@ mod widgets;
 pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
 pub use pickers::{Date, Time};
-pub use widgets::{InputFilter, ScrollAreaState};
 pub use widgets::{required_error, ButtonVariant, CheckState};
+pub use widgets::{InputFilter, ScrollAreaState};
 
 /// Persistent position and focus for one fixed-height [virtual scroll list](Ui::virtual_scroll).
 #[derive(Debug)]
@@ -1508,6 +1508,7 @@ impl<'a, M> Ui<'a, M> {
             viewport: self.viewport,
             customs: self.customs,
             access: self.access,
+            access_state: std::mem::take(&mut self.access_state),
             capture: self.capture,
             bindings: self.bindings,
             signal_column: std::mem::take(&mut self.signal_column),
@@ -1517,6 +1518,7 @@ impl<'a, M> Ui<'a, M> {
             focus_target: self.focus_target,
             focusables: self.focusables,
             focused_button: self.focused_button,
+            focused_control: self.focused_control,
             memo: self.memo,
             lazy_slots: std::mem::take(&mut self.lazy_slots),
             built_regions: std::mem::take(&mut self.built_regions),
@@ -1526,6 +1528,7 @@ impl<'a, M> Ui<'a, M> {
             prev_arena_rects: self.prev_arena_rects,
             prev_arena_epoch: self.prev_arena_epoch,
             cur_arena_epoch: self.cur_arena_epoch,
+            click_winner: self.click_winner,
             label_theme_text: self.label_theme_text,
             label_style_id: self.label_style_id,
             label_style_hash: self.label_style_hash,
@@ -1566,6 +1569,9 @@ impl<'a, M> Ui<'a, M> {
         self.prev_focus = child.prev_focus;
         self.focus_target = child.focus_target;
         self.focused_button = child.focused_button;
+        self.focused_control = child.focused_control;
+        self.click_winner = child.click_winner;
+        self.access_state = child.access_state;
         self.lazy_slots = child.lazy_slots;
         self.built_regions = child.built_regions;
         self.lazy_node_delta = child.lazy_node_delta;
@@ -6793,6 +6799,8 @@ mod tests {
                         if leaf.checkbox(&mut flag, "Flag") {
                             leaf.pending.push(flag);
                         }
+                        let id = leaf.last_node_id().expect("mapped checkbox");
+                        leaf.set_access_required(id, true);
                     });
                 });
             }
@@ -6807,6 +6815,11 @@ mod tests {
         );
         h.frame(&FrameInput::default());
         assert_eq!(h.app.model.count, 0, "discard messages from a failed child");
+        assert!(
+            h.find_access(AccessRole::CheckBox, "Flag")
+                .unwrap()
+                .required
+        );
         let plus = rect_center(h.app.find_rect("Plus").unwrap());
         h.click_at(plus);
         assert_eq!(h.app.model.count, 1);

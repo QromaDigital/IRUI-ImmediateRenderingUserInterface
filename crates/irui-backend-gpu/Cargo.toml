@@ -17,6 +17,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 renderer = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 # Real window + GPU backend (winit runner + wgpu renderer).
 window = ["renderer", "dep:winit", "irui-frontends/winit-input"]
+# Preserve the running App and window when GPU initialization/presentation fails.
+cpu-fallback = ["window", "dep:irui-backend-cpu", "irui-backend-cpu/softbuffer"]
 # AccessKit tree conversion (forwarded; runner matches on its types).
 accesskit = ["dep:accesskit", "irui-frontends/accesskit"]
 # Live platform accessibility via accesskit_winit (winit adapter).
@@ -32,6 +34,7 @@ shaped-text = ["dep:irui-layout", "irui-layout/shaped-text"]
 [dependencies]
 irui-core = { path = "../irui-core", version = "0.2.3" }
 irui-frontends = { path = "../irui-frontends", version = "0.2.3" }
+irui-backend-cpu = { path = "../irui-backend-cpu", version = "0.2.3", optional = true }
 irui-layout = { path = "../irui-layout", version = "0.2.3", optional = true }
 wgpu = { version = "31", optional = true }
 bytemuck = { version = "1.14", features = ["derive"], optional = true }

@@ -66,6 +66,15 @@ pub struct UpdaterConfig {
     pub now_unix_secs: Option<u64>,
     /// Local emergency revocation list (in addition to feed-level revocations).
     pub revoked_versions: Vec<Version>,
+    /// Optional runtime policy. None preserves channel-based selection.
+    pub policy: Option<crate::policy::UpdatePolicy>,
+    /// Periodic check interval; None disables automatic scheduling.
+    pub check_interval_secs: Option<u64>,
+    /// Delay after dismissing an optional update, in seconds.
+    pub snooze_secs: u64,
+    /// Historical release descriptors used to plan multi-hop delta downloads.
+    /// Every hop and rebuilt artifact is verified against the normal trusted keys.
+    pub delta_history: Vec<Release>,
 }
 
 impl UpdaterConfig {
@@ -91,6 +100,10 @@ impl UpdaterConfig {
             enforce_expiry: true,
             now_unix_secs: None,
             revoked_versions: Vec::new(),
+            policy: None,
+            check_interval_secs: None,
+            snooze_secs: 3600,
+            delta_history: Vec::new(),
         }
     }
 }
@@ -184,6 +197,23 @@ pub trait Fetch {
         });
         let _ = fs::remove_file(dest);
         Ok(Some(bytes))
+    }
+    /// Download with an optional rate cap. Transports must override this method
+    /// to support limits; unsupported limits fail instead of being silently ignored.
+    fn fetch_resumable_limited(
+        &self,
+        url: &str,
+        dest: &Path,
+        max_bytes: u64,
+        limit_bps: Option<u64>,
+        on_progress: &dyn Fn(DownloadProgress),
+    ) -> Result<Option<Vec<u8>>, UpdateError> {
+        if limit_bps.is_some() {
+            return Err(UpdateError::Rejected(
+                "transport does not support bandwidth limits".into(),
+            ));
+        }
+        self.fetch_resumable(url, dest, max_bytes, on_progress)
     }
 }
 
@@ -331,14 +361,23 @@ impl<F: Fetch> Updater<F> {
                 releases.push(parse_release(&text, channel)?);
             }
         }
+        // Preserve revocations from disallowed feeds when filtering candidates.
+        let feed_revocations: Vec<_> = releases
+            .iter()
+            .flat_map(|release| release.revoked_versions.iter().cloned())
+            .collect();
+        if let Some(policy) = &self.config.policy {
+            releases.retain(|release| policy.allows_version(&release.version));
+        }
         let mut blocked = self.slots().state()?.blocked;
+        blocked.extend(feed_revocations);
         if let Some(kept) = self.kept() {
             blocked.extend(kept.state()?.blocked);
         }
         let opts = DecideOptions {
             now_unix_secs: self.now_unix_secs(),
             install_id: self.config.install_id.as_deref(),
-            ignore_rollout,
+            ignore_rollout: ignore_rollout || self.update_required(),
             revoked: &self.config.revoked_versions,
         };
         let decision = decide_with_options(
@@ -387,7 +426,16 @@ impl<F: Fetch> Updater<F> {
                 let part = self.slots().partial_path();
                 let downloaded = self
                     .fetch
-                    .fetch_resumable(&release.url, &part, MAX_ARTIFACT_BYTES, on_progress)?
+                    .fetch_resumable_limited(
+                        &release.url,
+                        &part,
+                        MAX_ARTIFACT_BYTES,
+                        self.config
+                            .policy
+                            .as_ref()
+                            .and_then(|policy| policy.bandwidth_limit_bps),
+                        on_progress,
+                    )?
                     .ok_or_else(|| UpdateError::Network {
                         url: release.url.clone(),
                         message: "the server says the file does not exist".into(),
@@ -419,7 +467,27 @@ impl<F: Fetch> Updater<F> {
         self.verify_and_apply(release, &bytes)
     }
 
+    /// Whether application features should remain blocked until an update succeeds.
+    /// Hosts must use this signal to gate their own workflows; the updater never exits
+    /// or installs without an explicit application action.
+    pub fn update_required(&self) -> bool {
+        self.config
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.is_mandatory_for(&self.config.current_version))
+    }
+
     fn check_release_allowed(&self, release: &Release) -> Result<(), UpdateError> {
+        if self
+            .config
+            .policy
+            .as_ref()
+            .is_some_and(|policy| !policy.allows_version(&release.version))
+        {
+            return Err(UpdateError::Rejected(
+                "prerelease updates are disabled by policy".into(),
+            ));
+        }
         if release.version <= self.config.current_version {
             return Err(UpdateError::Rejected(format!(
                 "version {} is not newer than current {}",
@@ -456,31 +524,89 @@ impl<F: Fetch> Updater<F> {
         if !matches!(release.format, Format::Exe | Format::AppImage) {
             return None;
         }
-        let delta = release
-            .deltas
+        let mut releases: Vec<&Release> = self
+            .config
+            .delta_history
             .iter()
-            .find(|d| d.from_version == self.config.current_version)?;
-        let current_bytes = fs::read(&self.config.executable).ok()?;
-        if sha256_hex(&current_bytes) != delta.from_sha256 {
-            return None;
+            .filter(|candidate| {
+                candidate.version < release.version
+                    && candidate.channel <= self.config.channel
+                    && candidate.format == release.format
+            })
+            .collect();
+        releases.push(release);
+        let mut patches = Vec::new();
+        let mut owners = Vec::new();
+        let mut edges = Vec::new();
+        for owner in releases {
+            // Apply expiry, revocation and policy checks to intermediate versions too.
+            if release.revoked_versions.contains(&owner.version)
+                || self.check_release_allowed(owner).is_err()
+            {
+                continue;
+            }
+            for patch in &owner.deltas {
+                edges.push((
+                    patch.from_version.clone(),
+                    owner.version.clone(),
+                    patches.len(),
+                ));
+                patches.push(patch.clone());
+                owners.push(owner);
+            }
         }
-        let part = self.slots().partial_path();
-        let patch_bytes = self
-            .fetch
-            .fetch_resumable(&delta.url, &part, MAX_ARTIFACT_BYTES, on_progress)
-            .ok()??;
-        let _ = fs::remove_file(&part);
-        crate::verify::verify_delta_with_any(
-            &self.config.public_keys,
-            release,
-            delta,
-            &patch_bytes,
-        )
-        .ok()?;
-        let rebuilt =
-            crate::delta::apply_patch(&current_bytes, &patch_bytes, MAX_ARTIFACT_BYTES).ok()?;
-        verify_sha256(&rebuilt, &delta.target_sha256).ok()?;
-        // Full minisign signature over the reconstructed bytes must still verify!
+        let chain = crate::recovery::plan_delta_chain(
+            &patches,
+            &self.config.current_version,
+            &edges,
+            &release.version,
+            None,
+        );
+        // Old feeds need not supply sizes; retain the direct-patch path.
+        let chain = chain.or_else(|| {
+            patches
+                .iter()
+                .zip(&owners)
+                .find(|(patch, owner)| {
+                    patch.from_version == self.config.current_version
+                        && owner.version == release.version
+                })
+                .map(|(patch, _)| vec![patch])
+        })?;
+        let mut rebuilt = fs::read(&self.config.executable).ok()?;
+        for patch in chain {
+            let index = patches
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, patch))?;
+            let owner = owners[index];
+            if sha256_hex(&rebuilt) != patch.from_sha256 {
+                return None;
+            }
+            let part = self.slots().patch_partial_path();
+            // A partial file belongs to one URL; never resume another hop's prefix.
+            if part.exists() {
+                fs::remove_file(&part).ok()?;
+            }
+            let result = self.fetch.fetch_resumable_limited(
+                &patch.url,
+                &part,
+                MAX_ARTIFACT_BYTES,
+                self.config
+                    .policy
+                    .as_ref()
+                    .and_then(|policy| policy.bandwidth_limit_bps),
+                on_progress,
+            );
+            if part.exists() {
+                fs::remove_file(&part).ok()?;
+            }
+            let bytes = result.ok()??;
+            crate::verify::verify_delta_with_any(&self.config.public_keys, owner, patch, &bytes)
+                .ok()?;
+            rebuilt = crate::delta::apply_patch(&rebuilt, &bytes, MAX_ARTIFACT_BYTES).ok()?;
+            verify_sha256(&rebuilt, &patch.target_sha256).ok()?;
+            verify_artifact_with_any(&self.config.public_keys, owner, &rebuilt).ok()?;
+        }
         verify_artifact_with_any(&self.config.public_keys, release, &rebuilt).ok()?;
         Some(rebuilt)
     }
@@ -690,7 +816,10 @@ fn make_executable(path: &Path) -> Result<(), UpdateError> {
 #[cfg(feature = "http")]
 #[derive(Debug, Clone)]
 pub struct HttpFetchConfig {
-    /// Global request timeout. Defaults to 300 seconds.
+    /// Global request timeout before adding bandwidth pacing time. Defaults to
+    /// 300 seconds. Capped downloads add enough time to pace the maximum
+    /// allowed bytes at the configured rate. Connection, response headers and
+    /// individual transport reads still use this timeout as their limit.
     pub timeout: std::time::Duration,
     /// Extra HTTP headers sent only to `header_origin`.
     pub headers: Vec<(String, String)>,
@@ -718,6 +847,7 @@ impl Default for HttpFetchConfig {
 #[cfg(feature = "http")]
 pub struct HttpFetch {
     agent: ureq::Agent,
+    timeout: std::time::Duration,
     headers: Vec<(String, String)>,
     header_origin: Option<(String, u16)>,
 }
@@ -775,6 +905,7 @@ impl HttpFetch {
         };
         Ok(Self {
             agent: builder.build().new_agent(),
+            timeout: config.timeout,
             headers: config.headers,
             header_origin,
         })
@@ -849,12 +980,45 @@ impl Fetch for HttpFetch {
         max_bytes: u64,
         on_progress: &dyn Fn(DownloadProgress),
     ) -> Result<Option<Vec<u8>>, UpdateError> {
+        self.fetch_resumable_limited(url, dest, max_bytes, None, on_progress)
+    }
+
+    fn fetch_resumable_limited(
+        &self,
+        url: &str,
+        dest: &Path,
+        max_bytes: u64,
+        limit_bps: Option<u64>,
+        on_progress: &dyn Fn(DownloadProgress),
+    ) -> Result<Option<Vec<u8>>, UpdateError> {
+        if limit_bps == Some(0) {
+            return Err(UpdateError::Rejected(
+                "bandwidth limit must be positive".into(),
+            ));
+        }
         let network = |message: String| UpdateError::Network {
             url: url.to_owned(),
             message,
         };
         let existing_len = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-        let mut req = self.request(url);
+        let request = || {
+            let req = self.request(url);
+            match limit_bps {
+                Some(rate) => {
+                    // ureq counts time between body reads against the global deadline.
+                    // Budget for a full transfer even when a Range request is ignored.
+                    let pacing = std::time::Duration::from_secs(max_bytes.div_ceil(rate));
+                    req.config()
+                        .timeout_global(Some(self.timeout.saturating_add(pacing)))
+                        .timeout_connect(Some(self.timeout))
+                        .timeout_recv_response(Some(self.timeout))
+                        .timeout_per_read(Some(self.timeout))
+                        .build()
+                }
+                None => req,
+            }
+        };
+        let mut req = request();
         if existing_len > 0 && existing_len < max_bytes {
             req = req.header("Range", &format!("bytes={existing_len}-"));
         }
@@ -873,10 +1037,7 @@ impl Fetch for HttpFetch {
                 } else {
                     // Server returned an unexpected Content-Range; restart cleanly from byte 0.
                     let _ = fs::remove_file(dest);
-                    response = self
-                        .request(url)
-                        .call()
-                        .map_err(|e| network(e.to_string()))?;
+                    response = request().call().map_err(|e| network(e.to_string()))?;
                     match response.status().as_u16() {
                         204 | 404 => return Ok(None),
                         200 => (0u64, false),
@@ -888,10 +1049,7 @@ impl Fetch for HttpFetch {
             416 => {
                 // Stale partial file; restart from byte 0.
                 let _ = fs::remove_file(dest);
-                response = self
-                    .request(url)
-                    .call()
-                    .map_err(|e| network(e.to_string()))?;
+                response = request().call().map_err(|e| network(e.to_string()))?;
                 match response.status().as_u16() {
                     204 | 404 => return Ok(None),
                     200 => (0u64, false),
@@ -919,10 +1077,17 @@ impl Fetch for HttpFetch {
             fs::File::create(dest).map_err(|e| save_err(dest, e))?
         };
 
+        let started = std::time::Instant::now();
+        let resumed_bytes = downloaded;
         let mut reader = response.body_mut().as_reader();
         let mut buf = [0u8; 32 * 1024];
         loop {
-            let n = reader.read(&mut buf).map_err(|e| network(e.to_string()))?;
+            let chunk_size = limit_bps.map_or(buf.len(), |rate| {
+                (rate / 10).clamp(1, buf.len() as u64) as usize
+            });
+            let n = reader
+                .read(&mut buf[..chunk_size])
+                .map_err(|e| network(e.to_string()))?;
             if n == 0 {
                 break;
             }
@@ -934,6 +1099,14 @@ impl Fetch for HttpFetch {
                 )));
             }
             file.write_all(&buf[..n]).map_err(|e| save_err(dest, e))?;
+            if let Some(rate) = limit_bps {
+                let budget = std::time::Duration::from_secs_f64(
+                    (downloaded - resumed_bytes) as f64 / rate as f64,
+                );
+                if let Some(wait) = budget.checked_sub(started.elapsed()) {
+                    std::thread::sleep(wait);
+                }
+            }
             on_progress(DownloadProgress {
                 downloaded_bytes: downloaded,
                 total_bytes,
@@ -994,5 +1167,106 @@ mod http_tests {
         };
         assert!(error.to_string().contains("<proxy>"));
         assert!(!error.to_string().contains("fixture-secret"));
+    }
+    #[test]
+    fn capped_downloads_time_out_on_stalled_headers_and_body() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        for stall_body in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (release, wait_for_release) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let (mut connection, _) = listener.accept().unwrap();
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert!(connection.read(&mut [0; 4096]).unwrap() > 0);
+                if stall_body {
+                    connection
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+                        .unwrap();
+                }
+                if wait_for_release
+                    .recv_timeout(Duration::from_secs(3))
+                    .is_err()
+                {
+                    // Without the phase timeout, allow the paced download to succeed.
+                    let tail: &[u8] = if stall_body {
+                        b"b"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab"
+                    };
+                    let _ = connection.write_all(tail);
+                }
+            });
+            let fetch = HttpFetch {
+                timeout: Duration::from_millis(500),
+                // Loopback fixture only; the production transport remains HTTPS-only.
+                agent: ureq::Agent::config_builder()
+                    .https_only(false)
+                    .build()
+                    .new_agent(),
+                ..HttpFetch::default()
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let result = fetch.fetch_resumable_limited(
+                &format!("http://{address}/artifact"),
+                &directory.path().join("part"),
+                8192,
+                Some(1024),
+                &|_| {},
+            );
+            let _ = release.send(());
+            server.join().unwrap();
+            assert!(matches!(result, Err(UpdateError::Network { message, .. })
+                if message.to_lowercase().contains("timeout")));
+        }
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn http_download_obeys_rate_cap_and_reports_streaming_progress() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut connection, _) = listener.accept().unwrap();
+            connection
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            assert!(connection.read(&mut request).unwrap() > 0);
+            connection
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 200\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            connection.write_all(&[42; 200]).unwrap();
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let samples = std::cell::RefCell::new(Vec::new());
+        let start = std::time::Instant::now();
+        // Only this loopback fixture permits HTTP; production remains HTTPS-only.
+        let fetch = HttpFetch {
+            agent: ureq::Agent::config_builder()
+                .https_only(false)
+                .build()
+                .new_agent(),
+            ..HttpFetch::default()
+        };
+        let bytes = fetch
+            .fetch_resumable_limited(
+                &format!("http://{address}/artifact"),
+                &directory.path().join("part"),
+                1024,
+                Some(1000),
+                &|progress| samples.borrow_mut().push(progress.downloaded_bytes),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(bytes, vec![42; 200]);
+        assert!(start.elapsed() >= std::time::Duration::from_millis(190));
+        assert_eq!(samples.into_inner(), vec![100, 200]);
+        server.join().unwrap();
     }
 }

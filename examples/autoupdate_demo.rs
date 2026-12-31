@@ -25,6 +25,7 @@ impl Fetch for MockServer {
 struct DemoState {
     updates: UpdateController<MockServer>,
     healthy_confirmed: bool,
+    has_schedule_started: std::cell::Cell<bool>,
 }
 
 fn update(state: &mut DemoState, msg: UpdateMsg) -> Task<UpdateMsg> {
@@ -32,6 +33,9 @@ fn update(state: &mut DemoState, msg: UpdateMsg) -> Task<UpdateMsg> {
 }
 
 fn view(state: &DemoState, ui: &mut Ui<'_, UpdateMsg>) {
+    if !state.has_schedule_started.replace(true) {
+        ui.pending.push(UpdateMsg::StartSchedule);
+    }
     CentralPanel::default().show(ui, |ui| {
         ui.heading("IRUI Auto-Update Demo");
         ui.label(format!(
@@ -72,18 +76,20 @@ fn build_demo(exe: &std::path::Path) -> (DemoState, Startup) {
         format!("https://updates.example.com/feed/stable/{target}.json"),
         feed.into_bytes(),
     );
-    let cfg = UpdaterConfig::new(
+    let mut cfg = UpdaterConfig::new(
         vec!["RWQdemo".into()],
         "https://updates.example.com/feed/{channel}/{target}.json",
         Channel::Stable,
         "1.0.0".parse().expect("valid semver"),
         exe,
     );
+    cfg.check_interval_secs = Some(3600);
     let (updates, startup) = UpdateController::new(Updater::new(cfg, MockServer(files)));
     (
         DemoState {
             updates,
             healthy_confirmed: false,
+            has_schedule_started: std::cell::Cell::new(false),
         },
         startup.expect("startup check succeeds"),
     )

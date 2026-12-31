@@ -242,6 +242,16 @@ impl BundleConfig {
 
 /// Pre-flight checks that catch configuration mistakes before running a release build.
 pub fn check_formats(config: &BundleConfig, formats: &[String]) -> Result<(), String> {
+    if !config.resources.is_empty() || !config.external_binaries.is_empty() {
+        if let Some(format) = formats
+            .iter()
+            .find(|f| matches!(f.as_str(), "rpm" | "archive"))
+        {
+            return Err(format!(
+                "the {format} format does not support resources or external-binaries"
+            ));
+        }
+    }
     if config.icons.is_empty() && formats.iter().any(|f| f == "appimage") {
         return Err(
             "the appimage format needs a square PNG icon: add icons = [\"icons/icon.png\"] (512x512) to [package.metadata.irui-bundle]"

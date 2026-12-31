@@ -1758,16 +1758,45 @@ pub fn batch_signals<T>(f: impl FnOnce() -> T) -> T {
 /// [`track`] scope.
 #[cfg(feature = "std")]
 pub fn untracked<T>(f: impl FnOnce() -> T) -> T {
-    struct Guard(u32, bool);
+    struct Guard {
+        depth: u32,
+        fast: bool,
+        id: u64,
+        version: u64,
+        buffer: Vec<(u64, u64)>,
+        starts: Vec<usize>,
+    }
     impl Drop for Guard {
         fn drop(&mut self) {
-            TRACK_DEPTH.with(|d| d.set(self.0));
-            FAST_ACTIVE.with(|a| a.set(self.1));
+            SIGNAL_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.track_buf = std::mem::take(&mut self.buffer);
+                st.track_starts = std::mem::take(&mut self.starts);
+            });
+            FAST_ID.with(|id| id.set(self.id));
+            FAST_VER.with(|v| v.set(self.version));
+            FAST_ACTIVE.with(|a| a.set(self.fast));
+            TRACK_DEPTH.with(|d| d.set(self.depth));
         }
     }
-    let prev_depth = TRACK_DEPTH.with(|d| d.replace(0));
-    let prev_fast = FAST_ACTIVE.with(|a| a.replace(false));
-    let _guard = Guard(prev_depth, prev_fast);
+    if TRACK_DEPTH.with(Cell::get) == 0 {
+        return f();
+    }
+    let (buffer, starts) = SIGNAL_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        (
+            std::mem::take(&mut st.track_buf),
+            std::mem::take(&mut st.track_starts),
+        )
+    });
+    let _guard = Guard {
+        depth: TRACK_DEPTH.with(|d| d.replace(0)),
+        fast: FAST_ACTIVE.with(|a| a.replace(false)),
+        id: FAST_ID.with(Cell::get),
+        version: FAST_VER.with(Cell::get),
+        buffer,
+        starts,
+    };
     f()
 }
 
@@ -1890,9 +1919,18 @@ impl Effect {
                 }
                 let _reset = Reset(&running);
                 let mut recorded = Vec::new();
-                track_into(&mut recorded, || f());
-                *deps.borrow_mut() = recorded;
-                epoch.set(signal_epoch());
+                loop {
+                    let before = signal_epoch();
+                    track_into(&mut recorded, || f());
+                    let after = signal_epoch();
+                    // Compare the versions actually read, including dependencies
+                    // discovered for the first time during this run.
+                    if before == after || !deps_changed(&recorded) {
+                        *deps.borrow_mut() = recorded;
+                        epoch.set(after);
+                        break;
+                    }
+                }
             }
         };
         run_once(false);
@@ -2233,6 +2271,58 @@ mod tests {
         a.set(15);
         assert_eq!(sum.get(), 35);
         assert_eq!(evals.load(SeqCst), 2);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn untracked_computed_keeps_outer_dependencies_in_both_tracking_modes() {
+        let outer = Signal::new(1);
+        let other = Signal::new(2);
+        let hidden = Signal::new(3);
+        for buffered in [false, true] {
+            let (a, b) = (hidden.clone(), Signal::new(4));
+            let computed = Computed::new(move || a.get() + b.get());
+            let (_, deps) = track(|| {
+                outer.get();
+                if buffered {
+                    other.get();
+                }
+                assert_eq!(untracked(|| computed.get()), 7);
+            });
+            assert_eq!(deps.len(), if buffered { 2 } else { 1 });
+            assert_eq!(deps[0].0, outer.id);
+            if buffered {
+                assert_eq!(deps[1].0, other.id);
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn effect_retries_when_nested_effect_changes_a_value_already_read() {
+        let trigger = Signal::new(false);
+        let input = Signal::new(0);
+        let seen = Rc::new(Cell::new(0));
+        let _nested = Effect::new({
+            let (trigger, input) = (trigger.clone(), input.clone());
+            move || {
+                if trigger.get() {
+                    input.set(2);
+                }
+            }
+        });
+        let _outer = Effect::new({
+            let (trigger, input, seen) = (trigger.clone(), input.clone(), seen.clone());
+            move || {
+                let value = input.get();
+                if value == 1 {
+                    trigger.set(true);
+                }
+                seen.set(value);
+            }
+        });
+        input.set(1);
+        assert_eq!(seen.get(), 2);
     }
 
     #[cfg(feature = "std")]

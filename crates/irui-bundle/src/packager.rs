@@ -9,9 +9,14 @@ pub struct Paths {
     pub out_dir: String,
 }
 
-pub fn packager_config(pkg: &PackageInfo, paths: &Paths) -> Result<Value, MetadataError> {
+pub fn packager_config(
+    pkg: &PackageInfo,
+    paths: &Paths,
+    binary: &str,
+    target: Option<&str>,
+) -> Result<Value, MetadataError> {
     let c = &pkg.config;
-    let mut binaries = vec![json!({ "path": pkg.name, "main": true })];
+    let mut binaries = vec![json!({ "path": binary, "main": true })];
     for sidecar in &c.external_binaries {
         binaries.push(json!({ "path": sidecar, "main": false }));
     }
@@ -30,6 +35,9 @@ pub fn packager_config(pkg: &PackageInfo, paths: &Paths) -> Result<Value, Metada
         }},
         "appimage": { "excludedLibs": c.linux.appimage_exclude_libs },
     });
+    if let Some(target) = target {
+        config["targetTriple"] = json!(target);
+    }
     if !c.resources.is_empty() {
         config["resources"] = json!(c.resources);
     }
@@ -74,8 +82,13 @@ mod tests {
                 binaries_dir: "t/release".into(),
                 out_dir: "t/out".into(),
             },
+            "gui",
+            Some("aarch64-unknown-linux-gnu"),
         )
         .unwrap();
+        assert_eq!(cfg["name"], "demo");
+        assert_eq!(cfg["binaries"][0]["path"], "gui");
+        assert_eq!(cfg["targetTriple"], "aarch64-unknown-linux-gnu");
         assert_eq!(cfg["formats"], json!(["nsis", "wix"]));
     }
 
@@ -97,6 +110,8 @@ mod tests {
                 binaries_dir: "t/release".into(),
                 out_dir: "t/out".into(),
             },
+            &pkg.name,
+            None,
         )
         .unwrap();
         assert_eq!(cfg["resources"], json!(["assets/**", "LICENSE"]));

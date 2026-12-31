@@ -515,6 +515,8 @@ macro_rules! define_winit_runner_extras {
             adapter: Option<accesskit_winit::Adapter>,
             #[cfg(feature = "accesskit-winit")]
             pending_click: Option<irui_core::core::NodeId>,
+            #[cfg(feature = "accesskit-winit")]
+            pending_value: Option<(irui_core::core::NodeId, $crate::ui::AccessValue)>,
             #[cfg(feature = "ui-events-winit")]
             reducer: ui_events_winit::WindowEventReducer,
             #[cfg(feature = "ui-events-winit")]
@@ -566,7 +568,16 @@ macro_rules! define_winit_runner_extras {
                                 }
                                 true
                             }
-                            _ => false,
+                            _ => {
+                                if let Some(value) = _app.and_then(|app| {
+                                    $crate::extend::accesskit_widget_action(app, req)
+                                }) {
+                                    self.pending_value = Some(value);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                         },
                         accesskit_winit::WindowEvent::AccessibilityDeactivated => false,
                     },
@@ -600,7 +611,13 @@ macro_rules! define_winit_runner_extras {
                 let click = self.pending_click.take();
                 #[cfg(not(feature = "accesskit-winit"))]
                 let click = None;
-                input.take_frame(ptr, click)
+                let frame = input.take_frame(ptr, click);
+                #[cfg(feature = "accesskit-winit")]
+                let frame = $crate::ui::FrameInput {
+                    access_value: self.pending_value.take(),
+                    ..frame
+                };
+                frame
             }
             // Focus and accessibility labels can change on a skipped paint.
             fn after_frame<P: $crate::ui::Program>(&mut self, _app: &$crate::ui::App<P>) {

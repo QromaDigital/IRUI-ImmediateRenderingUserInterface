@@ -53,11 +53,7 @@ impl SessionEntry {
 
     /// Enqueue an outbound patch, coalescing with any unsent patch to enforce
     /// backpressure on slow clients.
-    pub fn enqueue_patch(&mut self, mut patch: Patch) {
-        if patch.seq.is_none() {
-            patch.seq = Some(self.next_seq);
-            self.next_seq = self.next_seq.wrapping_add(1);
-        }
+    pub fn enqueue_patch(&mut self, patch: Patch) {
         if let Some(prev) = self.pending_patch.take() {
             self.coalesced_count += 1;
             let mut merged = prev;
@@ -86,9 +82,13 @@ impl SessionEntry {
         }
     }
 
-    /// Take the coalesced outbound patch ready for transport.
+    /// Take the coalesced outbound patch ready for transport. Explicit sequence
+    /// numbers are preserved; automatic numbering resumes after the emitted value.
     pub fn take_pending(&mut self) -> Option<Patch> {
-        self.pending_patch.take()
+        let mut patch = self.pending_patch.take()?;
+        let seq = *patch.seq.get_or_insert(self.next_seq);
+        self.next_seq = seq.wrapping_add(1);
+        Some(patch)
     }
 }
 
@@ -212,7 +212,11 @@ mod tests {
         });
         assert_eq!(s1.coalesced_count, 1);
         let merged = s1.take_pending().unwrap();
-        assert_eq!(merged.seq, Some(2));
+        assert_eq!(merged.seq, Some(1));
+        let mut next = merged.clone();
+        next.seq = None;
+        s1.enqueue_patch(next);
+        assert_eq!(s1.take_pending().unwrap().seq, Some(2));
         assert_eq!(merged.upserts.len(), 1);
         assert_eq!(merged.upserts[0].text, "b");
         assert!(store.remove("s1"));

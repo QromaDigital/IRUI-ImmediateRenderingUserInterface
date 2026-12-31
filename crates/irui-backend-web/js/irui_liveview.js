@@ -19,12 +19,12 @@ export class IruiLiveViewClient {
     this.root.addEventListener("compositionstart", () => {
       this.composing = true;
     });
-    this.root.addEventListener("compositionend", () => {
+    this.root.addEventListener("compositionend", (event) => {
       this.composing = false;
       if (this.pendingHtml !== null) {
         const html = this.pendingHtml;
         this.pendingHtml = null;
-        this.applyHtml(html);
+        this.applyHtml(html, event.target);
       }
     });
   }
@@ -74,7 +74,7 @@ export class IruiLiveViewClient {
     }
   }
 
-  applyHtml(html) {
+  applyHtml(html, committedInput = null) {
     if (this.composing) {
       this.pendingHtml = html;
       return;
@@ -101,12 +101,23 @@ export class IruiLiveViewClient {
     const template = document.createElement("template");
     template.innerHTML = html;
     IruiLiveViewClient.sanitizeFragment(template.content);
-    this.root.replaceChildren(template.content);
 
     const escapeId = (val) =>
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(val)
         : val.replace(/["\\]/g, "\\$&");
+
+    const committedId = committedInput?.getAttribute?.("data-irui-id");
+    if (committedId != null && typeof committedInput.value === "string") {
+      const replacement = template.content.querySelector(`[data-irui-id="${escapeId(committedId)}"]`);
+      if (replacement?.tagName === committedInput.tagName &&
+          (replacement.tagName === "TEXTAREA" ||
+           (replacement.tagName === "INPUT" && replacement.type === committedInput.type &&
+            replacement.type !== "file"))) {
+        replacement.value = committedInput.value;
+      }
+    }
+    this.root.replaceChildren(template.content);
 
     for (const [id, [top, left]] of scrolls.entries()) {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(id)}"]`);

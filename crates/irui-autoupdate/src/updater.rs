@@ -692,8 +692,11 @@ fn make_executable(path: &Path) -> Result<(), UpdateError> {
 pub struct HttpFetchConfig {
     /// Global request timeout. Defaults to 300 seconds.
     pub timeout: std::time::Duration,
-    /// Extra HTTP headers sent on every request (for example `Authorization` or `User-Agent`).
+    /// Extra HTTP headers sent only to `header_origin`.
     pub headers: Vec<(String, String)>,
+    /// HTTPS origin allowed to receive `headers`, e.g. `https://updates.example`.
+    /// Required when headers are configured. Requests carrying headers do not follow redirects.
+    pub header_origin: Option<String>,
     /// Optional HTTP/HTTPS proxy URL (for example `http://proxy.internal:8080`).
     pub proxy: Option<String>,
 }
@@ -704,6 +707,7 @@ impl Default for HttpFetchConfig {
         Self {
             timeout: std::time::Duration::from_secs(300),
             headers: Vec::new(),
+            header_origin: None,
             proxy: None,
         }
     }
@@ -715,12 +719,27 @@ impl Default for HttpFetchConfig {
 pub struct HttpFetch {
     agent: ureq::Agent,
     headers: Vec<(String, String)>,
+    header_origin: Option<(String, u16)>,
+}
+
+#[cfg(feature = "http")]
+fn https_origin(uri: &ureq::http::Uri) -> Option<(String, u16)> {
+    let authority = uri.authority()?;
+    if uri.scheme_str() != Some("https") || authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    let port = match &authority.as_str()[host.len()..] {
+        "" => 443,
+        suffix => suffix.strip_prefix(':')?.parse().ok()?,
+    };
+    Some((host.to_ascii_lowercase(), port))
 }
 
 #[cfg(feature = "http")]
 impl HttpFetch {
-    /// Builds an [`HttpFetch`] from `config`, returning an error if `config.proxy`
-    /// cannot be parsed.
+    /// Builds an [`HttpFetch`] from `config`, validating the proxy and the
+    /// required HTTPS origin for custom headers.
     pub fn with_config(config: HttpFetchConfig) -> Result<Self, UpdateError> {
         let tls = ureq::tls::TlsConfig::builder()
             .provider(ureq::tls::TlsProvider::NativeTls)
@@ -738,16 +757,40 @@ impl HttpFetch {
             })?;
             builder = builder.proxy(Some(proxy));
         }
+        let header_origin = if config.headers.is_empty() {
+            None
+        } else {
+            let origin = config.header_origin.as_deref().unwrap_or_default();
+            Some(
+                origin
+                    .parse::<ureq::http::Uri>()
+                    .ok()
+                    .filter(|uri| uri.path() == "/" && uri.query().is_none())
+                    .and_then(|uri| https_origin(&uri))
+                    .ok_or_else(|| UpdateError::Network {
+                        url: "<header origin>".into(),
+                        message: "custom headers require an explicit HTTPS origin".into(),
+                    })?,
+            )
+        };
         Ok(Self {
             agent: builder.build().new_agent(),
             headers: config.headers,
+            header_origin,
         })
     }
 
     fn request(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
         let mut req = self.agent.get(url);
-        for (name, value) in &self.headers {
-            req = req.header(name.as_str(), value.as_str());
+        if self.header_origin.is_some()
+            && url.parse().ok().and_then(|uri| https_origin(&uri)) == self.header_origin
+        {
+            // Custom header names may carry credentials too; redirect handling
+            // cannot safely assume only Authorization needs to be stripped.
+            req = req.config().max_redirects(0).build();
+            for (name, value) in &self.headers {
+                req = req.header(name.as_str(), value.as_str());
+            }
         }
         req
     }
@@ -917,9 +960,30 @@ mod http_tests {
         let ok = HttpFetch::with_config(HttpFetchConfig {
             timeout: std::time::Duration::from_secs(15),
             headers: vec![("User-Agent".into(), "irui-test/1.0".into())],
+            header_origin: Some("https://updates.example".into()),
             proxy: None,
-        });
-        assert!(ok.is_ok());
+        })
+        .unwrap();
+        assert!(ok
+            .request("https://UPDATES.example:443/feed")
+            .headers_ref()
+            .unwrap()
+            .contains_key("user-agent"));
+        for url in [
+            "https://cdn.example/artifact",
+            "https://updates.example:444/feed",
+        ] {
+            assert!(!ok
+                .request(url)
+                .headers_ref()
+                .unwrap()
+                .contains_key("user-agent"));
+        }
+        assert!(HttpFetch::with_config(HttpFetchConfig {
+            headers: vec![("Authorization".into(), "fixture".into())],
+            ..HttpFetchConfig::default()
+        })
+        .is_err());
 
         let bad_proxy = HttpFetch::with_config(HttpFetchConfig {
             proxy: Some("not a valid proxy".into()),

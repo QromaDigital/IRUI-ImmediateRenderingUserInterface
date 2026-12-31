@@ -1354,6 +1354,7 @@ impl<M> Ui<'_, M> {
         if self.activated(id) | self.key_activated(id) {
             open = !open;
         }
+        let open = self.requested_expansion(id).unwrap_or(open);
         self.set_mem(id, if open { 2 } else { 1 });
         let header = Style::default()
             .row()
@@ -1408,8 +1409,20 @@ impl<M> Ui<'_, M> {
         {
             open = false;
         }
+        let open = self.requested_expansion(id).unwrap_or(open);
         self.set_mem(id, open as u64);
         open
+    }
+
+    fn requested_expansion(&self, id: NodeId) -> Option<bool> {
+        match self.input.access_value {
+            Some((target, AccessValue::Expanded(open)))
+                if target == id && !self.blocked_by_modal() =>
+            {
+                Some(open)
+            }
+            _ => None,
+        }
     }
 
     fn popup_style(&self) -> Style {

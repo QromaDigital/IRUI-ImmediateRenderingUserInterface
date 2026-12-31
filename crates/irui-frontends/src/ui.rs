@@ -199,7 +199,7 @@ pub struct FrameInput {
     /// Set a widget's value from outside the pointer and keyboard path: a
     /// native control a host projects the widget onto, or an assistive
     /// technology's "set value" action. `text_input` takes `Text` and
-    /// `slider` takes `Number` in `0.0..=1.0`; other targets ignore it.
+    /// `slider` takes `Number` in `0.0..=1.0`; expandable controls take `Expanded`.
     pub access_value: Option<(NodeId, AccessValue)>,
 }
 
@@ -214,6 +214,15 @@ pub enum AccessValue {
     Text(String),
     /// New position of a slider, `0.0..=1.0`.
     Number(f64),
+    /// Requested open state for an expandable control.
+    Expanded(bool),
+    /// Scroll a virtual list by an item or a page.
+    Scroll {
+        /// True to move towards later rows.
+        forward: bool,
+        /// True to move by the number of rows in the viewport.
+        page: bool,
+    },
 }
 
 impl FrameInput {
@@ -552,6 +561,7 @@ struct RegionExtras {
     bindings: Vec<(NodeId, BoundValue)>,
     motions: Vec<(u64, Spring)>,
     access: Vec<(NodeId, AccessInfo)>,
+    access_state: Vec<(NodeId, AccessState)>,
     nested: Vec<NodeId>,
 }
 
@@ -793,6 +803,7 @@ impl ImageFit {
 /// Extra accessibility state exported alongside a node's role and label.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct AccessState {
+    scrollable: bool,
     expanded: Option<bool>,
     selected: Option<bool>,
     invalid: bool,
@@ -2148,6 +2159,7 @@ impl<'a, M> Ui<'a, M> {
             && motions.is_empty()
             && nested.is_empty()
             && self.access.is_empty()
+            && self.access_state.is_empty()
         {
             entry.extras = None;
         } else {
@@ -2159,6 +2171,14 @@ impl<'a, M> Ui<'a, M> {
             bindings.clone_into(&mut extras.bindings);
             motions.clone_into(&mut extras.motions);
             nested.clone_into(&mut extras.nested);
+            extras.access_state.clear();
+            if !self.access_state.is_empty() {
+                extras.access_state.extend(
+                    region_nodes
+                        .iter()
+                        .filter_map(|n| self.access_state.get(&n.id).map(|state| (n.id, *state))),
+                );
+            }
             extras.access.clear();
             if !self.access.is_empty() {
                 extras.access.extend(
@@ -2451,6 +2471,8 @@ impl<'a, M> Ui<'a, M> {
         for (id, info) in &extras.access {
             self.access.insert(*id, info.clone());
         }
+        self.access_state
+            .extend(extras.access_state.iter().copied());
         // Reuse the nesting buffer while marking descendants of a skipped region.
         let start = self.region_nested_buf.len();
         self.region_nested_buf.extend_from_slice(&extras.nested);
@@ -3267,7 +3289,22 @@ impl<'a, M> Ui<'a, M> {
             (total - page) as f64,
         );
         state.offset = (state.offset + delta).clamp(0.0, max_off);
-        let page_delta = if self.focus_target == Some(list_id) || focused_row.is_some() {
+        let access_scroll = match self.input.access_value {
+            Some((
+                target,
+                AccessValue::Scroll {
+                    forward,
+                    page: by_page,
+                },
+            )) if target == list_id && !self.blocked_by_modal() => {
+                let amount = if by_page { page as f64 } else { 1.0 };
+                Some(if forward { amount } else { -amount })
+            }
+            _ => None,
+        };
+        let page_delta = if let Some(delta) = access_scroll {
+            delta
+        } else if self.focus_target == Some(list_id) || focused_row.is_some() {
             match self.input.key {
                 Some(KeyAction::PageUp) => -(page as f64),
                 Some(KeyAction::PageDown) => page as f64,
@@ -3293,7 +3330,10 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         self.focus_register(list_id);
-        self.set_access(list_id, AccessRole::Generic, "Scrollable list");
+        self.set_access(list_id, AccessRole::List, "Scrollable list");
+        if total > page {
+            self.access_state.entry(list_id).or_default().scrollable = true;
+        }
         let first = state.offset.floor();
         for i in visible_rows(total, first, first + page as f64) {
             let (key, fs) = (row_key(i), self.focusables.len());
@@ -4479,18 +4519,7 @@ impl<P: Program> App<P> {
             }
         }
         let click_winner = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
-            let nodes = d.prev_arena.as_slice();
-            (!nodes.is_empty()).then(|| {
-                topmost_click_target(
-                    nodes,
-                    &d.prev_rects,
-                    &d.styles,
-                    &d.focusables,
-                    &d.ext.prev_floating,
-                    d.ext.modal,
-                    pt,
-                )
-            })
+            (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
         });
         let (pending, forced, lazy_node_delta) = {
             let mut ui = Ui::new_inner(
@@ -5673,26 +5702,46 @@ fn is_ancestor(nodes: &[Node], ancestor: NodeId, target: NodeId) -> bool {
 
 /// Finds the topmost interactive control containing `pt` in reverse paint
 /// order, respecting container clips, floating layers, and an active modal.
-fn topmost_click_target(
-    nodes: &[Node],
-    rects: &[Rect],
-    styles: &StyleTable,
-    focusables: &[NodeId],
-    floating: &[(NodeId, Rect)],
-    modal: Option<NodeId>,
-    pt: Point,
-) -> Option<NodeId> {
-    if nodes.is_empty() {
-        return None;
-    }
-    let mut stack: Vec<(usize, bool, Option<Rect>, bool)> = vec![(0, modal.is_none(), None, false)];
-    while let Some((idx, in_modal, clip, post)) = stack.pop() {
-        let Some(node) = nodes.get(idx) else {
-            continue;
+fn topmost_click_target(d: &AppInner, pt: Point) -> Option<NodeId> {
+    let modal = d.ext.modal;
+    let mut stack = vec![(0, None, modal.is_none(), None::<Rect>, false)];
+    while let Some((idx, region, in_modal, clip, post)) = stack.pop() {
+        let (nodes, rects, origin) = match region {
+            Some((cache, origin)) => {
+                let cache: &RegionCache = cache;
+                (
+                    cache.arena.as_slice(),
+                    cache.cached_local_rects.as_slice(),
+                    origin,
+                )
+            }
+            None => (
+                d.prev_arena.as_slice(),
+                d.prev_rects.as_slice(),
+                Point::ZERO,
+            ),
         };
-        let Some(&r) = rects.get(idx) else {
-            continue;
-        };
+        let node = nodes.get(idx)?;
+        let local = rects.get(idx)?;
+        let r = Rect::new(origin.x + local.x, origin.y + local.y, local.w, local.h);
+        if region.is_none() {
+            if let Some(cache) = d
+                .prev_lazy
+                .get(idx)
+                .filter(|&&slot| slot != u32::MAX)
+                .and_then(|&slot| d.memo.entries[slot as usize].cache.as_deref())
+                .filter(|cache| cache.cached_local_rects.len() == cache.arena.alive())
+            {
+                stack.push((
+                    0,
+                    Some((cache, Point::new(r.x, r.y))),
+                    in_modal,
+                    clip,
+                    false,
+                ));
+                continue;
+            }
+        }
         if post {
             if in_modal
                 && clip.is_none_or(|c| c.contains(pt))
@@ -5700,13 +5749,13 @@ fn topmost_click_target(
                 && (matches!(
                     node.kind,
                     Kind::Button | Kind::TextInput | Kind::Checkbox | Kind::Slider
-                ) || focusables.contains(&node.id))
+                ) || d.focusables.contains(&node.id))
             {
                 return Some(node.id);
             }
             continue;
         }
-        let style = styles.get(node.style);
+        let style = d.styles.get(node.style);
         let next_clip = if style.clip {
             Some(match clip {
                 Some(c) => c.intersect(r),
@@ -5720,12 +5769,12 @@ fn topmost_click_target(
         }
         // Floating layers (e.g. a combo-box popup opened from inside a dialog)
         // are attached directly to the root rather than inside the modal node.
-        let is_floating = floating.iter().any(|&(fid, _)| fid == node.id);
+        let is_floating = d.ext.prev_floating.iter().any(|&(fid, _)| fid == node.id);
         let next_in_modal = in_modal || is_floating || modal == Some(node.id);
-        stack.push((idx, next_in_modal, next_clip, true));
+        stack.push((idx, region, next_in_modal, next_clip, true));
         let mut child = node.first_child();
         while let Some(ci) = child {
-            stack.push((ci, next_in_modal, next_clip, false));
+            stack.push((ci, region, next_in_modal, next_clip, false));
             child = nodes.get(ci).and_then(Node::next_sibling);
         }
     }
@@ -6343,6 +6392,50 @@ mod tests {
             App::<Immediate<ShadowedButton>>::new(ShadowedButton, Size::new(100.0, 100.0));
         app.frame(&FrameInput::default());
         assert_ne!(app.renderer.pixel(25, 25), app.renderer.clear);
+    }
+
+    #[test]
+    fn lazy_region_replays_accessibility_and_resolves_a_translated_click() {
+        struct Cached(u32);
+        impl ImmediateApp for Cached {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.label(format!("outside {}", self.0));
+                ui.memo(1, 0, |ui| {
+                    ui.column(Style::default(), |ui| {
+                        ui.label("notice");
+                        ui.set_required_last(true);
+                        ui.announce_last(irui_core::tree::AccessLive::Polite);
+                        ui.button("cached control");
+                    });
+                });
+            }
+        }
+        let mut app = App::<Immediate<Cached>>::new(Cached(0), Size::new(240.0, 160.0));
+        app.frame(&FrameInput::default());
+        app.model.0 = 1;
+        app.frame(&FrameInput::default());
+
+        let tree = app.accessibility_tree();
+        let notice = tree.iter().find(|node| node.label == "notice").unwrap();
+        assert!(notice.required);
+        assert_eq!(notice.live, irui_core::tree::AccessLive::Polite);
+        let button = tree
+            .iter()
+            .find(|node| node.label == "cached control")
+            .unwrap();
+        let center = Point::new(
+            button.rect.x + button.rect.w / 2.0,
+            button.rect.y + button.rect.h / 2.0,
+        );
+
+        let d = &mut app.inner;
+        if irui_layout::USES_BUILT_IN_LAYOUT {
+            assert!(d.prev_lazy.iter().any(|&slot| slot != u32::MAX));
+        }
+        // Mirror the arena swap at the start of a frame, before hit testing.
+        assert!(d.arena_holds_prev);
+        std::mem::swap(&mut d.prev_arena, &mut d.arena);
+        assert_eq!(topmost_click_target(d, center), Some(button.id));
     }
 
     #[test]

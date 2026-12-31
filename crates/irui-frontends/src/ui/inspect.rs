@@ -161,6 +161,14 @@ impl<P: Program> App<P> {
         nodes
     }
 
+    #[cfg(feature = "accesskit")]
+    pub(crate) fn access_scrollable(&self, id: NodeId) -> bool {
+        self.inner
+            .access_state
+            .get(&id)
+            .is_some_and(|state| state.scrollable)
+    }
+
     /// Wire-ready snapshot of the whole arena tree for the patch protocol: every node with parent link, kind, resolved
     /// text, laid-out rect and style, in DFS order. Empty before the
     /// first frame.

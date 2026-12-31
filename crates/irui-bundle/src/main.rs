@@ -34,7 +34,8 @@ USAGE:
   irui-bundle package [--package <name>] [--formats nsis,wix,deb,rpm,appimage,app,dmg,archive]
                       [--target <triple>] [--profile <name>] [--features <f1,f2>] [--bin <name>]
       Builds the binary and runs cargo-packager (`cargo install cargo-packager --locked`).
-      `rpm` and `archive` are built directly by irui-bundle.
+      `rpm` and `archive` are built directly by irui-bundle and do not accept
+      metadata resources or external-binaries. Use `archive --dir` for a staged app.
 
   irui-bundle doctor [--package <name>]
       Checks cargo, cargo-packager, and [package.metadata.irui-bundle] readiness.
@@ -228,6 +229,30 @@ fn sparkle_keygen(args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn target_platform(triple: &str) -> Result<(String, String), CliError> {
+    // Rust's cfg values match current_target() on the selected target even
+    // when the triple uses different names (e.g. darwin or i686).
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .args(["--print", "cfg", "--target", triple])
+        .output()
+        .map_err(|e| other(format!("could not query target {triple}: {e}")))?;
+    if !output.status.success() {
+        return Err(other(format!(
+            "could not query target {triple}: {}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+        )));
+    }
+    let cfg = String::from_utf8_lossy(&output.stdout);
+    let get = |prefix| {
+        cfg.lines()
+            .find_map(|line| line.strip_prefix(prefix)?.strip_suffix('"'))
+            .map(str::to_owned)
+            .ok_or_else(|| other(format!("rustc did not report {prefix} for target {triple}")))
+    };
+    Ok((get("target_os=\"")?, get("target_arch=\"")?))
+}
+
 fn package(args: &Args) -> Result<(), CliError> {
     let meta = cargo_metadata()?;
     let mut pkg = metadata::select_package(&meta, args.get("package"))?;
@@ -241,6 +266,13 @@ fn package(args: &Args) -> Result<(), CliError> {
         .ok_or_else(|| other("cargo metadata did not report target_directory"))?;
     let profile = args.get("profile").unwrap_or("release");
     let target_triple = args.get("target");
+    let base_name = args.get("bin").unwrap_or(&pkg.name);
+    let wants_rpm = pkg.config.formats.iter().any(|f| f == "rpm");
+    let wants_archive = pkg.config.formats.iter().any(|f| f == "archive");
+    let (target_os, target_arch) = match target_triple {
+        Some(triple) if wants_rpm || wants_archive => target_platform(triple)?,
+        _ => (std::env::consts::OS.into(), std::env::consts::ARCH.into()),
+    };
     let mut build_cmd = Command::new("cargo");
     build_cmd.args(["build", "-p", &pkg.name]);
     if profile == "release" {
@@ -273,7 +305,7 @@ fn package(args: &Args) -> Result<(), CliError> {
         binaries_dir: bin_dir.to_string_lossy().into_owned(),
         out_dir: out_dir.to_string_lossy().into_owned(),
     };
-    let config = packager::packager_config(&pkg, &paths)?;
+    let config = packager::packager_config(&pkg, &paths, base_name, target_triple)?;
     fs::create_dir_all(&out_dir).map_err(|e| other(e.to_string()))?;
     let config_path = out_dir.join("packager.json");
     fs::write(
@@ -286,15 +318,12 @@ fn package(args: &Args) -> Result<(), CliError> {
         .parent()
         .unwrap_or(Path::new("."));
     let requested = pkg.config.formats.clone();
-    let wants_rpm = requested.iter().any(|f| f == "rpm");
-    let wants_archive = requested.iter().any(|f| f == "archive");
     let packager_formats: Vec<String> = requested
         .into_iter()
         .filter(|f| f != "rpm" && f != "archive")
         .collect();
 
-    let base_name = args.get("bin").unwrap_or(&pkg.name);
-    let binary_name = if cfg!(windows) || target_triple.is_some_and(|t| t.contains("windows")) {
+    let binary_name = if target_os == "windows" {
         format!("{base_name}.exe")
     } else {
         base_name.to_owned()
@@ -302,21 +331,15 @@ fn package(args: &Args) -> Result<(), CliError> {
     let bin_path = bin_dir.join(&binary_name);
 
     if wants_rpm {
-        let rpm_path = rpm::build_rpm(
-            &pkg,
-            &bin_path,
-            manifest_dir,
-            &out_dir,
-            std::env::consts::ARCH,
-        )?;
+        let rpm_path = rpm::build_rpm(&pkg, &bin_path, manifest_dir, &out_dir, &target_arch)?;
         println!("Built {}", rpm_path.display());
     }
     if wants_archive {
+        let target = format!("{target_os}-{target_arch}");
         let stage = out_dir.join("archive-stage");
         let _ = fs::remove_dir_all(&stage);
         fs::create_dir_all(&stage).map_err(|e| other(e.to_string()))?;
         fs::copy(&bin_path, stage.join(&binary_name)).map_err(|e| other(e.to_string()))?;
-        let target = irui_autoupdate::current_target();
         let archive_path = out_dir.join(format!("{}-{}-{target}.tar.gz", pkg.name, pkg.version));
         archive::build_archive(&stage, &binary_name, &pkg.version, &archive_path)?;
         let _ = fs::remove_dir_all(&stage);
@@ -783,6 +806,23 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaging_platform_uses_the_explicit_target_cfg() {
+        for (triple, os, arch) in [
+            ("aarch64-unknown-linux-gnu", "linux", "aarch64"),
+            ("x86_64-pc-windows-msvc", "windows", "x86_64"),
+            ("i686-unknown-linux-gnu", "linux", "x86"),
+            ("aarch64-apple-darwin", "macos", "aarch64"),
+        ] {
+            assert_eq!(target_platform(triple).unwrap(), (os.into(), arch.into()));
         }
     }
 }

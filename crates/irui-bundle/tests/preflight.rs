@@ -14,6 +14,7 @@ edition = "2021"
 [package.metadata.irui-bundle]
 identifier = "com.example.preflight"
 formats = ["nsis"]
+resources = ["resource.txt"]
 "#,
     )
     .unwrap();
@@ -38,4 +39,19 @@ formats = ["nsis"]
         !stderr.contains("package build started before validation"),
         "{stderr}"
     );
+
+    for format in ["archive", "rpm"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_irui-bundle"))
+            .current_dir(project.path())
+            .args(["package", "--formats", format])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(&format!("the {format} format does not support resources")),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("package build started before validation"));
+    }
 }

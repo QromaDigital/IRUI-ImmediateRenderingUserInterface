@@ -281,7 +281,11 @@ pub fn nice_ticks(min: f64, max: f64, target_count: usize) -> Vec<f64> {
         if v >= min - step * 1e-6 {
             out.push(v);
         }
-        v += step;
+        let next = v + step;
+        if next <= v {
+            break;
+        }
+        v = next;
     }
     out
 }
@@ -401,6 +405,9 @@ mod tests {
         assert_eq!(ticks, vec![0.0, 20.0, 40.0, 60.0, 80.0, 100.0]);
         assert!(nice_ticks(-1e308, 1e308, 5).is_empty());
         assert!(!nice_ticks(1e20, 2e20, 5).is_empty());
+        let narrow = nice_ticks(3.6571541948215994e-11, 3.6571541948216e-11, 5);
+        assert!(narrow.len() <= 2);
+        assert!(narrow.windows(2).all(|pair| pair[0] < pair[1]));
 
         let red = Color::rgb(255, 0, 0);
         let deutan = simulate_cvd(red, CvdKind::Deuteranopia);

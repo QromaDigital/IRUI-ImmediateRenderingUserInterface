@@ -92,9 +92,11 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn is_aborted(h: &Option<AbortHandle>) -> bool {
-    h.as_ref().is_some_and(AbortHandle::is_aborted)
+fn is_aborted(handles: &[AbortHandle]) -> bool {
+    handles.iter().any(AbortHandle::is_aborted)
 }
+
+type TaskOp<M> = (Op<M>, Vec<AbortHandle>, Option<AbortHandle>);
 
 enum Op<M> {
     Msg(M),
@@ -110,7 +112,7 @@ enum Op<M> {
 /// [`Task::batch`].
 #[must_use = "a Task does nothing unless it is returned from update"]
 pub struct Task<M> {
-    ops: Vec<(Op<M>, Option<AbortHandle>, Option<AbortHandle>)>,
+    ops: Vec<TaskOp<M>>,
 }
 
 impl<M> Default for Task<M> {
@@ -199,17 +201,17 @@ impl<M> Task<M> {
     /// Race a single-op task against `delay`, emitting `on_timeout` if it does not finish first.
     ///
     /// To make the timed task externally cancellable, call [`Self::abortable`] on the
-    /// returned task rather than on `work` (which replaces `work`'s internal abort slot).
+    /// returned task so that cancelling it cancels both work and timer.
     pub fn timeout(delay: Duration, mut work: Self, on_timeout: M) -> Self {
         let work_abort = AbortHandle::default();
         let timer_abort = AbortHandle::default();
         for (_, abort, cancel_other) in &mut work.ops {
-            *abort = Some(work_abort.clone());
+            abort.push(work_abort.clone());
             *cancel_other = Some(timer_abort.clone());
         }
         work.ops.push((
             Op::After(delay, on_timeout),
-            Some(timer_abort),
+            vec![timer_abort],
             Some(work_abort),
         ));
         work
@@ -222,13 +224,13 @@ impl<M> Task<M> {
     pub fn abortable(mut self) -> (Self, AbortHandle) {
         let handle = AbortHandle::default();
         for (_, h, _) in &mut self.ops {
-            *h = Some(handle.clone());
+            h.push(handle.clone());
         }
         (self, handle)
     }
     fn one(op: Op<M>) -> Self {
         Self {
-            ops: vec![(op, None, None)],
+            ops: vec![(op, Vec::new(), None)],
         }
     }
 }
@@ -460,14 +462,14 @@ impl Wake for TaskWaker {
 
 struct Job<M> {
     future: LocalFuture<M>,
-    abort: Option<AbortHandle>,
+    abort: Vec<AbortHandle>,
     cancel_on_fire: Option<AbortHandle>,
 }
 
 struct Timer<M> {
     at: Instant,
     msg: M,
-    abort: Option<AbortHandle>,
+    abort: Vec<AbortHandle>,
     cancel_on_fire: Option<AbortHandle>,
 }
 
@@ -605,10 +607,11 @@ impl<M: Clone> Runtime<M> {
                 }
             }
         }
-        if !self.shared.has_woken.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        let woken = std::mem::take(&mut *lock(&self.shared.woken));
+        let woken = if self.shared.has_woken.swap(false, Ordering::AcqRel) {
+            std::mem::take(&mut *lock(&self.shared.woken))
+        } else {
+            Vec::new()
+        };
         for id in woken {
             let Some(Some(task)) = self.tasks.get_mut(id) else {
                 continue;
@@ -633,6 +636,14 @@ impl<M: Clone> Runtime<M> {
             };
             if done {
                 self.tasks[id] = None;
+                self.free.push(id);
+            }
+        }
+        // A pending future need not wake again after its timeout or external
+        // cancellation. Drop it even if its ID was absent from the wake queue.
+        for (id, task) in self.tasks.iter_mut().enumerate() {
+            if task.as_ref().is_some_and(|task| is_aborted(&task.abort)) {
+                *task = None;
                 self.free.push(id);
             }
         }
@@ -703,8 +714,27 @@ mod tests {
         rt.spawn(cmd);
         assert_eq!((drain(&mut rt), rt.in_flight()), (vec![], 1));
         h.abort();
-        rt.shared.wake(0);
         assert_eq!((drain(&mut rt), rt.in_flight()), (vec![], 0));
+    }
+
+    #[test]
+    fn abortable_timeout_keeps_race_cancellation_and_drops_pending_work() {
+        let mut rt = Runtime::default();
+        let delay = Duration::from_secs(2);
+        let (task, _) = Task::timeout(delay, Task::after(Duration::ZERO, 1), 2).abortable();
+        rt.spawn(task);
+        assert_eq!(drain(&mut rt), [1]);
+        rt.poll(Instant::now() + delay);
+        assert_eq!(rt.pop(), None);
+
+        let (task, _) =
+            Task::timeout(delay, Task::perform(std::future::pending(), |v: i32| v), 2).abortable();
+        rt.spawn(task);
+        assert!(drain(&mut rt).is_empty());
+        assert_eq!(rt.in_flight(), 2);
+        rt.poll(Instant::now() + delay);
+        assert_eq!(rt.pop(), Some(2));
+        assert_eq!(rt.in_flight(), 0);
     }
 
     #[test]

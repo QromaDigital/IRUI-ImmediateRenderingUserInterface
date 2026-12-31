@@ -179,7 +179,7 @@ impl KeptInstallers {
         let target = state
             .confirmed
             .clone()
-            .filter(|c| c.version == pending.previous_version)
+            .filter(|c| same_release(&c.version, &pending.previous_version))
             .filter(|_| pending.unconfirmed_launches <= ROLLBACK_ATTEMPTS);
         // The marker stays on disk while the rollback installer runs, so a
         // crash or a failed installer is retried on the next start. The
@@ -256,6 +256,37 @@ pub fn default_dir(app_id: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_matches_the_confirmed_release_ignoring_build_metadata() {
+        let scratch = tempfile::tempdir().unwrap();
+        let kept = KeptInstallers::new(scratch.path().join("updates"));
+        let release = |version: &str| -> Release {
+            serde_json::from_value(serde_json::json!({
+                "version": version, "channel": "stable", "format": "nsis",
+                "url": "https://example.test/update.exe", "signature": "fixture"
+            }))
+            .unwrap()
+        };
+        let confirmed = release("1.1.0");
+        let running = Version::parse("1.1.0+build").unwrap();
+        let path = kept
+            .prepare(&confirmed, b"old installer", &Version::new(1, 0, 0))
+            .unwrap();
+        kept.confirm_version_healthy(&running).unwrap();
+        let broken = release("1.2.0");
+        kept.prepare(&broken, b"broken installer", &running)
+            .unwrap();
+        assert!(matches!(
+            kept.on_startup(&broken.version).unwrap(),
+            KeptStartup::AwaitingConfirmation(_)
+        ));
+        assert!(matches!(
+            kept.on_startup(&broken.version).unwrap(),
+            KeptStartup::RollBack { release, .. } if release.version == confirmed.version
+        ));
+        assert_eq!(fs::read(path).unwrap(), b"old installer");
+    }
 
     #[test]
     fn preparing_a_release_again_preserves_the_staged_installer() {

@@ -59,7 +59,7 @@ pub fn to_accesskit_node(info: &irui_core::tree::AccessInfo) -> accesskit::Node 
 }
 
 #[cfg(feature = "accesskit")]
-fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
+fn live_accesskit_node(n: &irui_core::tree::AccessNode, scrollable: bool) -> accesskit::Node {
     use irui_core::tree::AccessLive as L;
     let mut node = accesskit::Node::default();
     node.set_role(accesskit_role(n.role));
@@ -113,14 +113,14 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
         if n.role == irui_core::tree::AccessRole::TextInput {
             node.add_action(accesskit::Action::SetValue);
         }
-        if let Some(expanded) = n.expanded {
+        if let Some(expanded) = n.expanded.filter(|_| supports_expansion(n.role)) {
             node.add_action(if expanded {
                 accesskit::Action::Collapse
             } else {
                 accesskit::Action::Expand
             });
         }
-        if n.role == irui_core::tree::AccessRole::List {
+        if scrollable {
             node.add_action(accesskit::Action::ScrollUp);
             node.add_action(accesskit::Action::ScrollDown);
         }
@@ -129,6 +129,66 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
         }
     }
     node
+}
+
+#[cfg(feature = "accesskit")]
+fn supports_expansion(role: irui_core::tree::AccessRole) -> bool {
+    use irui_core::tree::AccessRole;
+    matches!(
+        role,
+        AccessRole::Button | AccessRole::ComboBox | AccessRole::Menu
+    )
+}
+
+/// Convert a native action into input for the addressed widget.
+#[doc(hidden)]
+#[cfg(feature = "accesskit")]
+pub fn accesskit_widget_action<P: Program>(
+    app: &crate::ui::App<P>,
+    request: accesskit::ActionRequest,
+) -> Option<(irui_core::core::NodeId, crate::ui::AccessValue)> {
+    use crate::ui::AccessValue;
+    use accesskit::{Action, ActionData};
+    use irui_core::tree::AccessRole;
+
+    if request.target_tree != accesskit::TreeId::ROOT {
+        return None;
+    }
+    let id = request.target_node.0;
+    let node = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.id == id && !node.disabled)?;
+    let value = match (node.role, request.action, request.data) {
+        (AccessRole::Slider, Action::Increment, _) => AccessValue::Number(node.value? + 0.05),
+        (AccessRole::Slider, Action::Decrement, _) => AccessValue::Number(node.value? - 0.05),
+        (AccessRole::Slider, Action::SetValue, Some(ActionData::NumericValue(value)))
+            if value.is_finite() =>
+        {
+            AccessValue::Number(value)
+        }
+        (AccessRole::TextInput, Action::SetValue, Some(ActionData::Value(value))) => {
+            AccessValue::Text(value.into())
+        }
+        (role, action @ (Action::Expand | Action::Collapse), _)
+            if supports_expansion(role) && node.expanded.is_some() =>
+        {
+            AccessValue::Expanded(action == Action::Expand)
+        }
+        (AccessRole::List, action @ (Action::ScrollUp | Action::ScrollDown), data)
+            if app.access_scrollable(id) =>
+        {
+            AccessValue::Scroll {
+                forward: action == Action::ScrollDown,
+                page: matches!(
+                    data,
+                    Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Page))
+                ),
+            }
+        }
+        _ => return None,
+    };
+    Some((id, value))
 }
 
 /// Build a complete AccessKit `TreeUpdate` from an app's live accessibility
@@ -148,7 +208,7 @@ pub fn build_accesskit_tree_update<P: Program>(app: &crate::ui::App<P>) -> acces
         if n.focused {
             focus = id;
         }
-        pairs.push((id, live_accesskit_node(n)));
+        pairs.push((id, live_accesskit_node(n, app.access_scrollable(n.id))));
         kids.entry(n.parent).or_default().push(id);
     }
     for (id, node) in &mut pairs[1..] {
@@ -205,7 +265,7 @@ pub fn build_accesskit_tree<P: Program>(
             if n.focused {
                 focus = Some(id);
             }
-            (id, live_accesskit_node(n))
+            (id, live_accesskit_node(n, app.access_scrollable(n.id)))
         })
         .collect();
     (pairs, focus)
@@ -327,7 +387,89 @@ mod tests {
 
     #[cfg(feature = "accesskit")]
     #[test]
-    fn accesskit_exports_slider_text_expand_and_list_actions() {
+    fn accesskit_requests_reach_the_addressed_controls() {
+        use crate::ui::{App, FrameInput, ScrollController};
+        use accesskit::{Action, ActionData};
+        use irui_core::tree::AccessRole;
+
+        struct Controls(f64, String, ScrollController);
+        impl ImmediateApp for Controls {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                let (_, value) = ui.slider(self.0, Style::default());
+                self.0 = value;
+                ui.text_input(&mut self.1, "edit", Style::default());
+                ui.collapsing("section", false, |ui| ui.label("expanded text"));
+                ui.virtual_scroll(
+                    &mut self.2,
+                    10,
+                    50.0,
+                    |i| i as u64,
+                    |_| None,
+                    |ui, i, _| ui.label(format!("row {i}")),
+                );
+            }
+        }
+
+        let mut app = App::<Immediate<Controls>>::new(
+            Controls(0.5, String::new(), ScrollController::new(25.0)),
+            Size::new(240.0, 240.0),
+        );
+        app.frame(&FrameInput::default());
+        let deliver = |app: &mut App<Immediate<Controls>>, role, action, data| {
+            let id = app
+                .accessibility_tree()
+                .into_iter()
+                .find(|n| n.role == role)
+                .unwrap()
+                .id;
+            let access_value = accesskit_widget_action(
+                app,
+                accesskit::ActionRequest {
+                    action,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: accesskit::NodeId(id),
+                    data,
+                },
+            );
+            assert!(access_value.is_some());
+            app.frame(&FrameInput {
+                access_value,
+                ..FrameInput::default()
+            });
+        };
+        deliver(&mut app, AccessRole::Slider, Action::Increment, None);
+        assert!((app.model.0 - 0.55).abs() < f64::EPSILON);
+        deliver(
+            &mut app,
+            AccessRole::TextInput,
+            Action::SetValue,
+            Some(ActionData::Value("edited".into())),
+        );
+        assert_eq!(app.model.1, "edited");
+        deliver(&mut app, AccessRole::Button, Action::Expand, None);
+        assert!(app
+            .accessibility_tree()
+            .iter()
+            .any(|n| n.label == "expanded text"));
+        deliver(&mut app, AccessRole::Button, Action::Collapse, None);
+        assert!(!app
+            .accessibility_tree()
+            .iter()
+            .any(|n| n.label == "expanded text"));
+        deliver(
+            &mut app,
+            AccessRole::List,
+            Action::ScrollDown,
+            Some(ActionData::ScrollUnit(accesskit::ScrollUnit::Page)),
+        );
+        assert_eq!(app.model.2.first_visible_row(), 2);
+        deliver(&mut app, AccessRole::List, Action::ScrollUp, None);
+        assert_eq!(app.model.2.first_visible_row(), 1);
+    }
+
+    #[cfg(feature = "accesskit")]
+    #[test]
+    fn accesskit_exports_only_supported_widget_actions() {
         use irui_core::tree::{AccessLive, AccessNode, AccessRole};
         let node = |role, expanded| AccessNode {
             id: 1,
@@ -346,21 +488,24 @@ mod tests {
             required: false,
             live: AccessLive::Off,
         };
-        let s = live_accesskit_node(&node(AccessRole::Slider, None));
+        let s = live_accesskit_node(&node(AccessRole::Slider, None), false);
         assert!(s.supports_action(accesskit::Action::Increment));
         assert!(s.supports_action(accesskit::Action::Decrement));
         assert!(s.supports_action(accesskit::Action::SetValue));
 
-        let t = live_accesskit_node(&node(AccessRole::TextInput, None));
+        let t = live_accesskit_node(&node(AccessRole::TextInput, None), false);
         assert!(t.supports_action(accesskit::Action::SetValue));
 
-        let closed = live_accesskit_node(&node(AccessRole::ComboBox, Some(false)));
+        let closed = live_accesskit_node(&node(AccessRole::ComboBox, Some(false)), false);
         assert!(closed.supports_action(accesskit::Action::Expand));
-        let open = live_accesskit_node(&node(AccessRole::ComboBox, Some(true)));
+        let open = live_accesskit_node(&node(AccessRole::ComboBox, Some(true)), false);
         assert!(open.supports_action(accesskit::Action::Collapse));
 
-        let list = live_accesskit_node(&node(AccessRole::List, None));
-        assert!(list.supports_action(accesskit::Action::ScrollUp));
-        assert!(list.supports_action(accesskit::Action::ScrollDown));
+        let list = live_accesskit_node(&node(AccessRole::List, None), false);
+        assert!(!list.supports_action(accesskit::Action::ScrollUp));
+        assert!(!list.supports_action(accesskit::Action::ScrollDown));
+        let scrollable = live_accesskit_node(&node(AccessRole::List, None), true);
+        assert!(scrollable.supports_action(accesskit::Action::ScrollUp));
+        assert!(scrollable.supports_action(accesskit::Action::ScrollDown));
     }
 }

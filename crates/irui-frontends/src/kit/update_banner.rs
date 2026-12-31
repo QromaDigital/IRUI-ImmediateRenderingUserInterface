@@ -371,6 +371,7 @@ mod tests {
         assert!(h.click_text("Restart now"));
         assert_eq!(h.app.model.last_action, UpdateBannerAction::Restart);
 
+        h.app.model.last_action = UpdateBannerAction::None;
         h.app.model.status = UpdateBannerStatus::RestartFailed {
             version: "1.4.0".into(),
             message: "Relaunch failed".into(),

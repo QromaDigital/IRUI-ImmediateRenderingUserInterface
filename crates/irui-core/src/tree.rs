@@ -357,6 +357,10 @@ pub struct AccessNode {
     pub disabled: bool,
     /// Whether the control can take keyboard focus.
     pub focusable: bool,
+    /// Whether a checkbox or radio button is ticked; `None` for anything else.
+    pub checked: Option<bool>,
+    /// How far a slider or progress bar is filled, from 0 to 1.
+    pub value: Option<f64>,
 }
 
 /// Appends `child` to `parent`'s intrusive child list in `arena`.

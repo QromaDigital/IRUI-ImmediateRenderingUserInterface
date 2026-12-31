@@ -75,7 +75,14 @@ impl AppInner {
             Kind::Slider => (AccessRole::Slider, text()),
             Kind::Progress => (
                 AccessRole::ProgressBar,
-                format!("{:.0}%", node.value.clamp(0.0, 1.0) * 100.0),
+                format!(
+                    "{:.0}%",
+                    if node.value.is_finite() {
+                        node.value.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    } * 100.0
+                ),
             ),
             Kind::TextInput => (AccessRole::TextInput, text()),
             Kind::Label => (AccessRole::Text, text()),
@@ -120,6 +127,14 @@ impl AppInner {
                     focused: self.focus == Some(id),
                     disabled: node.is_disabled(),
                     focusable,
+                    checked: (node.kind == Kind::Checkbox).then_some(node.checked),
+                    value: matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
+                        if node.value.is_finite() {
+                            node.value.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }),
                 },
                 depth,
             );

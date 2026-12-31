@@ -367,7 +367,7 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
                         },
                     })
                 },
-                || {
+                |_| {
                     // Normal request_exit is cancelled above. A stopped native
                     // loop cannot serve an otherwise running UIKit application.
                     eprintln!("irui: UIKit native loop stopped; exiting with status 1");

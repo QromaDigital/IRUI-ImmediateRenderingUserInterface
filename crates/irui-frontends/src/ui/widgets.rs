@@ -2042,6 +2042,61 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// Snap a scroll `offset` to the nearest multiple of `step`, clamped to
+    /// `0.0..=max_offset`.
+    pub fn snap_scroll_offset(offset: f32, step: f32, max_offset: f32) -> f32 {
+        let max_o = if max_offset.is_finite() {
+            max_offset.max(0.0)
+        } else {
+            0.0
+        };
+        if offset.is_nan() {
+            return 0.0;
+        }
+        if !step.is_finite() || step <= 0.0 || !offset.is_finite() {
+            return offset.clamp(0.0, max_o);
+        }
+        ((offset / step).round() * step).clamp(0.0, max_o)
+    }
+
+    /// A lightweight pull-to-refresh / reload status bar. Shows `label` while
+    /// `refreshing` is true, or a clickable `"Refresh"` button otherwise.
+    /// Returns `true` when the user triggers a refresh.
+    #[track_caller]
+    pub fn refresh_bar(&mut self, refreshing: bool, label: &str) -> bool {
+        let t = self.ext.theme;
+        let mut triggered = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .padding(Edges::symmetric(t.space_md, t.space_sm))
+                .bg(t.surface),
+            |ui| {
+                if refreshing {
+                    ui.label_styled(label, Style::default().fg(t.text_muted));
+                } else if ui
+                    .add(
+                        Button::new("Refresh").style(
+                            Style::default()
+                                .bg(t.surface_raised)
+                                .fg(t.text)
+                                .border(t.border)
+                                .radius(t.radius_sm)
+                                .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    triggered = true;
+                }
+            },
+        );
+        triggered
+    }
+
     /// Render a vertical menu supporting checkable items, shortcut hints,
     /// disabled items, and separators. Returns the index of the activated
     /// entry in `entries`, if any.
@@ -4894,6 +4949,46 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn snap_scroll_and_refresh_bar() {
+        assert_eq!(Ui::<()>::snap_scroll_offset(47.0, 50.0, 200.0), 50.0);
+        assert_eq!(Ui::<()>::snap_scroll_offset(22.0, 50.0, 200.0), 0.0);
+        assert_eq!(Ui::<()>::snap_scroll_offset(240.0, 50.0, 200.0), 200.0);
+        assert_eq!(Ui::<()>::snap_scroll_offset(33.0, 0.0, 100.0), 33.0);
+
+        struct State {
+            refreshing: bool,
+            count: usize,
+        }
+        struct RefApp;
+        impl Program for RefApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.refresh_bar(m.refreshing, "Refreshing...") {
+                    m.count += 1;
+                    m.refreshing = true;
+                }
+            }
+        }
+        let mut h = TestHarness::<RefApp>::new(
+            State {
+                refreshing: false,
+                count: 0,
+            },
+            VP,
+        );
+        let btn = h.find_access(AccessRole::Button, "Refresh").unwrap().rect;
+        h.click_at(center(btn));
+        assert_eq!(h.app.model.count, 1);
+        assert!(h.app.model.refreshing);
+        h.frame(&FrameInput::default());
+        assert!(h.find_access(AccessRole::Button, "Refresh").is_none());
     }
 
     #[test]

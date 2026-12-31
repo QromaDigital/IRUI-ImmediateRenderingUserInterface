@@ -194,6 +194,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `irui-core::tile_layout` (`no_std`): n-ary `TileTree` docking layout model,
   `NineSlice` image slicing, and `ArenaBudget` static memory precomputation.
 
+- `irui-core::audit` (`no_std`): axe/Lighthouse-style scored `AuditReport`,
+  case-insensitive wildcard `match_glob` (`D18`), and MCP `ToolAnnotation`
+  presets (`D22`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

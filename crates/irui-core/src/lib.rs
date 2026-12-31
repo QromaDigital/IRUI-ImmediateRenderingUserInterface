@@ -23,6 +23,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod anim;
+pub mod audit;
 pub mod backend;
 pub mod core;
 pub mod error;
@@ -53,6 +54,9 @@ pub mod tile_layout;
 pub mod tree;
 
 pub use anim::{Easing, Keyframes, RepaintScheduler, Spring};
+pub use audit::{
+    finding, match_glob, AuditFinding, AuditReport, AuditSeverity, AuditTag, ToolAnnotation,
+};
 pub use backend::{Frame, IRUIBackend};
 #[cfg(feature = "std")]
 pub use core::{

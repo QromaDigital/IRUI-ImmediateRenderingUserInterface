@@ -65,6 +65,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - A button no longer stays highlighted after the pointer leaves, when a layout
   change had moved it under a still pointer.
 
+- A click on a drop-down or popup that covers part of a dialog or another
+  floating panel no longer also presses the control underneath, or moves the
+  keyboard to a text field under it.
+
+### Fixed
+
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`
   (`5.15.1 -> 5.15.2`), and `zvariant_utils` (`4.2.1`) in `Cargo.lock` to clear
   RUSTSEC-2026-0740 and RUSTSEC-2026-0741 in `cargo-deny`.

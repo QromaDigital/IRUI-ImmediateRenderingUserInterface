@@ -50,7 +50,11 @@ class SocketBrowserTest(unittest.TestCase):
                         expect(second.locator('input[type="text"]')).to_have_value("shared note")
                         first.get_by_role("checkbox", name="Enabled").check()
                         expect(second.get_by_role("checkbox", name="Enabled")).to_be_checked()
-                        first.locator('input[type="range"]').fill("0.75")
+                        slider = first.locator('input[type="range"]')
+                        expect(slider).to_have_attribute("min", "0")
+                        expect(slider).to_have_attribute("max", "1")
+                        expect(slider).to_have_attribute("step", "any")
+                        slider.fill("0.75")
                         expect(second.locator("#app")).to_contain_text("level: 0.75")
                         mixed = first.get_by_role("checkbox", name="Mixed checkbox", exact=True)
                         expect(mixed).to_have_attribute("aria-checked", "mixed")
@@ -70,9 +74,34 @@ class SocketBrowserTest(unittest.TestCase):
                         expect(password).to_have_value("replacement")
                         expect(second.locator('input[type="password"]')).to_have_value("")
                         self.assertNotIn("preset-password", first.locator("#app").inner_html())
-                        password.fill("")
-                        expect(second.locator("#app")).to_contain_text("Password length: 0")
+                        peer_password = second.locator('input[type="password"]')
+                        peer_password.fill("temporary")
+                        expect(first.locator("#app")).to_contain_text("Password length: 9")
+                        expect(password).to_have_value("replacement")
+                        peer_password.fill("")
+                        expect(first.locator("#app")).to_contain_text("Password length: 0")
                         expect(password).to_have_value("")
+
+                        # Hold an empty-model frame until after the next local edit.
+                        first.evaluate("""() => {
+                            const socket = window.iruiClient.ws;
+                            const deliver = socket.onmessage;
+                            window.heldMessages = [];
+                            socket.onmessage = event => window.heldMessages.push(event);
+                            window.deliverHeld = () => deliver(window.heldMessages.shift());
+                            window.resumeDelivery = () => {
+                                socket.onmessage = deliver;
+                                while (window.heldMessages.length) window.deliverHeld();
+                            };
+                        }""")
+                        second.locator('input[type="number"]').fill("70")
+                        first.wait_for_function("window.heldMessages.length > 0")
+                        password.fill("new")
+                        first.evaluate("window.deliverHeld()")
+                        expect(first.locator("#app")).to_contain_text("Password length: 0")
+                        expect(password).to_have_value("new")
+                        first.evaluate("window.resumeDelivery()")
+                        expect(second.locator("#app")).to_contain_text("Password length: 3")
 
                         # A stale snapshot arriving during composition must not
                         # replace the committed text or lose its focused field.

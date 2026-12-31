@@ -1,9 +1,9 @@
 //! One app shared by bounded browser sessions. A transport feeds binary IRUE
 //! events or IRUR resync requests into `handle`, then drains `take_pending` for
-//! each connection. Full snapshots have an `IRUS` prefix followed by an IRUI
-//! patch. Ordinary updates are IRUI patches. IDs remain u64 end to end.
+//! each connection. Updates are IRUF frames containing an IRUI patch.
+//! Full snapshots prefix the frame with `IRUS`. IDs remain u64 end to end.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::ui::{AccessValue, App, FrameInput, Program};
@@ -40,6 +40,7 @@ pub struct WebApp<P: Program> {
     app: App<P>,
     sessions: SessionStore,
     resync: BTreeSet<String>,
+    password_acks: BTreeMap<String, u64>,
     previous: Vec<NodeSnapshot>,
     viewport: (f32, f32),
     controls: Vec<ControlState>,
@@ -56,6 +57,7 @@ impl<P: Program> WebApp<P> {
             app,
             sessions: SessionStore::new(max_sessions),
             resync: BTreeSet::new(),
+            password_acks: BTreeMap::new(),
             previous,
             viewport: (viewport.w, viewport.h),
             controls: Vec::new(),
@@ -96,6 +98,7 @@ impl<P: Program> WebApp<P> {
         self.authorize(id, token)?;
         self.sessions.remove(id);
         self.resync.remove(id);
+        self.password_acks.remove(id);
         Ok(())
     }
 
@@ -118,7 +121,24 @@ impl<P: Program> WebApp<P> {
             self.resync.insert(id.into());
             return Ok(());
         }
-        let events = decode_events(bytes).map_err(|error| WebError::Input(error.to_string()))?;
+        let (events, password_edit) = if bytes.starts_with(b"IRUE\x02") {
+            let (edit, event) =
+                decode_password_edit(bytes).map_err(|error| WebError::Input(error.to_string()))?;
+            if !event
+                .node_id()
+                .and_then(|node| self.app.native_text_binding(node))
+                .is_some_and(|(_, masked)| masked)
+                || self.password_acks.get(id).is_some_and(|ack| edit <= *ack)
+            {
+                return Err(WebError::Input("invalid numbered password edit".into()));
+            }
+            (vec![event], Some(edit))
+        } else {
+            (
+                decode_events(bytes).map_err(|error| WebError::Input(error.to_string()))?,
+                None,
+            )
+        };
         if events.len() > 64 {
             return Err(WebError::Input("event batch exceeds 64 steps".into()));
         }
@@ -138,6 +158,19 @@ impl<P: Program> WebApp<P> {
             self.app.frame(&FrameInput::default());
         }
         self.publish();
+        if let Some(edit) = password_edit {
+            self.password_acks.insert(id.into(), edit);
+            // Even a no-op edit must be acknowledged, for example when the app
+            // rejects the value and the password model remains empty.
+            let session = self
+                .sessions
+                .get_authorized(id, token)
+                .ok_or(WebError::Session)?;
+            let empty = diff(&[], &[], self.viewport);
+            if session.enqueue_patch(empty).is_err() {
+                self.resync.insert(id.into());
+            }
+        }
         Ok(())
     }
 
@@ -260,7 +293,16 @@ impl<P: Program> WebApp<P> {
                     flags,
                     checked: node.checked,
                     value: node.value,
-                    range: node.value_range,
+                    range: node.value_range.and_then(|(min, max, step)| {
+                        // Browser numbers are finite. Saturate infinite endpoints
+                        // without dropping the opposite bound or the increment.
+                        let min = min.clamp(-f64::MAX, f64::MAX);
+                        let max = max.clamp(-f64::MAX, f64::MAX);
+                        // A constant domain admits only one value, so any
+                        // positive step represents it with the same bounds.
+                        let step = if min == max && step == 0.0 { 1.0 } else { step };
+                        (min <= max && step.is_finite() && step > 0.0).then_some((min, max, step))
+                    }),
                     text,
                 }
             })
@@ -285,6 +327,7 @@ impl<P: Program> WebApp<P> {
             .sessions
             .get_authorized(id, token)
             .ok_or(WebError::Session)?;
+        let ack = self.password_acks.get(id).copied();
         if self.resync.remove(id) {
             session.take_pending();
             let seq = session.next_seq;
@@ -301,7 +344,7 @@ impl<P: Program> WebApp<P> {
                     patch,
                     controls: self.controls.clone(),
                 }
-                .encode(),
+                .encode_with_password_ack(ack),
             );
             if bytes.len() > 4 * 1024 * 1024 {
                 return Err(WebError::Input("snapshot exceeds 4 MiB".into()));
@@ -313,7 +356,7 @@ impl<P: Program> WebApp<P> {
                     patch,
                     controls: self.controls.clone(),
                 }
-                .encode()
+                .encode_with_password_ack(ack)
             });
             if bytes
                 .as_ref()

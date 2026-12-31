@@ -18,6 +18,8 @@ export class IruiLiveViewClient {
     this.closed = false;
     this.reconnectTimer = null;
     this.nodes = new Map();
+    this.passwordEdit = 0n;
+    this.pendingPasswords = new Map();
     this.lastSeq = null;
     this.awaitingSnapshot = true;
     this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
@@ -68,6 +70,13 @@ export class IruiLiveViewClient {
     else if (control.type === "range" || control.type === "number") {
       if (control.value !== "" && Number.isFinite(control.valueAsNumber)) this.send({ tag: 3, id, value: control.valueAsNumber });
     }
+    else if (control.type === "password") {
+      const passwordEdit = this.passwordEdit + 1n;
+      if (this.send({ tag: 1, id, value: control.value, passwordEdit })) {
+        this.passwordEdit = passwordEdit;
+        this.pendingPasswords.set(id, passwordEdit);
+      }
+    }
     else if (control.tagName === "TEXTAREA" || (control.tagName === "INPUT" && control.type !== "file")) this.send({ tag: 1, id, value: control.value });
   }
 
@@ -86,6 +95,11 @@ export class IruiLiveViewClient {
     if (this.awaitingSnapshot && !snapshot) return;
     const next = applyPatch(this.nodes, patch, this.lastSeq, snapshot);
     const html = sceneHtml(next);
+    if (patch.passwordAck != null) {
+      for (const [id, edit] of this.pendingPasswords) {
+        if (edit <= patch.passwordAck) this.pendingPasswords.delete(id);
+      }
+    }
     this.nodes = next;
     this.lastSeq = patch.seq ?? this.lastSeq;
     this.awaitingSnapshot = false;
@@ -107,6 +121,8 @@ export class IruiLiveViewClient {
       this.ws = null;
       prev.close();
     }
+    this.passwordEdit = 0n;
+    this.pendingPasswords.clear();
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
@@ -176,12 +192,13 @@ export class IruiLiveViewClient {
     template.innerHTML = html;
     IruiLiveViewClient.sanitizeFragment(template.content);
 
-    // Password values never travel from the server. Retain local edits only
-    // while that password remains set; explicit model clearing discards them.
+    // An empty model is authoritative only after it has seen our latest edit.
+    // Password values themselves never travel from the server.
     for (const input of this.root.querySelectorAll('input[type="password"][data-irui-id]')) {
       const replacement = Array.from(template.content.querySelectorAll('input[type="password"][data-irui-id]'))
         .find(next => next.getAttribute("data-irui-id") === input.getAttribute("data-irui-id"));
-      if (replacement?.getAttribute("data-irui-password-empty") === "false") replacement.value = input.value;
+      if (replacement && (replacement.getAttribute("data-irui-password-empty") === "false" ||
+          this.pendingPasswords.has(input.getAttribute("data-irui-id")))) replacement.value = input.value;
     }
 
     const escapeId = (val) =>

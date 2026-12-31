@@ -127,6 +127,7 @@ impl LiveView {
     pub fn apply_wire(&mut self, bytes: &[u8]) -> Result<usize, LiveViewError> {
         if bytes.starts_with(b"IRUF") {
             let frame = crate::controls::BrowserFrame::decode(bytes)?;
+            self.check_sequence(&frame.patch)?;
             for control in &frame.controls {
                 let exists = frame.patch.upserts.iter().any(|node| node.id == control.id)
                     || self.state.contains_key(&control.id)
@@ -148,16 +149,21 @@ impl LiveView {
             self.apply_patch(&Patch::decode(bytes)?)
         }
     }
+    fn check_sequence(&self, patch: &Patch) -> Result<(), LiveViewError> {
+        if let (Some(got), Some(expected)) = (patch.seq, self.expected_seq) {
+            if got != expected {
+                return Err(LiveViewError::SequenceMismatch { expected, got });
+            }
+        }
+        Ok(())
+    }
+
     /// Apply a decoded patch. Sequenced patches must arrive in order
     /// (first one sets the baseline); unsequenced (v1) patches always
     /// apply and do not affect sequencing. A patch whose nodes would form
     /// a parent cycle, or a tree deeper than 256, is refused.
     pub fn apply_patch(&mut self, patch: &Patch) -> Result<usize, LiveViewError> {
-        if let (Some(seq), Some(expected)) = (patch.seq, self.expected_seq) {
-            if seq != expected {
-                return Err(LiveViewError::SequenceMismatch { expected, got: seq });
-            }
-        }
+        self.check_sequence(patch)?;
         let touched = patch
             .removes
             .iter()
@@ -382,6 +388,7 @@ fn write_attrs(
         let _ = write!(s, ";display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:{};overflow:hidden", text.max_lines);
     }
     s.push('"');
+    let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
     if let Some(control) = control {
         use crate::controls::{role_name, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY};
         use irui_core::tree::AccessRole;
@@ -420,6 +427,11 @@ fn write_attrs(
                     write_escaped(s, control.text.as_deref().unwrap_or(""));
                 }
                 s.push('"');
+                if placeholder {
+                    s.push_str(" placeholder=\"");
+                    write_escaped(s, &node.text);
+                    s.push('"');
+                }
                 if password {
                     let _ = write!(
                         s,
@@ -462,6 +474,8 @@ fn write_attrs(
                 );
                 if let Some((min, max, step)) = control.range {
                     let _ = write!(s, " min=\"{min}\" max=\"{max}\" step=\"{step}\"");
+                } else if node.kind == Kind::Slider {
+                    s.push_str(" min=\"0\" max=\"1\" step=\"any\"");
                 } else {
                     s.push_str(" step=\"any\"");
                 }
@@ -474,7 +488,6 @@ fn write_attrs(
     match node.kind {
         Kind::TextInput => {
             // Same placeholder-colour snapshot contract used by native hosts.
-            let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
             s.push_str(" type=\"text\" value=\"");
             if !placeholder {
                 write_escaped(s, &node.text);
@@ -803,6 +816,24 @@ pub fn decode_events(bytes: &[u8]) -> Result<Vec<ClientEvent>, DecodeError> {
     })?;
     c.eof()?;
     Ok(events)
+}
+
+/// Decode IRUE v2: a password edit number followed by one text event.
+pub fn decode_password_edit(bytes: &[u8]) -> Result<(u64, ClientEvent), DecodeError> {
+    let mut c = crate::Cursor { bytes, pos: 0 };
+    c.header(EVENT_MAGIC, &[2])?;
+    let edit = c.u64()?;
+    if edit == 0 || c.uvarint()? != 1 || c.byte()? != 1 {
+        return Err(DecodeError::InvalidData(
+            "expected one numbered password edit",
+        ));
+    }
+    let event = ClientEvent::Input {
+        id: c.u64()?,
+        value: c.string()?,
+    };
+    c.eof()?;
+    Ok((edit, event))
 }
 
 #[cfg(test)]

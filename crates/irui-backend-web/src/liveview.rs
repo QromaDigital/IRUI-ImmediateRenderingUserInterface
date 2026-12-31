@@ -46,6 +46,61 @@ impl From<DecodeError> for LiveViewError {
     }
 }
 
+/// Outcome of applying a patch when automatic resync signalling is desired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// Patch applied cleanly; holds the change count (removes + upserts).
+    Applied(usize),
+    /// Sequence gap or replay detected; state was left untouched and the caller
+    /// should send a [`ResyncRequest`] to obtain a fresh snapshot.
+    NeedsResync {
+        /// Sequence number the session expected next.
+        expected: u64,
+        /// Sequence number carried by the rejected patch.
+        got: u64,
+    },
+}
+
+/// Client → server reconnect/resync handshake message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResyncRequest {
+    /// The last sequence number applied cleanly before disconnect or gap, if any.
+    pub last_seq: Option<u64>,
+    /// Sequence number that triggered the gap, if known.
+    pub observed_seq: Option<u64>,
+}
+
+const RESYNC_MAGIC: &[u8; 4] = b"IRUR";
+/// Version byte written by [`encode_resync_request`].
+pub const RESYNC_WIRE_VERSION: u8 = 1;
+
+/// Encode a [`ResyncRequest`] for transport to the server.
+pub fn encode_resync_request(req: ResyncRequest) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(RESYNC_MAGIC);
+    out.push(RESYNC_WIRE_VERSION);
+    crate::put_opt(&mut out, req.last_seq, |o, seq| {
+        o.extend_from_slice(&seq.to_le_bytes());
+    });
+    crate::put_opt(&mut out, req.observed_seq, |o, seq| {
+        o.extend_from_slice(&seq.to_le_bytes());
+    });
+    out
+}
+
+/// Decode a [`ResyncRequest`]; rejects bad magic, versions, tags, and trailing bytes.
+pub fn decode_resync_request(bytes: &[u8]) -> Result<ResyncRequest, DecodeError> {
+    let mut c = crate::Cursor { bytes, pos: 0 };
+    c.header(RESYNC_MAGIC, &[RESYNC_WIRE_VERSION])?;
+    let last_seq = c.opt("bad last_seq tag", crate::Cursor::u64)?;
+    let observed_seq = c.opt("bad observed_seq tag", crate::Cursor::u64)?;
+    c.eof()?;
+    Ok(ResyncRequest {
+        last_seq,
+        observed_seq,
+    })
+}
+
 /// Stateful LiveView session: owns the consumer-side node map and the
 /// next expected patch sequence number.
 #[derive(Debug, Default)]
@@ -72,18 +127,75 @@ impl LiveView {
     }
     /// Apply a decoded patch. Sequenced patches must arrive in order
     /// (first one sets the baseline); unsequenced (v1) patches always
-    /// apply and do not affect sequencing.
+    /// apply and do not affect sequencing. A patch whose nodes would form
+    /// a parent cycle, or a tree deeper than 256, is refused.
     pub fn apply_patch(&mut self, patch: &Patch) -> Result<usize, LiveViewError> {
-        if let Some(seq) = patch.seq {
-            if let Some(expected) = self.expected_seq {
-                if seq != expected {
-                    return Err(LiveViewError::SequenceMismatch { expected, got: seq });
-                }
+        if let (Some(seq), Some(expected)) = (patch.seq, self.expected_seq) {
+            if seq != expected {
+                return Err(LiveViewError::SequenceMismatch { expected, got: seq });
             }
+        }
+        let touched = patch
+            .removes
+            .iter()
+            .copied()
+            .chain(patch.upserts.iter().map(|n| n.id));
+        let undo: Vec<_> = touched
+            .map(|id| (id, self.state.get(&id).cloned()))
+            .collect();
+        let parent_changed = patch
+            .upserts
+            .iter()
+            .any(|node| self.state.get(&node.id).map(|old| old.parent) != Some(node.parent));
+        apply(&mut self.state, patch);
+        if parent_changed && !valid_depths(&self.state) {
+            for (id, node) in undo.into_iter().rev() {
+                match node {
+                    Some(node) => self.state.insert(id, node),
+                    None => self.state.remove(&id),
+                };
+            }
+            return Err(
+                DecodeError::InvalidData("patch makes a cycle or a tree deeper than 256").into(),
+            );
+        }
+        if let Some(seq) = patch.seq {
             self.expected_seq = Some(seq.wrapping_add(1));
         }
-        apply(&mut self.state, patch);
         Ok(patch.removes.len() + patch.upserts.len())
+    }
+    /// Decode and apply one wire patch, returning [`ApplyOutcome::NeedsResync`]
+    /// on sequence gaps instead of failing.
+    pub fn apply_wire_resync(&mut self, bytes: &[u8]) -> Result<ApplyOutcome, DecodeError> {
+        self.apply_patch_resync(&Patch::decode(bytes)?)
+            .map_err(|e| match e {
+                LiveViewError::Decode(d) => d,
+                LiveViewError::SequenceMismatch { .. } => unreachable!(),
+            })
+    }
+    /// Apply a decoded patch, returning [`ApplyOutcome::NeedsResync`] on
+    /// sequence mismatch without mutating state.
+    pub fn apply_patch_resync(&mut self, patch: &Patch) -> Result<ApplyOutcome, LiveViewError> {
+        match self.apply_patch(patch) {
+            Ok(n) => Ok(ApplyOutcome::Applied(n)),
+            Err(LiveViewError::SequenceMismatch { expected, got }) => {
+                Ok(ApplyOutcome::NeedsResync { expected, got })
+            }
+            Err(e) => Err(e),
+        }
+    }
+    /// Replace the full session state from a server snapshot and reset the
+    /// expected sequence baseline after a reconnect or gap.
+    pub fn replace_snapshot(&mut self, snapshot: &[NodeSnapshot], seq: Option<u64>) {
+        self.state = crate::to_state(snapshot);
+        self.expected_seq = seq.map(|s| s.wrapping_add(1));
+    }
+    /// Build a [`ResyncRequest`] describing the session's last cleanly applied sequence.
+    pub fn resync_request(&self, observed_seq: Option<u64>) -> ResyncRequest {
+        ResyncRequest {
+            last_seq: self.expected_seq.map(|s| s.wrapping_sub(1)),
+            observed_seq,
+        }
     }
     /// Current nodes, by ID.
     pub fn state(&self) -> &BTreeMap<u64, NodeSnapshot> {
@@ -93,6 +205,40 @@ impl LiveView {
     pub fn html(&self) -> String {
         project(&self.state)
     }
+}
+
+/// Deepest tree [`project`] renders.
+const MAX_DEPTH: usize = 256;
+
+/// Check every resulting depth because changing a parent also moves its
+/// unchanged descendants. Cache visited depths to avoid rewalking ancestors.
+fn valid_depths(state: &BTreeMap<u64, NodeSnapshot>) -> bool {
+    let mut depths = BTreeMap::new();
+    let mut path = Vec::new();
+    for &id in state.keys() {
+        let mut node_id = id;
+        let mut depth = loop {
+            if let Some(&known) = depths.get(&node_id) {
+                break known + 1;
+            }
+            path.push(node_id);
+            if path.len() > MAX_DEPTH + 1 {
+                return false;
+            }
+            match state[&node_id].parent {
+                Some(parent) if state.contains_key(&parent) => node_id = parent,
+                _ => break 0,
+            }
+        };
+        for node_id in path.drain(..).rev() {
+            if depth > MAX_DEPTH {
+                return false;
+            }
+            depths.insert(node_id, depth);
+            depth += 1;
+        }
+    }
+    true
 }
 
 fn tag_for(kind: Kind) -> &'static str {
@@ -147,6 +293,28 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
         let fg = node.style.fg;
         let _ = write!(s, ";color:#{:02x}{:02x}{:02x}", fg.r, fg.g, fg.b);
     }
+    if node.style.radius > 0.0 && node.style.radius.is_finite() {
+        let _ = write!(s, ";border-radius:{}px", node.style.radius);
+    }
+    if let Some(border) = node.style.border {
+        let _ = write!(
+            s,
+            ";border:1px solid #{:02x}{:02x}{:02x}",
+            border.r, border.g, border.b
+        );
+    }
+    let p = &node.style.padding;
+    let pad = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let (pt, pr, pb, pl) = (pad(p.top), pad(p.right), pad(p.bottom), pad(p.left));
+    if pt > 0.0 || pr > 0.0 || pb > 0.0 || pl > 0.0 {
+        let _ = write!(s, ";padding:{pt}px {pr}px {pb}px {pl}px");
+    }
+    if node.style.font_size > 0.0
+        && node.style.font_size.is_finite()
+        && (node.style.font_size - Style::default().font_size).abs() > f32::EPSILON
+    {
+        let _ = write!(s, ";font-size:{}px", node.style.font_size);
+    }
     s.push('"');
     let pct = (node.value.clamp(0.0, 1.0) * 100.0) as i32;
     match node.kind {
@@ -156,21 +324,28 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
             s.push('"');
         }
         Kind::Checkbox => {
-            s.push_str(" type=\"checkbox\"");
+            let checked_str = if node.checked { "true" } else { "false" };
+            let _ = write!(s, " type=\"checkbox\" aria-checked=\"{checked_str}\"");
             if node.checked {
                 s.push_str(" checked");
             }
         }
         Kind::Slider => {
-            let _ = write!(s, " type=\"range\" min=\"0\" max=\"100\" value=\"{pct}\"");
+            let _ = write!(
+                s,
+                " type=\"range\" min=\"0\" max=\"100\" value=\"{pct}\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"{pct}\""
+            );
         }
         Kind::Progress => {
-            let _ = write!(s, " max=\"100\" value=\"{pct}\"");
+            let _ = write!(
+                s,
+                " role=\"progressbar\" max=\"100\" value=\"{pct}\" aria-valuemin=\"0\" aria-valuemax=\"100\" aria-valuenow=\"{pct}\""
+            );
         }
         Kind::Image => {
             s.push_str(" src=\"");
             write_escaped(s, &node.text);
-            s.push('"');
+            s.push_str("\" alt=\"\"");
         }
         _ => {}
     }
@@ -207,7 +382,7 @@ fn render_node(
     depth: usize,
     html: &mut String,
 ) {
-    if depth > 256 {
+    if depth > MAX_DEPTH {
         return;
     }
     let tag = tag_for(node.kind);
@@ -579,6 +754,51 @@ mod tests {
     }
 
     #[test]
+    fn a_patch_that_forms_a_cycle_is_refused_and_undone() {
+        let node = |id, parent| snap(id, parent, Kind::Container, "", (0.0, 0.0, 1.0, 1.0));
+        let patch = |upserts| Patch {
+            seq: Some(1),
+            viewport: None,
+            damage: vec![],
+            removes: vec![],
+            upserts,
+        };
+        let mut view = LiveView::new();
+        view.apply_patch(&patch(vec![node(1, None), node(2, Some(1))]))
+            .unwrap();
+        let mut cycle = patch(vec![node(1, Some(2))]);
+        cycle.seq = Some(2);
+        assert!(view.apply_patch(&cycle).is_err());
+        assert_eq!(view.state()[&1].parent, None);
+        assert_eq!(view.expected_sequence(), Some(2));
+    }
+
+    #[test]
+    fn adding_a_parent_checks_the_depth_of_unchanged_descendants() {
+        let node = |id, parent| snap(id, parent, Kind::Container, "", (0.0, 0.0, 1.0, 1.0));
+        let patch = |seq, upserts| Patch {
+            seq: Some(seq),
+            viewport: None,
+            damage: vec![],
+            removes: vec![],
+            upserts,
+        };
+        let mut view = LiveView::new();
+        let nodes = (1..=MAX_DEPTH as u64 + 1)
+            .map(|id| node(id, (id > 1).then_some(id - 1)))
+            .collect();
+        view.apply_patch(&patch(1, nodes)).unwrap();
+
+        let parent = MAX_DEPTH as u64 + 2;
+        assert!(view
+            .apply_patch(&patch(2, vec![node(parent, None), node(1, Some(parent))]))
+            .is_err());
+        assert_eq!(view.state()[&1].parent, None);
+        assert!(!view.state().contains_key(&parent));
+        assert_eq!(view.expected_sequence(), Some(2));
+    }
+
+    #[test]
     fn invalid_client_event_text_is_rejected() {
         let mut wire = encode_events(&[ClientEvent::Input {
             id: 8,
@@ -589,6 +809,68 @@ mod tests {
             decode_events(&wire),
             Err(DecodeError::InvalidUtf8)
         ));
+    }
+
+    #[test]
+    fn resync_handshake_snapshot_reset_and_styles_a11y() {
+        let mut view = LiveView::new();
+        let seed = vec![snap(1, None, Kind::Label, "v0", (0.0, 0.0, 100.0, 20.0))];
+        let mut s1 = seed.clone();
+        s1[0].text = "v1".into();
+        let mut s3 = seed.clone();
+        s3[0].text = "v3".into();
+
+        assert_eq!(
+            view.apply_patch_resync(&diff(&[], &seed, (100.0, 20.0)).with_seq(1))
+                .unwrap(),
+            ApplyOutcome::Applied(1)
+        );
+        // Skipping seq 2 yields NeedsResync without mutating state.
+        let gap = diff(&s1, &s3, (100.0, 20.0)).with_seq(3);
+        assert_eq!(
+            view.apply_patch_resync(&gap).unwrap(),
+            ApplyOutcome::NeedsResync {
+                expected: 2,
+                got: 3
+            }
+        );
+        assert!(view.html().contains(">v0</span>"));
+
+        let req = view.resync_request(Some(3));
+        assert_eq!(
+            req,
+            ResyncRequest {
+                last_seq: Some(1),
+                observed_seq: Some(3)
+            }
+        );
+        let wire = encode_resync_request(req);
+        assert_eq!(decode_resync_request(&wire).unwrap(), req);
+        assert!(decode_resync_request(b"BAD!").is_err());
+
+        // Reset from server snapshot at seq 3 -> next expected is 4.
+        view.replace_snapshot(&s3, Some(3));
+        assert_eq!(view.expected_sequence(), Some(4));
+        assert!(view.html().contains(">v3</span>"));
+
+        // Styles and ARIA attributes emitted faithfully.
+        let mut styled = snap(2, None, Kind::Progress, "", (0.0, 0.0, 80.0, 12.0));
+        styled.value = 0.75;
+        styled.style.radius = 6.0;
+        styled.style.border = Some(irui_core::core::Color::rgb(0x11, 0x22, 0x33));
+        styled.style = styled.style.padding_all(4.0);
+        styled.style.font_size = 18.0;
+        let html = project(&to_state(&[styled]));
+        for expected in [
+            "border-radius:6px",
+            "border:1px solid #112233",
+            "padding:4px 4px 4px 4px",
+            "font-size:18px",
+            "role=\"progressbar\"",
+            "aria-valuenow=\"75\"",
+        ] {
+            assert!(html.contains(expected), "missing {expected} in {html}");
+        }
     }
 
     #[test]

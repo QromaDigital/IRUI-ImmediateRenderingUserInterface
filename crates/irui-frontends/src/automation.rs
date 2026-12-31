@@ -26,7 +26,7 @@
 //! | `focus` | `node` | moves keyboard focus |
 //! | `type` | `text` | inserts text into the focused input |
 //! | `paste` | `text` | pastes text into the focused input |
-//! | `key` | `key` | presses `Tab`, `BackTab`, `Enter`, `Space`, `Left`, `Right`, `Home`, `End`, `Delete`, `Backspace`, `PageUp`, `PageDown`, or `Escape` |
+//! | `key` | `key` | presses `Tab`, `BackTab`, `Enter`, `Space`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`, `Delete`, `Backspace`, `PageUp`, `PageDown`, or `Escape` |
 //! | `screenshot` | | `width`, `height` and base64 `rgb` bytes (row-major, 3 bytes per pixel) |
 //!
 //! A target is `{"node": "<id>"}` from `tree`, `{"label": "Save"}` with an
@@ -44,29 +44,39 @@
 //!
 //! The endpoint only binds loopback addresses. While it is on, any local
 //! process can drive the app, so enable it only for tests and agent sessions.
+//! It serves 16 connections at a time, and one that stalls for 10 s in the
+//! middle of a request or reply is closed. A connection whose first line is
+//! not a JSON object is closed too, so a web page cannot post commands to it.
 
 use crate::ui::{App, FrameInput, Program};
 use irui_core::core::{KeyAction, NodeId, Point};
 use irui_core::tree::{AccessNode, AccessRole};
 use serde_json::{json, Map, Value};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Environment variable that turns the endpoint on in the built-in runners.
 pub const ENV_VAR: &str = "IRUI_AUTOMATION";
 /// When set, the runner writes the bound address to this file (useful with port 0).
 pub const ADDR_FILE_ENV_VAR: &str = "IRUI_AUTOMATION_ADDR_FILE";
+/// When set to a non-empty value, every automation request must carry a matching
+/// `"token"` field.
+pub const TOKEN_ENV_VAR: &str = "IRUI_AUTOMATION_TOKEN";
 /// Protocol version reported by `info`.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// Longest accepted request line.
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// How long a connection waits for the app's event loop to answer.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a client may take over one request line, or block one reply.
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections served at once; also the most requests answered per poll.
+const MAX_CONNECTIONS: usize = 16;
 
 struct Job {
     req: Value,
@@ -94,6 +104,7 @@ pub struct Automation {
     addr: SocketAddr,
     stopping: Arc<AtomicBool>,
     listener: Option<thread::JoinHandle<()>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Automation {
@@ -101,6 +112,31 @@ impl Automation {
     /// thread whenever a request arrives, so a sleeping event loop can poll.
     pub fn bind(
         addr: impl ToSocketAddrs,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        Self::bind_inner(addr, None, wake)
+    }
+
+    /// Listen on `addr` (loopback only) requiring every JSON request to carry
+    /// a matching `"token"` field (verified in constant time).
+    pub fn bind_with_token(
+        addr: impl ToSocketAddrs,
+        token: impl Into<String>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let token = token.into();
+        if token.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "IRUI automation auth token must not be empty",
+            ));
+        }
+        Self::bind_inner(addr, Some(Arc::<str>::from(token)), wake)
+    }
+
+    fn bind_inner(
+        addr: impl ToSocketAddrs,
+        token: Option<Arc<str>>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let addrs: Vec<_> = addr
@@ -119,6 +155,8 @@ impl Automation {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let stopping = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::clone(&stopping);
+        let wake_jobs = Arc::clone(&wake);
+        let open = Arc::new(AtomicUsize::new(0));
         let listener = thread::Builder::new()
             .name("irui-automation".into())
             .spawn(move || {
@@ -134,10 +172,20 @@ impl Automation {
                             break;
                         }
                     };
-                    let (tx, wake) = (tx.clone(), wake.clone());
+                    // Only this thread adds, so the check cannot race.
+                    if open.load(Ordering::Acquire) >= MAX_CONNECTIONS {
+                        refuse(stream);
+                        continue;
+                    }
+                    open.fetch_add(1, Ordering::AcqRel);
+                    let slot = Slot(Arc::clone(&open));
+                    let (tx, wake, token) = (tx.clone(), wake_jobs.clone(), token.clone());
                     if let Err(error) = thread::Builder::new()
                         .name("irui-automation-conn".into())
-                        .spawn(move || serve_connection(stream, &tx, &*wake))
+                        .spawn(move || {
+                            let _slot = slot;
+                            serve_connection(stream, &tx, &*wake, token.as_deref());
+                        })
                     {
                         eprintln!("irui automation: could not serve connection: {error}");
                     }
@@ -148,6 +196,7 @@ impl Automation {
             addr,
             stopping,
             listener: Some(listener),
+            wake,
         })
     }
 
@@ -159,7 +208,12 @@ impl Automation {
             .ok()
             .filter(|v| !v.is_empty() && v != "0")?;
         let addr = if v == "1" { "127.0.0.1:0" } else { v.as_str() };
-        Some(Self::bind(addr, wake).and_then(|a| {
+        let token = std::env::var(TOKEN_ENV_VAR).ok().filter(|t| !t.is_empty());
+        let bound = match token {
+            Some(tok) => Self::bind_with_token(addr, tok, wake),
+            None => Self::bind(addr, wake),
+        };
+        Some(bound.and_then(|a| {
             eprintln!("irui automation: listening on {}", a.addr);
             if let Some(path) = std::env::var_os(ADDR_FILE_ENV_VAR) {
                 std::fs::write(path, a.addr.to_string())?;
@@ -173,29 +227,34 @@ impl Automation {
         self.addr
     }
 
-    /// Answer every pending request, rendering frames with [`App::frame`].
+    /// Answer pending requests, rendering frames with [`App::frame`].
     pub fn poll<P: Program>(&self, app: &mut App<P>) -> usize {
         self.poll_with(app, |a, i| {
             a.frame(i);
         })
     }
 
-    /// Answer every pending request. `frame` must render one frame of `app`
+    /// Answer pending requests. `frame` must render one frame of `app`
     /// with the given input on the host's real device, so the window shows
-    /// what the agent did.
+    /// what the agent did. A busy client cannot hold the event loop: after
+    /// a batch of requests this calls `wake` again and returns.
     pub fn poll_with<P: Program>(
         &self,
         app: &mut App<P>,
         mut frame: impl FnMut(&mut App<P>, &FrameInput),
     ) -> usize {
         let mut n = 0;
-        while let Ok(job) = self.rx.try_recv() {
+        for _ in 0..MAX_CONNECTIONS {
+            let Ok(job) = self.rx.try_recv() else {
+                return n;
+            };
             n += job.answer(app, &mut frame);
         }
+        (self.wake)();
         n
     }
 
-    /// Wait up to `timeout` for a request, then answer it and any others
+    /// Wait up to `timeout` for a request, then answer it and others
     /// already queued. For headless hosts that have nothing else to do.
     pub fn wait_with<P: Program>(
         &self,
@@ -232,34 +291,129 @@ impl Drop for Automation {
     }
 }
 
-fn serve_connection(stream: TcpStream, tx: &Sender<Job>, wake: &(dyn Fn() + Send + Sync)) {
+/// One of the [`MAX_CONNECTIONS`] places, freed when dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn refuse(mut stream: TcpStream) {
+    let mut bytes =
+        serde_json::to_vec(&error_reply(&Value::Null, "too many connections")).unwrap_or_default();
+    bytes.push(b'\n');
+    // Best effort: the connection is dropped either way.
+    let _ = stream
+        .set_write_timeout(Some(Duration::from_millis(250)))
+        .and_then(|_| stream.write_all(&bytes));
+}
+
+/// Read the next request into `line`; `Some(true)` means it was longer than
+/// [`MAX_REQUEST_BYTES`] and was dropped, `None` that the client hung up.
+/// Waiting for a line to start is unbounded, but once it has, the rest must
+/// arrive within `limit`.
+fn read_request(
+    reader: &mut BufReader<TcpStream>,
+    line: &mut Vec<u8>,
+    limit: Duration,
+) -> io::Result<Option<bool>> {
+    line.clear();
+    let mut deadline: Option<Instant> = None;
+    let mut oversized = false;
+    loop {
+        let left = match deadline {
+            None => None,
+            Some(at) => Some(
+                at.checked_duration_since(Instant::now())
+                    .filter(|left| !left.is_zero())
+                    .ok_or(io::ErrorKind::TimedOut)?,
+            ),
+        };
+        reader.get_ref().set_read_timeout(left)?;
+        let chunk = match reader.fill_buf() {
+            Ok(chunk) => chunk,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if chunk.is_empty() {
+            return Ok((oversized || !line.is_empty()).then_some(oversized));
+        }
+        deadline.get_or_insert_with(|| Instant::now() + limit);
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let take = end.map_or(chunk.len(), |i| i + 1);
+        oversized |= line.len() + end.unwrap_or(chunk.len()) > MAX_REQUEST_BYTES;
+        if !oversized {
+            line.extend_from_slice(&chunk[..take]);
+        }
+        reader.consume(take);
+        if end.is_some() {
+            return Ok(Some(oversized));
+        }
+    }
+}
+
+/// Constant-time comparison for shared automation tokens.
+fn token_eq(expected: &str, provided: &str) -> bool {
+    let (a, b) = (expected.as_bytes(), provided.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    // Iterate at least 64 bytes so short expected token lengths aren't leaked
+    // by loop-count timing when `provided` is shorter.
+    let len = a.len().max(b.len()).max(64);
+    for i in 0..len {
+        let ba = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(ba ^ bb);
+    }
+    diff == 0
+}
+
+fn serve_connection(
+    stream: TcpStream,
+    tx: &Sender<Job>,
+    wake: &(dyn Fn() + Send + Sync),
+    token: Option<&str>,
+) {
     let Ok(mut out) = stream.try_clone() else {
         return;
     };
+    if out.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
+        return;
+    }
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
+    // A web page can post to a loopback port, but its first line is always an
+    // HTTP request line, never JSON. Close such a connection before its body.
+    let mut first = true;
     loop {
-        line.clear();
-        match (&mut reader)
-            .take(MAX_REQUEST_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)
-        {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
-        }
-        let reply = if line.len() > MAX_REQUEST_BYTES && line.last() != Some(&b'\n') {
-            // Drop the rest of the oversized line, then report it.
-            if reader.skip_until(b'\n').is_err() {
-                return;
-            }
-            error_reply(&Value::Null, "request exceeds 64 KiB")
-        } else if line.iter().all(u8::is_ascii_whitespace) {
+        let Ok(Some(oversized)) = read_request(&mut reader, &mut line, IO_TIMEOUT) else {
+            return;
+        };
+        let mut close = false;
+        let reply = if !oversized && line.iter().all(u8::is_ascii_whitespace) {
             continue;
+        } else if oversized {
+            close = first;
+            error_reply(&Value::Null, "request exceeds 64 KiB")
         } else {
             match serde_json::from_slice::<Value>(&line) {
                 Ok(req) if req.is_object() => {
-                    let (rtx, rrx) = mpsc::channel();
                     let id = req.get("id").cloned().unwrap_or(Value::Null);
+                    if let Some(expected) = token {
+                        let ok = req
+                            .get("token")
+                            .and_then(Value::as_str)
+                            .is_some_and(|got| token_eq(expected, got));
+                        if !ok {
+                            let reply = error_reply(&id, "unauthorized: missing or invalid token");
+                            let _ = serde_json::to_writer(&mut out, &reply);
+                            let _ = out.write_all(b"\n");
+                            let _ = out.flush();
+                            return;
+                        }
+                    }
+                    let (rtx, rrx) = mpsc::channel();
                     let claimed = Arc::new(AtomicBool::new(false));
                     let job = Job {
                         req,
@@ -286,13 +440,20 @@ fn serve_connection(stream: TcpStream, tx: &Sender<Job>, wake: &(dyn Fn() + Send
                         }
                     }
                 }
-                Ok(_) => error_reply(&Value::Null, "expected a JSON object"),
-                Err(e) => error_reply(&Value::Null, &format!("invalid JSON: {e}")),
+                Ok(_) => {
+                    close = first;
+                    error_reply(&Value::Null, "expected a JSON object")
+                }
+                Err(e) => {
+                    close = first;
+                    error_reply(&Value::Null, &format!("invalid JSON: {e}"))
+                }
             }
         };
+        first = false;
         let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
         bytes.push(b'\n');
-        if out.write_all(&bytes).and_then(|_| out.flush()).is_err() {
+        if out.write_all(&bytes).and_then(|_| out.flush()).is_err() || close {
             return;
         }
     }
@@ -379,44 +540,116 @@ fn run<P: Program>(
                 "wakePending": app.wake_deadline().is_some(),
             }))
         }
-        "click" => match target(app, obj)? {
-            Target::Node(n) if n.disabled => {
-                Err(format!("node {} ({:?}) is disabled", n.id, n.label))
-            }
-            Target::Node(n) if n.role == AccessRole::Button && !app.is_custom_widget(n.id) => {
-                send_frames(
-                    app,
-                    frame,
-                    &[
-                        FrameInput {
-                            access_click: Some(n.id),
-                            ..Default::default()
-                        },
-                        idle,
-                    ],
-                )
-            }
-            t => {
-                let p = t.point();
-                send_frames(
-                    app,
-                    frame,
-                    &[
-                        FrameInput {
+        "click" => {
+            let button = obj.get("button").and_then(Value::as_str).unwrap_or("left");
+            let count = obj
+                .get("count")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 3) as u8;
+            let mods = irui_core::text_edit::KeyMods {
+                shift: obj.get("shift").and_then(Value::as_bool).unwrap_or(false),
+                word: obj.get("word").and_then(Value::as_bool).unwrap_or(false),
+            };
+            let plain_left = button == "left" && count == 1 && !mods.shift && !mods.word;
+            match target(app, obj)? {
+                Target::Node(n) if n.disabled => {
+                    Err(format!("node {} ({:?}) is disabled", n.id, n.label))
+                }
+                Target::Node(n)
+                    if plain_left && n.role.is_clickable() && !app.is_custom_widget(n.id) =>
+                {
+                    send_frames(
+                        app,
+                        frame,
+                        &[
+                            FrameInput {
+                                access_click: Some(n.id),
+                                ..Default::default()
+                            },
+                            idle,
+                        ],
+                    )
+                }
+                t => {
+                    let p = t.point();
+                    let press = match button {
+                        "left" => FrameInput {
                             mouse: Some(p),
                             click_edge: true,
+                            click_count: count,
                             mouse_down: true,
+                            mods,
                             ..Default::default()
                         },
-                        FrameInput {
+                        "right" => FrameInput {
                             mouse: Some(p),
+                            right_click: true,
+                            mods,
                             ..Default::default()
                         },
-                        idle,
-                    ],
-                )
+                        "middle" => FrameInput {
+                            mouse: Some(p),
+                            middle_click: true,
+                            mods,
+                            ..Default::default()
+                        },
+                        other => return Err(format!("unknown mouse button {other:?}")),
+                    };
+                    send_frames(
+                        app,
+                        frame,
+                        &[
+                            press,
+                            FrameInput {
+                                mouse: Some(p),
+                                mods,
+                                ..Default::default()
+                            },
+                            idle,
+                        ],
+                    )
+                }
             }
-        },
+        }
+        "drag" => {
+            let coord = |k: &str| {
+                obj.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .map(|v| v as f32)
+                    .ok_or_else(|| format!("drag needs a finite {k:?} coordinate"))
+            };
+            let from = Point::new(coord("from_x")?, coord("from_y")?);
+            let to = Point::new(coord("to_x")?, coord("to_y")?);
+            let steps = obj
+                .get("steps")
+                .and_then(Value::as_u64)
+                .unwrap_or(4)
+                .clamp(1, 64) as usize;
+            let mut frames = Vec::with_capacity(steps + 3);
+            frames.push(FrameInput {
+                mouse: Some(from),
+                click_edge: true,
+                mouse_down: true,
+                ..Default::default()
+            });
+            for i in 1..=steps {
+                let t = i as f32 / steps as f32;
+                let p = Point::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                frames.push(FrameInput {
+                    mouse: Some(p),
+                    mouse_down: true,
+                    ..Default::default()
+                });
+            }
+            frames.push(FrameInput {
+                mouse: Some(to),
+                ..Default::default()
+            });
+            frames.push(idle);
+            send_frames(app, frame, &frames)
+        }
         "hover" => {
             let p = target(app, obj)?.point();
             send_frames(
@@ -475,18 +708,46 @@ fn run<P: Program>(
         }
         "key" => {
             let name = str_arg(obj, "key")?;
+            let mods = irui_core::text_edit::KeyMods {
+                shift: obj.get("shift").and_then(Value::as_bool).unwrap_or(false),
+                word: obj.get("word").and_then(Value::as_bool).unwrap_or(false),
+            };
             let input = if name == "Backspace" {
                 FrameInput {
                     backspace: true,
+                    mods,
                     ..Default::default()
                 }
             } else {
                 FrameInput {
                     key: Some(parse_key(name).ok_or_else(|| format!("unknown key {name:?}"))?),
+                    mods,
                     ..Default::default()
                 }
             };
             send_frames(app, frame, &[input, idle])
+        }
+        "resize" => {
+            let dim = |k: &str| {
+                obj.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 8192.0)
+                    .map(|v| v as f32)
+                    .ok_or_else(|| format!("resize needs a finite {k:?} between 1 and 8192"))
+            };
+            let (w, h) = (dim("width")?, dim("height")?);
+            app.resize(irui_core::core::Size::new(w, h));
+            send_frames(app, frame, &[idle])
+        }
+        "theme" => {
+            let mode = str_arg(obj, "mode")?;
+            let theme = match mode {
+                "dark" => irui_core::theme::Theme::dark(),
+                "light" => irui_core::theme::Theme::light(),
+                other => return Err(format!("unknown theme {other:?}; expected dark or light")),
+            };
+            app.set_theme(theme);
+            send_frames(app, frame, &[idle])
         }
         "screenshot" => {
             let (w, h, rgb) = screenshot(app);
@@ -642,6 +903,19 @@ fn parse_node_id(v: &Value) -> Option<NodeId> {
 pub fn role_name(role: AccessRole) -> &'static str {
     match role {
         AccessRole::Button => "button",
+        AccessRole::CheckBox => "checkBox",
+        AccessRole::RadioButton => "radioButton",
+        AccessRole::Switch => "switch",
+        AccessRole::ComboBox => "comboBox",
+        AccessRole::Tab => "tab",
+        AccessRole::Menu => "menu",
+        AccessRole::MenuItem => "menuItem",
+        AccessRole::Dialog => "dialog",
+        AccessRole::Heading => "heading",
+        AccessRole::Link => "link",
+        AccessRole::List => "list",
+        AccessRole::Tree => "tree",
+        AccessRole::Table => "table",
         AccessRole::Slider => "slider",
         AccessRole::TextInput => "textInput",
         AccessRole::ProgressBar => "progressBar",
@@ -652,6 +926,19 @@ pub fn role_name(role: AccessRole) -> &'static str {
 fn parse_role(s: &str) -> Option<AccessRole> {
     [
         AccessRole::Button,
+        AccessRole::CheckBox,
+        AccessRole::RadioButton,
+        AccessRole::Switch,
+        AccessRole::ComboBox,
+        AccessRole::Tab,
+        AccessRole::Menu,
+        AccessRole::MenuItem,
+        AccessRole::Dialog,
+        AccessRole::Heading,
+        AccessRole::Link,
+        AccessRole::List,
+        AccessRole::Tree,
+        AccessRole::Table,
         AccessRole::Slider,
         AccessRole::TextInput,
         AccessRole::ProgressBar,
@@ -665,6 +952,8 @@ fn parse_key(s: &str) -> Option<KeyAction> {
     Some(match s {
         "Left" => KeyAction::Left,
         "Right" => KeyAction::Right,
+        "Up" => KeyAction::Up,
+        "Down" => KeyAction::Down,
         "Home" => KeyAction::Home,
         "End" => KeyAction::End,
         "Delete" => KeyAction::Delete,
@@ -685,7 +974,7 @@ pub fn tree_json(nodes: &[AccessNode]) -> Value {
         .iter()
         .zip(rows(nodes))
         .map(|(n, row)| {
-            json!({
+            let mut node = json!({
                 "row": row,
                 "id": n.id.to_string(),
                 "parent": n.parent.map(|p| p.to_string()),
@@ -695,7 +984,31 @@ pub fn tree_json(nodes: &[AccessNode]) -> Value {
                 "focused": n.focused,
                 "disabled": n.disabled,
                 "focusable": n.focusable,
-            })
+            });
+            if let Some(checked) = n.checked {
+                node["checked"] = checked.into();
+            }
+            if let Some(value) = n.value {
+                node["value"] = value.into();
+            }
+            if let Some(expanded) = n.expanded {
+                node["expanded"] = expanded.into();
+            }
+            if let Some(selected) = n.selected {
+                node["selected"] = selected.into();
+            }
+            if n.invalid {
+                node["invalid"] = true.into();
+            }
+            if n.required {
+                node["required"] = true.into();
+            }
+            match n.live {
+                irui_core::tree::AccessLive::Off => {}
+                irui_core::tree::AccessLive::Polite => node["live"] = "polite".into(),
+                irui_core::tree::AccessLive::Assertive => node["live"] = "assertive".into(),
+            }
+            node
         })
         .collect()
 }
@@ -834,6 +1147,7 @@ mod tests {
             addr: "127.0.0.1:0".parse().unwrap(),
             stopping: Arc::new(AtomicBool::new(false)),
             listener: None,
+            wake: Arc::new(|| {}),
         };
         let mut app = App::<Counter>::new(0, Size::new(100.0, 100.0));
         app.frame(&FrameInput::default());
@@ -954,7 +1268,175 @@ mod tests {
     }
 
     #[test]
+    fn a_request_that_stalls_midway_times_out() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let mut reader = BufReader::new(listener.accept().unwrap().0);
+        let mut line = Vec::new();
+        let limit = Duration::from_millis(200);
+        client.write_all(b"{}\n{\"cmd\"").unwrap();
+        assert_eq!(
+            read_request(&mut reader, &mut line, limit).unwrap(),
+            Some(false)
+        );
+        assert_eq!(line, b"{}\n");
+        assert!(read_request(&mut reader, &mut line, limit).is_err());
+    }
+
+    #[test]
+    fn a_web_page_post_is_closed_before_its_body_runs() {
+        let automation = Automation::bind("127.0.0.1:0", || {}).unwrap();
+        let mut client = TcpStream::connect(automation.local_addr()).unwrap();
+        client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: app\r\n\r\n{\"cmd\":\"info\"}\n")
+            .unwrap();
+        let mut reader = BufReader::new(client);
+        let mut reply = String::new();
+        reader.read_line(&mut reply).unwrap();
+        assert!(reply.contains("invalid JSON"), "{reply}");
+        // Closed: end of stream, or a reset because the body was left unread.
+        reply.clear();
+        assert!(
+            matches!(reader.read_line(&mut reply), Ok(0) | Err(_)),
+            "{reply}"
+        );
+        assert!(
+            automation.rx.try_recv().is_err(),
+            "the body became a request"
+        );
+    }
+
+    #[test]
+    fn connections_past_the_cap_are_refused() {
+        let automation = Automation::bind("127.0.0.1:0", || {}).unwrap();
+        let addr = automation.local_addr();
+        let held: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        let mut reply = String::new();
+        let extra = TcpStream::connect(addr).unwrap();
+        extra.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        BufReader::new(extra).read_line(&mut reply).unwrap();
+        assert!(reply.contains("too many connections"), "{reply}");
+        drop(held);
+    }
+
+    #[test]
     fn bind_refuses_non_loopback_addresses() {
         assert!(Automation::bind("0.0.0.0:0", || {}).is_err());
+    }
+
+    #[test]
+    fn click_variants_drag_and_key_modifiers() {
+        use crate::effect::Task;
+        use crate::ui::Ui;
+        use irui_core::core::{Size, Style};
+
+        #[derive(Default)]
+        struct InputLog {
+            right: u32,
+            middle: u32,
+            double: u32,
+            shift_left: bool,
+            text: String,
+        }
+        struct LogApp;
+        impl Program for LogApp {
+            type Model = InputLog;
+            type Msg = ();
+            fn update(_: &mut InputLog, (): ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut InputLog, ui: &mut Ui<'_, ()>) {
+                ui.button("Target");
+                if ui.right_clicked_last() {
+                    m.right += 1;
+                }
+                if ui.middle_clicked_last() {
+                    m.middle += 1;
+                }
+                if ui.double_clicked_last() {
+                    m.double += 1;
+                }
+                if ui.input().key == Some(KeyAction::Left) && ui.input().mods.shift {
+                    m.shift_left = true;
+                }
+                ui.text_input(&mut m.text, "Field", Style::default());
+            }
+        }
+        let mut app = App::<LogApp>::new(InputLog::default(), Size::new(320.0, 200.0));
+        app.frame(&FrameInput::default());
+        let mut run = |v: Value| {
+            handle_request(&mut app, &v, &mut |a, f| {
+                a.frame(f);
+            })
+        };
+
+        assert_eq!(
+            run(json!({"cmd": "click", "label": "Target", "button": "right"}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(json!({"cmd": "click", "label": "Target", "button": "middle"}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(json!({"cmd": "click", "label": "Target", "count": 2}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(json!({"cmd": "key", "key": "Left", "shift": true}))["ok"],
+            true
+        );
+        assert_eq!(
+            run(
+                json!({"cmd": "drag", "from_x": 10.0, "from_y": 10.0, "to_x": 80.0, "to_y": 10.0, "steps": 3})
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            run(json!({"cmd": "resize", "width": 640.0, "height": 480.0}))["ok"],
+            true
+        );
+        assert_eq!(run(json!({"cmd": "theme", "mode": "light"}))["ok"], true);
+        assert!(run(json!({"cmd": "theme", "mode": "sepia"}))["error"].is_string());
+        assert!(
+            run(json!({"cmd": "click", "label": "Target", "button": "bogus"}))["error"].is_string()
+        );
+
+        assert_eq!(app.viewport, Size::new(640.0, 480.0));
+
+        assert_eq!(app.model.right, 1);
+        assert_eq!(app.model.middle, 1);
+        assert_eq!(app.model.double, 1);
+        assert!(app.model.shift_left);
+    }
+
+    #[test]
+    fn auth_token_rejects_missing_or_wrong_and_accepts_match() {
+        assert!(Automation::bind_with_token("127.0.0.1:0", "", || {}).is_err());
+        let automation = Automation::bind_with_token("127.0.0.1:0", "s3cr3t", || {}).unwrap();
+        let addr = automation.local_addr();
+
+        // Wrong token is rejected before queuing.
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
+        s.write_all(b"{\"cmd\":\"stats\",\"token\":\"wrong\"}\n")
+            .unwrap();
+        let mut reply = String::new();
+        BufReader::new(s).read_line(&mut reply).unwrap();
+        assert!(reply.contains("unauthorized"), "{reply}");
+        assert!(automation.rx.try_recv().is_err());
+
+        // Matching token reaches the queue.
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        s2.write_all(b"{\"cmd\":\"stats\",\"token\":\"s3cr3t\"}\n")
+            .unwrap();
+        let job = automation
+            .rx
+            .recv_timeout(IO_TIMEOUT)
+            .expect("authorized request");
+        assert_eq!(job.req["cmd"], "stats");
     }
 }

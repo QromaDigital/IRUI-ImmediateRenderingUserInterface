@@ -70,6 +70,15 @@ pub struct StyleTable {
     flags: Vec<u8>,
     recent: [(u64, u32); 8],
     by_hash: FastMap<u64, u32>,
+    /// Styles whose hash another style already holds in `by_hash`.
+    collided: Vec<u32>,
+}
+
+/// Equality for two styles whose hashes already match. NaN never equals
+/// itself, and would otherwise add a new entry every frame.
+#[allow(clippy::eq_op)]
+fn same_style(a: &Style, b: &Style) -> bool {
+    a == b || (b != b && a.without_nan() == b.without_nan())
 }
 
 impl Default for StyleTable {
@@ -94,24 +103,39 @@ impl StyleTable {
             flags: alloc::vec![f],
             recent,
             by_hash,
+            collided: Vec::new(),
         }
     }
 
     /// Interns `style`, returning a compact [`StyleId`]. Equal styles reuse the
-    /// same handle.
+    /// same handle, including ones that hold NaN.
     #[inline]
+    #[allow(clippy::eq_op)]
     pub fn intern(&mut self, style: Style) -> StyleId {
-        let h = style.hash();
+        let h = if style != style {
+            style.without_nan().hash() ^ 0x9e37_79b9_7f4a_7c15
+        } else {
+            style.hash()
+        };
         let slot = (h as usize) & 7;
         let (rh, ridx) = self.recent[slot];
-        if rh == h && ridx != u32::MAX && self.styles[ridx as usize] == style {
+        if rh == h && ridx != u32::MAX && same_style(&self.styles[ridx as usize], &style) {
             return StyleId(ridx);
         }
         if let Some(&idx) = self.by_hash.get(&h) {
-            if self.styles[idx as usize] == style {
+            let found = if same_style(&self.styles[idx as usize], &style) {
+                Some(idx)
+            } else {
+                self.collided
+                    .iter()
+                    .copied()
+                    .find(|&i| same_style(&self.styles[i as usize], &style))
+            };
+            if let Some(idx) = found {
                 self.recent[slot] = (h, idx);
                 return StyleId(idx);
             }
+            self.collided.push(self.styles.len() as u32);
         }
         let idx = self.styles.len() as u32;
         let f = compute_style_flags(&style);
@@ -165,6 +189,7 @@ impl StyleTable {
         self.styles.truncate(1);
         self.hashes.truncate(1);
         self.flags.truncate(1);
+        self.collided.clear();
         self.by_hash.clear();
         self.by_hash.insert(self.hashes[0], 0);
         self.recent = [(0u64, u32::MAX); 8];
@@ -940,6 +965,70 @@ impl TextSystem for DefaultTextSystem {
 /// Soft cap on dynamic `TextCache` maps so long-running apps with ticking
 /// clocks or live logs never grow memory without bound.
 const MAX_TEXT_CACHE_ENTRIES: usize = 65_536;
+const MAX_WRAPPED_CACHE_ENTRIES: usize = 4096;
+
+/// Two-generation bounded cache: hits in `cur` are a single lookup with zero
+/// bookkeeping; when `cur` fills, it rotates into `prev` so hot entries survive
+/// and promote back without wiping the whole cache.
+pub(crate) struct BoundedCache<K, V> {
+    cur: FastMap<K, V>,
+    prev: FastMap<K, V>,
+    gen_cap: usize,
+}
+
+impl<K: Eq + Ord + core::hash::Hash + Copy, V> BoundedCache<K, V> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            cur: FastMap::default(),
+            prev: FastMap::default(),
+            gen_cap: (max_entries / 2).max(1),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        if self.cur.contains_key(key) {
+            return self.cur.get(key);
+        }
+        if let Some(val) = self.prev.remove(key) {
+            self.rotate_if_full();
+            self.cur.insert(*key, val);
+            return self.cur.get(key);
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        if !self.cur.contains_key(&key) {
+            self.rotate_if_full();
+        }
+        self.cur.insert(key, value);
+    }
+
+    #[inline]
+    fn rotate_if_full(&mut self) {
+        if self.cur.len() >= self.gen_cap {
+            self.prev = core::mem::take(&mut self.cur);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.cur.len() + self.prev.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cur.is_empty() && self.prev.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.cur.clear();
+        self.prev.clear();
+    }
+}
 
 #[derive(Default)]
 struct EditorMetrics {
@@ -952,9 +1041,10 @@ struct EditorMetrics {
 /// repeated frames measure text in O(1) regardless of string length growth.
 pub struct TextCache {
     editor: RefCell<EditorMetrics>,
-    map: FastMap<(InternId, u32, u32), Rc<ShapedText>>,
-    sizes: FastMap<(InternId, u32, u32), Size>,
-    wrapped: FastMap<(InternId, u32, u32), Vec<InternId>>,
+    map: BoundedCache<(InternId, u32, u32), Rc<ShapedText>>,
+    sizes: BoundedCache<(InternId, u32, u32), Size>,
+    wrapped: BoundedCache<(InternId, u32, u32), Vec<InternId>>,
+    ellipsized: FastMap<(InternId, u32, u32), InternId>,
     /// Direct-indexed fast table for the primary font size (unwrapped).
     fast_fs: u32,
     fast_sizes: Vec<Size>,
@@ -969,9 +1059,10 @@ impl Default for TextCache {
     fn default() -> Self {
         Self {
             editor: RefCell::default(),
-            map: FastMap::default(),
-            sizes: FastMap::default(),
-            wrapped: FastMap::default(),
+            map: BoundedCache::new(MAX_TEXT_CACHE_ENTRIES),
+            sizes: BoundedCache::new(MAX_TEXT_CACHE_ENTRIES),
+            wrapped: BoundedCache::new(MAX_WRAPPED_CACHE_ENTRIES),
+            ellipsized: FastMap::default(),
             fast_fs: 14.0f32.to_bits(),
             fast_sizes: Vec::new(),
             fast_len: 0,
@@ -1048,6 +1139,7 @@ impl TextCache {
         self.map.clear();
         self.sizes.clear();
         self.wrapped.clear();
+        self.ellipsized.clear();
         self.fast_sizes.clear();
         self.fast_len = 0;
     }
@@ -1061,19 +1153,60 @@ impl TextCache {
         max_w: f32,
     ) -> &[InternId] {
         let key = (text, fs.to_bits(), max_w.to_bits());
-        if !self.wrapped.contains_key(&key) {
+        if self.wrapped.get(&key).is_none() {
             let lines = wrap_lines(inr.resolve(text), max_w, |s| self.measure_any(s, fs));
             let ids: Vec<InternId> = if lines.len() <= 1 {
                 vec![text]
             } else {
                 lines.iter().map(|line| inr.get_or_intern(line)).collect()
             };
-            if self.wrapped.len() >= 4096 {
-                self.wrapped.clear();
-            }
             self.wrapped.insert(key, ids);
         }
-        &self.wrapped[&key]
+        self.wrapped
+            .get(&key)
+            .expect("wrapped entry was just ensured")
+            .as_slice()
+    }
+    /// The first line of `text` cut to fit `max_w`, ending in up to three dots;
+    /// `text` itself when it already fits.
+    pub(crate) fn ellipsize_cached(
+        &mut self,
+        inr: &mut Interner,
+        text: InternId,
+        fs: f32,
+        max_w: f32,
+    ) -> InternId {
+        let key = (text, fs.to_bits(), max_w.to_bits());
+        if let Some(&id) = self.ellipsized.get(&key) {
+            return id;
+        }
+        let full = inr.resolve(text);
+        let line = full.split('\n').next().unwrap_or("");
+        let id = if line.len() == full.len() && self.measure_any(line, fs) <= max_w {
+            text
+        } else {
+            // Three dots: the built-in font has no ellipsis glyph.
+            let suffix = ["...", "..", "."]
+                .into_iter()
+                .find(|suffix| self.measure_any(suffix, fs) <= max_w)
+                .unwrap_or("");
+            let ends: Vec<usize> = line
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain([line.len()])
+                .collect();
+            let keep = ends.partition_point(|&end| {
+                self.measure_any(&alloc::format!("{}{suffix}", line[..end].trim_end()), fs) <= max_w
+            });
+            let end = ends[keep.saturating_sub(1)];
+            let short = alloc::format!("{}{suffix}", line[..end].trim_end());
+            inr.get_or_intern(&short)
+        };
+        if self.ellipsized.len() >= 4096 {
+            self.ellipsized.clear();
+        }
+        self.ellipsized.insert(key, id);
+        id
     }
     #[inline]
     fn cached(
@@ -1087,9 +1220,6 @@ impl TextCache {
         }
         self.misses += 1;
         let sz = f(self.active_system());
-        if self.sizes.len() >= MAX_TEXT_CACHE_ENTRIES {
-            self.sizes.clear();
-        }
         self.sizes.insert(key, sz);
         sz
     }
@@ -1142,13 +1272,7 @@ impl TextCache {
             }
             self.fast_sizes[idx] = sh.size;
         } else {
-            if self.sizes.len() >= MAX_TEXT_CACHE_ENTRIES {
-                self.sizes.clear();
-            }
             self.sizes.insert(key, sh.size);
-        }
-        if self.map.len() >= MAX_TEXT_CACHE_ENTRIES {
-            self.map.clear();
         }
         self.map.insert(key, Rc::clone(&sh));
         sh
@@ -1430,6 +1554,7 @@ mod signal_tls {
     use alloc::vec::Vec;
 
     type WakerEntry = (u64, alloc::sync::Arc<dyn Fn() + Send + Sync>);
+    type EffectEntry = (u64, alloc::rc::Rc<dyn Fn()>);
 
     thread_local! {
         // Non-Drop cells can use direct TLS loads without a lazy-init guard.
@@ -1442,6 +1567,11 @@ mod signal_tls {
         pub(super) static WAKERS: RefCell<Vec<WakerEntry>> = const { RefCell::new(Vec::new()) };
         pub(super) static WAKER_COUNT: Cell<usize> = const { Cell::new(0) };
         pub(super) static NEXT_WAKER_ID: Cell<u64> = const { Cell::new(1) };
+        pub(super) static EFFECTS: RefCell<Vec<EffectEntry>> = const { RefCell::new(Vec::new()) };
+        pub(super) static EFFECT_COUNT: Cell<usize> = const { Cell::new(0) };
+        pub(super) static NEXT_EFFECT_ID: Cell<u64> = const { Cell::new(1) };
+        pub(super) static BATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+        pub(super) static BATCH_DIRTY: Cell<bool> = const { Cell::new(false) };
     }
 }
 
@@ -1576,6 +1706,250 @@ pub fn check_memo_deps(checked_epoch: u64, deps: &[(u64, u64)]) -> (u64, bool) {
 #[inline]
 pub fn signal_version(id: u64) -> u64 {
     SIGNAL_STATE.with(|s| s.borrow().versions.get(id as usize).copied().unwrap_or(0))
+}
+
+#[cfg(feature = "std")]
+fn fire_wakers() {
+    let ec = EFFECT_COUNT.with(Cell::get);
+    if ec == 1 {
+        if let Some((_, cb)) = EFFECTS.with(|e| e.borrow().first().cloned()) {
+            cb();
+        }
+    } else if ec > 1 {
+        for (_, cb) in EFFECTS.with(|e| e.borrow().clone()) {
+            cb();
+        }
+    }
+    let wc = WAKER_COUNT.with(Cell::get);
+    if wc == 1 {
+        if let Some((_, cb)) = WAKERS.with(|w| w.borrow().first().cloned()) {
+            cb();
+        }
+    } else if wc > 1 {
+        for (_, cb) in WAKERS.with(|w| w.borrow().clone()) {
+            cb();
+        }
+    }
+}
+
+/// Runs `f` while coalescing signal wakeup notifications: all wakers run at
+/// most once when the outermost batch returns normally, even if multiple
+/// signals change. On panic, delivery waits for the next successful batch
+/// exit or unbatched signal change.
+#[cfg(feature = "std")]
+pub fn batch_signals<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let depth = BATCH_DEPTH.with(|d| {
+                let next = d.get().saturating_sub(1);
+                d.set(next);
+                next
+            });
+            if depth == 0 && !std::thread::panicking() && BATCH_DIRTY.with(|b| b.replace(false)) {
+                fire_wakers();
+            }
+        }
+    }
+    BATCH_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
+    let _guard = Guard;
+    f()
+}
+
+/// Runs `f` without recording any `Signal::get` calls into the enclosing
+/// [`track`] scope.
+#[cfg(feature = "std")]
+pub fn untracked<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard {
+        depth: u32,
+        fast: bool,
+        id: u64,
+        version: u64,
+        buffer: Vec<(u64, u64)>,
+        starts: Vec<usize>,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SIGNAL_STATE.with(|s| {
+                let mut st = s.borrow_mut();
+                st.track_buf = std::mem::take(&mut self.buffer);
+                st.track_starts = std::mem::take(&mut self.starts);
+            });
+            FAST_ID.with(|id| id.set(self.id));
+            FAST_VER.with(|v| v.set(self.version));
+            FAST_ACTIVE.with(|a| a.set(self.fast));
+            TRACK_DEPTH.with(|d| d.set(self.depth));
+        }
+    }
+    if TRACK_DEPTH.with(Cell::get) == 0 {
+        return f();
+    }
+    let (buffer, starts) = SIGNAL_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        (
+            std::mem::take(&mut st.track_buf),
+            std::mem::take(&mut st.track_starts),
+        )
+    });
+    let _guard = Guard {
+        depth: TRACK_DEPTH.with(|d| d.replace(0)),
+        fast: FAST_ACTIVE.with(|a| a.replace(false)),
+        id: FAST_ID.with(Cell::get),
+        version: FAST_VER.with(Cell::get),
+        buffer,
+        starts,
+    };
+    f()
+}
+
+/// A lazily recomputed, memoized derived value over [`Signal`]s.
+///
+/// Re-evaluates only when one of the signals read during the previous
+/// evaluation changes, and forwards those dependencies to any enclosing
+/// [`track`] scope.
+#[cfg(feature = "std")]
+pub struct Computed<T> {
+    compute: alloc::boxed::Box<dyn Fn() -> T>,
+    cache: RefCell<ComputedState<T>>,
+}
+
+#[cfg(feature = "std")]
+struct ComputedState<T> {
+    initialized: bool,
+    value: Option<T>,
+    deps: Vec<(u64, u64)>,
+    checked_epoch: u64,
+}
+
+#[cfg(feature = "std")]
+impl<T: Clone> Computed<T> {
+    /// Creates a new derived value computed by `compute`.
+    pub fn new(compute: impl Fn() -> T + 'static) -> Self {
+        Self {
+            compute: alloc::boxed::Box::new(compute),
+            cache: RefCell::new(ComputedState {
+                initialized: false,
+                value: None,
+                deps: Vec::new(),
+                checked_epoch: 0,
+            }),
+        }
+    }
+
+    /// Returns the current derived value, recomputing only if a dependency changed.
+    pub fn get(&self) -> T {
+        let needs_recompute = {
+            let mut st = self.cache.borrow_mut();
+            if !st.initialized {
+                true
+            } else {
+                let (cur, changed) = check_memo_deps(st.checked_epoch, &st.deps);
+                if !changed {
+                    st.checked_epoch = cur;
+                }
+                changed
+            }
+        };
+        if needs_recompute {
+            let mut deps = Vec::new();
+            let before = signal_epoch();
+            let val = track_into(&mut deps, || (self.compute)());
+            let cur = signal_epoch();
+            let mut st = self.cache.borrow_mut();
+            st.initialized = before == cur || !deps_changed(&deps);
+            st.value = Some(val.clone());
+            st.deps = deps;
+            st.checked_epoch = cur;
+            report_deps(&st.deps);
+            return val;
+        }
+        let st = self.cache.borrow();
+        report_deps(&st.deps);
+        st.value.clone().expect("initialized computed has a value")
+    }
+}
+
+/// A reactive side effect that runs once immediately and re-runs whenever any
+/// [`Signal`] read during its previous execution changes.
+///
+/// Dropping the `Effect` unregisters it and stops further runs.
+#[cfg(feature = "std")]
+pub struct Effect {
+    id: u64,
+}
+
+#[cfg(feature = "std")]
+impl Drop for Effect {
+    fn drop(&mut self) {
+        let _ = EFFECTS.try_with(|e| {
+            let mut list = e.borrow_mut();
+            list.retain(|(id, _)| *id != self.id);
+            let _ = EFFECT_COUNT.try_with(|c| c.set(list.len()));
+        });
+    }
+}
+
+#[cfg(feature = "std")]
+impl Effect {
+    /// Creates and immediately runs an effect that tracks [`Signal::get`] calls.
+    pub fn new(f: impl Fn() + 'static) -> Self {
+        let f = Rc::new(f);
+        let deps: Rc<RefCell<Vec<(u64, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+        let epoch: Rc<Cell<u64>> = Rc::new(Cell::new(0));
+        let running: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+        let run_once = {
+            let f = Rc::clone(&f);
+            let deps = Rc::clone(&deps);
+            let epoch = Rc::clone(&epoch);
+            let running = Rc::clone(&running);
+            move |check: bool| {
+                if running.get() {
+                    return;
+                }
+                if check {
+                    let (cur, changed) = check_memo_deps(epoch.get(), &deps.borrow());
+                    if !changed {
+                        epoch.set(cur);
+                        return;
+                    }
+                }
+                running.set(true);
+                struct Reset<'a>(&'a Cell<bool>);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.set(false);
+                    }
+                }
+                let _reset = Reset(&running);
+                let mut recorded = Vec::new();
+                loop {
+                    let before = signal_epoch();
+                    track_into(&mut recorded, || f());
+                    let after = signal_epoch();
+                    // Compare the versions actually read, including dependencies
+                    // discovered for the first time during this run.
+                    if before == after || !deps_changed(&recorded) {
+                        *deps.borrow_mut() = recorded;
+                        epoch.set(after);
+                        break;
+                    }
+                }
+            }
+        };
+        run_once(false);
+        let id = NEXT_EFFECT_ID.with(|n| {
+            let id = n.get();
+            n.set(id.wrapping_add(1).max(1));
+            id
+        });
+        let cb: Rc<dyn Fn()> = Rc::new(move || run_once(true));
+        EFFECTS.with(|e| {
+            let mut list = e.borrow_mut();
+            list.push((id, cb));
+            EFFECT_COUNT.with(|c| c.set(list.len()));
+        });
+        Self { id }
+    }
 }
 /// Run `f` while recording every `Signal::get`. Returns the deps snapshot
 /// `(signal_id, version)` the app compares against next frame.
@@ -1820,15 +2194,11 @@ impl<T: Clone + PartialEq> Signal<T> {
             SIGNAL_CHANGE.with(|change| {
                 change.set((change.get().0.wrapping_add(1), self.id));
             });
-            let wc = WAKER_COUNT.with(Cell::get);
-            if wc == 1 {
-                if let Some((_, cb)) = WAKERS.with(|w| w.borrow().first().cloned()) {
-                    cb();
-                }
-            } else if wc > 1 {
-                for (_, cb) in WAKERS.with(|w| w.borrow().clone()) {
-                    cb();
-                }
+            if BATCH_DEPTH.with(Cell::get) > 0 || std::thread::panicking() {
+                BATCH_DIRTY.with(|b| b.set(true));
+            } else {
+                BATCH_DIRTY.with(|b| b.set(false));
+                fire_wakers();
             }
         }
     }
@@ -1865,6 +2235,147 @@ impl<T: Clone + PartialEq> Signal<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn batch_untracked_and_computed_work() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering::SeqCst},
+            Arc,
+        };
+        let a = Signal::new(2);
+        let b = Signal::new(3);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let _guard = register_wakeup_guard(move || {
+            wakes_cb.fetch_add(1, SeqCst);
+        });
+
+        batch_signals(|| {
+            a.set(10);
+            b.set(20);
+        });
+        assert_eq!(wakes.load(SeqCst), 1);
+
+        let evals = Arc::new(AtomicUsize::new(0));
+        let (a_c, b_c, evals_c) = (a.clone(), b.clone(), Arc::clone(&evals));
+        let sum = Computed::new(move || {
+            evals_c.fetch_add(1, SeqCst);
+            a_c.get() + b_c.get()
+        });
+        assert_eq!(sum.get(), 30);
+        assert_eq!(sum.get(), 30);
+        assert_eq!(evals.load(SeqCst), 1);
+
+        let (_, deps) = track(|| {
+            let _ = untracked(|| a.get());
+        });
+        assert!(deps.is_empty());
+
+        a.set(15);
+        assert_eq!(sum.get(), 35);
+        assert_eq!(evals.load(SeqCst), 2);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panicking_batch_defers_callbacks_until_safe_dispatch() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let signal = Signal::new(0);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let _guard = register_wakeup_guard({
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        for via_batch in [true, false] {
+            wakes.store(0, Ordering::Relaxed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                batch_signals(|| {
+                    signal.update(|value| *value += 1);
+                    panic!("fixture");
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(wakes.load(Ordering::Relaxed), 0);
+            if via_batch {
+                batch_signals(|| ());
+            } else {
+                signal.update(|value| *value += 1);
+                batch_signals(|| ());
+            }
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn computed_retries_if_its_dependency_changed_during_compute() {
+        let signal = Signal::new(0);
+        let computed = Computed::new(move || {
+            let seen = signal.get();
+            signal.set(1);
+            seen
+        });
+        assert_eq!(computed.get(), 0);
+        assert_eq!(computed.get(), 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn untracked_computed_keeps_outer_dependencies_in_both_tracking_modes() {
+        let outer = Signal::new(1);
+        let other = Signal::new(2);
+        let hidden = Signal::new(3);
+        for buffered in [false, true] {
+            let (a, b) = (hidden.clone(), Signal::new(4));
+            let computed = Computed::new(move || a.get() + b.get());
+            let (_, deps) = track(|| {
+                outer.get();
+                if buffered {
+                    other.get();
+                }
+                assert_eq!(untracked(|| computed.get()), 7);
+            });
+            assert_eq!(deps.len(), if buffered { 2 } else { 1 });
+            assert_eq!(deps[0].0, outer.id);
+            if buffered {
+                assert_eq!(deps[1].0, other.id);
+            }
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn effect_retries_when_nested_effect_changes_a_value_already_read() {
+        let trigger = Signal::new(false);
+        let input = Signal::new(0);
+        let seen = Rc::new(Cell::new(0));
+        let _nested = Effect::new({
+            let (trigger, input) = (trigger.clone(), input.clone());
+            move || {
+                if trigger.get() {
+                    input.set(2);
+                }
+            }
+        });
+        let _outer = Effect::new({
+            let (trigger, input, seen) = (trigger.clone(), input.clone(), seen.clone());
+            move || {
+                let value = input.get();
+                if value == 1 {
+                    trigger.set(true);
+                }
+                seen.set(value);
+            }
+        });
+        input.set(1);
+        assert_eq!(seen.get(), 2);
+    }
 
     #[cfg(feature = "std")]
     #[test]
@@ -1916,6 +2427,31 @@ mod tests {
         });
         assert_eq!(recorded.len(), 1);
         assert_eq!(TRACK_DEPTH.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn nan_styles_are_interned_once_with_defaults() {
+        let mut table = StyleTable::new();
+        let bad = || Style::default().padding_all(f32::NAN).font_size(f32::NAN);
+        let id = table.intern(bad());
+        assert_eq!(table.intern(bad()), id);
+        assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn bounded_cache_rotates_and_promotes_hot_entries() {
+        let mut cache = BoundedCache::new(4);
+        cache.insert(1u32, "one");
+        cache.insert(2u32, "two");
+        // Inserting a third key rotates {1, 2} into `prev` instead of clearing all.
+        cache.insert(3u32, "three");
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&1), Some(&"one"));
+        // Filling `cur` again discards only the untouched entry (2); hot entry 1 survives.
+        cache.insert(4u32, "four");
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.get(&1), Some(&"one"));
+        assert_eq!(cache.get(&4), Some(&"four"));
     }
 
     #[test]
@@ -2065,5 +2601,25 @@ mod tests {
         ed.cursor = 2;
         ed.backspace();
         assert_eq!(ed.text, "é!");
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn effect_tracks_reruns_and_stops_on_drop() {
+        let count = Signal::new(1i32);
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let fx = {
+            let count = count.clone();
+            let seen = Rc::clone(&seen);
+            Effect::new(move || seen.borrow_mut().push(count.get()))
+        };
+        assert_eq!(*seen.borrow(), [1]);
+        count.set(2);
+        assert_eq!(*seen.borrow(), [1, 2]);
+        count.set(2); // unchanged
+        assert_eq!(*seen.borrow(), [1, 2]);
+        drop(fx);
+        count.set(3);
+        assert_eq!(*seen.borrow(), [1, 2]);
     }
 }

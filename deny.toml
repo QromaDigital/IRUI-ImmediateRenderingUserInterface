@@ -8,15 +8,7 @@ all-features = true
 # RustSec advisories fail the build; unmaintained crates are reported for
 # direct dependencies only.
 unmaintained = "workspace"
-ignore = [
-    # zbus 5 stops reading from D-Bus at a message with an unknown header field.
-    # It comes in through accesskit_unix and atspi (Linux accessibility), and
-    # neither has a release that allows the patched zbus 6.9.0:
-    # https://github.com/odilia-app/atspi/pull/404
-    # https://github.com/AccessKit/accesskit/issues/881
-    # Remove this once accesskit_winit pulls in zbus >= 6.9.0.
-    { id = "RUSTSEC-2026-0724", reason = "no AccessKit release supports the patched zbus 6.9.0 yet" },
-]
+ignore = []
 
 [licenses]
 # Every dependency must be under one of these (all compatible with

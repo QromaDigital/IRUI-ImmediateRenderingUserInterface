@@ -4,18 +4,335 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Security
+
+- The automation port closes a connection whose first line is not JSON, so a
+  web page can no longer send commands to an app with automation turned on.
+- Optional bearer-token authentication for loopback automation via
+  `Automation::bind_with_token` and `IRUI_AUTOMATION_TOKEN` (verified in
+  constant time).
+- HTML nested deeper than 256 elements is an error instead of a stack
+  overflow, and a failing CSS descendant selector no longer takes exponential
+  time.
+- `Image::from_png` checks chunk checksums and refuses images over 256 MB
+  before allocating.
+- A NaN style value no longer grows the style table every frame, and two
+  styles with colliding hashes stay separate. A spring fed NaN or infinity
+  comes to rest.
+- LiveView refuses a patch that would form a cycle or a tree deeper than 256.
+- The automation endpoint serves 16 connections, closes one that stalls
+  mid-request or mid-reply, and cannot hold the event loop with a stream of
+  requests.
+
+### Changed
+
+- Radio buttons are Tab stops; Space or Enter selects them.
+- With a tab focused, Left, Right, Home and End move between tabs. With a
+  drop-down focused, Up, Down, Home and End change the choice.
+- A focused checkbox, radio button or slider is drawn in the focus colour.
+- Open menu buttons support Up, Down, Home and End navigation across enabled
+  menu items, and focused tabs and drop-downs support case-insensitive
+  typeahead.
+
+### Changed
+
+- The accessibility tree says whether a checkbox or radio button is ticked and
+  how far a slider or progress bar is filled, for screen readers and for agents
+  using the automation port. `AccessNode` has two new fields, `checked` and
+  `value`, so code that builds one by hand needs them.
+- Expanded accessibility roles (`CheckBox`, `RadioButton`, `Switch`,
+  `ComboBox`, `Tab`, `Menu`, `MenuItem`, `Dialog`, `Heading`, `Link`, `List`,
+  `Tree`, `Table`) and state export (`expanded`, `selected`, `invalid`,
+  `required`, `live`) to AccessKit and automation JSON.
+- Exported AccessKit actions for sliders (`Increment`, `Decrement`, `SetValue`),
+  text inputs (`SetValue`), expandable controls (`Expand`, `Collapse`), and
+  lists (`ScrollUp`, `ScrollDown`).
+
+### Changed
+
+- `irui-core`: `TextCache` and `LayoutCache` now use two-generation bounded
+  eviction instead of clearing every cached entry on overflow, keeping hot
+  strings and subtrees warm when a ticking label or clock fills the cache.
+
+### Changed
+
+- CI: expanded the `feature-combinations` job to check per-crate
+  `--no-default-features` and individual optional feature sets across `irui`,
+  `irui-core`, `irui-layout`, and `irui-autoupdate`.
+- `deny.toml`: removed the stale `RUSTSEC-2026-0724` advisory ignore entry.
+
+### Added
+
+- `date_picker` with a `Date` type, and `color_picker`.
+
+- `irui-core`: added `batch_signals`, `untracked`, and memoized `Computed<T>` derived
+  signals. `batch_signals` coalesces signal wakeup callbacks to fire at most once when
+  the outermost batch exits.
+- `irui-core`: added drop-guarded `Effect` (re-runs automatically when tracked
+  signals change, with re-entrancy protection).
+- `irui-frontends`: added `Task::debounce`, `Task::retry_blocking`, and
+  `Task::timeout`.
+
 ### Added
 
 - `irui-core`: `register_wakeup_guard` returns a `WakeupGuard` that unregisters
   a signal waker on drop so closed windows stop receiving notifications.
 - `irui-core`: `Style::fg_explicit` tracks when `Style::fg(...)` was called, so
   themes preserve an explicit `Style::DEFAULT_FG` instead of treating it as unset.
+
+- `date_picker` with a `Date` type, `time_picker` with a `Time` type,
+  `duration_picker`, and `color_picker` with RGB numeric fields.
 - Form widgets: password fields, number inputs, a form-field wrapper with help
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.
+- Additional form and button widgets: `Ui::search_field` (clear on `×` or
+  Escape, submit on Enter), `Ui::tri_checkbox` (`CheckState::Indeterminate`),
+  `Ui::button_variant` (`ButtonVariant::Primary`/`Secondary`/`Ghost`/`Danger`),
+  and `Ui::icon_button` (mandatory accessibility label).
+
+- Added `Ui::battery_indicator`, `Ui::signal_strength`, and `Ui::sparkline`.
+
+- Label text styles: `Style::text_align`, `underline`, `strikethrough` and
+  `ellipsis` (one line ending in `...`), and the CSS properties `text-align`,
+  `text-decoration` and `text-overflow` in the HTML frontend. `Style` has a new
+  `text` field, so a `Style { .. }` literal without `..Style::default()` no
+  longer compiles. LiveView does not send text styles yet.
+- Additional label text style options on `TextStyle`: `Style::max_lines`,
+  `no_wrap`, `line_height`, `bold` and `italic`.
+
+- `App::remove_image` forgets a registered image. The GPU backend frees its
+  texture; before, textures stayed for the life of the window.
+
+- The `irui` package now has `html`, `web`, `baremetal`, `appkit`, `gtk` and
+  `uikit` features, so those parts no longer need their own crates listed. With
+  all features on Linux, linking needs libgtk-4.
+
+
+- `irui-autoupdate`: `HttpFetchConfig` and `HttpFetch::with_config` let callers
+  set request timeouts, extra headers (e.g. `Authorization`), and an HTTP/HTTPS
+  proxy. Appcast parsing now reads optional `sparkle:expiresAt`/`irui:expiresAt`,
+  `sparkle:rolloutPercent`/`irui:rolloutPercent`, and `irui:minVersion`.
+
+- `irui-frontends`: `Ui::map` renders a child view with its own sub-message type
+  and maps queued messages into the parent's message type (Elm `Element::map`).
+
+- MCP: exposed `irui_hover` and `irui_paste` (backed by existing automation
+  commands), added `match: "contains"` (case-insensitive substring) and
+  `match: "fuzzy"` (scored via `irui_core::fuzzy`) to `irui_find` and
+  `irui_wait_for`, added `state: "idle"` to `irui_wait_for`, and added
+  `max_depth`/`offset`/`limit` filtering to `irui_tree`.
+- Automation and MCP: added `button` (`left`/`right`/`middle`), `count`
+  (`1..=3`), and `shift`/`word` modifiers to `click`/`irui_click`, `shift`/`word`
+  modifiers (plus `Up`/`Down`) to `key`/`irui_key`, and the `drag`/`irui_drag`
+  command/tool.
+- MCP: added optional `rect: [x, y, w, h]` cropping to `irui_screenshot` and
+  added `irui_diff` for semantic accessibility-tree diffs.
+- Automation and MCP: added `resize`/`irui_resize` and `theme`/`irui_set_theme`
+  for live viewport and theme control.
+- MCP: added `irui_batch` tool to validate (`dry_run`) and execute up to 64
+  automation steps in order.
+- MCP: added `irui_diagnostics` one-call diagnostic bundle tool.
+
+### Added
+
+- `persist::Store::save_versioned` and `Store::load_versioned` for JSON schema
+  versioning, legacy/older migration hooks, and rejecting newer schemas.
+
+- Typed GPU presentation options: `PresentPreference`, `SurfaceOptions`, and
+  `WgpuRenderer::for_surface_with_options`, plus `present_mode()`.
+- Coalescing multi-range GPU instance buffer diffing with
+  `WgpuRenderer::last_frame_stats()` (`GpuFrameStats`).
+- GPU device-loss tracking (`WgpuRenderer::is_device_lost()`), `Suboptimal`
+  surface reconfiguration, and `surface_reconfigures` counter.
+- Dynamic glyph atlas diagnostics (`AtlasStats`, `WgpuRenderer::atlas_stats()`)
+  including eviction counts and row utilization.
+
+- Web LiveView reconnect/resync handshake: `ApplyOutcome`,
+  `LiveView::apply_patch_resync`, `apply_wire_resync`, `replace_snapshot`,
+  `resync_request`, and `ResyncRequest` wire encode/decode.
+- Faithful LiveView CSS emission (`border-radius`, `border`, `padding`,
+  `font-size`) and ARIA semantics (`role="progressbar"`, `aria-checked`,
+  `aria-valuemin`/`max`/`now`, `alt=""`).
+
+- Bare-metal `format` module: native/big-endian RGB565 strip packing
+  (`pack_strip_rgb565`, `pack_strip_rgb565_be`), RGB332, 4-bit grayscale, 1-bit
+  monochrome (threshold and 4×4 Bayer ordered dither), and transport-aware
+  damage merging (`TransportCost`, `merge_damage_for_transport`).
+
+- Thread-safe external-store bridge `SharedSignal<T>` (`irui-core`, feature
+  `std`) with non-cloning `with()`, `set_if_changed()`, version polling, and
+  wakeup callback registration.
+- Coalesced delayed-repaint scheduler `RepaintScheduler` (`irui-core`,
+  `no_std`).
+
+- `irui-frontends::paint_flash::DebugOverlayController` connecting
+  `PaintFlashOverlay` and `FrameHistory` (stacked on `#245`).
+
+- Scene-level `PaintFlashOverlay` (Chrome DevTools-style fading damage
+  highlights) and bounded `FrameHistory` / `FrameSample` profiler ring in
+  `irui-core` (`no_std`).
+
+- `SessionRecorder` and `RecordedStep` in `irui-frontends::recorder` for
+  exporting interaction sessions to `irui inspect --trace` JSON, Rust
+  `TestHarness` tests, and Maestro-style YAML flows.
+
+- `irui-bundle` support for `resources` and `external-binaries` sidecar
+  configuration (`D37`).
+- `irui-autoupdate::recovery` with interrupted-swap recovery
+  (`inspect_swap_target`, `execute_recovery`) and lowest-byte multi-version
+  delta chain planning (`plan_delta_chain`) (`D45`, `D48`).
+
+- `Ui::rich_label` (`irui-frontends`) rendering `RichText` spans and clickable
+  inline hyperlink spans (`W42`).
+
+- `RichText`, `TextSpan`, and `SpanStyle` rich-text span model plus
+  Unicode-safe `truncate_end` and `truncate_middle` helpers in `irui-core`
+  (`no_std`, `W42`, `W44`).
+
+- Integration test `crates/irui-core/tests/damage_and_soak.rs` verifying
+  overlapping damage-superset parity against full redraw, determinism, and
+  500-frame idle invariance.
+
+- Headless interaction primitives in `irui-core::state_machine` (`no_std`):
+  `DismissableLayerStack`, `PressState` / `PressSource`, and
+  `OperatorRegistry` with macro recording.
+
+- `irui-core::tile_layout` (`no_std`): n-ary `TileTree` docking layout model,
+  `NineSlice` image slicing, and `ArenaBudget` static memory precomputation.
+
+- `irui-core::audit` (`no_std`): axe/Lighthouse-style scored `AuditReport`,
+  case-insensitive wildcard `match_glob` (`D18`), and MCP `ToolAnnotation`
+  presets (`D22`).
+
+- `irui-autoupdate::policy`: `UpdateSchedule` (periodic checks, exponential
+  backoff, snooze), `UpdatePolicy` (mandatory version floor, prerelease gate,
+  bandwidth limit), and `validate_archive_entry_path` extraction-escape guard
+  (`D46`, `D47`).
+
+- `irui-core::data_view` (`no_std`): `TableSelection` (single/toggle/range/all,
+  `W36`), Fenwick-tree `VariableHeightIndex` (`W40`), `PlotBounds` + `nice_ticks`
+  (N29), and `simulate_cvd` colour-vision deficiency preview.
+
+- Integration test `crates/irui-backend-web/tests/wire_compat.rs`: frozen v1
+  compatibility, full `Kind`/`Align`/`Justify`/`Direction` round-trips,
+  every-prefix truncation sweep, and all `ClientKey` variants.
+
+- `irui-core::dnd_schema` (`no_std`): typed `DragPayload` / `DragSession` with
+  insertion indicators (`W41`), plus schema-driven `FieldRule` /
+  `validate_field` validation (List 4 #59 / `W9`).
+
+- GPU damage-scoped scissor rendering via `WgpuRenderer::draw_offscreen_damage`
+  (`P50`) using `LoadOp::Load` and clipped scissor passes.
+- GPU fallback policy types (`FallbackPolicy`, `RecoveryDecision`,
+  `decide_gpu_recovery`) for automatic CPU fallback on device loss (`P53`).
+
+- Browser incremental LiveView client `crates/irui-backend-web/js/irui_liveview.js`
+  preserving focus, selection, scroll offsets, and IME composition with
+  reconnecting WebSocket backoff (`P2`, `P3`, `P5`).
+- `irui-backend-web::session` (`no_std`): `SessionStore`, `SessionEntry` with
+  constant-time auth & coalescing backpressure queue (`P10`), and
+  `StringDictionary` interning (`P12`).
+
+- `irui-frontends::devtools`: toggleable `InspectorState` box-model overlay
+  (`D1`), `SignalGraph` dependency DOT exporter (`D3`), and zero-dep
+  `ReloadTracker` mtime watcher (`D4`, `D5`).
+
+- MCP stdio server (`src/bin/irui/mcp.rs`) now supports `resources/list`,
+  `resources/read` (`irui://version`, `irui://features`, `irui://stats`),
+  `prompts/list`, and `prompts/get` (`audit_ui`, `smoke_counter`) (`D22`).
+
+- `irui-bundle package` cross-compile flags (`--target`, `--profile`,
+  `--features`, `--bin`), `irui-bundle doctor` command, Unix `0600` signing-key
+  permissions, `docs/bundle-schema.json`, and `docs/RELEASE_PIPELINE.md` (`D40`,
+  `D43`, `D44`).
+
+- Documentation guides: `docs/FEATURE_TIERS.md` (`P30`),
+  `docs/PERFETTO_RECIPES.md` (List 4 #103), `docs/RENDERDOC_WGPU.md` (List 4
+  #104), and `docs/APG_CHECKLIST.md` (List 4 #93).
+
+- `irui-core::editor_layout` (`no_std`): `find_all_matches`, `replace_all`,
+  `matching_bracket` (`W45`), `TrackSize`/`resolve_tracks` (`W48`),
+  `wrap_flex_items` (`W47`), and `ThrottleGate` (`D65`).
+
+- `irui-core::table_tree` (`no_std`): `ColumnConfig`/`ColumnLayout` (frozen,
+  hidden, reorder, column virtualization), `TreeModelState`, and `GlyphRangeSet`
+  for embedded font subsetting (`W37`, `W38`, `W39`, `P42`).
+
+- `irui-core::kit_models` (`no_std`): `DateRange`, `KanbanBoard`, `LogBuffer`,
+  `NodeGraph`, `SignaturePad`, `parse_markdown` (`MarkdownBlock`), and
+  `matches_css_selector`.
+
+- Bare-metal `screen::Ui` widgets (`P41`): `radio`, `tabs`, and `banner`.
+
+- `irui-core::creative_models` (`no_std`): `KnobState`, `XyPadState`,
+  `format_hex_row`, `CanvasCamera` (`zoom_at`), and `StorySpec`.
+
+- `irui-frontends::stubs`: `ClipboardStub`, `FileDialogStub` (`D17`), and
+  bounded `DiagnosticLog` ring for MCP introspection (`D21`).
+
+- Integration test `crates/irui-core/tests/ime_and_layout_corpus.rs` covering
+  IME preedit/commit/cancel and multi-script UTF-8 wrap safety.
+
+- `docs/SECURITY_HARDENING.md`: supply-chain (`cargo-vet`, `cargo-deny`,
+  SHA-pinned Actions), signing-key, loopback DNS-rebinding, and archive
+  extraction hardening checklist.
+
+- Integration test `crates/irui-autoupdate/tests/fault_matrix.rs` covering
+  malformed/wrong-channel feeds, invalid RFC-3339 timestamps, SHA-256
+  tampering, and unknown channels.
+
+- `book.toml` and `docs/SUMMARY.md` mdBook site configuration with search
+  enabled (`D52`).
+
+- `irui-backend-baremetal::panel_sinks` (`no_std`): `encode_sharp_row_lsb`
+  (Sharp Memory LCD), `pack_hub75_bitplane` (HUB75 LED matrix), and
+  fixed-capacity `StaticArena<T, N>` (`P40`).
+
+- Interactive `irui` CLI parity subcommands (`D9`): `click`, `focus`, `hover`,
+  `scroll`, `type`, `paste`, and `key` with `--attach <addr>`.
+
+- `irui-core::schedule_models` (`no_std`): `GanttTask`, `CalendarWeek` /
+  `CalendarEvent`, and `QrBuffer`.
+
+- `examples/flagship_workbench.rs` (`D51`): headless workbench example with
+  tabs, search filter, task checklist, progress bar, dark/light theme PPM
+  output, and idle-frame assertion.
+
+- Bare-metal `screen::Ui::scroll_list` and `screen::Ui::dialog` widgets
+  (`P41`).
+
+- `docs/MERGE_ORDER.md` (safe merge sequence for `#139`–`#281`) and
+  `docs/NATIVE_OS_BACKENDS.md` (`irui-backend-os` platform/CI matrix).
+
+- `irui-core::window` (`no_std`): canonical multi-window API shape
+  (`WindowId`, `WindowConfig`, `WindowEntry`, `CloseDecision`, `WindowManager`)
+  (`D70`, `P20`).
+
+- `irui-core::edit_cache` (`no_std`): `EditHistoryRetention`
+  (`DropImmediately`, `KeepFrames`, `KeepAlways`) and `HiddenEditCache<T>` so
+  hidden text fields can opt into preserving undo history without breaking the
+  legacy default (`A13`).
+
+- `docs/adr/0005-text-engine-strategy.md`: documents keeping `cosmic-text` as
+  default and evaluating `parley` + `fontique` behind an optional feature.
 
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
+
+- Added `Ui::searchable_combo_box` (filterable dropdown), `Ui::multi_select`
+  (checkbox dropdown), `Ui::slider_stepped` (step snapping + value label), and
+  `Ui::confirm_dialog` (modal confirm/cancel with Escape support and
+  destructive styling).
+
+- Added `Ui::skeleton`, `Ui::badge`, `Ui::chip`, `Ui::breadcrumb`,
+  `Ui::pagination`, `Ui::rating`, `Ui::card`, `Ui::labeled_frame`, and
+  `Ui::status_bar`.
+
+- Added `Ui::range_slider`, `Ui::accordion`, `Ui::list_tile`, `Ui::callout`,
+  `Ui::description_list`, `Ui::wizard_steps`, and `Ui::text_counter`.
+
+- Added `Ui::avatar`, `Ui::otp_input`, `Ui::relative_time_label`,
+  `Ui::autosave_status`, and `Ui::confirm_action_button`.
 
 ### Fixed
 
@@ -34,19 +351,105 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Fixed
 
+- A button no longer stays highlighted after the pointer leaves, when a layout
+  change had moved it under a still pointer.
+
+- A click on a drop-down or popup that covers part of a dialog or another
+  floating panel no longer also presses the control underneath, or moves the
+  keyboard to a text field under it.
+- Overlapping controls inside the same layer now arbitrate clicks in reverse
+  paint order, respecting container clips and active modals, so a single click
+  only activates or focuses the topmost control under the pointer.
+
+### Fixed
+
+- A deeply nested view no longer overflows the stack and closes the app.
+  Containers past 100 levels are laid out flat in the 100th.
+
+- `irui-autoupdate`: feed and appcast URLs whose file name is empty, `.`, `..`,
+  or contains path separators/control characters are now rejected with
+  `ManifestError::InvalidFileName`. Resumed HTTP 206 downloads verify that
+  `Content-Range` starts at the existing partial length before appending.
+
+
+
+
+
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`
   (`5.15.1 -> 5.15.2`), and `zvariant_utils` (`4.2.1`) in `Cargo.lock` to clear
   RUSTSEC-2026-0740 and RUSTSEC-2026-0741 in `cargo-deny`.
 
 - GPU windows open through OpenGL on Linux, on X11 and Wayland, when no Vulkan
   driver is installed. Before, they failed with "no suitable GPU adapter".
+- The terminal backend shows non-ASCII text instead of `?`, gives wide
+  characters two cells, keeps the background behind text, repaints after a
+  failed write, and handles Up/Down, function keys, Ctrl and Alt shortcuts,
+  selection with Shift, the wheel, and right and middle clicks.
+- Automation and MCP accept the `Up` and `Down` keys.
+- A window that loses focus no longer keeps a held mouse button or modifier,
+  a second `resumed` event no longer panics, and a GPU frame dropped by a
+  lost or outdated surface is drawn again without waiting for input.
+- Held `Enter` key repeat now inserts newlines in multiline text fields while
+  still ignoring auto-repeat for button activation and form submission
+  (`FrameInput::key_repeat`).
 - Opening a GPU window on a machine with no graphics driver returns the new
   `GpuError::NoGraphicsDriver`, which says what to install, instead of an empty
   `CreateSurface` error.
+- Updates: a delta patch that writes past its declared size is refused before
+  it is applied. An older copy of the app left open can no longer mark a new
+  version healthy, so `current_version` must match the version in the feed.
+  Start-up recovery and rollback survive being interrupted, and two copies
+  starting at once take turns. Feed items for another operating system or an
+  unsupported OS version are skipped.
+- `irui-bundle` refuses to pack symlinks to folders or outside the app, and
+  file names that are not UTF-8.
+- A second check or install while one is running is ignored, and a panic
+  inside one is reported as a failed update.
+- Saving persisted state restores a file that was changed or deleted behind
+  the app's back.
 
 ## [0.2.3] — 2026-12-26
 
 ### Added
+
+- Layout and accessibility lints: `App::audit_ui` and `TestHarness::audit_ui`
+  (`AuditIssue`, `AuditKind`, `AuditSeverity`) report missing labels, duplicate
+  interactive labels, tiny targets (< 24×24), zero-size controls, and viewport
+  overflow.
+- `TestHarness` helpers: `double_click`, `right_click`, `middle_click`,
+  `scroll`, `resize`, `set_theme`, and `assert_a11y_clean`.
+
+- Testing-Library-style query and assertion helpers on `TestHarness`:
+  `get_by_role`, `try_get_by_role`, `get_by_label`, `try_get_by_label`,
+  `expect_text`, and `expect_absent` with explicit ambiguity and missing-node
+  error messages.
+
+- Complete index of all 33 examples in `examples/README.md`.
+
+- CLI `irui completions <bash|zsh|fish|powershell>` subcommand generating
+  zero-dependency shell completions.
+
+- Metamorphic A -> B -> A round-trip tests in `tests/metamorphic.rs` verifying
+  pixel and accessibility-tree identity across theme, resize, and state changes.
+
+- `WindowOptions` builder (`min_size`, `max_size`, `position`, `resizable`,
+  `decorations`, `maximized`, `always_on_top`, `fullscreen`, `apply_to`) in
+  `irui_frontends::winit_input`.
+
+- Added `docs/TROUBLESHOOTING.md` (feature decision tree and common errors)
+  and `docs/BEST_PRACTICES.md` (accessibility, theming, i18n/RTL, performance,
+  and automation security guides).
+
+- `irui-core` (`no_std`, zero `unsafe`): added `Rect::checked_pixel_area`,
+  `Rect::sanitized`, `Style::fill_portion`, `zeroize_bytes`, `zeroize_string`,
+  and `Lens<S, T>`.
+
+- `ImageFit` (`Fill`, `Contain`, `Cover`, `compute_rect`) and
+  `Ui::image_with_alt` for accessible image descriptions.
+
+- Accessibility preferences `A11yPrefs` (`reduced_motion`, `high_contrast`,
+  `text_scale`, `scaled_font_size`) and focus helpers `Ui::request_focus_last`
+  and `Ui::focus_clear`.
 
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
@@ -55,6 +458,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `autoupdate-delta` features and the new `irui-autoupdate` crate: release
   channels, staged rollouts, delta downloads and rollback after a failed startup.
   See [Packaging and auto-updates](docs/AUTOUPDATE.md).
+- `Theme::from_seed` generates a contrast-checked light or dark theme from a
+  single brand accent color, and `StateColors` / `Theme::state_colors` /
+  `Theme::pressed` expose complete resting/hover/pressed/disabled color sets.
+
+- `irui_core::keymap` adds `KeyBinding`, `ShortcutRegistry`, `ShortcutEntry`,
+  and `ShortcutConflict` with scope-aware conflict detection and hint formatting.
 - The new `irui-bundle` CLI packages installers, creates delta patches and
   signs update feeds. `irui new my-app --updatable` scaffolds an updatable app.
 - `irui::kit::update_banner` shows update progress with Install, Restart and

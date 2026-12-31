@@ -602,6 +602,117 @@ impl Ui<'_> {
         let idx = self.push(Kind::Progress, "", style);
         self.screen.arena.get_mut(idx).value = f64::from(fraction.clamp(0.0, 1.0));
     }
+    /// A compact windowed list (`P41`) showing up to `visible_rows` items
+    /// starting at `offset`. Updates `*selected` and returns `true` when changed.
+    #[track_caller]
+    pub fn scroll_list(
+        &mut self,
+        items: &[&str],
+        offset: usize,
+        visible_rows: usize,
+        selected: &mut usize,
+    ) -> bool {
+        let mut changed = false;
+        let end = offset.saturating_add(visible_rows).min(items.len());
+        let start = offset.min(end);
+        self.column(Style::default().gap(2.0), |ui| {
+            for (idx_rel, &label) in items[start..end].iter().enumerate() {
+                let row_idx = start + idx_rel;
+                let is_sel = row_idx == *selected;
+                let style = Style::default()
+                    .padding(Edges::symmetric(8.0, 4.0))
+                    .radius(4.0)
+                    .fg(Color::WHITE)
+                    .bg(if is_sel {
+                        Color::from_hex(ACCENT)
+                    } else {
+                        Color::rgb(0x20, 0x24, 0x2e)
+                    });
+                let node_idx = ui.push(Kind::Button, label, style);
+                if (ui.focusable(node_idx) || ui.tapped(node_idx)) && *selected != row_idx {
+                    *selected = row_idx;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+    /// A compact inline dialog panel (`P41`) with title, message, and confirm
+    /// button. Returns `true` when confirmed.
+    #[track_caller]
+    pub fn dialog(&mut self, title: &str, message: &str, ok_label: &str) -> bool {
+        let mut confirmed = false;
+        let box_style = Style::default()
+            .padding_all(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .bg(Color::rgb(0x1e, 0x22, 0x2c))
+            .border(Color::from_hex(ACCENT));
+        self.column(box_style, |ui| {
+            ui.label_styled(title, Style::default().fg(FOCUS_COLOR));
+            ui.label_styled(message, Style::default().fg(Color::WHITE));
+            if ui.button(ok_label) {
+                confirmed = true;
+            }
+        });
+        confirmed
+    }
+    /// A single radio option (`P41`). Returns `true` on the frame it is selected.
+    #[track_caller]
+    pub fn radio(&mut self, text: &str, selected: bool) -> bool {
+        let mut buf = core::mem::take(&mut self.screen.fmt);
+        buf.clear();
+        buf.push_str(if selected { "(*) " } else { "( ) " });
+        buf.push_str(text);
+        let style = Style::default()
+            .padding(Edges::symmetric(10.0, 5.0))
+            .radius(6.0)
+            .fg(Color::WHITE)
+            .bg(if selected {
+                Color::from_hex(ACCENT)
+            } else {
+                Color::rgb(0x28, 0x2c, 0x38)
+            });
+        let idx = self.push(Kind::Button, &buf, style);
+        self.screen.fmt = buf;
+        self.focusable(idx) || self.tapped(idx)
+    }
+    /// A horizontal tab bar (`P41`). Updates `*active` and returns `true` when changed.
+    #[track_caller]
+    pub fn tabs(&mut self, labels: &[&str], active: &mut usize) -> bool {
+        let mut changed = false;
+        self.row(Style::default().gap(4.0), |ui| {
+            for (i, &label) in labels.iter().enumerate() {
+                let selected = i == *active;
+                let style = Style::default()
+                    .padding(Edges::symmetric(10.0, 5.0))
+                    .radius(4.0)
+                    .fg(Color::WHITE)
+                    .bg(if selected {
+                        Color::from_hex(ACCENT)
+                    } else {
+                        Color::rgb(0x22, 0x26, 0x30)
+                    });
+                let idx = ui.push(Kind::Button, label, style);
+                if (ui.focusable(idx) || ui.tapped(idx)) && *active != i {
+                    *active = i;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+    /// A subtle status/dialog banner container with a single message line (`P41`).
+    #[track_caller]
+    pub fn banner(&mut self, text: &str, accent: Color) {
+        let style = Style::default()
+            .padding(Edges::symmetric(10.0, 6.0))
+            .radius(6.0)
+            .fg(Color::WHITE)
+            .bg(Color::rgb(0x1f, 0x23, 0x2d))
+            .border(accent);
+        self.push(Kind::Label, text, style);
+    }
 
     /// Register a focusable widget; true when it is focused and activated.
     fn focusable(&mut self, idx: usize) -> bool {
@@ -858,5 +969,80 @@ mod tests {
         // After a compaction the unchanged frame still diffs as identical.
         assert!(!s.update(None, |ui| tick(ui, n)));
         assert_eq!(fb.px, reference(&s, w, h));
+    }
+
+    #[test]
+    fn scroll_list_and_dialog_interact_cleanly() {
+        let (w, h) = (240, 140);
+        let (mut s, mut scratch, mut fb) = rig(w, h);
+        let mut surf = StreamSurface::new(w, h, s.clear_color(), &mut scratch).unwrap();
+        let items = ["Alpha", "Beta", "Gamma", "Delta"];
+        let mut selected = 0usize;
+        let mut ok_clicked = false;
+        let draw = |ui: &mut Ui<'_>, selected: &mut usize, ok: &mut bool| {
+            ui.column(Style::default().padding_all(6.0).gap(6.0), |ui| {
+                ui.scroll_list(&items, 1, 2, selected);
+                if ui.dialog("Alert", "Save?", "OK") {
+                    *ok = true;
+                }
+            });
+        };
+        assert!(s.update(None, |ui| draw(ui, &mut selected, &mut ok_clicked)));
+        s.paint(&mut surf, &mut fb).unwrap();
+        let texts = s.texts();
+        assert!(texts.contains(&"Beta") && texts.contains(&"Gamma"));
+        assert!(!texts.contains(&"Alpha") && !texts.contains(&"Delta"));
+
+        let gamma = center(&s, "Gamma");
+        s.update(Some(Input::PointerDown(gamma)), |ui| {
+            draw(ui, &mut selected, &mut ok_clicked)
+        });
+        assert_eq!(selected, 2);
+
+        let ok = center(&s, "OK");
+        s.update(Some(Input::PointerDown(ok)), |ui| {
+            draw(ui, &mut selected, &mut ok_clicked)
+        });
+        assert!(ok_clicked);
+    }
+
+    #[test]
+    fn radio_tabs_and_banner_render_and_switch_selection() {
+        let (w, h) = (240, 120);
+        let (mut s, mut scratch, mut fb) = rig(w, h);
+        let mut surf = StreamSurface::new(w, h, s.clear_color(), &mut scratch).unwrap();
+        let mut active = 0usize;
+        let mut choice = 0u8;
+        let draw = |ui: &mut Ui<'_>, active: &mut usize, choice: &mut u8| {
+            ui.column(Style::default().padding_all(6.0).gap(6.0), |ui| {
+                ui.tabs(&["Overview", "Logs"], active);
+                if ui.radio("Fast", *choice == 0) {
+                    *choice = 0;
+                }
+                if ui.radio("Safe", *choice == 1) {
+                    *choice = 1;
+                }
+                ui.banner("Ready", Color::from_hex(ACCENT));
+            });
+        };
+        assert!(s.update(None, |ui| draw(ui, &mut active, &mut choice)));
+        s.paint(&mut surf, &mut fb).unwrap();
+        assert!(s.texts().contains(&"Ready"));
+
+        let logs = center(&s, "Logs");
+        assert!(s.update(Some(Input::PointerDown(logs)), |ui| draw(
+            ui,
+            &mut active,
+            &mut choice
+        )));
+        assert_eq!(active, 1);
+
+        let safe = center(&s, "( ) Safe");
+        assert!(s.update(Some(Input::PointerDown(safe)), |ui| draw(
+            ui,
+            &mut active,
+            &mut choice
+        )));
+        assert_eq!(choice, 1);
     }
 }

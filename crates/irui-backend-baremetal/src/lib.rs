@@ -32,6 +32,8 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod format;
+pub mod panel_sinks;
 pub mod screen;
 pub mod stream;
 
@@ -96,10 +98,9 @@ impl<'a> FixedSurface<'a> {
     pub fn render(&mut self, items: &[DisplayItem], interner: &Interner) -> bool {
         self.paint_area(items, interner, (0, 0, self.w, self.h))
     }
-    /// Paint the scene but copy only rows intersecting a damage span
-    /// into the framebuffer. An empty damage list (or one whose rects
-    /// are all empty) copies nothing. Row spans are fractional: a rect
-    /// from y=2.25 to 4.75 damages rows 2, 3, and 4.
+    /// Paint the scene but copy only pixels inside each damage rectangle
+    /// (both row and column clipped) into the framebuffer. An empty damage list
+    /// (or one whose rects are all empty) copies nothing.
     pub fn render_damage(
         &mut self,
         items: &[DisplayItem],
@@ -107,10 +108,10 @@ impl<'a> FixedSurface<'a> {
         damage: &[Rect],
     ) -> bool {
         for r in damage {
-            let Some((_, y, _, ch)) = r.pixel_bounds(self.w, self.h) else {
+            let Some((x, y, cw, ch)) = r.pixel_bounds(self.w, self.h) else {
                 continue;
             };
-            if !self.paint_area(items, interner, (0, y, self.w, ch)) {
+            if !self.paint_area(items, interner, (x, y, cw, ch)) {
                 return false;
             }
         }
@@ -130,6 +131,9 @@ impl<'a> FixedSurface<'a> {
             clear,
         } = self;
         let stride = *w as usize;
+        let (x, _, cw, _) = area;
+        let x0 = x as usize;
+        let x1 = x0 + cw as usize;
         CpuRenderer::render_strips_in(
             *w,
             *h,
@@ -140,7 +144,17 @@ impl<'a> FixedSurface<'a> {
             scratch,
             |first, strip| {
                 let start = first as usize * stride;
-                fb[start..start + strip.len()].copy_from_slice(strip);
+                if x0 == 0 && x1 == stride {
+                    fb[start..start + strip.len()].copy_from_slice(strip);
+                    return;
+                }
+                let rows = strip.len() / stride;
+                for row in 0..rows {
+                    let src_start = row * stride;
+                    let row_start = start + src_start;
+                    fb[row_start + x0..row_start + x1]
+                        .copy_from_slice(&strip[src_start + x0..src_start + x1]);
+                }
             },
         )
     }
@@ -275,6 +289,30 @@ impl<'a, T: Copy, const N: usize> IRUIBackend for BareMetalDevice<'a, T, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_surface_render_damage_is_column_clipped() {
+        let (w, h) = (16u32, 8u32);
+        let sentinel = 0xDEAD_BEEFu32;
+        let mut fb = vec![sentinel; (w * h) as usize];
+        let mut scratch = vec![0u32; (w * 4) as usize];
+        let mut surf = FixedSurface::new(w, h, Color::rgb(0, 0, 0), &mut fb, &mut scratch).unwrap();
+        let interner = Interner::default();
+        let rect = Rect::new(4.0, 2.0, 6.0, 3.0);
+        let items = [DisplayItem::Rect {
+            rect,
+            color: irui_core::Color::rgb(0x11, 0x22, 0x33),
+            border: None,
+            radius: 0.0,
+        }];
+        assert!(surf.render_damage(&items, &interner, &[rect]));
+        // Outside columns [4..10) on the damaged rows must remain untouched.
+        assert_eq!(surf.fb[2 * w as usize + 3], sentinel);
+        assert_eq!(surf.fb[2 * w as usize + 10], sentinel);
+        // Inside the damaged rect must be painted.
+        assert_eq!(surf.fb[2 * w as usize + 4], 0xFF11_2233);
+        assert_eq!(surf.fb[4 * w as usize + 9], 0xFF11_2233);
+    }
     use alloc::vec;
     use irui_core::core::Point;
     use irui_core::render::TextItem;

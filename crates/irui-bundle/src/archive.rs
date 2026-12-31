@@ -26,6 +26,27 @@ fn io_err(path: &Path, e: std::io::Error) -> ArchiveError {
     }
 }
 
+/// A link is packed as a copy of its target, so it must name a file inside the
+/// packed folder: anything else would pull outside content into a signed
+/// archive, and a linked folder can loop forever.
+fn check_link(root: &Path, link: &Path) -> Result<(), ArchiveError> {
+    let refuse = |why: &str| {
+        Err(ArchiveError::Invalid(format!(
+            "symlink {} {why}",
+            link.display()
+        )))
+    };
+    let root = root.canonicalize().map_err(|e| io_err(root, e))?;
+    let target = link.canonicalize().map_err(|e| io_err(link, e))?;
+    if target.is_dir() {
+        return refuse("points at a folder; copy the folder in instead");
+    }
+    if !target.starts_with(&root) {
+        return refuse("points outside the folder being packed");
+    }
+    Ok(())
+}
+
 fn collect_files(
     root: &Path,
     cur: &Path,
@@ -38,13 +59,23 @@ fn collect_files(
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
-        if path.is_dir() {
+        // `file_type` does not follow links, unlike `Path::is_dir`.
+        let kind = entry.file_type().map_err(|e| io_err(&path, e))?;
+        if kind.is_symlink() {
+            check_link(root, &path)?;
+        }
+        if kind.is_dir() {
             collect_files(root, &path, out)?;
         } else if path.is_file() {
             let rel = path
                 .strip_prefix(root)
                 .map_err(|e| ArchiveError::Invalid(e.to_string()))?;
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let rel_str = rel
+                .to_str()
+                .ok_or_else(|| {
+                    ArchiveError::Invalid(format!("{} is not a UTF-8 name", path.display()))
+                })?
+                .replace('\\', "/");
             if rel_str == "irui-archive-manifest.json" {
                 continue;
             }
@@ -130,6 +161,27 @@ pub fn build_archive(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_links_that_leave_the_folder_or_loop() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("dist");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("app"), b"bin").unwrap();
+        fs::write(dir.path().join("secret"), b"key").unwrap();
+        let out = dir.path().join("a.tar.gz");
+        let build = || build_archive(&src, "app", &Version::new(1, 0, 0), &out);
+
+        symlink(src.join("app"), src.join("inside")).unwrap();
+        assert_eq!(build().unwrap().files.len(), 2);
+        symlink(dir.path().join("secret"), src.join("outside")).unwrap();
+        assert!(build().unwrap_err().to_string().contains("outside"));
+        fs::remove_file(src.join("outside")).unwrap();
+        symlink(&src, src.join("loop")).unwrap();
+        assert!(build().unwrap_err().to_string().contains("folder"));
+    }
 
     #[test]
     fn builds_multi_file_archive_with_manifest() {

@@ -67,6 +67,8 @@ fn update_mode() -> bool {
 fn check_name(name: &str) {
     assert!(
         !name.is_empty()
+            // `Path::join` replaces the whole directory with a rooted name.
+            && !name.starts_with('/')
             && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
@@ -95,10 +97,13 @@ fn normalize(s: &str) -> String {
 /// context around each change, capped at 200 lines.
 pub fn line_diff(expected: &str, actual: &str) -> String {
     let (a, b): (Vec<&str>, Vec<&str>) = (expected.lines().collect(), actual.lines().collect());
-    // LCS table; snapshots are small (hundreds of lines).
+    // LCS table; snapshots are small (hundreds of lines). A table this large
+    // is not worth building, so past it the two sides are listed in full.
+    const MAX_CELLS: usize = 4_000_000;
     let (n, m) = (a.len(), b.len());
-    let mut l = vec![0u32; (n + 1) * (m + 1)];
-    for i in (0..n).rev() {
+    let small = (n + 1).saturating_mul(m + 1) <= MAX_CELLS;
+    let mut l = vec![0u32; if small { (n + 1) * (m + 1) } else { 0 }];
+    for i in (0..if small { n } else { 0 }).rev() {
         for j in (0..m).rev() {
             l[i * (m + 1) + j] = if a[i] == b[j] {
                 l[(i + 1) * (m + 1) + j + 1] + 1
@@ -114,7 +119,8 @@ pub fn line_diff(expected: &str, actual: &str) -> String {
             ops.push((' ', a[i]));
             i += 1;
             j += 1;
-        } else if j < m && (i == n || l[i * (m + 1) + j + 1] >= l[(i + 1) * (m + 1) + j]) {
+        } else if j < m && (i == n || (small && l[i * (m + 1) + j + 1] >= l[(i + 1) * (m + 1) + j]))
+        {
             ops.push(('+', b[j]));
             j += 1;
         } else {
@@ -277,6 +283,44 @@ impl Image {
         })
     }
 
+    /// Detailed pixel difference statistics between `self` and `other`, or
+    /// `None` when the sizes differ.
+    pub fn pixel_diff(&self, other: &Image, channel: u8) -> Option<PixelDiff> {
+        if (self.width, self.height) != (other.width, other.height) {
+            return None;
+        }
+        let total_pixels = (self.width as usize).saturating_mul(self.height as usize);
+        let mut changed_pixels = 0usize;
+        let mut max_delta = 0u8;
+        let mut sum_delta = 0u64;
+        for (a, b) in self.pixel_pairs(other) {
+            let dr = a[0].abs_diff(b[0]);
+            let dg = a[1].abs_diff(b[1]);
+            let db = a[2].abs_diff(b[2]);
+            let da = a[3].abs_diff(b[3]);
+            let px_max = dr.max(dg).max(db).max(da);
+            if px_max > max_delta {
+                max_delta = px_max;
+            }
+            sum_delta += dr as u64 + dg as u64 + db as u64 + da as u64;
+            if px_max > channel {
+                changed_pixels += 1;
+            }
+        }
+        let denom = (total_pixels as f64) * 4.0;
+        let mean_delta = if denom > 0.0 {
+            sum_delta as f64 / denom
+        } else {
+            0.0
+        };
+        Some(PixelDiff {
+            total_pixels,
+            changed_pixels,
+            max_delta,
+            mean_delta,
+        })
+    }
+
     /// A diff image: changed pixels red, unchanged ones dimmed.
     pub fn diff_image(&self, other: &Image, channel: u8) -> Image {
         let mut rgba = Vec::with_capacity(self.rgba.len());
@@ -293,6 +337,73 @@ impl Image {
             rgba,
         }
     }
+}
+
+/// Summary of differences between two same-sized [`Image`]s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelDiff {
+    /// Total number of pixels compared (`width * height`).
+    pub total_pixels: usize,
+    /// Number of pixels exceeding the per-channel threshold.
+    pub changed_pixels: usize,
+    /// Largest single-channel absolute difference across the image (`0..=255`).
+    pub max_delta: u8,
+    /// Mean absolute difference per RGBA channel (`0.0..=255.0`).
+    pub mean_delta: f64,
+}
+
+impl PixelDiff {
+    /// Fraction of pixels that exceeded the threshold (`0.0..=1.0`).
+    pub fn changed_ratio(&self) -> f64 {
+        if self.total_pixels == 0 {
+            0.0
+        } else {
+            self.changed_pixels as f64 / self.total_pixels as f64
+        }
+    }
+
+    /// True when no more than `allowed_pixels` exceeded the channel threshold
+    /// passed to [`Image::pixel_diff`].
+    pub fn within_pixels(&self, allowed_pixels: usize) -> bool {
+        self.changed_pixels <= allowed_pixels
+    }
+}
+
+/// Return snapshot files (`.snap` / `.png`, ignoring `.new` / `.diff.png`) in
+/// `dir` whose stem is not in `expected_names`.
+pub fn list_obsolete_snapshots(
+    dir: &Path,
+    expected_names: &[&str],
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut obsolete = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.ends_with(".diff.png")
+            || fname.ends_with(".new.png")
+            || fname.ends_with(".snap.new")
+        {
+            continue;
+        }
+        let stem = if let Some(s) = fname.strip_suffix(".snap") {
+            s
+        } else if let Some(s) = fname.strip_suffix(".png") {
+            s
+        } else {
+            continue;
+        };
+        if !expected_names.contains(&stem) {
+            obsolete.push(path);
+        }
+    }
+    obsolete.sort();
+    Ok(obsolete)
 }
 
 /// Compare `actual` with the pixel snapshot `name` (`<name>.png`).
@@ -599,8 +710,12 @@ mod png {
         }
     }
 
-    /// Inflate stored and fixed-Huffman blocks (what snapshot files use).
-    fn inflate(z: &[u8]) -> Result<Vec<u8>, String> {
+    /// Largest decoded image accepted: 16384 x 4096 RGBA.
+    const MAX_RAW_BYTES: usize = 256 * 1024 * 1024 + 4096;
+
+    /// Inflate stored and fixed-Huffman blocks (what snapshot files use),
+    /// refusing to produce more than `limit` bytes.
+    fn inflate(z: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         let mut r = BitReader { data: z, pos: 0 };
         let mut out = Vec::new();
         loop {
@@ -611,6 +726,9 @@ mod png {
                     let p = r.pos / 8;
                     let hdr = z.get(p..p + 4).ok_or("truncated deflate")?;
                     let len = u16::from_le_bytes([hdr[0], hdr[1]]) as usize;
+                    if out.len().saturating_add(len) > limit {
+                        return Err("more data than the image size".into());
+                    }
                     out.extend_from_slice(z.get(p + 4..p + 4 + len).ok_or("truncated deflate")?);
                     r.pos = (p + 4 + len) * 8;
                 }
@@ -627,6 +745,9 @@ mod png {
                             let dist = base as usize + r.bits(extra as u32)? as usize;
                             if dist > out.len() {
                                 return Err("bad distance".into());
+                            }
+                            if out.len() + len > limit {
+                                return Err("more data than the image size".into());
                             }
                             for _ in 0..len {
                                 out.push(out[out.len() - dist]);
@@ -655,6 +776,12 @@ mod png {
             let data = rest
                 .get(pos + 8..pos + 8 + len)
                 .ok_or_else(|| bad("truncated chunk"))?;
+            let stored = rest
+                .get(pos + 8 + len..pos + 12 + len)
+                .ok_or_else(|| bad("truncated chunk"))?;
+            if stored != crc32(&[ty, data]).to_be_bytes() {
+                return Err(bad("chunk checksum mismatch"));
+            }
             match ty {
                 b"IHDR" => {
                     if data.len() != 13 || data[8..] != [8, 6, 0, 0, 0] {
@@ -674,9 +801,15 @@ mod png {
         if z.len() < 6 {
             return Err(bad("no image data"));
         }
-        let raw = inflate(&z[2..]).map_err(|e| bad(&e))?;
-        let stride = w as usize * 4;
-        if raw.len() != (stride + 1) * h as usize {
+        let stride = (w as usize)
+            .checked_mul(4)
+            .ok_or_else(|| bad("image size"))?;
+        let expected = (stride + 1)
+            .checked_mul(h as usize)
+            .filter(|&n| n <= MAX_RAW_BYTES)
+            .ok_or_else(|| bad("image too large"))?;
+        let raw = inflate(&z[2..], expected).map_err(|e| bad(&e))?;
+        if raw.len() != expected {
             return Err(bad("image data size"));
         }
         let mut rgba: Vec<u8> = Vec::with_capacity(stride * h as usize);
@@ -698,6 +831,18 @@ mod png {
             height: h,
             rgba,
         })
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_huge_header_is_refused_before_allocating() {
+        let mut png = SIG.to_vec();
+        let mut ihdr = [0xff; 8].to_vec();
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &[0x78, 0x01, 1, 0, 0, 0xff, 0xff]);
+        let error = decode(&png).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
     }
 }
 
@@ -817,6 +962,15 @@ mod tests {
     }
 
     #[test]
+    fn png_with_a_bad_checksum_or_size_is_refused() {
+        let good = Image::from_argb(1, 1, &[0xff10_2030]).to_png();
+        let mut bad = good.clone();
+        // The last byte of IHDR's CRC: signature 8, length 4, type 4, data 13.
+        bad[32] ^= 1;
+        assert!(Image::from_png(&bad).is_err());
+    }
+
+    #[test]
     fn diff_shows_context() {
         let d = line_diff("a\nb\nc\nd\ne\nf\ng\n", "a\nb\nc\nX\ne\nf\ng\n");
         assert!(
@@ -828,5 +982,33 @@ mod tests {
     #[should_panic(expected = "snapshot name")]
     fn bad_names_rejected() {
         assert_snapshot("../escape", "x");
+    }
+
+    #[test]
+    fn pixel_diff_and_obsolete_detection() {
+        let a = Image::from_argb(2, 1, &[0xff00_0000, 0xffff_ffff]);
+        let b = Image::from_argb(2, 1, &[0xff00_0010, 0xffff_ffff]);
+        let d = a.pixel_diff(&b, 4).unwrap();
+        assert_eq!(d.total_pixels, 2);
+        assert_eq!(d.changed_pixels, 1);
+        assert_eq!(d.max_delta, 16);
+        assert!((d.changed_ratio() - 0.5).abs() < 1e-9);
+        assert_eq!(a.diff_count(&b, 4), Some(d.changed_pixels));
+        assert!(d.within_pixels(1));
+        assert!(!d.within_pixels(0));
+
+        let dir = std::env::temp_dir().join(format!("irui-snap-obsolete-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("keep.snap"), "ok").unwrap();
+        std::fs::write(dir.join("old.png"), "x").unwrap();
+        std::fs::write(dir.join("old.diff.png"), "x").unwrap();
+        let obs = list_obsolete_snapshots(&dir, &["keep"]).unwrap();
+        assert_eq!(obs, vec![dir.join("old.png")]);
+        let error = list_obsolete_snapshots(&dir.join("missing"), &[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        for name in ["keep.snap", "old.png", "old.diff.png"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -15,6 +15,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(feature = "automation")]
 pub mod automation;
+pub mod devtools;
 pub mod effect;
 pub mod extend;
 #[cfg(feature = "html")]
@@ -22,10 +23,15 @@ pub mod html;
 #[cfg(feature = "ui-events")]
 pub mod input;
 pub mod kit;
+pub mod paint_flash;
 pub mod panels;
 mod perfetto;
+pub mod recorder;
+mod rich_label;
 pub mod snapshot;
+pub mod stubs;
 pub mod table;
+pub mod test_fakes;
 pub mod ui;
 pub mod widget;
 #[cfg(feature = "winit-input")]

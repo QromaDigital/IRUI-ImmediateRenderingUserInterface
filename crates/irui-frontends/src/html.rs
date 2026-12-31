@@ -16,7 +16,7 @@
 
 use crate::ui::Ui;
 use crate::widget::Button;
-use irui_core::core::{Color, Direction, Edges, FastMap, Style};
+use irui_core::core::{Color, Direction, Edges, FastMap, Style, TextAlign};
 use std::fmt::Write as _;
 
 /// One parsed HTML node.
@@ -168,9 +168,14 @@ impl std::fmt::Display for HtmlError {
 
 impl std::error::Error for HtmlError {}
 
+/// Deepest element nesting [`parse`] accepts: rendering walks the tree
+/// recursively, so unbounded input would overflow the stack.
+pub const MAX_DEPTH: usize = 256;
+
 /// Parse HTML (subset above) into nodes. Whitespace-only text between
 /// elements is dropped; other text is trimmed. Mismatched or unclosed
-/// tags are errors naming the byte offset.
+/// tags, and elements nested deeper than [`MAX_DEPTH`], are errors naming
+/// the byte offset.
 pub fn parse(html: &str) -> Result<Vec<HtmlNode>, HtmlError> {
     let mut scan = Scanner { src: html, pos: 0 };
     let mut stack = vec![Element {
@@ -289,6 +294,12 @@ pub fn parse(html: &str) -> Result<Vec<HtmlNode>, HtmlError> {
                         el.children.push(HtmlNode::Text(css.to_owned()));
                     }
                     scan.pos += end;
+                }
+                if stack.len() > MAX_DEPTH {
+                    return Err(HtmlError::new(
+                        scan.pos,
+                        format!("elements nested deeper than {MAX_DEPTH}"),
+                    ));
                 }
                 stack.push(el);
             }
@@ -611,12 +622,25 @@ struct ElementPosition<'a> {
     prev_siblings: &'a [HtmlNode],
 }
 
+/// Why a partial selector match failed, so combinators do not retry work
+/// that cannot succeed. Without it `div div div p` backtracks exponentially
+/// in the nesting depth.
+#[derive(Clone, Copy, PartialEq)]
+enum Match {
+    Yes,
+    No,
+    /// Ran out of earlier siblings.
+    NoSibling,
+    /// Ran out of ancestors: no other starting point can do better.
+    NoAncestor,
+}
+
 fn matches_from(
     parts: &[(Combinator, Vec<SimpleSelector>)],
     idx: usize,
     pos: ElementPosition<'_>,
     anc: &[ElementPosition<'_>],
-) -> bool {
+) -> Match {
     let ok = parts[idx].1.iter().all(|s| match s {
         SimpleSelector::Universal => true,
         SimpleSelector::Tag(t) => pos.element.tag == *t,
@@ -627,26 +651,30 @@ fn matches_from(
         SimpleSelector::Id(id) => pos.element.attr("id") == Some(id.as_str()),
     });
     if !ok {
-        return false;
+        return Match::No;
     }
     if idx == 0 {
-        return true;
+        return Match::Yes;
     }
     match parts[idx].0 {
-        Combinator::Child => anc
-            .split_last()
-            .is_some_and(|(p, a)| matches_from(parts, idx - 1, *p, a)),
-        Combinator::Descendant => anc
-            .iter()
-            .enumerate()
-            .rev()
-            .any(|(i, a)| matches_from(parts, idx - 1, *a, &anc[..i])),
+        Combinator::Child => anc.split_last().map_or(Match::NoAncestor, |(p, a)| {
+            matches_from(parts, idx - 1, *p, a)
+        }),
+        Combinator::Descendant => {
+            for (i, a) in anc.iter().enumerate().rev() {
+                let found = matches_from(parts, idx - 1, *a, &anc[..i]);
+                if matches!(found, Match::Yes | Match::NoAncestor) {
+                    return found;
+                }
+            }
+            Match::NoAncestor
+        }
         Combinator::AdjacentSibling | Combinator::GeneralSibling => {
             for (i, sib) in pos.prev_siblings.iter().enumerate().rev() {
                 let HtmlNode::Element(element) = sib else {
                     continue;
                 };
-                if matches_from(
+                let found = matches_from(
                     parts,
                     idx - 1,
                     ElementPosition {
@@ -654,16 +682,14 @@ fn matches_from(
                         prev_siblings: &pos.prev_siblings[..i],
                     },
                     anc,
-                ) {
-                    return true;
-                }
-                if parts[idx].0 == Combinator::AdjacentSibling {
-                    break;
+                );
+                if parts[idx].0 == Combinator::AdjacentSibling || found != Match::No {
+                    return found;
                 }
             }
-            false
+            Match::NoSibling
         }
-        Combinator::Root => true,
+        Combinator::Root => Match::Yes,
     }
 }
 
@@ -723,6 +749,21 @@ fn apply_decls(s: &mut Style, decls: &[(String, String)]) -> (bool, bool) {
                     font = true;
                 }
             }
+            "text-align" => {
+                let align = match v.to_ascii_lowercase().as_str() {
+                    "left" | "start" => Some(TextAlign::Start),
+                    "center" => Some(TextAlign::Center),
+                    "right" | "end" => Some(TextAlign::End),
+                    _ => None,
+                };
+                s.text.align = align.unwrap_or(s.text.align);
+            }
+            "text-decoration" | "text-decoration-line" => {
+                let has = |name| v.split_whitespace().any(|w| w.eq_ignore_ascii_case(name));
+                s.text.underline = has("underline");
+                s.text.strikethrough = has("line-through");
+            }
+            "text-overflow" => s.text.ellipsis = v.eq_ignore_ascii_case("ellipsis"),
             _ => {}
         }
     }
@@ -744,13 +785,16 @@ fn style_from(
         style.height = Some(1.0);
     }
     let (mut fg_set, mut font_set) = (false, false);
+    // Alignment is inherited unless a rule below sets it.
+    style.text.align = parent.text.align;
     for rule in rules {
         if matches_from(
             &rule.selector.parts,
             rule.selector.parts.len() - 1,
             pos,
             anc,
-        ) {
+        ) == Match::Yes
+        {
             let (fg, font) = apply_decls(&mut style, &rule.decls);
             fg_set |= fg;
             font_set |= font;
@@ -764,6 +808,9 @@ fn style_from(
     if !fg_set {
         style.fg = parent.fg;
     }
+    // As in CSS, a parent's line also runs under its children's text.
+    style.text.underline |= parent.text.underline;
+    style.text.strikethrough |= parent.text.strikethrough;
     if !font_set {
         style.font_size = match pos.element.tag.as_str() {
             "h1" => 28.0,
@@ -878,6 +925,7 @@ fn render_nodes<'a, M>(
                 Style {
                     fg: ctx.parent_style.fg,
                     font_size: ctx.parent_style.font_size,
+                    text: ctx.parent_style.text,
                     ..Style::default()
                 },
             ),
@@ -988,6 +1036,26 @@ mod tests {
     }
     fn harness(html: &str) -> TestHarness<Page> {
         run(html, None)
+    }
+
+    #[test]
+    fn nesting_past_the_limit_is_an_error() {
+        let nested = |n| "<div>".repeat(n) + &"</div>".repeat(n);
+        assert!(parse(&nested(MAX_DEPTH)).is_ok());
+        let error = parse(&nested(100_000)).unwrap_err();
+        assert!(error.message().contains("nested deeper"), "{error}");
+    }
+
+    /// Every descendant combinator used to retry every ancestor, so a
+    /// selector that fails at its far end took exponential time.
+    #[test]
+    fn a_failing_descendant_selector_finishes() {
+        let selector = "p ".to_owned() + &"div ".repeat(40);
+        let html = format!("<style>{selector}b {{ color: red }}</style>")
+            + &"<div>".repeat(80)
+            + "<b>deep</b>"
+            + &"</div>".repeat(80);
+        harness(&html);
     }
     fn node_of(app: &TestHarness<Page>, text: &str) -> NodeSnapshot {
         app.app
@@ -1337,6 +1405,23 @@ mod tests {
             ),
             (c(0xff0000), c(0x0000ff))
         );
+    }
+
+    #[test]
+    fn css_text_styles_are_read_and_inherited() {
+        let mut parent = Style::default();
+        apply_decls(
+            &mut parent,
+            &parse_decls("text-align: Center; text-decoration: underline line-through; text-overflow: ellipsis"),
+        );
+        assert_eq!(parent.text.align, TextAlign::Center);
+        assert!(parent.text.underline && parent.text.strikethrough && parent.text.ellipsis);
+        apply_decls(
+            &mut parent,
+            &parse_decls("text-decoration: none; text-align: right"),
+        );
+        assert!(!parent.text.underline && !parent.text.strikethrough);
+        assert_eq!(parent.text.align, TextAlign::End);
     }
 
     #[test]

@@ -9,6 +9,121 @@ use std::time::{Duration, Instant};
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 
+/// Configuration options for a native desktop window (min/max size,
+/// position, decorations, always-on-top, maximized, fullscreen).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowOptions {
+    /// Minimum logical inner size, if any.
+    pub min_size: Option<Size>,
+    /// Maximum logical inner size, if any.
+    pub max_size: Option<Size>,
+    /// Initial outer position in logical pixels, if any.
+    pub position: Option<Point>,
+    /// Whether the user can resize the window (default `true`).
+    pub resizable: bool,
+    /// Whether the window has OS titlebar and borders (default `true`).
+    pub decorations: bool,
+    /// Start maximized (default `false`).
+    pub maximized: bool,
+    /// Keep the window above normal windows (default `false`).
+    pub always_on_top: bool,
+    /// Start in borderless fullscreen on the current monitor (default `false`).
+    pub fullscreen: bool,
+}
+
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            min_size: None,
+            max_size: None,
+            position: None,
+            resizable: true,
+            decorations: true,
+            maximized: false,
+            always_on_top: false,
+            fullscreen: false,
+        }
+    }
+}
+
+impl WindowOptions {
+    /// Sets the minimum logical inner size.
+    pub fn min_size(mut self, w: f32, h: f32) -> Self {
+        self.min_size = Some(Size::new(w, h));
+        self
+    }
+    /// Sets the maximum logical inner size.
+    pub fn max_size(mut self, w: f32, h: f32) -> Self {
+        self.max_size = Some(Size::new(w, h));
+        self
+    }
+    /// Sets the initial logical window position.
+    pub fn position(mut self, x: f32, y: f32) -> Self {
+        self.position = Some(Point::new(x, y));
+        self
+    }
+    /// Sets whether the window is resizable.
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
+        self
+    }
+    /// Sets whether the window has OS decorations.
+    pub fn decorations(mut self, decorations: bool) -> Self {
+        self.decorations = decorations;
+        self
+    }
+    /// Sets whether the window starts maximized.
+    pub fn maximized(mut self, maximized: bool) -> Self {
+        self.maximized = maximized;
+        self
+    }
+    /// Sets whether the window stays above normal windows.
+    pub fn always_on_top(mut self, always_on_top: bool) -> Self {
+        self.always_on_top = always_on_top;
+        self
+    }
+    /// Sets whether the window starts in borderless fullscreen.
+    pub fn fullscreen(mut self, fullscreen: bool) -> Self {
+        self.fullscreen = fullscreen;
+        self
+    }
+    /// Applies these options to a winit [`WindowAttributes`] builder.
+    pub fn apply_to(
+        &self,
+        mut attrs: winit::window::WindowAttributes,
+    ) -> winit::window::WindowAttributes {
+        if let Some(s) = self.min_size {
+            if s.w.is_finite() && s.h.is_finite() && s.w > 0.0 && s.h > 0.0 {
+                attrs =
+                    attrs.with_min_inner_size(winit::dpi::LogicalSize::new(s.w as f64, s.h as f64));
+            }
+        }
+        if let Some(s) = self.max_size {
+            if s.w.is_finite() && s.h.is_finite() && s.w > 0.0 && s.h > 0.0 {
+                attrs =
+                    attrs.with_max_inner_size(winit::dpi::LogicalSize::new(s.w as f64, s.h as f64));
+            }
+        }
+        if let Some(p) = self.position {
+            if p.x.is_finite() && p.y.is_finite() {
+                attrs =
+                    attrs.with_position(winit::dpi::LogicalPosition::new(p.x as f64, p.y as f64));
+            }
+        }
+        attrs = attrs
+            .with_resizable(self.resizable)
+            .with_decorations(self.decorations)
+            .with_maximized(self.maximized);
+        if self.always_on_top {
+            attrs = attrs.with_window_level(winit::window::WindowLevel::AlwaysOnTop);
+        }
+        if self.fullscreen {
+            attrs = attrs.with_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        }
+        attrs
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum InputResponse {
     NoRedraw,
@@ -69,6 +184,19 @@ impl WinitInput {
         let scale = valid_scale(self.scale);
         let f = &mut self.frame;
         match event {
+            // The release of a held button or modifier goes to whichever
+            // window has focus, so forget both when this one loses it.
+            WindowEvent::Focused(false) => {
+                let had_state =
+                    f.mouse_down || f.ime_composition.is_some() || f.mods != KeyMods::default();
+                self.modifiers = ModifiersState::default();
+                f.mods = KeyMods::default();
+                (f.ime_composition, f.ime_cursor) = (None, None);
+                f.mouse_down = false;
+                if had_state {
+                    return InputResponse::Redraw;
+                }
+            }
             WindowEvent::CursorLeft { .. } => {
                 if f.mouse.take().is_some() {
                     return InputResponse::Redraw;
@@ -207,6 +335,7 @@ impl WinitInput {
     ) {
         self.frame.mods = Self::key_modifiers(self.modifiers);
         self.frame.backspace |= key == PhysicalKey::Code(KeyCode::Backspace);
+        self.frame.key_repeat = repeat;
         self.frame.key = match key {
             PhysicalKey::Code(KeyCode::Tab) => Some(if self.modifiers.shift_key() {
                 KeyAction::BackTab
@@ -223,9 +352,7 @@ impl WinitInput {
             PhysicalKey::Code(KeyCode::PageDown) => Some(KeyAction::PageDown),
             PhysicalKey::Code(KeyCode::Delete) => Some(KeyAction::Delete),
             PhysicalKey::Code(KeyCode::Escape) if !repeat => Some(KeyAction::Escape),
-            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) if !repeat => {
-                Some(KeyAction::Enter)
-            }
+            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => Some(KeyAction::Enter),
             PhysicalKey::Code(KeyCode::Space) if !repeat => Some(KeyAction::Space),
             _ if !repeat && *logical == Key::Named(NamedKey::Escape) => Some(KeyAction::Escape),
             _ => None,
@@ -388,6 +515,8 @@ macro_rules! define_winit_runner_extras {
             adapter: Option<accesskit_winit::Adapter>,
             #[cfg(feature = "accesskit-winit")]
             pending_click: Option<irui_core::core::NodeId>,
+            #[cfg(feature = "accesskit-winit")]
+            pending_value: Option<(irui_core::core::NodeId, $crate::ui::AccessValue)>,
             #[cfg(feature = "ui-events-winit")]
             reducer: ui_events_winit::WindowEventReducer,
             #[cfg(feature = "ui-events-winit")]
@@ -439,7 +568,16 @@ macro_rules! define_winit_runner_extras {
                                 }
                                 true
                             }
-                            _ => false,
+                            _ => {
+                                if let Some(value) = _app.and_then(|app| {
+                                    $crate::extend::accesskit_widget_action(app, req)
+                                }) {
+                                    self.pending_value = Some(value);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
                         },
                         accesskit_winit::WindowEvent::AccessibilityDeactivated => false,
                     },
@@ -473,7 +611,13 @@ macro_rules! define_winit_runner_extras {
                 let click = self.pending_click.take();
                 #[cfg(not(feature = "accesskit-winit"))]
                 let click = None;
-                input.take_frame(ptr, click)
+                let frame = input.take_frame(ptr, click);
+                #[cfg(feature = "accesskit-winit")]
+                let frame = $crate::ui::FrameInput {
+                    access_value: self.pending_value.take(),
+                    ..frame
+                };
+                frame
             }
             // Focus and accessibility labels can change on a skipped paint.
             fn after_frame<P: $crate::ui::Program>(&mut self, _app: &$crate::ui::App<P>) {
@@ -564,7 +708,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
 ) -> Result<(), Box<dyn std::error::Error>> {
     use winit::application::ApplicationHandler;
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-    use winit::window::{Window, WindowAttributes, WindowId, WindowLevel};
+    use winit::window::{Window, WindowAttributes, WindowId};
 
     struct Loop<P: Program, E: 'static, B> {
         model: Option<P::Model>,
@@ -671,6 +815,11 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
             }
         }
         fn resumed(&mut self, el: &ActiveEventLoop) {
+            // Mobile platforms resume again after every suspend.
+            if self.window.is_some() {
+                self.request_redraw("resume");
+                return;
+            }
             if !self.waker_registered {
                 self.waker_registered = true;
                 if let Some(p) = self.proxy.clone() {
@@ -703,7 +852,7 @@ pub fn run_winit_loop<P: Program, E: std::fmt::Debug + Send + 'static, B: WinitB
                     self.size.h as f64,
                 ));
             if self.deadline.is_some() {
-                attrs = attrs.with_window_level(WindowLevel::AlwaysOnTop);
+                attrs = attrs.with_window_level(winit::window::WindowLevel::AlwaysOnTop);
             }
             if self.backend.hide_until_ready() {
                 attrs = attrs.with_visible(false);
@@ -914,6 +1063,11 @@ mod tests {
         );
         assert!(inp.take_frame(None, None).mouse.is_none());
 
+        inp.on_event(btn(ElementState::Pressed), || None);
+        assert!(inp.take_frame(None, None).mouse_down);
+        inp.on_event(WindowEvent::Focused(false), || None);
+        assert!(!inp.take_frame(None, None).mouse_down, "no stuck drag");
+
         // HiDPI: physical cursor positions and pixel deltas become logical.
         inp.set_scale_factor(2.0);
         inp.on_event(
@@ -947,9 +1101,11 @@ mod tests {
         inp.press(code(KeyCode::Tab), &none, true, Some("\t"), no_cb);
         let f = inp.take_frame(None, None);
         assert!(f.key == Some(KeyAction::BackTab) && f.text.is_empty());
-        for (rep, act) in [(false, Some(KeyAction::Enter)), (true, None)] {
+        for rep in [false, true] {
             inp.press(code(KeyCode::NumpadEnter), &none, rep, Some("\r"), no_cb);
-            assert_eq!(inp.take_frame(None, None).key, act);
+            let f = inp.take_frame(None, None);
+            assert_eq!(f.key, Some(KeyAction::Enter));
+            assert_eq!(f.key_repeat, rep);
         }
         inp.press(code(KeyCode::Backspace), &none, true, Some("\u{8}"), no_cb);
         inp.press(code(KeyCode::Space), &none, true, Some(" "), no_cb);
@@ -1221,5 +1377,27 @@ mod tests {
             );
             assert_eq!(inp.take_frame(None, None).click_count, expected_count);
         }
+    }
+
+    #[test]
+    fn window_options_builder_applies_constraints_and_flags() {
+        let opts = WindowOptions::default()
+            .min_size(320.0, 200.0)
+            .max_size(1280.0, 720.0)
+            .position(100.0, 50.0)
+            .resizable(false)
+            .decorations(false)
+            .maximized(true)
+            .always_on_top(true)
+            .fullscreen(true);
+        let attrs = opts.apply_to(winit::window::WindowAttributes::default());
+        assert!(attrs.min_inner_size.is_some());
+        assert!(attrs.max_inner_size.is_some());
+        assert!(attrs.position.is_some());
+        assert!(!attrs.resizable);
+        assert!(!attrs.decorations);
+        assert!(attrs.maximized);
+        assert_eq!(attrs.window_level, winit::window::WindowLevel::AlwaysOnTop);
+        assert!(attrs.fullscreen.is_some());
     }
 }

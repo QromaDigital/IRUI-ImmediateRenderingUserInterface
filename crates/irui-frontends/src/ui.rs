@@ -20,6 +20,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod inspect;
+mod pickers;
 mod signal_column;
 use signal_column::SignalColumn;
 mod updates;
@@ -31,9 +32,11 @@ pub use text_view::TextView;
 pub const ROOT_ID: NodeId = 0xffff_ffff_ffff_fffe;
 
 mod widgets;
+pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
-pub use widgets::required_error;
-pub use widgets::ScrollAreaState;
+pub use pickers::{Date, Time};
+pub use widgets::{required_error, ButtonVariant, CheckState};
+pub use widgets::{InputFilter, ScrollAreaState};
 
 /// Persistent position and focus for one fixed-height [virtual scroll list](Ui::virtual_scroll).
 #[derive(Debug)]
@@ -179,6 +182,8 @@ pub struct FrameInput {
     pub ime_commit: Option<String>,
     /// Discrete key for this frame.
     pub key: Option<KeyAction>,
+    /// True when `key` came from an OS auto-repeat event (held key).
+    pub key_repeat: bool,
     /// Shift and word modifiers held with `key`, `backspace` or a click.
     pub mods: KeyMods,
     /// Full modifier state for application keyboard shortcuts.
@@ -194,7 +199,7 @@ pub struct FrameInput {
     /// Set a widget's value from outside the pointer and keyboard path: a
     /// native control a host projects the widget onto, or an assistive
     /// technology's "set value" action. `text_input` takes `Text` and
-    /// `slider` takes `Number` in `0.0..=1.0`; other targets ignore it.
+    /// `slider` takes `Number` in `0.0..=1.0`; expandable controls take `Expanded`.
     pub access_value: Option<(NodeId, AccessValue)>,
 }
 
@@ -209,6 +214,15 @@ pub enum AccessValue {
     Text(String),
     /// New position of a slider, `0.0..=1.0`.
     Number(f64),
+    /// Requested open state for an expandable control.
+    Expanded(bool),
+    /// Scroll a virtual list by an item or a page.
+    Scroll {
+        /// True to move towards later rows.
+        forward: bool,
+        /// True to move by the number of rows in the viewport.
+        page: bool,
+    },
 }
 
 impl FrameInput {
@@ -372,6 +386,9 @@ impl UiFrame {
         }
     }
 }
+
+/// Containers nested deeper than this are laid out flat.
+const MAX_NESTING: usize = 100;
 
 /// Reusable frame stack that avoids zeroing the 256-byte `inline` slot array on
 /// every container push once capacity is warm.
@@ -538,12 +555,14 @@ impl RegionDeps {
 #[derive(Default)]
 struct RegionExtras {
     focus: Option<NodeId>,
+    requested_focus: Option<NodeId>,
     focusables: Vec<NodeId>,
     passive_focusables: Vec<NodeId>,
     has_active_focusable: bool,
     bindings: Vec<(NodeId, BoundValue)>,
     motions: Vec<(u64, Spring)>,
     access: Vec<(NodeId, AccessInfo)>,
+    access_state: Vec<(NodeId, AccessState)>,
     nested: Vec<NodeId>,
 }
 
@@ -705,6 +724,94 @@ impl PrevRects<'_> {
     }
 }
 
+/// User accessibility and display preferences (OS dark/contrast/motion/text scale).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct A11yPrefs {
+    /// Prefer instant snaps over springs/transitions.
+    pub reduced_motion: bool,
+    /// Prefer higher-contrast borders and foreground colors.
+    pub high_contrast: bool,
+    /// User text scaling multiplier (`1.0` = default).
+    pub text_scale: f32,
+}
+
+impl Default for A11yPrefs {
+    fn default() -> Self {
+        Self {
+            reduced_motion: false,
+            high_contrast: false,
+            text_scale: 1.0,
+        }
+    }
+}
+
+impl A11yPrefs {
+    /// Scales `base` font size by `text_scale` (clamped to finite `0.5..=4.0`).
+    #[inline]
+    pub fn scaled_font_size(self, base: f32) -> f32 {
+        let scale = if self.text_scale.is_finite() {
+            self.text_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        base * scale
+    }
+}
+
+/// How an image fits inside its destination box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageFit {
+    /// Stretch to fill the box.
+    #[default]
+    Fill,
+    /// Scale uniformly to fit inside the box without cropping.
+    Contain,
+    /// Scale uniformly to cover the entire box (cropping overflow).
+    Cover,
+}
+
+impl ImageFit {
+    /// Computes the drawn rectangle for an image of natural size `(src_w, src_h)`
+    /// inside `dst`. Returns `dst` if dimensions are zero or non-finite.
+    pub fn compute_rect(self, src_w: f32, src_h: f32, dst: Rect) -> Rect {
+        if !(src_w.is_finite()
+            && src_h.is_finite()
+            && src_w > 0.0
+            && src_h > 0.0
+            && dst.w.is_finite()
+            && dst.h.is_finite())
+            || dst.w <= 0.0
+            || dst.h <= 0.0
+        {
+            return dst;
+        }
+        match self {
+            Self::Fill => dst,
+            Self::Contain => {
+                let s = (dst.w / src_w).min(dst.h / src_h);
+                let (w, h) = (src_w * s, src_h * s);
+                Rect::new(dst.x + (dst.w - w) * 0.5, dst.y + (dst.h - h) * 0.5, w, h)
+            }
+            Self::Cover => {
+                let s = (dst.w / src_w).max(dst.h / src_h);
+                let (w, h) = (src_w * s, src_h * s);
+                Rect::new(dst.x + (dst.w - w) * 0.5, dst.y + (dst.h - h) * 0.5, w, h)
+            }
+        }
+    }
+}
+
+/// Extra accessibility state exported alongside a node's role and label.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AccessState {
+    scrollable: bool,
+    expanded: Option<bool>,
+    selected: Option<bool>,
+    invalid: bool,
+    required: bool,
+    live: irui_core::tree::AccessLive,
+}
+
 /// The view builder passed to [`Program::view`]: call widget methods in order to build this frame's tree.
 pub struct Ui<'a, M> {
     arena: &'a mut Arena<Node>,
@@ -718,6 +825,7 @@ pub struct Ui<'a, M> {
     viewport: Option<Size>,
     customs: &'a mut WidgetRegistry,
     access: &'a mut FastMap<NodeId, AccessInfo>,
+    access_state: FastMap<NodeId, AccessState>,
     pub(crate) capture: &'a mut Option<NodeId>,
     bindings: &'a mut Vec<(NodeId, BoundValue)>,
     signal_column: SignalColumn,
@@ -725,8 +833,11 @@ pub struct Ui<'a, M> {
     pub(crate) focus: &'a mut Option<NodeId>,
     prev_focus: Option<NodeId>,
     pub(crate) focus_target: Option<NodeId>,
+    requested_focus: Option<NodeId>,
     pub(crate) focusables: &'a mut Vec<NodeId>,
     focused_button: Option<usize>,
+    /// A focused checkbox, radio or slider, to be highlighted.
+    focused_control: Option<usize>,
     memo: &'a mut MemoCache,
     lazy_slots: Vec<u32>,
     built_regions: Vec<u32>,
@@ -736,6 +847,9 @@ pub struct Ui<'a, M> {
     prev_arena_rects: &'a [Rect],
     prev_arena_epoch: u64,
     cur_arena_epoch: u64,
+    /// Topmost interactive control under the pointer on a `click_edge` frame,
+    /// respecting paint order, container clips, and an active modal.
+    click_winner: Option<NodeId>,
     label_theme_text: Color,
     label_style_id: StyleId,
     label_style_hash: u64,
@@ -927,6 +1041,7 @@ impl<'a, M> Ui<'a, M> {
             memo,
             root,
             UiFrameStack::default(),
+            None,
         )
     }
 
@@ -951,13 +1066,18 @@ impl<'a, M> Ui<'a, M> {
         memo: &'a mut MemoCache,
         root: usize,
         mut stack: UiFrameStack,
+        click_winner: Option<Option<NodeId>>,
     ) -> Self {
         let prev_focus = *focus;
         let clicked = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
-            focusables.iter().rev().copied().find(|&id| {
-                !passive_focusables.contains(&id)
-                    && prev_rects.get(id).is_some_and(|r| r.contains(pt))
-            })
+            if let Some(winner) = click_winner {
+                winner.filter(|w| focusables.contains(w) && !passive_focusables.contains(w))
+            } else {
+                focusables.iter().rev().copied().find(|&id| {
+                    !passive_focusables.contains(&id)
+                        && prev_rects.get(id).is_some_and(|r| r.contains(pt))
+                })
+            }
         });
         let focus_target = if let Some(id) = clicked {
             Some(id)
@@ -995,6 +1115,7 @@ impl<'a, M> Ui<'a, M> {
             viewport: None,
             customs,
             access,
+            access_state: FastMap::default(),
             capture,
             bindings,
             signal_column: SignalColumn::default(),
@@ -1002,8 +1123,10 @@ impl<'a, M> Ui<'a, M> {
             focus,
             prev_focus,
             focus_target,
+            requested_focus: None,
             focusables,
             focused_button: None,
+            focused_control: None,
             memo,
             lazy_slots: Vec::new(),
             built_regions: Vec::new(),
@@ -1013,6 +1136,7 @@ impl<'a, M> Ui<'a, M> {
             prev_arena_rects: &[],
             prev_arena_epoch: 0,
             cur_arena_epoch: 0,
+            click_winner: click_winner.flatten(),
             label_theme_text,
             label_style_id,
             label_style_hash,
@@ -1095,7 +1219,10 @@ impl<'a, M> Ui<'a, M> {
             && (self.input.access_click == Some(id)
                 || (self.input.click_edge
                     && self.input.mouse.is_some()
-                    && self.prev_rect(id).is_some_and(|r| self.hovered_rect(r))))
+                    && self.prev_rect(id).is_some_and(|r| self.hovered_rect(r))
+                    && self
+                        .click_winner
+                        .is_none_or(|w| w == id || is_ancestor(self.prev_arena_nodes, w, id))))
     }
     /// True if the application shortcut `mods + key` (case-insensitive ASCII
     /// character) was pressed this frame.
@@ -1162,10 +1289,35 @@ impl<'a, M> Ui<'a, M> {
         let had_focus = self.prev_focus == Some(id);
         (has_focus, has_focus && !had_focus, !has_focus && had_focus)
     }
+    /// Requests keyboard focus for the last widget if it accepts keyboard focus.
+    /// The frame applies the last request after building the view.
+    pub fn request_focus_last(&mut self) {
+        if let Some(id) = self
+            .last_node_id()
+            .filter(|id| self.focusables.contains(id))
+        {
+            if self.blocked_by_modal() {
+                return;
+            }
+            self.requested_focus = Some(id);
+        }
+    }
+    /// Clears keyboard focus until the user or application moves it again.
+    pub fn focus_clear(&mut self) {
+        if let Some(id) = self.focus.take() {
+            self.set_caret(id, None);
+        }
+        self.focus_target = None;
+        self.requested_focus = None;
+        self.focused_button = None;
+        self.focused_control = None;
+        self.ime_area = None;
+        self.ext.suppress_autofocus = true;
+    }
     /// True if the widget made just before this call has keyboard focus and
     /// Enter was pressed this frame.
     pub fn last_submitted(&self) -> bool {
-        self.last_focused() && self.input.key == Some(KeyAction::Enter)
+        self.last_focused() && !self.input.key_repeat && self.input.key == Some(KeyAction::Enter)
     }
     pub(crate) fn set_access(&mut self, id: NodeId, role: AccessRole, label: impl Into<String>) {
         self.access.insert(
@@ -1175,6 +1327,44 @@ impl<'a, M> Ui<'a, M> {
                 label: label.into(),
             },
         );
+    }
+    /// Export the expanded/collapsed state of a node to assistive tech and agents.
+    pub fn set_access_expanded(&mut self, id: NodeId, expanded: bool) {
+        self.access_state.entry(id).or_default().expanded = Some(expanded);
+    }
+    /// Export the selected state of a tab, radio button or row to assistive tech and agents.
+    pub fn set_access_selected(&mut self, id: NodeId, selected: bool) {
+        self.access_state.entry(id).or_default().selected = Some(selected);
+    }
+    /// Export the validation error state of a form control.
+    pub fn set_access_invalid(&mut self, id: NodeId, invalid: bool) {
+        self.access_state.entry(id).or_default().invalid = invalid;
+    }
+    /// Export whether a form control requires a value.
+    pub fn set_access_required(&mut self, id: NodeId, required: bool) {
+        self.access_state.entry(id).or_default().required = required;
+    }
+    /// Mark a node as a live region for screen-reader announcements.
+    pub fn set_access_live(&mut self, id: NodeId, live: irui_core::tree::AccessLive) {
+        self.access_state.entry(id).or_default().live = live;
+    }
+    /// Mark the node built just before this call as invalid (validation error).
+    pub fn set_invalid_last(&mut self, invalid: bool) {
+        if let Some(id) = self.last_node_id() {
+            self.set_access_invalid(id, invalid);
+        }
+    }
+    /// Mark the node built just before this call as required.
+    pub fn set_required_last(&mut self, required: bool) {
+        if let Some(id) = self.last_node_id() {
+            self.set_access_required(id, required);
+        }
+    }
+    /// Mark the node built just before this call as a live region.
+    pub fn announce_last(&mut self, live: irui_core::tree::AccessLive) {
+        if let Some(id) = self.last_node_id() {
+            self.set_access_live(id, live);
+        }
     }
     #[inline]
     fn set_caret(&mut self, id: NodeId, caret: Option<TextCaret>) {
@@ -1228,7 +1418,16 @@ impl<'a, M> Ui<'a, M> {
     #[inline]
     pub fn container(&mut self, style: Style, f: impl FnOnce(&mut Self)) {
         let idx = self.push_node(Kind::Container, "", style, 0.0, false);
-        self.push_frame(idx);
+        if self.stack.len < MAX_NESTING {
+            self.push_frame(idx);
+        } else {
+            // Layout, painting and hit testing recurse once per level, so
+            // anything deeper joins the deepest container instead of
+            // overflowing the stack. Its own id still keys its children.
+            let parent = self.stack.last().expect("ui has a root").arena_idx;
+            let id = self.arena.get(idx).id;
+            self.stack.push_frame(parent, id);
+        }
         f(self);
         self.stack.pop();
     }
@@ -1289,6 +1488,148 @@ impl<'a, M> Ui<'a, M> {
     pub fn scope(&mut self, name: &str, f: impl FnOnce(&mut Self)) {
         self.next_key = Some(fnv1a(0x2545_f491_4f6c_dd1d, name.as_bytes()) ^ 0x5c09_e700);
         self.container(Style::default(), f);
+    }
+    /// Renders a child view using a sub-message type `N`, mapping every message
+    /// it queues into `M` with `f` (Elm's `Element::map`).
+    ///
+    /// Nested calls work, and widget state, focus, layout, and `scope` keys
+    /// are shared seamlessly with the parent `Ui`.
+    #[track_caller]
+    pub fn map<N>(&mut self, f: impl FnMut(N) -> M, view: impl FnOnce(&mut Ui<'_, N>)) {
+        let stack_depth = self.stack.len;
+        let region_depth = self.region_depth;
+        let nested_depth = self.region_nested_buf.len();
+        let input_scope_depths = self.ext.input_scope_depths();
+        let mut child: Ui<'_, N> = Ui {
+            arena: self.arena,
+            styles: self.styles,
+            carets: self.carets,
+            scroll_offsets: self.scroll_offsets,
+            interner: self.interner,
+            prev_rects: match &self.prev_rects {
+                PrevRects::Map(m) => PrevRects::Map(m),
+                PrevRects::Lazy {
+                    cell,
+                    nodes,
+                    rects,
+                    extra,
+                    linear_probes,
+                } => PrevRects::Lazy {
+                    cell,
+                    nodes,
+                    rects,
+                    extra,
+                    linear_probes: std::cell::Cell::new(linear_probes.get()),
+                },
+            },
+            input: self.input,
+            needs_region_hit_test: self.needs_region_hit_test,
+            viewport: self.viewport,
+            customs: self.customs,
+            access: self.access,
+            access_state: std::mem::take(&mut self.access_state),
+            capture: self.capture,
+            bindings: self.bindings,
+            signal_column: std::mem::take(&mut self.signal_column),
+            motions: self.motions,
+            focus: self.focus,
+            prev_focus: self.prev_focus,
+            focus_target: self.focus_target,
+            requested_focus: self.requested_focus,
+            focusables: self.focusables,
+            focused_button: self.focused_button,
+            focused_control: self.focused_control,
+            memo: self.memo,
+            lazy_slots: std::mem::take(&mut self.lazy_slots),
+            built_regions: std::mem::take(&mut self.built_regions),
+            lazy_node_delta: self.lazy_node_delta,
+            allow_lazy_memo: self.allow_lazy_memo,
+            prev_arena_nodes: self.prev_arena_nodes,
+            prev_arena_rects: self.prev_arena_rects,
+            prev_arena_epoch: self.prev_arena_epoch,
+            cur_arena_epoch: self.cur_arena_epoch,
+            click_winner: self.click_winner,
+            label_theme_text: self.label_theme_text,
+            label_style_id: self.label_style_id,
+            label_style_hash: self.label_style_hash,
+            button_theme_key: self.button_theme_key,
+            button_style_id: self.button_style_id,
+            button_style_hash: self.button_style_hash,
+            loc_counts: std::mem::take(&mut self.loc_counts),
+            fmt_buf: std::mem::take(&mut self.fmt_buf),
+            stack: std::mem::take(&mut self.stack),
+            region_depth: self.region_depth,
+            region_nested_buf: std::mem::take(&mut self.region_nested_buf),
+            next_key: self.next_key.take(),
+            next_motion: self.next_motion.take(),
+            context: self.context,
+            pending: Vec::new(),
+            force_damage: std::mem::take(&mut self.force_damage),
+            ext: std::mem::take(&mut self.ext),
+            edit_states: std::mem::take(&mut self.edit_states),
+            clipboard_out: self.clipboard_out.take(),
+            ime_area: self.ime_area.take(),
+            text_cache: self.text_cache,
+            exit_requested: self.exit_requested,
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view(&mut child)));
+        if let (
+            PrevRects::Lazy {
+                linear_probes: dst, ..
+            },
+            PrevRects::Lazy {
+                linear_probes: src, ..
+            },
+        ) = (&self.prev_rects, &child.prev_rects)
+        {
+            dst.set(src.get());
+        }
+        self.needs_region_hit_test = child.needs_region_hit_test;
+        self.signal_column = child.signal_column;
+        self.prev_focus = child.prev_focus;
+        self.focus_target = child.focus_target;
+        self.requested_focus = child.requested_focus;
+        self.focused_button = child.focused_button;
+        self.focused_control = child.focused_control;
+        self.click_winner = child.click_winner;
+        self.access_state = child.access_state;
+        self.lazy_slots = child.lazy_slots;
+        self.built_regions = child.built_regions;
+        self.lazy_node_delta = child.lazy_node_delta;
+        self.allow_lazy_memo = child.allow_lazy_memo;
+        self.label_theme_text = child.label_theme_text;
+        self.label_style_id = child.label_style_id;
+        self.label_style_hash = child.label_style_hash;
+        self.button_theme_key = child.button_theme_key;
+        self.button_style_id = child.button_style_id;
+        self.button_style_hash = child.button_style_hash;
+        self.loc_counts = child.loc_counts;
+        self.fmt_buf = child.fmt_buf;
+        self.stack = child.stack;
+        if res.is_err() {
+            self.stack.len = stack_depth;
+        }
+        self.region_depth = child.region_depth;
+        self.region_nested_buf = child.region_nested_buf;
+        if res.is_err() {
+            self.region_depth = region_depth;
+            self.region_nested_buf.truncate(nested_depth);
+        }
+        self.next_key = child.next_key;
+        self.next_motion = child.next_motion;
+        self.force_damage = child.force_damage;
+        self.ext = child.ext;
+        if res.is_err() {
+            self.ext.restore_input_scopes(input_scope_depths);
+        }
+        self.edit_states = child.edit_states;
+        self.clipboard_out = child.clipboard_out;
+        self.ime_area = child.ime_area;
+        self.exit_requested = child.exit_requested;
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+        self.pending.extend(child.pending.into_iter().map(f));
     }
     /// A text label.
     #[track_caller]
@@ -1355,6 +1696,14 @@ impl<'a, M> Ui<'a, M> {
     #[track_caller]
     pub fn image(&mut self, path: &str, style: Style) {
         self.push_node(Kind::Image, path, style, 0.0, false);
+    }
+    /// An image loaded from `path` with an accessible `alt` description for
+    /// screen readers and automation agents.
+    #[track_caller]
+    pub fn image_with_alt(&mut self, path: &str, alt: impl AsRef<str>, style: Style) {
+        let idx = self.push_node(Kind::Image, path, style, 0.0, false);
+        let id = self.arena.get(idx).id;
+        self.set_access(id, AccessRole::Generic, alt.as_ref());
     }
     /// A button. Returns `true` on the frame it is clicked.
     ///
@@ -1501,6 +1850,9 @@ impl<'a, M> Ui<'a, M> {
         };
         let idx = self.push_node(Kind::Checkbox, text, s, 0.0, *v);
         self.arena.get_mut(idx).set_disabled(!enabled);
+        if enabled && *self.focus == Some(id) {
+            self.focused_control = Some(idx);
+        }
         hit
     }
     /// A label bound to `sig`: when the signal changes, only this label repaints.
@@ -1648,6 +2000,7 @@ impl<'a, M> Ui<'a, M> {
         let focused = self.focus_target == Some(id);
         if focused {
             *self.focus = Some(id);
+            self.ext.suppress_autofocus = false;
         }
         self.focusables.push(id);
         focused
@@ -1664,15 +2017,19 @@ impl<'a, M> Ui<'a, M> {
             && self
                 .input
                 .mouse
-                .is_some_and(|point| !self.inside_clip(point))
+                .is_some_and(|point| !self.inside_clip(point) || self.occluded(point))
         {
             self.focus_target = *self.focus;
             self.focusables.push(id);
             return *self.focus == Some(id);
         }
-        let focused = *self.focus_target.get_or_insert(id) == id;
+        if !self.ext.suppress_autofocus {
+            self.focus_target.get_or_insert(id);
+        }
+        let focused = self.focus_target == Some(id);
         if focused {
             *self.focus = Some(id);
+            self.ext.suppress_autofocus = false;
         }
         self.focusables.push(id);
         focused
@@ -1757,7 +2114,15 @@ impl<'a, M> Ui<'a, M> {
             };
         let nested_start = self.region_nested_buf.len();
         self.region_depth += 1;
-        let track_start = enter_track();
+        struct TrackGuard(Option<usize>);
+        impl Drop for TrackGuard {
+            fn drop(&mut self) {
+                if let Some(token) = self.0.take() {
+                    exit_track(token, |_| ());
+                }
+            }
+        }
+        let mut tracking = TrackGuard(Some(enter_track()));
         let (idx, unwrapped, contiguous) = self.build_region(parent_idx, id, key, try_unwrap, f);
         self.region_depth -= 1;
         // Floating subtrees and custom widgets are not replayed.
@@ -1790,7 +2155,7 @@ impl<'a, M> Ui<'a, M> {
         entry.cacheable = cacheable;
         entry.unwrapped = unwrapped;
         entry.lazy_root = None;
-        exit_track(track_start, |deps| entry.deps.set_from(deps));
+        exit_track(tracking.0.take().unwrap(), |deps| entry.deps.set_from(deps));
 
         let region_nodes = if defer_capture {
             entry.capture_epoch = self.cur_arena_epoch;
@@ -1822,17 +2187,27 @@ impl<'a, M> Ui<'a, M> {
             && motions.is_empty()
             && nested.is_empty()
             && self.access.is_empty()
+            && self.access_state.is_empty()
         {
             entry.extras = None;
         } else {
             let extras = entry.extras.get_or_insert_with(Default::default);
             extras.focus = self.focus_target.filter(|f| focusables.contains(f));
+            extras.requested_focus = self.requested_focus.filter(|f| focusables.contains(f));
             extras.has_active_focusable = focusables.len() > passive.len();
             focusables.clone_into(&mut extras.focusables);
             passive.clone_into(&mut extras.passive_focusables);
             bindings.clone_into(&mut extras.bindings);
             motions.clone_into(&mut extras.motions);
             nested.clone_into(&mut extras.nested);
+            extras.access_state.clear();
+            if !self.access_state.is_empty() {
+                extras.access_state.extend(
+                    region_nodes
+                        .iter()
+                        .filter_map(|n| self.access_state.get(&n.id).map(|state| (n.id, *state))),
+                );
+            }
             extras.access.clear();
             if !self.access.is_empty() {
                 extras.access.extend(
@@ -2110,6 +2485,9 @@ impl<'a, M> Ui<'a, M> {
         self.ext
             .passive_focusables
             .extend_from_slice(&extras.passive_focusables);
+        if let Some(id) = extras.requested_focus {
+            self.requested_focus = Some(id);
+        }
         if let Some(focus) = extras.focus {
             *self.focus = Some(focus);
             if let Some(i) = entry
@@ -2125,6 +2503,8 @@ impl<'a, M> Ui<'a, M> {
         for (id, info) in &extras.access {
             self.access.insert(*id, info.clone());
         }
+        self.access_state
+            .extend(extras.access_state.iter().copied());
         // Reuse the nesting buffer while marking descendants of a skipped region.
         let start = self.region_nested_buf.len();
         self.region_nested_buf.extend_from_slice(&extras.nested);
@@ -2356,6 +2736,7 @@ impl<'a, M> Ui<'a, M> {
                 let focused = self.focus_register(id);
                 target
                     && focused
+                    && !self.input.key_repeat
                     && matches!(self.input.key, Some(KeyAction::Enter | KeyAction::Space))
             }
         };
@@ -2432,6 +2813,9 @@ impl<'a, M> Ui<'a, M> {
         };
         let idx = self.push_node(Kind::Slider, "", style, v, false);
         self.arena.get_mut(idx).set_disabled(!enabled);
+        if enabled && *self.focus == Some(id) {
+            self.focused_control = Some(idx);
+        }
         (changed, v)
     }
 
@@ -2937,7 +3321,22 @@ impl<'a, M> Ui<'a, M> {
             (total - page) as f64,
         );
         state.offset = (state.offset + delta).clamp(0.0, max_off);
-        let page_delta = if self.focus_target == Some(list_id) || focused_row.is_some() {
+        let access_scroll = match self.input.access_value {
+            Some((
+                target,
+                AccessValue::Scroll {
+                    forward,
+                    page: by_page,
+                },
+            )) if target == list_id && !self.blocked_by_modal() => {
+                let amount = if by_page { page as f64 } else { 1.0 };
+                Some(if forward { amount } else { -amount })
+            }
+            _ => None,
+        };
+        let page_delta = if let Some(delta) = access_scroll {
+            delta
+        } else if self.focus_target == Some(list_id) || focused_row.is_some() {
             match self.input.key {
                 Some(KeyAction::PageUp) => -(page as f64),
                 Some(KeyAction::PageDown) => page as f64,
@@ -2963,7 +3362,10 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         self.focus_register(list_id);
-        self.set_access(list_id, AccessRole::Generic, "Scrollable list");
+        self.set_access(list_id, AccessRole::List, "Scrollable list");
+        if total > page {
+            self.access_state.entry(list_id).or_default().scrollable = true;
+        }
         let first = state.offset.floor();
         for i in visible_rows(total, first, first + page as f64) {
             let (key, fs) = (row_key(i), self.focusables.len());
@@ -3154,6 +3556,7 @@ struct AppInner {
     scene_has_clips: bool,
     customs: WidgetRegistry,
     access_info: FastMap<NodeId, AccessInfo>,
+    access_state: FastMap<NodeId, AccessState>,
     hit_index: FlatSpatialIndex,
     hit_index_valid: bool,
     cpu_render: bool,
@@ -3461,6 +3864,16 @@ impl<P: Program> App<P> {
     pub fn register_image(&mut self, path: &str, image: ImageData) {
         self.inner.images.insert(image_key(path), image);
         self.inner.invalidate_layout();
+    }
+
+    /// Forget the image registered under `path`, freeing its pixels here and
+    /// its texture on a GPU backend. Returns whether there was one.
+    pub fn remove_image(&mut self, path: &str) -> bool {
+        let removed = self.inner.images.remove(&image_key(path)).is_some();
+        if removed {
+            self.inner.invalidate_layout();
+        }
+        removed
     }
 
     /// Registered RGBA8 images keyed by [`image_key`].
@@ -4088,6 +4501,7 @@ impl<P: Program> App<P> {
         d.scroll_offsets.clear();
         d.customs.clear();
         d.access_info.clear();
+        d.access_state.clear();
         d.bindings.clear();
         d.motion.pending.clear();
         d.last_damage.clear();
@@ -4136,7 +4550,10 @@ impl<P: Program> App<P> {
                 }
             }
         }
-        let (pending, forced, lazy_node_delta) = {
+        let click_winner = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
+            (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
+        });
+        let (pending, forced, lazy_node_delta, focus_requested_rebuild) = {
             let mut ui = Ui::new_inner(
                 &mut d.arena,
                 &mut d.styles,
@@ -4163,6 +4580,7 @@ impl<P: Program> App<P> {
                 &mut d.memo,
                 root,
                 std::mem::take(&mut d.ui_stack),
+                click_winner,
             );
             ui.lazy_slots = std::mem::take(&mut d.cur_lazy);
             ui.lazy_slots.clear();
@@ -4188,21 +4606,7 @@ impl<P: Program> App<P> {
             ui.text_cache = Some(&d.text_cache);
             ui.signal_column = std::mem::take(&mut d.signal_column);
             P::view(&mut self.model, &mut ui);
-            d.signal_column = ui.signal_column;
-            if let Some(idx) = ui.focused_button {
-                let (id, sid) = {
-                    let n = ui.arena.get(idx);
-                    (n.id, n.style)
-                };
-                if *ui.focus == Some(id) {
-                    let mut st = ui.styles.get(sid).clone();
-                    st.border = Some(ui.ext.theme.focus);
-                    let new_sid = ui.styles.intern(st);
-                    let n = ui.arena.get_mut(idx);
-                    n.style = new_sid;
-                    n.own_hash = 0;
-                }
-            }
+            d.access_state = std::mem::take(&mut ui.access_state);
             if ui.focus.is_some_and(|id| !ui.focusables.contains(&id)) {
                 *ui.focus = None;
             }
@@ -4217,6 +4621,60 @@ impl<P: Program> App<P> {
                     *ui.focus = ui.focusables.first().copied();
                 }
             }
+            let mut focus_requested_rebuild = false;
+            if let Some(id) = ui.requested_focus.filter(|id| ui.focusables.contains(id)) {
+                if *ui.focus != Some(id) {
+                    if let Some(previous) = *ui.focus {
+                        ui.set_caret(previous, None);
+                    }
+                    ui.ime_area = None;
+                    // The new owner was built using the previous focus target.
+                    *ui.focus = Some(id);
+                    focus_requested_rebuild = true;
+                }
+                ui.ext.suppress_autofocus = false;
+            }
+            if let Some(idx) = ui.focused_button {
+                let (id, sid) = {
+                    let n = ui.arena.get(idx);
+                    (n.id, n.style)
+                };
+                if *ui.focus == Some(id) {
+                    let mut st = ui.styles.get(sid).clone();
+                    st.border = Some(ui.ext.theme.focus);
+                    let new_sid = ui.styles.intern(st);
+                    let n = ui.arena.get_mut(idx);
+                    n.style = new_sid;
+                    n.own_hash = 0;
+                }
+            }
+            // Keyboard focus only: clicks do not focus these controls. The
+            // box, or the filled part of a slider, takes the focus colour.
+            if let Some(idx) = ui
+                .focused_control
+                .filter(|&idx| *ui.focus == Some(ui.arena.get(idx).id))
+            {
+                let (kind, checked, sid) = {
+                    let n = ui.arena.get(idx);
+                    (n.kind, n.checked, n.style)
+                };
+                let t = ui.ext.theme;
+                let mut st = ui.styles.get(sid).clone();
+                if kind == Kind::Slider {
+                    // A slider's `bg` is its fill and `border` its track.
+                    st.bg = Some(t.focus);
+                } else {
+                    st.border = Some(t.focus);
+                    if !checked {
+                        st.bg = Some(st.bg.unwrap_or(t.control).lerp(t.focus, 0.45));
+                    }
+                }
+                let new_sid = ui.styles.intern(st);
+                let n = ui.arena.get_mut(idx);
+                n.style = new_sid;
+                n.own_hash = 0;
+            }
+            d.signal_column = ui.signal_column;
             d.edit_states = std::mem::take(&mut ui.edit_states);
             d.ime_area = ui.ime_area;
             if let Some(t) = ui.clipboard_out.take() {
@@ -4245,6 +4703,7 @@ impl<P: Program> App<P> {
                 std::mem::take(&mut ui.pending),
                 std::mem::take(&mut ui.force_damage),
                 ui.lazy_node_delta,
+                focus_requested_rebuild,
             )
         };
         let has_unused_regions = d.memo.touched != d.memo.entries.len();
@@ -4255,7 +4714,7 @@ impl<P: Program> App<P> {
         let flow_children = attach_floating(d, root);
 
         let had_msgs = !pending.is_empty();
-        self.inner.settle = had_msgs || input.has_edge_events();
+        self.inner.settle = had_msgs || input.has_edge_events() || focus_requested_rebuild;
         for m in pending {
             self.update(m);
         }
@@ -4361,25 +4820,26 @@ impl<P: Program> App<P> {
             damage.add(vp_rect);
         }
         d.add_requested_damage(forced, &mut damage);
-        if hover_changed {
+        // This frame highlights from its own layout, which can put another
+        // button under a still pointer than the last layout had there.
+        let painted = Self::hover_in_flat(
+            input.mouse,
+            &d.cur_order,
+            d.arena.as_slice(),
+            &d.cur_rects,
+            &d.cur_lazy,
+            &d.memo.entries,
+        );
+        let painted_id = painted.map(|(id, _)| id);
+        if hover_changed || painted_id != d.last_hover {
             if let Some(r) = d.last_hover.and_then(|id| d.rect_of_id(id)) {
                 damage.add(r);
             }
-            let nh = Self::hover_in_flat(
-                input.mouse,
-                &d.cur_order,
-                d.arena.as_slice(),
-                &d.cur_rects,
-                &d.cur_lazy,
-                &d.memo.entries,
-            );
-            if let Some((_, r)) = nh {
+            if let Some((_, r)) = painted {
                 damage.add(r);
             }
-            d.last_hover = hover_now.or_else(|| nh.map(|(id, _)| id));
-        } else {
-            d.last_hover = hover_now;
         }
+        d.last_hover = painted_id;
 
         let mut stats = FrameStats {
             nodes: n_nodes + lazy_node_delta,
@@ -4585,9 +5045,7 @@ impl<P: Program> App<P> {
         d.last_damage.extend_from_slice(&damage.rects);
         marks[2] = ts();
         device.set_clear(self.renderer.clear);
-        if !d.images.is_empty() {
-            device.sync_images(&d.images);
-        }
+        device.sync_images(&d.images);
         device.draw(batches, items, &d.interner);
         marks[3] = ts();
         if d.cpu_render {
@@ -4798,7 +5256,81 @@ pub struct TestHarness<P: Program> {
     /// The app under test.
     pub app: App<P>,
 }
+
+/// One configuration in a [`TestHarness::snapshot_matrix`] sweep.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SnapshotCase {
+    /// Human-readable label for this matrix cell (e.g. `"desktop-dark-2x"`).
+    pub name: String,
+    /// Logical viewport size.
+    pub viewport: Size,
+    /// Light or dark theme mode.
+    pub theme: irui_core::theme::ThemeMode,
+    /// HiDPI scale factor (`> 0.0`).
+    pub scale: f32,
+}
+
+impl SnapshotCase {
+    /// Create a snapshot matrix case.
+    pub fn new(
+        name: impl Into<String>,
+        viewport: Size,
+        theme: irui_core::theme::ThemeMode,
+        scale: f32,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            viewport,
+            theme,
+            scale,
+        }
+    }
+}
+
+/// Summary recorded for one cell of [`TestHarness::snapshot_matrix`].
+#[derive(Debug, Clone)]
+pub struct SnapshotMatrixResult {
+    /// Case label.
+    pub name: String,
+    /// Frame stats returned when rendering this cell.
+    pub stats: FrameStats,
+    /// Number of nodes in the accessibility tree for this cell.
+    pub nodes: usize,
+}
+
 impl<P: Program> TestHarness<P> {
+    /// Render the app across every `case` (viewport × theme × scale), invoke
+    /// `check` for each rendered state, and restore the harness's original
+    /// viewport, theme, and scale factor afterward.
+    pub fn snapshot_matrix(
+        &mut self,
+        cases: &[SnapshotCase],
+        mut check: impl FnMut(&SnapshotCase, &TestHarness<P>),
+    ) -> Vec<SnapshotMatrixResult> {
+        let orig_vp = self.app.viewport;
+        let orig_theme = *self.app.theme();
+        let orig_scale = self.app.scale_factor();
+        let mut results = Vec::with_capacity(cases.len());
+        for case in cases {
+            self.app.set_theme(Theme::for_mode(case.theme));
+            self.app.set_scale_factor(case.scale);
+            self.app.resize(case.viewport);
+            let stats = self.app.frame(&FrameInput::default());
+            let nodes = self.app.accessibility_tree().len();
+            check(case, self);
+            results.push(SnapshotMatrixResult {
+                name: case.name.clone(),
+                stats,
+                nodes,
+            });
+        }
+        self.app.set_theme(orig_theme);
+        self.app.set_scale_factor(orig_scale);
+        self.app.resize(orig_vp);
+        self.app.frame(&FrameInput::default());
+        results
+    }
+
     /// A harness over a new app, with one idle frame already run.
     pub fn new(model: P::Model, viewport: Size) -> Self {
         let mut h = Self {
@@ -4864,6 +5396,76 @@ impl<P: Program> TestHarness<P> {
             mouse: Some(p),
             ..Default::default()
         });
+    }
+    /// Double-clicks at `p`.
+    pub fn double_click(&mut self, p: Point) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            click_edge: true,
+            click_count: 2,
+            mouse_down: true,
+            ..Default::default()
+        });
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            ..Default::default()
+        });
+    }
+    /// Right-clicks at `p`.
+    pub fn right_click(&mut self, p: Point) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            right_click: true,
+            ..Default::default()
+        });
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            ..Default::default()
+        });
+    }
+    /// Middle-clicks at `p`.
+    pub fn middle_click(&mut self, p: Point) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            middle_click: true,
+            ..Default::default()
+        });
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            ..Default::default()
+        });
+    }
+    /// Scrolls by `(dx, dy)` logical pixels at `p`.
+    pub fn scroll(&mut self, p: Point, dx: f32, dy: f32) {
+        self.app.frame(&FrameInput {
+            mouse: Some(p),
+            scroll_x: dx,
+            scroll_y: dy,
+            ..Default::default()
+        });
+    }
+    /// Resizes the viewport to `(width, height)` logical pixels and runs one frame.
+    pub fn resize(&mut self, width: f32, height: f32) {
+        self.app.resize(Size::new(width.max(0.0), height.max(0.0)));
+        self.app.frame(&FrameInput::default());
+    }
+    /// Switches the active theme and runs one frame.
+    pub fn set_theme(&mut self, theme: Theme) {
+        self.app.set_theme(theme);
+        self.app.frame(&FrameInput::default());
+    }
+    /// Asserts that [`TestHarness::audit_ui`] reports no `AuditSeverity::Error` issues.
+    #[track_caller]
+    pub fn assert_a11y_clean(&self) {
+        let errors: Vec<_> = self
+            .audit_ui()
+            .into_iter()
+            .filter(|i| i.severity == AuditSeverity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "accessibility audit reported errors: {errors:?}"
+        );
     }
     /// Types `s` into the focused field.
     pub fn type_text(&mut self, s: &str) {
@@ -4947,6 +5549,80 @@ impl<P: Program> TestHarness<P> {
             .filter(|n| n.role == role)
             .collect()
     }
+    /// Finds exactly one access node matching `role` and `label`, returning a
+    /// descriptive error if none or more than one match.
+    pub fn try_get_by_role(&self, role: AccessRole, label: &str) -> Result<AccessNode, String> {
+        let mut matches: Vec<AccessNode> = self
+            .access_nodes()
+            .into_iter()
+            .filter(|n| n.role == role && n.label == label)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.pop().unwrap()),
+            0 => Err(format!(
+                "no {role:?} node with label {label:?} found ({} nodes in tree)",
+                self.access_nodes().len()
+            )),
+            n => Err(format!(
+                "ambiguous query: found {n} {role:?} nodes with label {label:?}: {:?}",
+                matches.iter().map(|m| (m.id, m.rect)).collect::<Vec<_>>()
+            )),
+        }
+    }
+    /// Like [`try_get_by_role`](Self::try_get_by_role), panicking with the
+    /// ambiguity or missing-node message on failure.
+    #[track_caller]
+    pub fn get_by_role(&self, role: AccessRole, label: &str) -> AccessNode {
+        self.try_get_by_role(role, label)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+    /// Finds exactly one access node matching `label` across all roles,
+    /// returning a descriptive error if none or more than one match.
+    pub fn try_get_by_label(&self, label: &str) -> Result<AccessNode, String> {
+        let mut matches: Vec<AccessNode> = self
+            .access_nodes()
+            .into_iter()
+            .filter(|n| n.label == label)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches.pop().unwrap()),
+            0 => Err(format!(
+                "no node with label {label:?} found ({} nodes in tree)",
+                self.access_nodes().len()
+            )),
+            n => Err(format!(
+                "ambiguous query: found {n} nodes with label {label:?}: {:?}",
+                matches
+                    .iter()
+                    .map(|m| (m.role, m.id, m.rect))
+                    .collect::<Vec<_>>()
+            )),
+        }
+    }
+    /// Like [`try_get_by_label`](Self::try_get_by_label), panicking with the
+    /// ambiguity or missing-node message on failure.
+    #[track_caller]
+    pub fn get_by_label(&self, label: &str) -> AccessNode {
+        self.try_get_by_label(label)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+    /// Asserts that `text` is drawn in the current scene.
+    #[track_caller]
+    pub fn expect_text(&self, text: &str) {
+        let drawn = self.texts();
+        assert!(
+            drawn.iter().any(|t| t == text),
+            "expected text {text:?} in scene; found {drawn:?}"
+        );
+    }
+    /// Asserts that `text` is not drawn in the current scene.
+    #[track_caller]
+    pub fn expect_absent(&self, text: &str) {
+        assert!(
+            !self.texts().iter().any(|t| t == text),
+            "expected text {text:?} to be absent from scene"
+        );
+    }
     /// The access node currently holding focus, if any.
     pub fn focused_access(&self) -> Option<AccessNode> {
         self.access_nodes().into_iter().find(|n| n.focused)
@@ -4965,9 +5641,7 @@ impl<P: Program> TestHarness<P> {
     pub fn click_access(&mut self, id: NodeId) -> bool {
         match self.access_nodes().into_iter().find(|n| n.id == id) {
             Some(n) if n.disabled => return false,
-            Some(n)
-                if n.role == AccessRole::Button && !self.app.inner.customs.contains_key(&id) =>
-            {
+            Some(n) if n.role.is_clickable() && !self.app.inner.customs.contains_key(&id) => {
                 self.app.frame(&FrameInput {
                     access_click: Some(id),
                     ..Default::default()
@@ -5049,6 +5723,111 @@ fn materialize_built_regions(d: &mut AppInner, has_rects: bool) {
 /// every tree walk (hashing, painting, accessibility) sees them on top.
 /// Returns the root's last in-flow child and in-flow child count, which
 /// layout needs to lay the floating part out separately.
+fn is_ancestor(nodes: &[Node], ancestor: NodeId, target: NodeId) -> bool {
+    let Some(start) = nodes.iter().position(|n| n.id == ancestor) else {
+        return false;
+    };
+    let mut stack = Vec::new();
+    let mut child = nodes[start].first_child();
+    while let Some(ci) = child {
+        stack.push(ci);
+        child = nodes.get(ci).and_then(Node::next_sibling);
+    }
+    while let Some(idx) = stack.pop() {
+        let Some(n) = nodes.get(idx) else { continue };
+        if n.id == target {
+            return true;
+        }
+        let mut c = n.first_child();
+        while let Some(ci) = c {
+            stack.push(ci);
+            c = nodes.get(ci).and_then(Node::next_sibling);
+        }
+    }
+    false
+}
+
+/// Finds the topmost interactive control containing `pt` in reverse paint
+/// order, respecting container clips, floating layers, and an active modal.
+fn topmost_click_target(d: &AppInner, pt: Point) -> Option<NodeId> {
+    let modal = d.ext.modal;
+    let mut stack = vec![(0, None, modal.is_none(), None::<Rect>, false)];
+    while let Some((idx, region, in_modal, clip, post)) = stack.pop() {
+        let (nodes, rects, origin) = match region {
+            Some((cache, origin)) => {
+                let cache: &RegionCache = cache;
+                (
+                    cache.arena.as_slice(),
+                    cache.cached_local_rects.as_slice(),
+                    origin,
+                )
+            }
+            None => (
+                d.prev_arena.as_slice(),
+                d.prev_rects.as_slice(),
+                Point::ZERO,
+            ),
+        };
+        let node = nodes.get(idx)?;
+        let local = rects.get(idx)?;
+        let r = Rect::new(origin.x + local.x, origin.y + local.y, local.w, local.h);
+        if region.is_none() {
+            if let Some(cache) = d
+                .prev_lazy
+                .get(idx)
+                .filter(|&&slot| slot != u32::MAX)
+                .and_then(|&slot| d.memo.entries[slot as usize].cache.as_deref())
+                .filter(|cache| cache.cached_local_rects.len() == cache.arena.alive())
+            {
+                stack.push((
+                    0,
+                    Some((cache, Point::new(r.x, r.y))),
+                    in_modal,
+                    clip,
+                    false,
+                ));
+                continue;
+            }
+        }
+        if post {
+            if in_modal
+                && clip.is_none_or(|c| c.contains(pt))
+                && r.contains(pt)
+                && (matches!(
+                    node.kind,
+                    Kind::Button | Kind::TextInput | Kind::Checkbox | Kind::Slider
+                ) || d.focusables.contains(&node.id))
+            {
+                return Some(node.id);
+            }
+            continue;
+        }
+        let style = d.styles.get(node.style);
+        let next_clip = if style.clip {
+            Some(match clip {
+                Some(c) => c.intersect(r),
+                None => r,
+            })
+        } else {
+            clip
+        };
+        if style.clip && next_clip.is_none_or(|c| !c.contains(pt)) {
+            continue;
+        }
+        // Floating layers (e.g. a combo-box popup opened from inside a dialog)
+        // are attached directly to the root rather than inside the modal node.
+        let is_floating = d.ext.prev_floating.iter().any(|&(fid, _)| fid == node.id);
+        let next_in_modal = in_modal || is_floating || modal == Some(node.id);
+        stack.push((idx, region, next_in_modal, next_clip, true));
+        let mut child = node.first_child();
+        while let Some(ci) = child {
+            stack.push((ci, region, next_in_modal, next_clip, false));
+            child = nodes.get(ci).and_then(Node::next_sibling);
+        }
+    }
+    None
+}
+
 fn attach_floating(d: &mut AppInner, root: usize) -> (Option<usize>, u32) {
     let bg = d.ext.theme.background;
     let sid = d.arena.get(root).style;
@@ -5060,7 +5839,7 @@ fn attach_floating(d: &mut AppInner, root: usize) -> (Option<usize>, u32) {
     }
     let r = d.arena.get(root);
     let flow = (r.last_child(), r.child_count);
-    for &(idx, _) in &d.ext.floating {
+    for &(idx, _, _) in &d.ext.floating {
         irui_core::tree::link_child(&mut d.arena, &d.styles, root, idx);
     }
     flow
@@ -5220,7 +5999,7 @@ fn arrange_with_floating_flat(
     }
     let mut placed = Vec::with_capacity(d.ext.floating.len());
     for i in 0..d.ext.floating.len() {
-        let (idx, at) = d.ext.floating[i];
+        let (idx, at, passthrough) = d.ext.floating[i];
         let size = measure_ex(
             &d.arena,
             &d.styles,
@@ -5239,7 +6018,9 @@ fn arrange_with_floating_flat(
             h,
         );
         arrange_sub(d, idx, rect, false);
-        placed.push(rect);
+        if !passthrough {
+            placed.push((d.arena.get(idx).id, rect));
+        }
     }
     d.ext.prev_floating = placed;
     // Re-attach for painting, hit testing and accessibility.
@@ -5247,7 +6028,7 @@ fn arrange_with_floating_flat(
     r.set_first_child(full.0);
     r.set_last_child(full.1);
     r.child_count = full.2;
-    if let (Some(l), Some(&(first, _))) = (flow_last, d.ext.floating.first()) {
+    if let (Some(l), Some(&(first, _, _))) = (flow_last, d.ext.floating.first()) {
         d.arena.get_mut(l).set_next_sibling(Some(first));
     }
 }
@@ -5375,6 +6156,53 @@ mod tests {
             app.set_scale_factor(bad);
             assert_eq!((app.scale_factor(), app.renderer.w), (1.0, 100));
         }
+    }
+
+    #[test]
+    fn snapshot_matrix_sweeps_and_restores_state() {
+        struct MatrixApp;
+        impl Program for MatrixApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.label("Matrix");
+            }
+        }
+        let mut h = TestHarness::<MatrixApp>::new((), Size::new(400.0, 300.0));
+        let cases = vec![
+            SnapshotCase::new(
+                "narrow-light-1x",
+                Size::new(320.0, 240.0),
+                irui_core::theme::ThemeMode::Light,
+                1.0,
+            ),
+            SnapshotCase::new(
+                "wide-dark-2x",
+                Size::new(640.0, 480.0),
+                irui_core::theme::ThemeMode::Dark,
+                2.0,
+            ),
+        ];
+        let mut seen = Vec::new();
+        let results = h.snapshot_matrix(&cases, |case, harness| {
+            seen.push((
+                case.name.clone(),
+                harness.app.viewport,
+                harness.app.theme().mode,
+                harness.app.scale_factor(),
+            ));
+        });
+        assert_eq!(results.len(), 2);
+        assert_eq!(seen[0].1, Size::new(320.0, 240.0));
+        assert_eq!(seen[0].2, irui_core::theme::ThemeMode::Light);
+        assert_eq!(seen[1].3, 2.0);
+        // Original state restored.
+        assert_eq!(h.app.viewport, Size::new(400.0, 300.0));
+        assert_eq!(h.app.theme().mode, irui_core::theme::ThemeMode::Dark);
+        assert_eq!(h.app.scale_factor(), 1.0);
     }
 
     #[cfg(feature = "taffy-layout")]
@@ -5536,7 +6364,7 @@ mod tests {
 
     #[cfg(feature = "grapheme")]
     #[test]
-    fn single_line_backspace_pops_whole_grapheme_cluster() {
+    fn single_line_backspace_uses_the_enabled_segmenter() {
         struct Field(String);
         impl ImmediateApp for Field {
             fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
@@ -5549,7 +6377,12 @@ mod tests {
         };
         let mut h =
             TestHarness::<Immediate<Field>>::new(Field("e\u{301}x".into()), Size::new(200.0, 40.0));
-        for exp in ["e\u{301}", "", ""] {
+        let expected = if cfg!(feature = "grapheme") {
+            ["e\u{301}", "", ""]
+        } else {
+            ["e\u{301}", "e", ""]
+        };
+        for exp in expected {
             h.frame(&bs);
             assert_eq!(h.app.model.0, exp);
         }
@@ -5606,6 +6439,315 @@ mod tests {
             App::<Immediate<ShadowedButton>>::new(ShadowedButton, Size::new(100.0, 100.0));
         app.frame(&FrameInput::default());
         assert_ne!(app.renderer.pixel(25, 25), app.renderer.clear);
+    }
+
+    #[test]
+    fn caught_mapped_view_panic_restores_scroll_clip_and_floating_depth() {
+        #[derive(Default)]
+        struct View {
+            scroll: ScrollAreaState,
+            panic_inside: bool,
+        }
+        impl ImmediateApp for View {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.floating(Point::new(0.0, 0.0), Style::default(), |ui| {
+                    let enclosing = ui.ext.input_scope_depths();
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ui.map(
+                            |msg: NoMsg| msg,
+                            |child| {
+                                child.scroll_area(
+                                    &mut self.scroll,
+                                    Style::default().size(100.0, 50.0),
+                                    |child| {
+                                        child.floating(
+                                            Point::new(10.0, 10.0),
+                                            Style::default(),
+                                            |child| {
+                                                if self.panic_inside {
+                                                    let (clips, layers) =
+                                                        child.ext.input_scope_depths();
+                                                    assert_eq!(
+                                                        (clips, layers),
+                                                        (enclosing.0 + 1, enclosing.1 + 1)
+                                                    );
+                                                    std::panic::panic_any(42_u32);
+                                                }
+                                                child.label("popup");
+                                            },
+                                        );
+                                    },
+                                );
+                            },
+                        );
+                    }));
+                    if self.panic_inside {
+                        assert_eq!(caught.unwrap_err().downcast_ref::<u32>(), Some(&42));
+                    } else {
+                        assert!(caught.is_ok());
+                    }
+                    assert_eq!(ui.ext.input_scope_depths(), enclosing);
+                });
+                assert_eq!(ui.ext.input_scope_depths(), (0, 0));
+            }
+        }
+        let mut app = App::<Immediate<View>>::new(View::default(), Size::new(240.0, 180.0));
+        app.frame(&FrameInput::default());
+        app.model.panic_inside = true;
+        app.frame(&FrameInput::default());
+    }
+
+    #[test]
+    fn caret_survives_click_on_nonfocusable_button_and_settles_after_focus_request() {
+        #[derive(Default)]
+        struct Fields {
+            first: String,
+            second: String,
+            transfer: bool,
+        }
+        impl ImmediateApp for Fields {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.text_input(&mut self.first, "First", Style::default());
+                ui.text_input(&mut self.second, "Second", Style::default());
+                if self.transfer {
+                    ui.request_focus_last();
+                }
+                ui.button("Save");
+            }
+        }
+        let mut app = App::<Immediate<Fields>>::new(Fields::default(), Size::new(240.0, 180.0));
+        app.frame(&FrameInput::default());
+        app.frame(&FrameInput::default());
+        let first_area = app.ime_cursor_area().unwrap();
+        let button = app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.label == "Save")
+            .unwrap();
+        app.frame(&FrameInput {
+            mouse: Some(Point::new(
+                button.rect.x + button.rect.w / 2.0,
+                button.rect.y + button.rect.h / 2.0,
+            )),
+            click_edge: true,
+            ..FrameInput::default()
+        });
+        assert_eq!(app.ime_cursor_area(), Some(first_area));
+        assert!(app.text_caret().is_some());
+
+        app.frame(&FrameInput::default());
+        assert!(app.wake_deadline().is_none());
+        app.model.transfer = true;
+        app.frame(&FrameInput::default());
+        assert!(app.text_caret().is_none());
+        assert!(app.ime_cursor_area().is_none());
+        assert!(app.wake_deadline().is_some());
+        app.frame(&FrameInput::default());
+        assert!(app.text_caret().is_some());
+        assert!(app.ime_cursor_area().unwrap().y > first_area.y);
+        assert!(app.wake_deadline().is_none());
+    }
+
+    #[test]
+    fn repeated_focus_requests_settle_at_the_last_text_field() {
+        #[derive(Default)]
+        struct Both(String, String);
+        impl ImmediateApp for Both {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.text_input(&mut self.0, "First", Style::default());
+                ui.request_focus_last();
+                ui.text_input(&mut self.1, "Second", Style::default());
+                ui.request_focus_last();
+            }
+        }
+        let mut app = App::<Immediate<Both>>::new(Both::default(), Size::new(240.0, 180.0));
+        app.frame(&FrameInput::default());
+        assert!(app.wake_deadline().is_some());
+        app.frame(&FrameInput::default());
+        let second = app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.label == "Second")
+            .unwrap();
+        assert!(second.focused);
+        let ime = app.ime_cursor_area().unwrap();
+        assert!(ime.y >= second.rect.y);
+        assert!(app.text_caret().is_some());
+        assert!(app.wake_deadline().is_none());
+        app.frame(&FrameInput::default());
+        assert_eq!(app.ime_cursor_area(), Some(ime));
+        assert!(app.wake_deadline().is_none());
+    }
+
+    #[test]
+    fn caught_mapped_memo_panic_restores_region_and_signal_scopes() {
+        struct View(Signal<u32>);
+        impl ImmediateApp for View {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.memo(10, 0, |ui| {
+                    ui.memo(11, 0, |ui| ui.label("enclosing memo"));
+                    let nested_before = ui.region_nested_buf.clone();
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ui.map(
+                            |msg: NoMsg| msg,
+                            |child| {
+                                child.memo(12, 0, |child| {
+                                    self.0.get();
+                                    child.memo(13, 0, |child| child.label("inner memo"));
+                                    panic!("fixture");
+                                })
+                            },
+                        );
+                    }));
+                    assert!(caught.is_err());
+                    assert_eq!(ui.region_depth, 1);
+                    assert_eq!(ui.region_nested_buf, nested_before);
+                    ui.label("fallback");
+                });
+            }
+        }
+
+        let before = Signal::new(0);
+        let inside = Signal::new(1);
+        let after = Signal::new(2);
+        let (_, expected) = track(|| (before.get(), inside.get(), after.get()));
+        let mut app = App::<Immediate<View>>::new(View(inside), Size::new(240.0, 180.0));
+        let (_, actual) = track(|| {
+            before.get();
+            app.frame(&FrameInput::default());
+            after.get();
+        });
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn caught_mapped_view_panic_restores_parent_for_fallback() {
+        struct Fallback;
+        impl ImmediateApp for Fallback {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.label("before");
+                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    ui.map(
+                        |msg: NoMsg| msg,
+                        |child| {
+                            child.column(Style::default(), |_| panic!("fixture"));
+                        },
+                    );
+                }));
+                assert!(caught.is_err());
+                ui.label("fallback");
+            }
+        }
+        let mut app = App::<Immediate<Fallback>>::new(Fallback, Size::new(200.0, 120.0));
+        app.frame(&FrameInput::default());
+        let nodes = app.arena_snapshot();
+        let before = nodes.iter().find(|node| node.text == "before").unwrap();
+        let fallback = nodes.iter().find(|node| node.text == "fallback").unwrap();
+        assert_eq!(fallback.parent, before.parent);
+    }
+
+    #[test]
+    fn focus_transfer_does_not_highlight_the_old_checkbox() {
+        #[derive(Default)]
+        struct Controls(bool, bool);
+        impl ImmediateApp for Controls {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.checkbox(&mut self.0, "checkbox");
+                ui.add(crate::widget::Button::new("target"));
+                if self.1 {
+                    ui.request_focus_last();
+                }
+            }
+        }
+        let mut app = App::<Immediate<Controls>>::new(Controls::default(), Size::new(200.0, 120.0));
+        app.frame(&FrameInput::default());
+        let checkbox = |app: &App<Immediate<Controls>>| {
+            app.arena_snapshot()
+                .into_iter()
+                .find(|node| node.kind == Kind::Checkbox)
+                .unwrap()
+        };
+        let normal = checkbox(&app);
+        app.set_focus_by_id(Some(normal.id));
+        app.frame(&FrameInput::default());
+        assert_ne!(checkbox(&app).style.border, normal.style.border);
+
+        app.model.1 = true;
+        app.frame(&FrameInput::default());
+        assert!(app
+            .accessibility_tree()
+            .iter()
+            .any(|node| node.label == "target" && node.focused));
+        assert_eq!(checkbox(&app).style.border, normal.style.border);
+    }
+
+    #[test]
+    fn lazy_region_replays_accessibility_and_resolves_a_translated_click() {
+        struct Cached(u32);
+        impl ImmediateApp for Cached {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.label(format!("outside {}", self.0));
+                ui.memo(1, 0, |ui| {
+                    ui.column(Style::default(), |ui| {
+                        ui.label("notice");
+                        ui.set_required_last(true);
+                        ui.announce_last(irui_core::tree::AccessLive::Polite);
+                        ui.button("cached control");
+                    });
+                });
+            }
+        }
+        let mut app = App::<Immediate<Cached>>::new(Cached(0), Size::new(240.0, 160.0));
+        app.frame(&FrameInput::default());
+        app.model.0 = 1;
+        app.frame(&FrameInput::default());
+
+        let tree = app.accessibility_tree();
+        let notice = tree.iter().find(|node| node.label == "notice").unwrap();
+        assert!(notice.required);
+        assert_eq!(notice.live, irui_core::tree::AccessLive::Polite);
+        let button = tree
+            .iter()
+            .find(|node| node.label == "cached control")
+            .unwrap();
+        let center = Point::new(
+            button.rect.x + button.rect.w / 2.0,
+            button.rect.y + button.rect.h / 2.0,
+        );
+
+        let d = &mut app.inner;
+        if irui_layout::USES_BUILT_IN_LAYOUT {
+            assert!(d.prev_lazy.iter().any(|&slot| slot != u32::MAX));
+        }
+        // Mirror the arena swap at the start of a frame, before hit testing.
+        assert!(d.arena_holds_prev);
+        std::mem::swap(&mut d.prev_arena, &mut d.arena);
+        assert_eq!(topmost_click_target(d, center), Some(button.id));
+    }
+
+    #[test]
+    fn removing_the_last_registered_image_syncs_an_empty_store() {
+        struct Images;
+        impl ImmediateApp for Images {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.image("icon", Style::default().size(10.0, 10.0));
+            }
+        }
+        #[derive(Default)]
+        struct Device(Vec<usize>);
+        impl GpuDevice for Device {
+            fn draw(&mut self, _: &[irui_core::render::Batch], _: &[DisplayItem], _: &Interner) {}
+            fn sync_images(&mut self, images: &ImageStore) {
+                self.0.push(images.len());
+            }
+        }
+        let mut app = App::<Immediate<Images>>::new(Images, Size::new(40.0, 40.0));
+        let mut device = Device::default();
+        app.register_image("icon", ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap());
+        app.frame_with(&FrameInput::default(), &mut device);
+        assert!(app.remove_image("icon"));
+        app.frame_with(&FrameInput::default(), &mut device);
+        assert_eq!(device.0, [1, 0]);
     }
 
     #[test]
@@ -5927,6 +7069,239 @@ mod tests {
         assert_eq!(h.app.cursor_icon(), CursorIcon::Text);
         h.frame(&FrameInput::default()); // mouse: None (CursorLeft)
         assert_eq!(h.app.cursor_icon(), CursorIcon::Default);
+    }
+
+    #[test]
+    fn a11y_prefs_and_focus_helpers() {
+        let prefs = A11yPrefs {
+            reduced_motion: true,
+            high_contrast: true,
+            text_scale: 1.5,
+        };
+        assert_eq!(prefs.scaled_font_size(14.0), 21.0);
+        let bad = A11yPrefs {
+            text_scale: f32::NAN,
+            ..A11yPrefs::default()
+        };
+        assert_eq!(bad.scaled_font_size(14.0), 14.0);
+
+        struct FocusApp;
+        impl Program for FocusApp {
+            type Model = (bool, bool, String, String);
+            type Msg = ();
+            fn update(_: &mut Self::Model, (): ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.text_input(&mut m.2, "First", Style::default());
+                if m.1 {
+                    ui.focus_clear();
+                }
+                ui.text_input(&mut m.3, "Second", Style::default());
+                if m.0 {
+                    ui.request_focus_last();
+                }
+            }
+        }
+        let mut h = TestHarness::<FocusApp>::new(
+            (true, false, String::new(), String::new()),
+            Size::new(320.0, 200.0),
+        );
+        h.frame(&FrameInput::default());
+        assert_eq!(
+            h.focused_access().map(|n| n.label),
+            Some("Second".to_owned())
+        );
+        h.app.model.0 = false;
+        h.app.model.1 = true;
+        h.frame(&FrameInput::default());
+        assert!(h.focused_access().is_none());
+
+        h.app.model.1 = false;
+        h.frame(&FrameInput::default());
+        assert!(h.focused_access().is_none());
+        h.press(KeyAction::Tab);
+        assert_eq!(
+            h.focused_access().map(|n| n.label),
+            Some("First".to_owned())
+        );
+    }
+
+    #[test]
+    fn image_fit_and_alt_text() {
+        let dst = Rect::new(0.0, 0.0, 100.0, 100.0);
+        assert_eq!(ImageFit::Fill.compute_rect(200.0, 100.0, dst), dst);
+        assert_eq!(
+            ImageFit::Contain.compute_rect(200.0, 100.0, dst),
+            Rect::new(0.0, 25.0, 100.0, 50.0)
+        );
+        assert_eq!(
+            ImageFit::Cover.compute_rect(200.0, 100.0, dst),
+            Rect::new(-50.0, 0.0, 200.0, 100.0)
+        );
+        assert_eq!(ImageFit::Contain.compute_rect(f32::NAN, 10.0, dst), dst);
+
+        struct ImgApp;
+        impl Program for ImgApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), (): ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.image_with_alt(
+                    "logo.png",
+                    "Company logo",
+                    Style::default().size(48.0, 48.0),
+                );
+            }
+        }
+        let h = TestHarness::<ImgApp>::new((), Size::new(200.0, 200.0));
+        assert!(h.find_access(AccessRole::Generic, "Company logo").is_some());
+    }
+
+    #[test]
+    fn subview_map_translates_child_messages() {
+        #[derive(Clone, Debug, PartialEq)]
+        enum ChildMsg {
+            Inc,
+            Nested(bool),
+        }
+        #[derive(Clone, Debug, PartialEq)]
+        enum ParentMsg {
+            Child(ChildMsg),
+        }
+        struct MappedModel {
+            count: i32,
+            toggled: bool,
+            test_unwind: bool,
+        }
+        struct MappedApp;
+        impl Program for MappedApp {
+            type Model = MappedModel;
+            type Msg = ParentMsg;
+            fn update(model: &mut Self::Model, msg: Self::Msg) -> Task<Self::Msg> {
+                match msg {
+                    ParentMsg::Child(ChildMsg::Inc) => model.count += 1,
+                    ParentMsg::Child(ChildMsg::Nested(v)) => model.toggled = v,
+                }
+                Task::none()
+            }
+            fn view(model: &mut Self::Model, ui: &mut Ui<'_, Self::Msg>) {
+                if std::mem::take(&mut model.test_unwind) {
+                    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ui.map(ParentMsg::Child, |sub| {
+                            sub.pending.push(ChildMsg::Inc);
+                            panic!("child view failed");
+                        });
+                    }));
+                    assert!(failure.is_err());
+                }
+                ui.map(ParentMsg::Child, |sub| {
+                    sub.add(crate::widget::Button::new("Plus").on_press(ChildMsg::Inc));
+                    sub.map(ChildMsg::Nested, |leaf| {
+                        let mut flag = model.toggled;
+                        if leaf.checkbox(&mut flag, "Flag") {
+                            leaf.pending.push(flag);
+                        }
+                        let id = leaf.last_node_id().expect("mapped checkbox");
+                        leaf.set_access_required(id, true);
+                    });
+                });
+            }
+        }
+        let mut h = TestHarness::<MappedApp>::new(
+            MappedModel {
+                count: 0,
+                toggled: false,
+                test_unwind: true,
+            },
+            Size::new(300.0, 200.0),
+        );
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.count, 0, "discard messages from a failed child");
+        assert!(
+            h.find_access(AccessRole::CheckBox, "Flag")
+                .unwrap()
+                .required
+        );
+        let plus = rect_center(h.app.find_rect("Plus").unwrap());
+        h.click_at(plus);
+        assert_eq!(h.app.model.count, 1);
+        let flag = rect_center(h.app.find_rect("Flag").unwrap());
+        h.click_at(flag);
+        assert!(h.app.model.toggled);
+    }
+
+    #[test]
+    fn held_enter_repeat_inserts_newline_but_does_not_activate_button() {
+        struct M {
+            clicks: usize,
+            submitted: usize,
+            text: String,
+        }
+        struct P;
+        impl Program for P {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default(), |ui| {
+                    if ui
+                        .add(crate::widget::Button::new("Go").focusable(true))
+                        .clicked()
+                    {
+                        m.clicks += 1;
+                    }
+                    ui.text_area(&mut m.text, "", Style::default());
+                    if ui.last_submitted() {
+                        m.submitted += 1;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<P>::new(
+            M {
+                clicks: 0,
+                submitted: 0,
+                text: "a".into(),
+            },
+            Size::new(320.0, 200.0),
+        );
+        // The button starts focused: initial Enter activates, repeated Enter is ignored.
+        h.press(KeyAction::Enter);
+        assert_eq!(h.app.model.clicks, 1);
+        h.frame(&FrameInput {
+            key: Some(KeyAction::Enter),
+            key_repeat: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            h.app.model.clicks, 1,
+            "repeated Enter must not re-click button"
+        );
+
+        // Focus the text area and send initial + repeated Enter.
+        h.press(KeyAction::Tab);
+        h.press(KeyAction::Enter);
+        assert_eq!(h.app.model.submitted, 1);
+        let len_after_first = h.app.model.text.len();
+        h.frame(&FrameInput {
+            key: Some(KeyAction::Enter),
+            key_repeat: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            h.app.model.submitted, 1,
+            "repeated Enter must not re-fire last_submitted"
+        );
+        assert_eq!(
+            h.app.model.text.len(),
+            len_after_first + 1,
+            "repeated Enter inserts a newline in text_area"
+        );
     }
 
     #[test]

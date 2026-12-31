@@ -82,7 +82,8 @@ pub enum SlotError {
     /// State JSON was corrupt.
     #[error("the update state file {0} is corrupt; delete it to reset update tracking")]
     CorruptState(PathBuf),
-    /// Rollback requested but `.previous` does not exist.
+    /// Rollback requested but `.previous` does not exist. No longer returned:
+    /// startup reports [`Startup::RollbackUnavailable`] instead.
     #[error("cannot roll back: {0} is missing")]
     NothingToRollBackTo(PathBuf),
     /// A previous update still needs confirmation or rollback.
@@ -105,6 +106,24 @@ fn remove_path(path: &Path) -> io::Result<()> {
     } else {
         fs::remove_file(path)
     }
+}
+
+/// Exclusive lock held while update state is read and rewritten, so a second
+/// app instance or a recovery launcher cannot interleave. Released on drop.
+pub(crate) fn lock_state(path: &Path) -> Result<fs::File, SlotError> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(io_err("open update lock", path))?;
+    file.lock().map_err(io_err("acquire update lock", path))?;
+    Ok(file)
+}
+
+/// Whether two versions are the same release, ignoring build metadata.
+pub(crate) fn same_release(a: &Version, b: &Version) -> bool {
+    (a.major, a.minor, a.patch, &a.pre) == (b.major, b.minor, b.patch, &b.pre)
 }
 
 pub(crate) fn io_err(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> SlotError {
@@ -158,6 +177,14 @@ impl Slots {
         self.sibling(".update-state.json")
     }
 
+    fn lock_path(&self) -> PathBuf {
+        self.sibling(".update-lock")
+    }
+
+    fn lock(&self) -> Result<fs::File, SlotError> {
+        lock_state(&self.lock_path())
+    }
+
     /// Sibling staging path on the same volume so swaps are atomic renames.
     pub fn staging_path(&self) -> PathBuf {
         self.sibling(".download")
@@ -192,6 +219,7 @@ impl Slots {
     /// confirmation or rollback. If the process is interrupted between renames,
     /// a separate recovery process can restore `.previous` via [`Slots::on_startup`].
     pub fn swap_in(&self, staged: &Path, new: &Version, old: &Version) -> Result<(), SlotError> {
+        let _lock = self.lock()?;
         let state = self.state()?;
         if let Some(pending) = &state.pending {
             return Err(SlotError::PendingUpdate(pending.version.clone()));
@@ -243,12 +271,26 @@ impl Slots {
     /// Call on every launch before opening windows. Repairs mid-swap crashes
     /// and rolls back builds that failed to confirm health.
     pub fn on_startup(&self) -> Result<Startup, SlotError> {
-        // Power loss between the two renames of `swap_in`: restore `.previous`.
+        // An app that never updated has nothing to repair and gets no lock file.
+        if !self.lock_path().exists()
+            && !self.state_path().exists()
+            && !self.previous_path().exists()
+        {
+            return Ok(Startup::Normal);
+        }
+        let _lock = self.lock()?;
+        // Power loss between the two renames of `swap_in` or of a rollback:
+        // restore `.previous`.
         if !self.executable.exists() && self.previous_path().exists() {
             fs::rename(self.previous_path(), &self.executable)
                 .map_err(io_err("restore", &self.executable))?;
             let mut state = self.state()?;
-            state.pending = None;
+            // A build that had already launched was being rolled back.
+            if let Some(pending) = state.pending.take() {
+                if pending.unconfirmed_launches > 0 && !state.blocked.contains(&pending.version) {
+                    state.blocked.push(pending.version);
+                }
+            }
             self.write_state(&state)?;
             return Ok(Startup::Normal);
         }
@@ -265,10 +307,28 @@ impl Slots {
         self.roll_back()
     }
 
-    /// Marks the running version as healthy. Call once the first visible frame renders.
+    /// Marks the pending update as healthy. Call once the first visible frame
+    /// renders. Prefer [`Slots::confirm_version_healthy`], which cannot be
+    /// called on behalf of a build other than the running one.
     pub fn confirm_healthy(&self) -> Result<(), SlotError> {
+        self.confirm_where(|_| true)
+    }
+
+    /// Marks the pending update as healthy only when it is `running`. An older
+    /// instance still open during an update must not vouch for a build that
+    /// never started.
+    pub fn confirm_version_healthy(&self, running: &Version) -> Result<(), SlotError> {
+        self.confirm_where(|pending| same_release(pending, running))
+    }
+
+    fn confirm_where(&self, vouches: impl Fn(&Version) -> bool) -> Result<(), SlotError> {
+        if !self.state_path().exists() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
         let mut state = self.state()?;
-        if state.pending.take().is_some() {
+        if state.pending.as_ref().is_some_and(|p| vouches(&p.version)) {
+            state.pending = None;
             self.write_state(&state)?;
         }
         Ok(())
@@ -280,20 +340,123 @@ impl Slots {
             return Ok(Startup::Normal);
         };
         let previous = self.previous_path();
-        if !previous.exists() {
-            return Err(SlotError::NothingToRollBackTo(previous));
-        }
         let rejected = self.rejected_path();
-        let _ = remove_path(&rejected);
-        self.replace_target(&previous, &rejected)?;
+        let restored = if previous.exists() {
+            let _ = remove_path(&rejected);
+            self.replace_target(&previous, &rejected)?;
+            true
+        } else {
+            // `.rejected` means an earlier rollback swapped the builds and
+            // stopped before recording it. Otherwise there is nothing to
+            // restore, which must be recorded once rather than fail forever.
+            rejected.exists()
+        };
         if !state.blocked.contains(&pending.version) {
             state.blocked.push(pending.version.clone());
         }
         self.write_state(&state)?;
         let _ = remove_path(&rejected);
-        Ok(Startup::RolledBack {
-            bad: pending.version,
-            restored: pending.previous_version,
+        Ok(if restored {
+            Startup::RolledBack {
+                bad: pending.version,
+                restored: pending.previous_version,
+            }
+        } else {
+            Startup::RollbackUnavailable {
+                bad: pending.version,
+                previous: pending.previous_version,
+            }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(minor: u64) -> Version {
+        Version::new(1, minor, 0)
+    }
+
+    /// An installed `app` updated from 1.0.0 to 1.1.0 and started once.
+    fn updated() -> (tempfile::TempDir, Slots) {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = Slots::new(dir.path().join("app"));
+        fs::write(slots.executable(), "old").unwrap();
+        fs::write(slots.staging_path(), "new").unwrap();
+        slots.swap_in(&slots.staging_path(), &v(1), &v(0)).unwrap();
+        slots.on_startup().unwrap();
+        (dir, slots)
+    }
+
+    fn rolled_back() -> Startup {
+        Startup::RolledBack {
+            bad: v(1),
+            restored: v(0),
+        }
+    }
+
+    #[test]
+    fn only_the_new_version_can_confirm_it() {
+        let (_dir, slots) = updated();
+        slots.confirm_version_healthy(&v(0)).unwrap();
+        assert!(slots.state().unwrap().pending.is_some(), "old instance");
+        slots.confirm_version_healthy(&v(1)).unwrap();
+        assert!(slots.state().unwrap().pending.is_none());
+    }
+
+    #[test]
+    fn a_rollback_interrupted_between_renames_finishes_and_blocks() {
+        let (_dir, slots) = updated();
+        fs::rename(slots.executable(), slots.rejected_path()).unwrap();
+        assert_eq!(slots.on_startup().unwrap(), Startup::Normal);
+        assert_eq!(fs::read_to_string(slots.executable()).unwrap(), "old");
+        assert_eq!(slots.state().unwrap().blocked, [v(1)]);
+    }
+
+    #[test]
+    fn a_rollback_interrupted_before_recording_is_recorded_once() {
+        let (_dir, slots) = updated();
+        fs::rename(slots.executable(), slots.rejected_path()).unwrap();
+        fs::rename(slots.previous_path(), slots.executable()).unwrap();
+        assert_eq!(slots.on_startup().unwrap(), rolled_back());
+        assert_eq!(slots.state().unwrap().blocked, [v(1)]);
+        assert_eq!(slots.on_startup().unwrap(), Startup::Normal);
+    }
+
+    #[test]
+    fn a_missing_previous_build_is_reported_once() {
+        let (_dir, slots) = updated();
+        fs::remove_file(slots.previous_path()).unwrap();
+        assert!(matches!(
+            slots.on_startup().unwrap(),
+            Startup::RollbackUnavailable { .. }
+        ));
+        assert_eq!(slots.on_startup().unwrap(), Startup::Normal);
+    }
+
+    #[test]
+    fn an_app_that_never_updated_gets_no_extra_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = Slots::new(dir.path().join("app"));
+        fs::write(slots.executable(), "v1").unwrap();
+        assert_eq!(slots.on_startup().unwrap(), Startup::Normal);
+        slots.confirm_version_healthy(&v(0)).unwrap();
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn swap_preserves_installed_build_when_lock_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots = Slots::new(dir.path().join("app"));
+        fs::write(slots.executable(), "old").unwrap();
+        fs::write(slots.staging_path(), "new").unwrap();
+        fs::create_dir(slots.lock_path()).unwrap();
+
+        let result = slots.swap_in(&slots.staging_path(), &v(1), &v(0));
+        assert!(matches!(result, Err(SlotError::Io { .. })));
+        assert_eq!(fs::read_to_string(slots.executable()).unwrap(), "old");
+        assert_eq!(fs::read_to_string(slots.staging_path()).unwrap(), "new");
+        assert!(!slots.state_path().exists());
     }
 }

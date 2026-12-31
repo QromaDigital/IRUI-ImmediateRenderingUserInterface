@@ -1,11 +1,87 @@
 use crate::GpuError;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use wgpu::{
     Buffer, BufferDescriptor, BufferUsages, Device, Extent3d, PresentMode, Queue, Surface,
     SurfaceCapabilities, SurfaceConfiguration, Texture, TextureDescriptor, TextureDimension,
     TextureFormat, TextureUsages, TextureView, TextureViewDescriptor,
 };
+
+/// Typed presentation-mode preference for [`WgpuRenderer::for_surface_with_options`](crate::gpu::WgpuRenderer::for_surface_with_options).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PresentPreference {
+    /// Strict vsync (always supported). Lowest power and zero tearing.
+    #[default]
+    Fifo,
+    /// Triple-buffered low-latency vsync, falling back to `Fifo` when unsupported.
+    Mailbox,
+    /// Uncapped presentation, falling back to `Fifo` when unsupported.
+    Immediate,
+    /// Prefer `AutoVsync`, falling back to `Fifo`.
+    AutoVsync,
+    /// Prefer `AutoNoVsync`, falling back to `Fifo`.
+    AutoNoVsync,
+}
+
+impl PresentPreference {
+    pub(crate) fn from_env_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "mailbox" => Self::Mailbox,
+            "immediate" => Self::Immediate,
+            "auto_vsync" | "autovsync" => Self::AutoVsync,
+            "auto_no_vsync" | "autonovsync" => Self::AutoNoVsync,
+            _ => Self::Fifo,
+        }
+    }
+
+    pub(crate) fn resolve(self, supported: &[PresentMode]) -> PresentMode {
+        let wanted = match self {
+            Self::Fifo => PresentMode::Fifo,
+            Self::Mailbox => PresentMode::Mailbox,
+            Self::Immediate => PresentMode::Immediate,
+            Self::AutoVsync => PresentMode::AutoVsync,
+            Self::AutoNoVsync => PresentMode::AutoNoVsync,
+        };
+        if supported.contains(&wanted) {
+            wanted
+        } else {
+            PresentMode::Fifo
+        }
+    }
+}
+
+/// Surface creation options for [`WgpuRenderer::for_surface_with_options`](crate::gpu::WgpuRenderer::for_surface_with_options).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceOptions {
+    /// Requested presentation mode (falls back to `Fifo` if unsupported).
+    pub present_mode: PresentPreference,
+    /// Maximum number of frames queued for presentation (clamped to at least 1).
+    pub desired_maximum_frame_latency: u32,
+}
+
+impl Default for SurfaceOptions {
+    fn default() -> Self {
+        Self {
+            present_mode: PresentPreference::Fifo,
+            desired_maximum_frame_latency: 2,
+        }
+    }
+}
+
+/// Outcome of presenting one frame to a window surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PresentOutcome {
+    /// Frame was rendered and presented normally.
+    Presented,
+    /// Frame was rendered and presented, and the surface was reconfigured for future frames.
+    PresentedAndReconfigured,
+    /// Surface was lost or outdated and reconfigured; caller should redraw.
+    Reconfigured,
+    /// Surface could not provide a texture (timeout, occluded, etc.).
+    Skipped,
+}
 
 pub(crate) fn tex2d(
     dev: &Device,
@@ -189,6 +265,26 @@ pub(crate) fn rgba8(
     })
 }
 
+pub(crate) fn open_device_tracked(
+    adapter: &wgpu::Adapter,
+    label: &str,
+    ts: bool,
+) -> Result<(Device, Queue, String, Arc<AtomicBool>), GpuError> {
+    let feats = if ts {
+        adapter.features() & wgpu::Features::TIMESTAMP_QUERY
+    } else {
+        wgpu::Features::empty()
+    };
+    let (dev, q) = request_device(adapter, label, feats)?;
+    let lost = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&lost);
+    dev.set_device_lost_callback(move |_reason, _msg| {
+        flag.store(true, Ordering::Release);
+    });
+    Ok((dev, q, adapter.get_info().name, lost))
+}
+
+#[cfg(test)]
 pub(crate) fn surface_config(
     caps: &SurfaceCapabilities,
     format: TextureFormat,
@@ -196,13 +292,31 @@ pub(crate) fn surface_config(
     height: u32,
     requested_mode: Option<&str>,
 ) -> SurfaceConfiguration {
-    let present_mode = if requested_mode == Some("mailbox")
-        && caps.present_modes.contains(&PresentMode::Mailbox)
-    {
-        PresentMode::Mailbox
+    let pref = if requested_mode == Some("mailbox") {
+        PresentPreference::Mailbox
     } else {
-        PresentMode::Fifo
+        PresentPreference::Fifo
     };
+    surface_config_with_options(
+        caps,
+        format,
+        width,
+        height,
+        SurfaceOptions {
+            present_mode: pref,
+            ..SurfaceOptions::default()
+        },
+    )
+}
+
+pub(crate) fn surface_config_with_options(
+    caps: &SurfaceCapabilities,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    options: SurfaceOptions,
+) -> SurfaceConfiguration {
+    let present_mode = options.present_mode.resolve(&caps.present_modes);
     SurfaceConfiguration {
         usage: TextureUsages::RENDER_ATTACHMENT,
         format,
@@ -214,11 +328,37 @@ pub(crate) fn surface_config(
             .first()
             .unwrap_or(&wgpu::CompositeAlphaMode::Auto),
         view_formats: vec![],
-        desired_maximum_frame_latency: 2,
+        desired_maximum_frame_latency: options.desired_maximum_frame_latency.max(1),
         color_space: wgpu::SurfaceColorSpace::Auto,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_surface_with_options(
+    inst: &wgpu::Instance,
+    surface: &Surface<'static>,
+    label: &str,
+    ts: bool,
+    width: u32,
+    height: u32,
+    options: SurfaceOptions,
+    pick: impl FnOnce(&[TextureFormat]) -> Option<TextureFormat>,
+) -> Result<(Device, Queue, SurfaceConfiguration, String, Arc<AtomicBool>), GpuError> {
+    let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        compatible_surface: Some(surface),
+        ..Default::default()
+    }))
+    .map_err(|error| GpuError::RequestAdapter(Box::new(error)))?;
+    let caps = surface.get_capabilities(&adapter);
+    let fmt = pick(&caps.formats).ok_or(GpuError::NoSurfaceFormat)?;
+    let (dev, q, name, lost) = open_device_tracked(&adapter, label, ts)?;
+    let cfg = surface_config_with_options(&caps, fmt, width, height, options);
+    surface.configure(&dev, &cfg);
+    Ok((dev, q, cfg, name, lost))
+}
+
+#[allow(dead_code)]
 pub(crate) fn request_surface(
     inst: &wgpu::Instance,
     surface: &Surface<'static>,
@@ -228,41 +368,58 @@ pub(crate) fn request_surface(
     height: u32,
     pick: impl FnOnce(&[TextureFormat]) -> Option<TextureFormat>,
 ) -> Result<(Device, Queue, SurfaceConfiguration, String), GpuError> {
-    let adapter = pollster::block_on(inst.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: Some(surface),
-        ..Default::default()
-    }))
-    .map_err(|error| GpuError::RequestAdapter(Box::new(error)))?;
-    let caps = surface.get_capabilities(&adapter);
-    let fmt = pick(&caps.formats).ok_or(GpuError::NoSurfaceFormat)?;
-    let (dev, q, name) = open_device(&adapter, label, ts)?;
-    let requested_mode = std::env::var("IRUI_PRESENT_MODE").ok();
-    let cfg = surface_config(&caps, fmt, width, height, requested_mode.as_deref());
-    surface.configure(&dev, &cfg);
+    let pref = std::env::var("IRUI_PRESENT_MODE")
+        .map(|s| PresentPreference::from_env_str(&s))
+        .unwrap_or_default();
+    let (dev, q, cfg, name, _lost) = request_surface_with_options(
+        inst,
+        surface,
+        label,
+        ts,
+        width,
+        height,
+        SurfaceOptions {
+            present_mode: pref,
+            ..SurfaceOptions::default()
+        },
+        pick,
+    )?;
     Ok((dev, q, cfg, name))
 }
 
-pub(crate) fn present_surface(
+pub(crate) fn present_surface_checked(
     surface: &Surface<'static>,
     dev: &Device,
     q: &Queue,
     cfg: Option<&SurfaceConfiguration>,
     draw: impl FnOnce(&TextureView),
-) {
+) -> PresentOutcome {
     match surface.get_current_texture() {
-        wgpu::CurrentSurfaceTexture::Success(frame)
-        | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+        wgpu::CurrentSurfaceTexture::Success(frame) => {
             let view = tex_view(&frame.texture);
             draw(&view);
             drop(view);
             q.present(frame);
+            PresentOutcome::Presented
+        }
+        wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
+            let view = tex_view(&frame.texture);
+            draw(&view);
+            drop(view);
+            q.present(frame);
+            if let Some(c) = cfg {
+                surface.configure(dev, c);
+                return PresentOutcome::PresentedAndReconfigured;
+            }
+            PresentOutcome::Presented
         }
         wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
             if let Some(c) = cfg {
                 surface.configure(dev, c);
+                return PresentOutcome::Reconfigured;
             }
+            PresentOutcome::Skipped
         }
-        _ => {}
+        _ => PresentOutcome::Skipped,
     }
 }

@@ -29,6 +29,219 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Interaction returned by [`Ui::tree_item`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeItemEvent {
+    /// No interaction this frame.
+    None,
+    /// User toggled the expand/collapse chevron.
+    Toggled,
+    /// User selected the row label.
+    Selected,
+}
+
+/// Entry rendered by [`Ui::rich_menu`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RichMenuEntry<'a> {
+    /// Clickable command item with optional shortcut hint, checkmark, and disabled flag.
+    Item {
+        /// Display label.
+        label: &'a str,
+        /// Optional shortcut hint (e.g. `"Ctrl+S"`).
+        shortcut: Option<&'a str>,
+        /// Optional check state (`Some(true)` shows `[x]`, `Some(false)` shows `[ ]`).
+        checked: Option<bool>,
+        /// When true, renders muted and ignores clicks.
+        disabled: bool,
+    },
+    /// Visual divider between menu sections.
+    Separator,
+}
+
+/// An entry in [`Ui::command_palette_grouped`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandEntry<'a> {
+    /// Stable command identifier returned when selected.
+    pub id: &'a str,
+    /// Optional section heading (e.g. `"File"`, `"View"`).
+    pub group: &'a str,
+    /// Human-readable command label.
+    pub label: &'a str,
+    /// Optional shortcut hint (e.g. `"Ctrl+S"`).
+    pub shortcut: Option<&'a str>,
+    /// Whether this command was recently executed (sorted to the top).
+    pub recent: bool,
+}
+
+impl<'a> CommandEntry<'a> {
+    /// Create a grouped command palette entry.
+    pub const fn new(
+        id: &'a str,
+        group: &'a str,
+        label: &'a str,
+        shortcut: Option<&'a str>,
+        recent: bool,
+    ) -> Self {
+        Self {
+            id,
+            group,
+            label,
+            shortcut,
+            recent,
+        }
+    }
+}
+
+/// Preferred placement for [`Ui::tooltip_placed`]. Flips to the opposite side
+/// when the tooltip would clip outside the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooltipPlacement {
+    /// Above the anchor widget.
+    Top,
+    /// Below the anchor widget.
+    Bottom,
+    /// To the left of the anchor widget.
+    Left,
+    /// To the right of the anchor widget.
+    Right,
+}
+
+impl TooltipPlacement {
+    /// Compute the top-left position for a tooltip of size `tip` anchored to
+    /// `anchor` within `viewport`, flipping to the opposite edge if needed.
+    pub fn position_for(self, anchor: Rect, tip: Size, viewport: Size, gap: f32) -> Point {
+        let place = match self {
+            Self::Top if anchor.y - tip.h - gap < 0.0 => Self::Bottom,
+            Self::Bottom if anchor.y + anchor.h + tip.h + gap > viewport.h => Self::Top,
+            Self::Left if anchor.x - tip.w - gap < 0.0 => Self::Right,
+            Self::Right if anchor.x + anchor.w + tip.w + gap > viewport.w => Self::Left,
+            other => other,
+        };
+        let (x, y) = match place {
+            Self::Top => (anchor.x + (anchor.w - tip.w) * 0.5, anchor.y - tip.h - gap),
+            Self::Bottom => (
+                anchor.x + (anchor.w - tip.w) * 0.5,
+                anchor.y + anchor.h + gap,
+            ),
+            Self::Left => (anchor.x - tip.w - gap, anchor.y + (anchor.h - tip.h) * 0.5),
+            Self::Right => (
+                anchor.x + anchor.w + gap,
+                anchor.y + (anchor.h - tip.h) * 0.5,
+            ),
+        };
+        Point::new(
+            x.clamp(0.0, (viewport.w - tip.w).max(0.0)),
+            y.clamp(0.0, (viewport.h - tip.h).max(0.0)),
+        )
+    }
+}
+
+/// Character class filter for [`Ui::validated_text_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputFilter {
+    /// Allow all characters.
+    Any,
+    /// Allow only ASCII digits (`'0'..='9'`).
+    Digits,
+    /// Allow ASCII letters and digits.
+    AsciiAlphanumeric,
+    /// Allow ASCII letters, digits, `'_'`, `'-'`, and `'.'`.
+    Identifier,
+}
+
+impl InputFilter {
+    /// Return `true` if `ch` is permitted by this filter.
+    pub fn allows(self, ch: char) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Digits => ch.is_ascii_digit(),
+            Self::AsciiAlphanumeric => ch.is_ascii_alphanumeric(),
+            Self::Identifier => ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'),
+        }
+    }
+
+    /// Filter `raw` to characters allowed by this filter, truncated to
+    /// `max_chars` Unicode scalar values if provided.
+    pub fn sanitize(self, raw: &str, max_chars: Option<usize>) -> String {
+        let iter = raw.chars().filter(|&c| self.allows(c));
+        match max_chars {
+            Some(limit) => iter.take(limit).collect(),
+            None => iter.collect(),
+        }
+    }
+}
+
+/// Interaction returned by [`Ui::split_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitButtonEvent {
+    /// No button was clicked this frame.
+    None,
+    /// Primary action segment was clicked.
+    Primary,
+    /// Dropdown option at the given index was clicked.
+    Option(usize),
+}
+
+/// Edge from which [`Ui::drawer`] slides into the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetEdge {
+    /// Side sheet anchored to the left edge.
+    Left,
+    /// Side sheet anchored to the right edge.
+    Right,
+    /// Bottom sheet anchored to the bottom edge.
+    Bottom,
+}
+
+/// An entry in [`Ui::navigation_rail`] or [`Ui::bottom_nav`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavItem<'a> {
+    /// Short icon or glyph text displayed above or before the label.
+    pub icon: &'a str,
+    /// Accessible destination label.
+    pub label: &'a str,
+}
+
+impl<'a> NavItem<'a> {
+    /// Create a navigation destination item.
+    pub const fn new(icon: &'a str, label: &'a str) -> Self {
+        Self { icon, label }
+    }
+}
+
+/// Corner anchor for [`Ui::fab`] (floating action button).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FabCorner {
+    /// Bottom-right corner of the viewport.
+    BottomRight,
+    /// Bottom-left corner of the viewport.
+    BottomLeft,
+}
+
+/// Visual severity level for [`Ui::toast_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastLevel {
+    /// Neutral informational notice.
+    Info,
+    /// Positive completion notice.
+    Success,
+    /// Caution notice.
+    Warning,
+    /// Error or failure notice.
+    Error,
+}
+
+/// Outcome returned by [`Ui::toast_with_progress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastResponse {
+    /// User did not interact with the toast this frame.
+    None,
+    /// User clicked the optional action button (e.g. `"Undo"`).
+    Action,
+    /// User clicked dismiss.
+    Dismissed,
+}
+
 impl ScrollAreaState {
     /// Maximum horizontal scroll offset based on last measured sizes.
     pub fn max_offset_x(&self) -> f32 {
@@ -64,17 +277,20 @@ pub(crate) struct WidgetState {
     pub(crate) number_buffers: FastMap<NodeId, String>,
     /// Drag start (pointer x, value) for `drag_value`, keyed by widget id.
     pub(crate) drag_values: FastMap<NodeId, (f32, f64)>,
-    /// Floating subtrees built this frame: arena index and requested origin.
-    pub(crate) floating: Vec<(usize, Point)>,
-    /// Where last frame's floating subtrees ended up; clicks inside them
-    /// don't reach the widgets below.
-    pub(crate) prev_floating: Vec<Rect>,
+    /// Floating subtrees built this frame: arena index, requested origin and
+    /// whether clicks pass through (tooltips and drag ghosts).
+    pub(crate) floating: Vec<(usize, Point, bool)>,
+    /// Where last frame's floating subtrees ended up, bottom first; a click
+    /// inside one doesn't reach the widgets below it.
+    pub(crate) prev_floating: Vec<(NodeId, Rect)>,
     /// Active clip bounds from enclosing `scroll_area` containers so clipped-out
     /// children cannot receive hover or clicks outside their viewport.
     clip_stack: Vec<Rect>,
     /// Tab-focusable widgets that do not steal text-input focus when clicked.
     pub(crate) passive_focusables: Vec<NodeId>,
-    floating_depth: u32,
+    pub(crate) suppress_autofocus: bool,
+    /// The floating subtrees being built, outermost first.
+    floating_layers: Vec<NodeId>,
     pub(super) previous_modal: Option<NodeId>,
     pub(super) modal: Option<NodeId>,
     pub(super) modal_focus: Option<std::ops::Range<usize>>,
@@ -82,6 +298,17 @@ pub(crate) struct WidgetState {
     pub(crate) prev_mouse_down: bool,
     pub(crate) context_menu: Option<ContextMenuState>,
     close_popup: bool,
+}
+
+impl WidgetState {
+    pub(super) fn input_scope_depths(&self) -> (usize, usize) {
+        (self.clip_stack.len(), self.floating_layers.len())
+    }
+
+    pub(super) fn restore_input_scopes(&mut self, (clips, layers): (usize, usize)) {
+        self.clip_stack.truncate(clips);
+        self.floating_layers.truncate(layers);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -112,9 +339,9 @@ const CTX_MENU_KEY: u64 = 0x4354_584d_454e;
 const VALUE_KEY: u64 = 0x4e55_4d5f_5641;
 const GHOST_KEY: u64 = 0x4748_4f53_5400;
 
-struct ChevronIcon {
-    down: bool,
-    color: Color,
+pub(super) struct ChevronIcon {
+    pub(super) down: bool,
+    pub(super) color: Color,
 }
 
 impl CustomWidget for ChevronIcon {
@@ -208,6 +435,32 @@ impl CustomWidget for SpinnerIcon {
 }
 
 /// Moving segment for [`Ui::progress_indeterminate`].
+/// Visual style variant for [`Ui::button_variant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ButtonVariant {
+    /// Filled accent button for the primary action.
+    #[default]
+    Primary,
+    /// Raised surface with border for secondary actions.
+    Secondary,
+    /// Transparent background until hovered for subtle actions.
+    Ghost,
+    /// Destructive action button tinted with the theme's danger color.
+    Danger,
+}
+
+/// Three-state value for [`Ui::tri_checkbox`] (e.g. a "select all" control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckState {
+    /// Nothing selected.
+    #[default]
+    Unchecked,
+    /// Everything selected.
+    Checked,
+    /// Some (not all) items selected.
+    Indeterminate,
+}
+
 struct IndeterminateBar {
     phase: f32,
     fill: Color,
@@ -256,6 +509,45 @@ pub fn required_error(value: &str) -> Option<&'static str> {
         Some("This field is required")
     } else {
         None
+    }
+}
+
+/// The next entry after `at` (wrapping around) whose label starts with
+/// `typed`, case-insensitively.
+fn typeahead_target(typed: &str, labels: &[impl AsRef<str>], at: usize) -> Option<usize> {
+    let needle = typed.trim();
+    if needle.is_empty() || labels.is_empty() {
+        return None;
+    }
+    let needle = needle.to_lowercase();
+    let n = labels.len();
+    (1..=n).find_map(|offset| {
+        let i = (at + offset) % n;
+        labels[i]
+            .as_ref()
+            .to_lowercase()
+            .starts_with(&needle)
+            .then_some(i)
+    })
+}
+
+const MENU_COUNT_KEY: u64 = 0x6d65_6e75_636e_7431;
+const MENU_ITEM_KEY: u64 = 0x6d65_6e75_6974_6d31;
+
+/// The entry an arrow, Home or End key moves to from `at` among `count`.
+/// `across` uses Left and Right and wraps round; otherwise Up and Down stop
+/// at the ends.
+fn arrow_target(key: Option<KeyAction>, at: usize, count: usize, across: bool) -> Option<usize> {
+    let last = count.checked_sub(1)?;
+    let at = at.min(last);
+    match (key?, across) {
+        (KeyAction::Left, true) => Some(if at == 0 { last } else { at - 1 }),
+        (KeyAction::Right, true) => Some(if at == last { 0 } else { at + 1 }),
+        (KeyAction::Up, false) => Some(at.saturating_sub(1)),
+        (KeyAction::Down, false) => Some((at + 1).min(last)),
+        (KeyAction::Home, _) => Some(0),
+        (KeyAction::End, _) => Some(last),
+        _ => None,
     }
 }
 
@@ -323,16 +615,27 @@ impl<M> Ui<'_, M> {
     }
 
     pub(super) fn occluded(&self, p: Point) -> bool {
+        // Only layers painted above the one being built can cover it. A layer
+        // that is new this frame is on top of everything.
+        let above = self.ext.floating_layers.last().map_or(0, |layer| {
+            let at = self
+                .ext
+                .prev_floating
+                .iter()
+                .position(|(id, _)| id == layer);
+            at.map_or(self.ext.prev_floating.len(), |i| i + 1)
+        });
         self.blocked_by_modal()
-            || (self.ext.floating_depth == 0
-                && self.ext.prev_floating.iter().any(|r| r.contains(p)))
+            || self.ext.prev_floating[above..]
+                .iter()
+                .any(|(_, r)| r.contains(p))
     }
 
-    fn mem(&self, id: NodeId) -> u64 {
+    pub(super) fn mem(&self, id: NodeId) -> u64 {
         self.ext.mem.get(&id).copied().unwrap_or(0)
     }
 
-    fn set_mem(&mut self, id: NodeId, v: u64) {
+    pub(super) fn set_mem(&mut self, id: NodeId, v: u64) {
         self.ext.mem.insert(id, v);
     }
 
@@ -356,7 +659,10 @@ impl<M> Ui<'_, M> {
     pub(super) fn key_activated(&mut self, id: NodeId) -> bool {
         let target = self.focus_target == Some(id);
         let focused = self.focus_register_passive(id);
-        target && focused && matches!(self.input.key, Some(KeyAction::Enter | KeyAction::Space))
+        target
+            && focused
+            && !self.input.key_repeat
+            && matches!(self.input.key, Some(KeyAction::Enter | KeyAction::Space))
     }
 
     /// A smooth, pixel-level scrollable container for arbitrary content.
@@ -695,11 +1001,11 @@ impl<M> Ui<'_, M> {
         let mut node = Node::new(id, Kind::Container);
         node.style = self.styles.intern(resolved);
         let idx = self.arena.alloc(node);
-        self.ext.floating.push((idx, pos));
+        self.ext.floating.push((idx, pos, false));
         self.push_frame(idx);
-        self.ext.floating_depth += 1;
+        self.ext.floating_layers.push(id);
         f(self);
-        self.ext.floating_depth -= 1;
+        self.ext.floating_layers.pop();
         self.stack.pop();
         id
     }
@@ -740,9 +1046,11 @@ impl<M> Ui<'_, M> {
             .shadow(Shadow::soft())
             .padding(Edges::symmetric(8.0, 4.0));
         let at = Point::new(r.x, r.bottom() + t.space_sm);
+        let layer = self.ext.floating.len();
         self.floating_keyed(mix_u64(id, TIP_KEY), at, style, |ui| {
             ui.label_styled(text, Style::default().font_size(t.font_size_sm));
         });
+        self.ext.floating[layer].2 = true;
     }
 
     /// Show `text` in a tooltip while the pointer rests on the widget made
@@ -858,7 +1166,8 @@ impl<M> Ui<'_, M> {
     pub fn radio_enabled(&mut self, text: impl AsRef<str>, selected: bool, enabled: bool) -> bool {
         let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Checkbox);
-        let hit = enabled && self.activated(id);
+        // Registers the Tab stop too, so only while enabled.
+        let hit = enabled && (self.activated(id) | self.key_activated(id));
         let mut s = Style::default().radius(9.0);
         if !enabled {
             s = s
@@ -867,6 +1176,9 @@ impl<M> Ui<'_, M> {
         }
         let idx = self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, selected);
         self.arena.get_mut(idx).set_disabled(!enabled);
+        if enabled && *self.focus == Some(id) {
+            self.focused_control = Some(idx);
+        }
         hit
     }
 
@@ -956,7 +1268,7 @@ impl<M> Ui<'_, M> {
         });
         self.set_access(
             id,
-            AccessRole::Button,
+            AccessRole::Switch,
             format!("{text}: {}", if state { "on" } else { "off" }),
         );
         hit
@@ -978,7 +1290,28 @@ impl<M> Ui<'_, M> {
         enabled: bool,
     ) -> bool {
         let t = self.ext.theme;
+        let bar_id = self.node_id_peek(Kind::Container);
         let mut changed = false;
+        // With a tab focused, the arrows, Home and End move along the bar.
+        // The tabs' node ids come from the last frame.
+        let tab_id = |i: usize| mix_u64(bar_id, i as u64);
+        let count = labels.len();
+        let focused_tab = (enabled && self.focus_target.is_some())
+            .then(|| (0..count).find(|&i| self.focus_target == Some(self.mem(tab_id(i)))))
+            .flatten();
+        if let Some(at) = focused_tab {
+            if let Some(to) = arrow_target(self.input.key, at, count, true)
+                .or_else(|| typeahead_target(&self.input.text, labels, at))
+            {
+                changed = *selected != to;
+                *selected = to;
+                let id = self.mem(tab_id(to));
+                if id != 0 {
+                    self.focus_target = Some(id);
+                    *self.focus = Some(id);
+                }
+            }
+        }
         let bar = Style::default()
             .row()
             .gap(2.0)
@@ -1001,6 +1334,11 @@ impl<M> Ui<'_, M> {
                 {
                     *selected = i;
                     changed = true;
+                }
+                if let Some(id) = ui.last_node_id() {
+                    ui.set_mem(tab_id(i), id);
+                    ui.set_access(id, AccessRole::Tab, label.as_ref());
+                    ui.set_access_selected(id, i == *selected);
                 }
             }
         });
@@ -1027,6 +1365,7 @@ impl<M> Ui<'_, M> {
         if self.activated(id) | self.key_activated(id) {
             open = !open;
         }
+        let open = self.requested_expansion(id).unwrap_or(open);
         self.set_mem(id, if open { 2 } else { 1 });
         let header = Style::default()
             .row()
@@ -1053,6 +1392,7 @@ impl<M> Ui<'_, M> {
             AccessRole::Button,
             format!("{title} ({})", if open { "expanded" } else { "collapsed" }),
         );
+        self.set_access_expanded(id, open);
         if open {
             self.next_key = Some(mix_u64(id, BODY_KEY));
             let body = Style::default().gap(t.space_md).padding(Edges {
@@ -1067,7 +1407,7 @@ impl<M> Ui<'_, M> {
     /// Shared logic for widgets that open a popup under a trigger.
     /// Returns whether it is open after handling clicks on the trigger and
     /// clicks outside the popup.
-    fn popup_state(&mut self, id: NodeId) -> bool {
+    pub(super) fn popup_state(&mut self, id: NodeId) -> bool {
         // The popup's node id, saved when it was last built.
         let popup = self.mem(mix_u64(id, POPUP_KEY));
         let mut open = self.mem(id) == 1;
@@ -1080,8 +1420,20 @@ impl<M> Ui<'_, M> {
         {
             open = false;
         }
+        let open = self.requested_expansion(id).unwrap_or(open);
         self.set_mem(id, open as u64);
         open
+    }
+
+    fn requested_expansion(&self, id: NodeId) -> Option<bool> {
+        match self.input.access_value {
+            Some((target, AccessValue::Expanded(open)))
+                if target == id && !self.blocked_by_modal() =>
+            {
+                Some(open)
+            }
+            _ => None,
+        }
     }
 
     fn popup_style(&self) -> Style {
@@ -1095,7 +1447,7 @@ impl<M> Ui<'_, M> {
             .gap(2.0)
     }
 
-    fn item_style(&self, highlighted: bool) -> Style {
+    pub(super) fn item_style(&self, highlighted: bool) -> Style {
         let t = self.ext.theme;
         let s = Style::default()
             .padding(Edges::symmetric(10.0, 6.0))
@@ -1108,7 +1460,7 @@ impl<M> Ui<'_, M> {
         }
     }
 
-    fn popup_below(
+    pub(super) fn popup_below(
         &mut self,
         id: NodeId,
         open: &mut bool,
@@ -1154,6 +1506,17 @@ impl<M> Ui<'_, M> {
             self.set_mem(id, 0);
             open = false;
         }
+        let mut changed = false;
+        // As in a native drop-down, the arrows change the choice while the
+        // field has focus, open or closed.
+        if enabled && self.focus_target == Some(id) && !self.blocked_by_modal() {
+            if let Some(to) = arrow_target(self.input.key, *selected, options.len(), false)
+                .or_else(|| typeahead_target(&self.input.text, options, *selected))
+            {
+                changed = *selected != to;
+                *selected = to;
+            }
+        }
         let current = options.get(*selected).map_or("", AsRef::as_ref);
         let trigger = Style::default()
             .row()
@@ -1192,14 +1555,14 @@ impl<M> Ui<'_, M> {
                 Style::default(),
             );
         });
-        self.set_access(id, AccessRole::Button, current);
-        let mut changed = false;
+        self.set_access(id, AccessRole::ComboBox, current);
+        self.set_access_expanded(id, open);
         self.popup_below(id, &mut open, 0.0, |ui, open| {
             for (i, opt) in options.iter().enumerate() {
                 ui.key(i as u64);
                 let s = ui.item_style(i == *selected);
                 if ui.add(Button::new(opt.as_ref()).style(s)).clicked() {
-                    changed = *selected != i;
+                    changed |= *selected != i;
                     *selected = i;
                     *open = false;
                 }
@@ -1230,11 +1593,49 @@ impl<M> Ui<'_, M> {
                 Color::TRANSPARENT
             });
         self.container(trigger, |ui| ui.label(text));
-        self.set_access(id, AccessRole::Button, text);
+        self.set_access(id, AccessRole::Menu, text);
+        self.set_access_expanded(id, open);
+        // Arrow/Home/End move focus across the enabled items recorded last frame.
+        if open && !self.blocked_by_modal() {
+            let count = self.mem(mix_u64(id, MENU_COUNT_KEY)) as usize;
+            if count > 0 {
+                let cur = (0..count).find(|&i| {
+                    self.focus_target == Some(self.mem(mix_u64(id, MENU_ITEM_KEY ^ i as u64)))
+                });
+                let target_idx = match (cur, self.input.key) {
+                    (Some(at), k) => arrow_target(k, at, count, false),
+                    (None, Some(KeyAction::Down | KeyAction::Home))
+                        if self.focus_target.is_none() || self.focus_target == Some(id) =>
+                    {
+                        Some(0)
+                    }
+                    (None, Some(KeyAction::Up | KeyAction::End))
+                        if self.focus_target.is_none() || self.focus_target == Some(id) =>
+                    {
+                        Some(count - 1)
+                    }
+                    _ => None,
+                };
+                if let Some(to) = target_idx {
+                    let item_id = self.mem(mix_u64(id, MENU_ITEM_KEY ^ to as u64));
+                    if item_id != 0 {
+                        self.focus_target = Some(item_id);
+                        *self.focus = Some(item_id);
+                    }
+                }
+            }
+        }
         self.popup_below(id, &mut open, 160.0, |ui, open| {
             let outer = ui.ext.close_popup;
             ui.ext.close_popup = false;
+            let focus_start = ui.focusables.len();
             f(ui);
+            let count = ui.focusables.len().saturating_sub(focus_start);
+            ui.set_mem(mix_u64(id, MENU_COUNT_KEY), count as u64);
+            for i in 0..count {
+                let item_id = ui.focusables[focus_start + i];
+                ui.set_mem(mix_u64(id, MENU_ITEM_KEY ^ i as u64), item_id);
+            }
             *open &= !ui.ext.close_popup;
             ui.ext.close_popup = outer;
         });
@@ -1260,6 +1661,9 @@ impl<M> Ui<'_, M> {
         let hit = self
             .add(Button::new(text.as_ref()).style(s).enabled(enabled))
             .clicked();
+        if let Some(mid) = self.last_node_id() {
+            self.set_access(mid, AccessRole::MenuItem, text.as_ref());
+        }
         if hit {
             self.ext.close_popup = true;
         }
@@ -1345,7 +1749,9 @@ impl<M> Ui<'_, M> {
                 .bg(t.accent.with_alpha(70))
                 .border(t.accent);
             let at = Point::new(m.x - d.grab.x, m.y - d.grab.y);
+            let layer = self.ext.floating.len();
             self.floating_keyed(mix_u64(id, GHOST_KEY), at, ghost, |_| {});
+            self.ext.floating[layer].2 = true;
         }
         dragging
     }
@@ -1671,6 +2077,2235 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// Render a single indented tree row with an optional disclosure toggle
+    /// (`has_children`) and selection highlight.
+    #[track_caller]
+    pub fn tree_item(
+        &mut self,
+        depth: usize,
+        label: &str,
+        expanded: &mut bool,
+        selected: bool,
+        has_children: bool,
+    ) -> TreeItemEvent {
+        let t = self.ext.theme;
+        let indent = (depth.min(8) as f32) * t.space_lg;
+        let mut ev = TreeItemEvent::None;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center)
+                .padding(Edges {
+                    top: 2.0,
+                    right: t.space_sm,
+                    bottom: 2.0,
+                    left: t.space_sm + indent,
+                })
+                .bg(if selected {
+                    t.surface_raised
+                } else {
+                    Color::rgba(0, 0, 0, 0)
+                }),
+            |ui| {
+                if has_children {
+                    let glyph = if *expanded { "v" } else { ">" };
+                    if ui
+                        .add(
+                            Button::new(glyph).style(
+                                Style::default()
+                                    .bg(Color::rgba(0, 0, 0, 0))
+                                    .fg(t.text_muted)
+                                    .padding(Edges::symmetric(4.0, 2.0)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        *expanded = !*expanded;
+                        ev = TreeItemEvent::Toggled;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, format!("Toggle {label}"));
+                    }
+                }
+                if ui
+                    .add(
+                        Button::new(label).style(
+                            Style::default()
+                                .bg(Color::rgba(0, 0, 0, 0))
+                                .fg(if selected { t.accent } else { t.text })
+                                .padding(Edges::symmetric(4.0, 2.0)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    ev = TreeItemEvent::Selected;
+                }
+            },
+        );
+        ev
+    }
+
+    /// Rounded placeholder box shown while an image is loading or unavailable,
+    /// exposing `alt` to accessibility tools.
+    #[track_caller]
+    pub fn image_placeholder(&mut self, width: f32, height: f32, alt: &str, radius: f32) {
+        let t = self.ext.theme;
+        self.container(
+            Style::default()
+                .size(width.max(0.0), height.max(0.0))
+                .bg(t.surface_raised)
+                .border(t.border)
+                .radius(radius.max(0.0))
+                .align(Align::Center)
+                .justify(Justify::Center),
+            |ui| {
+                ui.label_styled(alt, Style::default().fg(t.text_muted));
+            },
+        );
+        if let Some(id) = self.last_node_id() {
+            self.set_access(id, AccessRole::Generic, alt);
+        }
+    }
+
+    /// Snap a scroll `offset` to the nearest multiple of `step`, clamped to
+    /// `0.0..=max_offset`.
+    pub fn snap_scroll_offset(offset: f32, step: f32, max_offset: f32) -> f32 {
+        let max_o = if max_offset.is_finite() {
+            max_offset.max(0.0)
+        } else {
+            0.0
+        };
+        if offset.is_nan() {
+            return 0.0;
+        }
+        if !step.is_finite() || step <= 0.0 || !offset.is_finite() {
+            return offset.clamp(0.0, max_o);
+        }
+        ((offset / step).round() * step).clamp(0.0, max_o)
+    }
+
+    /// A lightweight pull-to-refresh / reload status bar. Shows `label` while
+    /// `refreshing` is true, or a clickable `"Refresh"` button otherwise.
+    /// Returns `true` when the user triggers a refresh.
+    #[track_caller]
+    pub fn refresh_bar(&mut self, refreshing: bool, label: &str) -> bool {
+        let t = self.ext.theme;
+        let mut triggered = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .padding(Edges::symmetric(t.space_md, t.space_sm))
+                .bg(t.surface),
+            |ui| {
+                if refreshing {
+                    ui.label_styled(label, Style::default().fg(t.text_muted));
+                } else if ui
+                    .add(
+                        Button::new("Refresh").style(
+                            Style::default()
+                                .bg(t.surface_raised)
+                                .fg(t.text)
+                                .border(t.border)
+                                .radius(t.radius_sm)
+                                .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    triggered = true;
+                }
+            },
+        );
+        triggered
+    }
+
+    /// Render a vertical menu supporting checkable items, shortcut hints,
+    /// disabled items, and separators. Returns the index of the activated
+    /// entry in `entries`, if any.
+    #[track_caller]
+    pub fn rich_menu(&mut self, entries: &[RichMenuEntry<'_>]) -> Option<usize> {
+        let t = self.ext.theme;
+        let mut clicked = None;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(2.0)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface_raised)
+                .border(t.border_strong)
+                .radius(t.radius_md)
+                .shadow(Shadow::elevated()),
+            |ui| {
+                for (i, entry) in entries.iter().enumerate() {
+                    match entry {
+                        RichMenuEntry::Separator => {
+                            ui.separator();
+                        }
+                        RichMenuEntry::Item {
+                            label,
+                            shortcut,
+                            checked,
+                            disabled,
+                        } => {
+                            let prefix = match checked {
+                                Some(true) => "[x] ",
+                                Some(false) => "[ ] ",
+                                None => "",
+                            };
+                            let text = match shortcut {
+                                Some(sc) => format!("{prefix}{label}  [{sc}]"),
+                                None => format!("{prefix}{label}"),
+                            };
+                            let fg = if *disabled { t.text_muted } else { t.text };
+                            if ui
+                                .add(
+                                    Button::new(text).enabled(!*disabled).style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(fg)
+                                            .radius(t.radius_sm)
+                                            .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                                && !*disabled
+                            {
+                                clicked = Some(i);
+                            }
+                        }
+                    }
+                }
+            },
+        );
+        clicked
+    }
+
+    /// Arrange `count` items into rows of `columns` cells separated by `gap`.
+    #[track_caller]
+    pub fn flow_grid(
+        &mut self,
+        columns: usize,
+        count: usize,
+        gap: f32,
+        mut cell: impl FnMut(&mut Self, usize),
+    ) {
+        let cols = columns.max(1);
+        let mut idx = 0;
+        self.column(
+            Style::default().direction(Direction::Column).gap(gap),
+            |ui| {
+                while idx < count {
+                    let end = (idx + cols).min(count);
+                    ui.row(Style::default().direction(Direction::Row).gap(gap), |ui| {
+                        while idx < end {
+                            cell(ui, idx);
+                            idx += 1;
+                        }
+                    });
+                }
+            },
+        );
+    }
+
+    /// A grouped command palette with case-insensitive filtering, recents
+    /// promoted to the top, and right-aligned shortcut hints. Returns the
+    /// chosen command `id` when clicked.
+    #[track_caller]
+    pub fn command_palette_grouped<'b>(
+        &mut self,
+        query: &mut String,
+        entries: &[CommandEntry<'b>],
+    ) -> Option<&'b str> {
+        let t = self.ext.theme;
+        let q = query.trim().to_ascii_lowercase();
+        let mut matched: Vec<&CommandEntry<'b>> = entries
+            .iter()
+            .filter(|e| {
+                q.is_empty()
+                    || e.label.to_ascii_lowercase().contains(&q)
+                    || e.group.to_ascii_lowercase().contains(&q)
+            })
+            .collect();
+        matched.sort_by_key(|e| (!e.recent, e.group));
+
+        let mut picked: Option<&'b str> = None;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_md))
+                .bg(t.surface_raised)
+                .border(t.border_strong)
+                .radius(t.radius_md)
+                .shadow(Shadow::elevated()),
+            |ui| {
+                ui.text_input(
+                    query,
+                    "Type a command...",
+                    Style::default()
+                        .bg(t.field)
+                        .fg(t.text)
+                        .border(t.border_strong)
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                );
+                let mut last_group: Option<&str> = None;
+                for entry in matched {
+                    let heading = if entry.recent { "Recent" } else { entry.group };
+                    if last_group != Some(heading) && !heading.is_empty() {
+                        ui.label_styled(heading, Style::default().fg(t.text_muted));
+                        last_group = Some(heading);
+                    }
+                    let text = match entry.shortcut {
+                        Some(sc) => format!("{}  [{}]", entry.label, sc),
+                        None => entry.label.to_string(),
+                    };
+                    if ui
+                        .add(
+                            Button::new(text).style(
+                                Style::default()
+                                    .bg(t.surface)
+                                    .fg(t.text)
+                                    .border(t.border)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        picked = Some(entry.id);
+                    }
+                }
+            },
+        );
+        picked
+    }
+
+    /// A clickable hyperlink button styled with the theme's accent color and
+    /// pointer cursor. Returns `true` when activated; the caller decides how
+    /// to open `url`.
+    #[track_caller]
+    pub fn hyperlink(&mut self, label: &str, url: &str) -> bool {
+        let t = self.ext.theme;
+        let style = Style::default()
+            .bg(Color::rgba(0, 0, 0, 0))
+            .fg(t.accent)
+            .padding(Edges::symmetric(2.0, 2.0))
+            .cursor(CursorIcon::Pointer);
+        let clicked = self.add(Button::new(label).style(style)).clicked();
+        if let Some(id) = self.last_node_id() {
+            self.set_access(id, AccessRole::Button, format!("{label} ({url})"));
+        }
+        clicked
+    }
+
+    /// A container whose height is derived from `width / ratio` (clamping
+    /// invalid or non-positive ratios to `1.0`).
+    #[track_caller]
+    pub fn aspect_box(&mut self, width: f32, ratio: f32, style: Style, f: impl FnOnce(&mut Self)) {
+        let safe_ratio = if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            1.0
+        };
+        let safe_width = if width.is_finite() && width > 0.0 {
+            width
+        } else {
+            0.0
+        };
+        self.container(style.size(safe_width, safe_width / safe_ratio), f);
+    }
+
+    /// Place an arbitrary overlay subtree at `pos` on the floating layer.
+    #[track_caller]
+    pub fn positioned_overlay(
+        &mut self,
+        key: u64,
+        pos: Point,
+        style: Style,
+        f: impl FnOnce(&mut Self),
+    ) {
+        self.floating_keyed(key, pos, style, f);
+    }
+
+    /// An anchored popover triggered by a button labeled `trigger`. When
+    /// `*open` is true, renders `f` inside a floating surface below the trigger
+    /// and closes on Escape or clicking the trigger again. Returns `true` while
+    /// open.
+    #[track_caller]
+    pub fn popover(&mut self, open: &mut bool, trigger: &str, f: impl FnOnce(&mut Self)) -> bool {
+        let t = self.ext.theme;
+        if self
+            .add(
+                Button::new(trigger).style(
+                    Style::default()
+                        .bg(if *open { t.accent } else { t.surface_raised })
+                        .fg(if *open { t.on_accent } else { t.text })
+                        .border(if *open { t.accent } else { t.border })
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                ),
+            )
+            .clicked()
+        {
+            *open = !*open;
+        }
+        let anchor_id = self.last_node_id();
+        if *open && self.input.key == Some(KeyAction::Escape) {
+            *open = false;
+        }
+        if *open {
+            let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+            let anchor = anchor_id
+                .and_then(|id| self.prev_rect(id))
+                .unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0));
+            let pos = Point::new(
+                anchor.x.clamp(0.0, (vp.w - 160.0).max(0.0)),
+                (anchor.y + anchor.h + t.space_sm).clamp(0.0, (vp.h - 40.0).max(0.0)),
+            );
+            let key = fnv1a(0x706f_706f_7665, trigger.as_bytes());
+            self.floating_keyed(
+                key,
+                pos,
+                Style::default()
+                    .bg(t.surface_raised)
+                    .border(t.border_strong)
+                    .radius(t.radius_md)
+                    .shadow(Shadow::elevated())
+                    .padding(Edges::all(t.space_md)),
+                f,
+            );
+        }
+        *open
+    }
+
+    /// Show a floating tooltip with automatic edge-flipping `placement` when
+    /// the widget added immediately before this call is hovered OR has keyboard
+    /// focus.
+    #[track_caller]
+    pub fn tooltip_placed(&mut self, text: &str, placement: TooltipPlacement) {
+        let Some(id) = self.last_node_id() else {
+            return;
+        };
+        let Some(anchor) = self.prev_rect(id) else {
+            return;
+        };
+        let hovered = self.input.mouse.is_some_and(|m| anchor.contains(m));
+        let focused = *self.focus == Some(id);
+        if !hovered && !focused {
+            return;
+        }
+        let t = self.ext.theme;
+        let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+        let est = Size::new(
+            (text.chars().count() as f32 * 8.0 + 2.0 * t.space_md).max(40.0),
+            t.font_size + 2.0 * t.space_sm,
+        );
+        let pos = placement.position_for(anchor, est, vp, t.space_sm);
+        let key = fnv1a(0x7469_705f_706c, text.as_bytes()) ^ id;
+        self.floating_keyed(
+            key,
+            pos,
+            Style::default()
+                .bg(t.surface_raised)
+                .border(t.border_strong)
+                .radius(t.radius_sm)
+                .shadow(Shadow::soft())
+                .padding(Edges::symmetric(t.space_md, t.space_sm)),
+            |ui| {
+                ui.label_styled(text, Style::default().fg(t.text));
+            },
+        );
+    }
+
+    /// A text input enforcing a character-class [`InputFilter`], optional
+    /// maximum length (in characters), and an inline validator hook returning
+    /// `Err(message)` when invalid. An existing value stays intact until the
+    /// user edits the field. Returns `true` if `value` changed.
+    #[track_caller]
+    pub fn validated_text_input(
+        &mut self,
+        value: &mut String,
+        placeholder: &str,
+        filter: InputFilter,
+        max_chars: Option<usize>,
+        validate: impl FnOnce(&str) -> Result<(), &'static str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        let conforms = value
+            .chars()
+            .enumerate()
+            .all(|(index, ch)| filter.allows(ch) && max_chars.is_none_or(|limit| index < limit));
+        let error = validate(value)
+            .err()
+            .or((!conforms).then_some("Edit this value to meet the character and length limits"));
+        let border = if error.is_some() {
+            t.danger
+        } else {
+            t.border_strong
+        };
+        let mut next = value.clone();
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm),
+            |ui| {
+                let input_changed = ui.text_input(
+                    &mut next,
+                    placeholder,
+                    Style::default()
+                        .bg(t.field)
+                        .fg(t.text)
+                        .border(border)
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                );
+                if input_changed {
+                    let sanitized = filter.sanitize(&next, max_chars);
+                    if sanitized != *value {
+                        *value = sanitized;
+                        changed = true;
+                    }
+                }
+                if let Some(msg) = error {
+                    ui.label_styled(msg, Style::default().fg(t.danger));
+                }
+            },
+        );
+        changed
+    }
+
+    /// A split button with a primary action and a dropdown toggle showing
+    /// `options` when `*open` is true.
+    #[track_caller]
+    pub fn split_button(
+        &mut self,
+        open: &mut bool,
+        primary: &str,
+        options: &[impl AsRef<str>],
+    ) -> SplitButtonEvent {
+        let t = self.ext.theme;
+        let mut ev = SplitButtonEvent::None;
+        self.column(
+            Style::default().direction(Direction::Column).gap(2.0),
+            |ui| {
+                ui.row(Style::default().direction(Direction::Row).gap(1.0), |ui| {
+                    if ui
+                        .add(
+                            Button::new(primary).style(
+                                Style::default()
+                                    .bg(t.accent)
+                                    .fg(t.on_accent)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        ev = SplitButtonEvent::Primary;
+                        *open = false;
+                    }
+                    if ui
+                        .add(
+                            Button::new("v").style(
+                                Style::default()
+                                    .bg(t.accent)
+                                    .fg(t.on_accent)
+                                    .radius(t.radius_sm)
+                                    .padding(Edges::symmetric(t.space_sm, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        *open = !*open;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, format!("{primary} options"));
+                    }
+                });
+                if *open {
+                    if ui.input.key == Some(KeyAction::Escape) {
+                        *open = false;
+                    } else {
+                        ui.column(
+                            Style::default()
+                                .direction(Direction::Column)
+                                .gap(2.0)
+                                .padding(Edges::all(t.space_sm))
+                                .bg(t.surface_raised)
+                                .border(t.border)
+                                .radius(t.radius_sm)
+                                .shadow(Shadow::soft()),
+                            |ui| {
+                                for (i, opt) in options.iter().enumerate() {
+                                    if ui
+                                        .add(
+                                            Button::new(opt.as_ref()).style(
+                                                Style::default()
+                                                    .bg(t.surface_raised)
+                                                    .fg(t.text)
+                                                    .radius(t.radius_sm)
+                                                    .padding(Edges::symmetric(
+                                                        t.space_md, t.space_sm,
+                                                    )),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        ev = SplitButtonEvent::Option(i);
+                                        *open = false;
+                                    }
+                                }
+                            },
+                        );
+                    }
+                }
+            },
+        );
+        ev
+    }
+
+    /// A compact horizontal group of action buttons. Returns the index of the
+    /// button clicked this frame, if any.
+    #[track_caller]
+    pub fn button_group(&mut self, labels: &[impl AsRef<str>]) -> Option<usize> {
+        let t = self.ext.theme;
+        let mut clicked = None;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(1.0)
+                .padding(Edges::all(1.0))
+                .bg(t.border)
+                .radius(t.radius_sm),
+            |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    if ui
+                        .add(
+                            Button::new(label.as_ref()).style(
+                                Style::default()
+                                    .bg(t.surface_raised)
+                                    .fg(t.text)
+                                    .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                            ),
+                        )
+                        .clicked()
+                    {
+                        clicked = Some(i);
+                    }
+                }
+            },
+        );
+        clicked
+    }
+
+    /// A drawer / side sheet / bottom sheet anchored to `edge` over a dimmed
+    /// scrim. Renders while `*open` is true; pressing Escape or clicking its
+    /// close button sets `*open = false` and returns `true`.
+    #[track_caller]
+    pub fn drawer(
+        &mut self,
+        open: &mut bool,
+        edge: SheetEdge,
+        title: &str,
+        size: f32,
+        f: impl FnOnce(&mut Self),
+    ) -> bool {
+        if !*open {
+            return false;
+        }
+        let t = self.ext.theme;
+        let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+        let mut closed = self.input.key == Some(KeyAction::Escape);
+        let (justify, align, sheet_style) = match edge {
+            SheetEdge::Left => (
+                Justify::Start,
+                Align::Stretch,
+                Style::default()
+                    .width(size.max(0.0).min(vp.w))
+                    .height(vp.h)
+                    .bg(t.surface)
+                    .border(t.border)
+                    .shadow(Shadow::elevated()),
+            ),
+            SheetEdge::Right => (
+                Justify::End,
+                Align::Stretch,
+                Style::default()
+                    .width(size.max(0.0).min(vp.w))
+                    .height(vp.h)
+                    .bg(t.surface)
+                    .border(t.border)
+                    .shadow(Shadow::elevated()),
+            ),
+            SheetEdge::Bottom => (
+                Justify::End,
+                Align::Stretch,
+                Style::default()
+                    .width(vp.w)
+                    .height(size.max(0.0).min(vp.h))
+                    .bg(t.surface)
+                    .border(t.border)
+                    .shadow(Shadow::elevated()),
+            ),
+        };
+        let backdrop = Style::default()
+            .direction(if edge == SheetEdge::Bottom {
+                Direction::Column
+            } else {
+                Direction::Row
+            })
+            .size(vp.w, vp.h)
+            .bg(t.scrim)
+            .justify(justify)
+            .align(align);
+        let key = fnv1a(0x6472_6177_6572, title.as_bytes());
+        self.floating_keyed(key, Point::ZERO, backdrop, |ui| {
+            let modal = ui.stack.last().map(|fr| fr.parent_id);
+            ui.ext.modal = modal;
+            let start = ui.focusables.len();
+            ui.column(
+                sheet_style
+                    .direction(Direction::Column)
+                    .gap(t.space_sm)
+                    .padding(Edges::all(t.space_md)),
+                |ui| {
+                    ui.row(
+                        Style::default()
+                            .direction(Direction::Row)
+                            .align(Align::Center)
+                            .justify(Justify::SpaceBetween),
+                        |ui| {
+                            ui.label_styled(title, Style::default().fg(t.text));
+                            if ui
+                                .add(
+                                    Button::new("Close").style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(t.text_muted)
+                                            .border(t.border)
+                                            .radius(t.radius_sm)
+                                            .padding(Edges::symmetric(t.space_sm, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                closed = true;
+                            }
+                        },
+                    );
+                    f(ui);
+                },
+            );
+            if ui.ext.modal == modal {
+                ui.ext.modal_focus = Some(start..ui.focusables.len());
+            }
+        });
+        if closed {
+            *open = false;
+        }
+        closed
+    }
+
+    /// A vertical navigation rail for top-level app destinations. Returns
+    /// `true` when the user selects a different destination.
+    #[track_caller]
+    pub fn navigation_rail(&mut self, selected: &mut usize, items: &[NavItem<'_>]) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface)
+                .border(t.border)
+                .width(88.0),
+            |ui| {
+                for (i, item) in items.iter().enumerate() {
+                    let active = i == *selected;
+                    let text = if item.icon.is_empty() {
+                        item.label.to_string()
+                    } else {
+                        format!("{} {}", item.icon, item.label)
+                    };
+                    let style = Style::default()
+                        .bg(if active { t.accent } else { t.surface })
+                        .fg(if active { t.on_accent } else { t.text })
+                        .radius(t.radius_md)
+                        .padding(Edges::symmetric(t.space_sm, t.space_sm));
+                    if ui.add(Button::new(text).style(style)).clicked() && !active {
+                        *selected = i;
+                        changed = true;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, item.label);
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// A horizontal bottom navigation bar for top-level app destinations.
+    /// Returns `true` when the user selects a different destination.
+    #[track_caller]
+    pub fn bottom_nav(&mut self, selected: &mut usize, items: &[NavItem<'_>]) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface)
+                .border(t.border)
+                .justify(Justify::SpaceBetween),
+            |ui| {
+                for (i, item) in items.iter().enumerate() {
+                    let active = i == *selected;
+                    let text = if item.icon.is_empty() {
+                        item.label.to_string()
+                    } else {
+                        format!("{} {}", item.icon, item.label)
+                    };
+                    let style = Style::default()
+                        .bg(if active { t.accent } else { t.surface })
+                        .fg(if active { t.on_accent } else { t.text })
+                        .radius(t.radius_md)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm));
+                    if ui.add(Button::new(text).style(style)).clicked() && !active {
+                        *selected = i;
+                        changed = true;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, item.label);
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// A floating action button anchored to `corner` of the viewport. Returns
+    /// `true` when clicked.
+    #[track_caller]
+    pub fn fab(&mut self, label: &str, corner: FabCorner) -> bool {
+        let t = self.ext.theme;
+        let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+        let size = 48.0;
+        let pos = match corner {
+            FabCorner::BottomRight => Point::new(
+                (vp.w - size - t.space_lg).max(0.0),
+                (vp.h - size - t.space_lg).max(0.0),
+            ),
+            FabCorner::BottomLeft => Point::new(t.space_lg, (vp.h - size - t.space_lg).max(0.0)),
+        };
+        let mut clicked = false;
+        let key = fnv1a(0x6661_6200, label.as_bytes());
+        self.floating_keyed(key, pos, Style::default(), |ui| {
+            let style = Style::default()
+                .size(size, size)
+                .bg(t.accent)
+                .fg(t.on_accent)
+                .radius(size * 0.5)
+                .shadow(Shadow::elevated())
+                .align(Align::Center)
+                .justify(Justify::Center);
+            if ui.add(Button::new(label).style(style)).clicked() {
+                clicked = true;
+            }
+        });
+        clicked
+    }
+
+    /// A single-action alert modal dialog with Escape dismissal.
+    ///
+    /// Renders only while `*open` is true. Clicking `ok_label` or pressing
+    /// Escape sets `*open = false` and returns `true`.
+    #[track_caller]
+    pub fn alert_dialog(
+        &mut self,
+        open: &mut bool,
+        title: &str,
+        message: &str,
+        ok_label: &str,
+    ) -> bool {
+        if !*open {
+            return false;
+        }
+        let t = self.ext.theme;
+        let mut acknowledged = false;
+        if self.input.key == Some(KeyAction::Escape) {
+            acknowledged = true;
+        }
+        self.modal(title, |ui| {
+            ui.column(
+                Style::default()
+                    .direction(Direction::Column)
+                    .gap(t.space_md)
+                    .padding(Edges::all(t.space_md)),
+                |ui| {
+                    ui.label_styled(message, Style::default().fg(t.text));
+                    ui.row(
+                        Style::default()
+                            .direction(Direction::Row)
+                            .justify(Justify::End),
+                        |ui| {
+                            if ui
+                                .add(
+                                    Button::new(ok_label).style(
+                                        Style::default()
+                                            .bg(t.accent)
+                                            .fg(t.on_accent)
+                                            .radius(t.radius_sm)
+                                            .padding(Edges::symmetric(t.space_lg, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                acknowledged = true;
+                            }
+                        },
+                    );
+                },
+            );
+        });
+        if acknowledged {
+            *open = false;
+        }
+        acknowledged
+    }
+
+    /// A toast notification with a countdown progress bar, optional action
+    /// button (e.g. `"Undo"`), and dismiss button.
+    #[track_caller]
+    pub fn toast_with_progress(
+        &mut self,
+        message: &str,
+        level: ToastLevel,
+        remaining_secs: f32,
+        total_secs: f32,
+        action_label: Option<&str>,
+    ) -> ToastResponse {
+        let t = self.ext.theme;
+        let accent = match level {
+            ToastLevel::Info => t.accent,
+            ToastLevel::Success => t.success,
+            ToastLevel::Warning => t.warning,
+            ToastLevel::Error => t.danger,
+        };
+        let ratio = if total_secs.is_finite() && total_secs > 0.0 && remaining_secs.is_finite() {
+            (remaining_secs / total_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut response = ToastResponse::None;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_md))
+                .bg(t.surface_raised)
+                .border(accent)
+                .radius(t.radius_md)
+                .shadow(Shadow::soft()),
+            |ui| {
+                ui.row(
+                    Style::default()
+                        .direction(Direction::Row)
+                        .gap(t.space_md)
+                        .align(Align::Center)
+                        .justify(Justify::SpaceBetween),
+                    |ui| {
+                        ui.label_styled(message, Style::default().fg(t.text));
+                        ui.row(
+                            Style::default()
+                                .direction(Direction::Row)
+                                .gap(t.space_sm)
+                                .align(Align::Center),
+                            |ui| {
+                                if let Some(label) = action_label {
+                                    if ui
+                                        .add(
+                                            Button::new(label).style(
+                                                Style::default()
+                                                    .bg(accent)
+                                                    .fg(t.on_accent)
+                                                    .radius(t.radius_sm)
+                                                    .padding(Edges::symmetric(
+                                                        t.space_md, t.space_sm,
+                                                    )),
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        response = ToastResponse::Action;
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        Button::new("Dismiss").style(
+                                            Style::default()
+                                                .bg(t.surface)
+                                                .fg(t.text_muted)
+                                                .border(t.border)
+                                                .radius(t.radius_sm)
+                                                .padding(Edges::symmetric(t.space_sm, t.space_sm)),
+                                        ),
+                                    )
+                                    .clicked()
+                                {
+                                    response = ToastResponse::Dismissed;
+                                }
+                            },
+                        );
+                    },
+                );
+                ui.progress(
+                    ratio as f64,
+                    Style::default()
+                        .width(240.0)
+                        .height(4.0)
+                        .bg(accent)
+                        .border(t.track),
+                );
+                if let Some(id) = ui.last_node_id() {
+                    ui.set_access(id, AccessRole::ProgressBar, "Time remaining");
+                }
+            },
+        );
+        response
+    }
+
+    /// A segmented group of mutually exclusive toggle buttons. Returns `true`
+    /// when the user picks a different option.
+    #[track_caller]
+    pub fn toggle_group(&mut self, selected: &mut usize, labels: &[impl AsRef<str>]) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center),
+            |ui| {
+                for (i, label) in labels.iter().enumerate() {
+                    let active = i == *selected;
+                    let bg = if active { t.accent } else { t.surface_raised };
+                    let fg = if active { t.on_accent } else { t.text };
+                    let style = Style::default()
+                        .bg(bg)
+                        .fg(fg)
+                        .border(if active { t.accent } else { t.border })
+                        .radius(t.radius_sm)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm));
+                    if ui.add(Button::new(label.as_ref()).style(style)).clicked() && !active {
+                        *selected = i;
+                        changed = true;
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// Dual-list shuttle control ("transfer list"). Clicking an item moves it
+    /// to the opposite column; `>>` and `<<` move all items at once. Returns
+    /// `true` when either list changed.
+    #[track_caller]
+    pub fn transfer_list(
+        &mut self,
+        left: &mut Vec<String>,
+        right: &mut Vec<String>,
+        left_title: &str,
+        right_title: &str,
+    ) -> bool {
+        let t = self.ext.theme;
+        let mut move_from_left: Option<usize> = None;
+        let mut move_from_right: Option<usize> = None;
+        let mut move_all_right = false;
+        let mut move_all_left = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_md)
+                .align(Align::Start),
+            |ui| {
+                ui.column(
+                    Style::default()
+                        .direction(Direction::Column)
+                        .gap(t.space_sm)
+                        .padding(Edges::all(t.space_sm))
+                        .bg(t.surface)
+                        .border(t.border)
+                        .radius(t.radius_md),
+                    |ui| {
+                        ui.label_styled(left_title, Style::default().fg(t.text_muted));
+                        for (i, item) in left.iter().enumerate() {
+                            if ui
+                                .add(
+                                    Button::new(item).style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(t.text)
+                                            .border(t.border)
+                                            .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                move_from_left = Some(i);
+                            }
+                        }
+                    },
+                );
+                ui.column(
+                    Style::default()
+                        .direction(Direction::Column)
+                        .gap(t.space_sm)
+                        .justify(Justify::Center),
+                    |ui| {
+                        if ui
+                            .add(
+                                Button::new(">>").style(
+                                    Style::default()
+                                        .bg(t.surface_raised)
+                                        .fg(t.text)
+                                        .border(t.border),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            move_all_right = true;
+                        }
+                        if ui
+                            .add(
+                                Button::new("<<").style(
+                                    Style::default()
+                                        .bg(t.surface_raised)
+                                        .fg(t.text)
+                                        .border(t.border),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            move_all_left = true;
+                        }
+                    },
+                );
+                ui.column(
+                    Style::default()
+                        .direction(Direction::Column)
+                        .gap(t.space_sm)
+                        .padding(Edges::all(t.space_sm))
+                        .bg(t.surface)
+                        .border(t.border)
+                        .radius(t.radius_md),
+                    |ui| {
+                        ui.label_styled(right_title, Style::default().fg(t.text_muted));
+                        for (i, item) in right.iter().enumerate() {
+                            if ui
+                                .add(
+                                    Button::new(item).style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(t.text)
+                                            .border(t.border)
+                                            .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                move_from_right = Some(i);
+                            }
+                        }
+                    },
+                );
+            },
+        );
+        let mut changed = false;
+        if move_all_right && !left.is_empty() {
+            right.append(left);
+            changed = true;
+        } else if move_all_left && !right.is_empty() {
+            left.append(right);
+            changed = true;
+        } else if let Some(i) = move_from_left {
+            right.push(left.remove(i));
+            changed = true;
+        } else if let Some(i) = move_from_right {
+            left.push(right.remove(i));
+            changed = true;
+        }
+        changed
+    }
+
+    /// Before/after comparison slider whose `split` stays in `0.0..=1.0`.
+    /// Returns `true` when the user moves the split.
+    #[track_caller]
+    pub fn before_after_slider(
+        &mut self,
+        split: &mut f64,
+        before_label: &str,
+        after_label: &str,
+    ) -> bool {
+        let t = self.ext.theme;
+        let clamped = if split.is_finite() {
+            split.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        *split = clamped;
+        let mut changed = false;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface)
+                .border(t.border)
+                .radius(t.radius_md),
+            |ui| {
+                ui.row(
+                    Style::default()
+                        .direction(Direction::Row)
+                        .justify(Justify::SpaceBetween),
+                    |ui| {
+                        ui.label_styled(
+                            format!("{before_label} ({}%)", (clamped * 100.0).round() as i32),
+                            Style::default().fg(t.text),
+                        );
+                        ui.label_styled(
+                            format!(
+                                "{after_label} ({}%)",
+                                ((1.0 - clamped) * 100.0).round() as i32
+                            ),
+                            Style::default().fg(t.text_muted),
+                        );
+                    },
+                );
+                let (moved, next) = ui.slider(*split, Style::default().width(200.0));
+                if moved {
+                    *split = next.clamp(0.0, 1.0);
+                    changed = true;
+                }
+            },
+        );
+        changed
+    }
+
+    /// Indented table-of-contents outline of `(depth, title)` headings.
+    /// Returns `true` when the user clicks a different heading.
+    #[track_caller]
+    pub fn toc_outline(
+        &mut self,
+        headings: &[(usize, impl AsRef<str>)],
+        active: &mut usize,
+    ) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm),
+            |ui| {
+                for (i, (depth, title)) in headings.iter().enumerate() {
+                    let is_active = i == *active;
+                    let indent = (*depth).min(6) as f32 * t.space_lg;
+                    let style = Style::default()
+                        .bg(if is_active {
+                            t.surface_raised
+                        } else {
+                            Color::rgba(0, 0, 0, 0)
+                        })
+                        .fg(if is_active { t.accent } else { t.text })
+                        .padding(Edges {
+                            top: t.space_sm,
+                            right: t.space_md,
+                            bottom: t.space_sm,
+                            left: t.space_md + indent,
+                        });
+                    if ui.add(Button::new(title.as_ref()).style(style)).clicked() && !is_active {
+                        *active = i;
+                        changed = true;
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// Lightweight bottom-of-list sentinel that shows a "load more" trigger
+    /// while `remaining_items > 0`. Returns `true` when activated.
+    #[track_caller]
+    pub fn infinite_scroll_sentinel(
+        &mut self,
+        remaining_items: usize,
+        trigger_label: &str,
+    ) -> bool {
+        if remaining_items == 0 {
+            return false;
+        }
+        let t = self.ext.theme;
+        let mut load_more = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .align(Align::Center),
+            |ui| {
+                if ui
+                    .add(
+                        Button::new(format!("{trigger_label} ({remaining_items})")).style(
+                            Style::default()
+                                .bg(t.surface_raised)
+                                .fg(t.text)
+                                .border(t.border)
+                                .radius(t.radius_sm)
+                                .padding(Edges::symmetric(t.space_md, t.space_sm)),
+                        ),
+                    )
+                    .clicked()
+                {
+                    load_more = true;
+                }
+            },
+        );
+        load_more
+    }
+
+    /// A compact battery level indicator (`level` clamped to `0.0..=1.0`).
+    #[track_caller]
+    pub fn battery_indicator(&mut self, level: f32, charging: bool) {
+        let t = self.ext.theme;
+        let lvl = if level.is_finite() {
+            level.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fill_color = if lvl < 0.2 && !charging {
+            t.danger
+        } else {
+            t.accent
+        };
+        let row = Style::default().row().gap(2.0).align(Align::Center);
+        self.container(row, |ui| {
+            let body = Style::default()
+                .size(28.0, 14.0)
+                .radius(2.0)
+                .border(t.border)
+                .padding_all(2.0)
+                .justify(Justify::Start);
+            ui.container(body, |ui| {
+                ui.container(
+                    Style::default()
+                        .size((24.0 * lvl).max(0.0), 10.0)
+                        .bg(fill_color)
+                        .radius(1.0),
+                    |_| {},
+                );
+            });
+            ui.container(
+                Style::default().size(3.0, 6.0).bg(t.border).radius(1.0),
+                |_| {},
+            );
+            let pct = (lvl * 100.0).round() as u32;
+            let txt = if charging {
+                format!("{pct}%+")
+            } else {
+                format!("{pct}%")
+            };
+            ui.label_styled(txt, Style::default().fg(t.text_muted).font_size(12.0));
+        });
+    }
+
+    /// A compact signal-strength bar indicator (`bars` filled out of `max_bars`).
+    #[track_caller]
+    pub fn signal_strength(&mut self, bars: usize, max_bars: usize) {
+        let t = self.ext.theme;
+        let max = max_bars.clamp(1, 8);
+        let filled = bars.min(max);
+        let row = Style::default().row().gap(2.0).align(Align::End);
+        self.container(row, |ui| {
+            for i in 0..max {
+                let h = 4.0 + (i as f32) * 3.0;
+                ui.container(
+                    Style::default().size(4.0, h).radius(1.0).bg(if i < filled {
+                        t.accent
+                    } else {
+                        t.track
+                    }),
+                    |_| {},
+                );
+            }
+        });
+    }
+
+    /// A compact bar sparkline over `values` (non-finite entries treated as 0).
+    #[track_caller]
+    pub fn sparkline(&mut self, values: &[f32], height: f32) {
+        let t = self.ext.theme;
+        let max_h = if height.is_finite() && height > 0.0 {
+            height
+        } else {
+            24.0
+        };
+        let peak = values
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(0.0f32, f32::max);
+        let row = Style::default()
+            .row()
+            .gap(2.0)
+            .height(max_h)
+            .align(Align::End);
+        self.container(row, |ui| {
+            for &raw in values {
+                let v = if raw.is_finite() && raw > 0.0 {
+                    raw
+                } else {
+                    0.0
+                };
+                let bar_h = if peak > 0.0 {
+                    (v / peak * max_h).max(1.0)
+                } else {
+                    1.0
+                };
+                ui.container(
+                    Style::default().size(4.0, bar_h).radius(1.0).bg(t.accent),
+                    |_| {},
+                );
+            }
+        });
+    }
+
+    /// A search text input with an inline clear button (`×`). Clears on
+    /// Escape or clicking `×`. Returns `(changed, submitted)` where `submitted`
+    /// is true when Enter is pressed while focused.
+    #[track_caller]
+    pub fn search_field(
+        &mut self,
+        query: &mut String,
+        placeholder: impl AsRef<str>,
+    ) -> (bool, bool) {
+        let t = self.ext.theme;
+        let mut changed = false;
+        let mut submitted = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let input_style = Style::default().grow(1.0);
+            changed |= ui.text_input(query, placeholder.as_ref(), input_style);
+            if ui.last_submitted() {
+                submitted = true;
+            } else if ui.last_focused()
+                && ui.input().key == Some(KeyAction::Escape)
+                && !query.is_empty()
+            {
+                query.clear();
+                changed = true;
+            }
+            if !query.is_empty() && ui.icon_button("×", "Clear search") {
+                query.clear();
+                changed = true;
+            }
+        });
+        (changed, submitted)
+    }
+
+    /// A tri-state checkbox (`Unchecked`, `Checked`, `Indeterminate`). Clicking
+    /// or pressing Space/Enter while focused transitions `Indeterminate` and
+    /// `Unchecked` to `Checked`, and `Checked` to `Unchecked`. Returns `true`
+    /// when `state` changed.
+    #[track_caller]
+    pub fn tri_checkbox(&mut self, state: &mut CheckState, label: impl AsRef<str>) -> bool {
+        let t = self.ext.theme;
+        let label = label.as_ref();
+        let id = self.node_id_peek(Kind::Container);
+        let hit = self.activated(id) | self.key_activated(id);
+        if hit {
+            *state = match *state {
+                CheckState::Unchecked | CheckState::Indeterminate => CheckState::Checked,
+                CheckState::Checked => CheckState::Unchecked,
+            };
+        }
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let filled = !matches!(*state, CheckState::Unchecked);
+            let box_style = Style::default()
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .bg(if filled { t.accent } else { t.surface })
+                .border(if *ui.focus == Some(id) {
+                    t.focus
+                } else if filled {
+                    t.accent
+                } else {
+                    t.border
+                });
+            ui.container(box_style, |ui| {
+                let mark = match *state {
+                    CheckState::Unchecked => "",
+                    CheckState::Checked => "✓",
+                    CheckState::Indeterminate => "−",
+                };
+                if !mark.is_empty() {
+                    ui.label_styled(mark, Style::default().fg(t.on_accent).font_size(12.0));
+                }
+            });
+            ui.label(label);
+        });
+        let desc = match *state {
+            CheckState::Unchecked => "unchecked",
+            CheckState::Checked => "checked",
+            CheckState::Indeterminate => "mixed",
+        };
+        self.set_access(id, AccessRole::Button, format!("{label} ({desc})"));
+        hit
+    }
+
+    /// A button styled with a semantic [`ButtonVariant`]. Returns `true` when clicked.
+    #[track_caller]
+    pub fn button_variant(&mut self, text: impl AsRef<str>, variant: ButtonVariant) -> bool {
+        let t = self.ext.theme;
+        let s = match variant {
+            ButtonVariant::Primary => Style::default().bg(t.accent).fg(t.on_accent),
+            ButtonVariant::Secondary => Style::default()
+                .bg(t.surface_raised)
+                .fg(t.text)
+                .border(t.border),
+            ButtonVariant::Ghost => Style::default().bg(Color::TRANSPARENT).fg(t.text),
+            ButtonVariant::Danger => Style::default().bg(t.danger).fg(Color::WHITE),
+        };
+        self.add(Button::new(text.as_ref()).style(s)).clicked()
+    }
+
+    /// A compact square icon button with a mandatory accessibility label.
+    #[track_caller]
+    pub fn icon_button(
+        &mut self,
+        icon_text: impl AsRef<str>,
+        accessibility_label: impl AsRef<str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .bg(Color::TRANSPARENT)
+            .fg(t.text)
+            .padding(Edges::symmetric(6.0, 4.0))
+            .radius(t.radius_sm);
+        self.add(
+            Button::new(icon_text.as_ref())
+                .style(s)
+                .accessibility_label(accessibility_label.as_ref()),
+        )
+        .clicked()
+    }
+
+    /// A searchable drop-down selector. Opens a popup containing a filter
+    /// input and the options matching `filter` (case-insensitive substring).
+    /// Returns `true` when `*selected` changed.
+    #[track_caller]
+    pub fn searchable_combo_box(
+        &mut self,
+        selected: &mut usize,
+        filter: &mut String,
+        options: &[impl AsRef<str>],
+    ) -> bool {
+        let t = self.ext.theme;
+        let id = self.node_id_peek(Kind::Container);
+        let mut open = self.popup_state(id);
+        let current = options.get(*selected).map_or("", AsRef::as_ref);
+        let trigger = Style::default()
+            .row()
+            .gap(t.space_sm)
+            .align(Align::Center)
+            .padding(Edges::symmetric(10.0, 6.0))
+            .radius(t.radius_md)
+            .bg(t.surface)
+            .border(if open || *self.focus == Some(id) {
+                t.focus
+            } else {
+                t.border
+            });
+        self.container(trigger, |ui| {
+            ui.label(current);
+            ui.custom(
+                Box::new(ChevronIcon {
+                    down: true,
+                    color: t.text_muted,
+                }),
+                Style::default(),
+            );
+        });
+        self.set_access(id, AccessRole::Button, current);
+        let mut changed = false;
+        self.popup_below(id, &mut open, 180.0, |ui, open| {
+            ui.text_input(filter, "Filter…", Style::default().width(160.0));
+            let needle = filter.trim().to_lowercase();
+            for (i, opt) in options.iter().enumerate() {
+                let text = opt.as_ref();
+                if !needle.is_empty() && !text.to_lowercase().contains(&needle) {
+                    continue;
+                }
+                ui.key(i as u64);
+                let s = ui.item_style(i == *selected);
+                if ui.add(Button::new(text).style(s)).clicked() {
+                    changed |= *selected != i;
+                    *selected = i;
+                    *open = false;
+                }
+            }
+        });
+        changed
+    }
+
+    /// A multi-select drop-down using checkboxes. `selected` has one entry per
+    /// option; returns `true` when any selection changed.
+    #[track_caller]
+    pub fn multi_select(
+        &mut self,
+        selected: &mut [bool],
+        options: &[impl AsRef<str>],
+        placeholder: impl AsRef<str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let id = self.node_id_peek(Kind::Container);
+        let mut open = self.popup_state(id);
+        let count = selected.iter().filter(|&&v| v).count();
+        let summary = if count == 0 {
+            placeholder.as_ref().to_owned()
+        } else {
+            format!("{count} selected")
+        };
+        let trigger = Style::default()
+            .row()
+            .gap(t.space_sm)
+            .align(Align::Center)
+            .padding(Edges::symmetric(10.0, 6.0))
+            .radius(t.radius_md)
+            .bg(t.surface)
+            .border(if open || *self.focus == Some(id) {
+                t.focus
+            } else {
+                t.border
+            });
+        self.container(trigger, |ui| {
+            ui.label(&summary);
+            ui.custom(
+                Box::new(ChevronIcon {
+                    down: true,
+                    color: t.text_muted,
+                }),
+                Style::default(),
+            );
+        });
+        self.set_access(id, AccessRole::Button, summary);
+        let mut changed = false;
+        self.popup_below(id, &mut open, 180.0, |ui, _open| {
+            for (i, (opt, flag)) in options.iter().zip(selected.iter_mut()).enumerate() {
+                ui.key(i as u64);
+                let prev = *flag;
+                ui.checkbox(flag, opt.as_ref());
+                changed |= *flag != prev;
+            }
+        });
+        changed
+    }
+
+    /// A slider over `min..=max` snapped to `step` with a live value label.
+    /// Returns `true` when `*value` changed.
+    #[track_caller]
+    pub fn slider_stepped(
+        &mut self,
+        value: &mut f64,
+        min: f64,
+        max: f64,
+        step: f64,
+        label: impl AsRef<str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let (min, max) = (
+            if min.is_finite() { min } else { 0.0 },
+            if max.is_finite() { max } else { 1.0 },
+        );
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let span = (hi - lo).max(f64::EPSILON);
+        let step = number_step(step);
+        let cur = if value.is_finite() {
+            value.clamp(lo, hi)
+        } else {
+            lo
+        };
+        let norm = ((cur - lo) / span).clamp(0.0, 1.0);
+        let mut changed = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let lbl = label.as_ref();
+            if !lbl.is_empty() {
+                ui.label(lbl);
+            }
+            let (moved, next_norm) = ui.slider(norm, Style::default().size(140.0, 20.0));
+            if moved {
+                let raw = lo + next_norm * span;
+                let snapped = (lo + ((raw - lo) / step).round() * step).clamp(lo, hi);
+                if (snapped - *value).abs() > 1e-12 {
+                    *value = snapped;
+                    changed = true;
+                }
+            }
+            ui.label_styled(
+                format!("{:.2}", value.clamp(lo, hi)),
+                Style::default().fg(t.text_muted),
+            );
+        });
+        changed
+    }
+
+    /// A modal confirmation dialog. Returns `Some(true)` on confirm,
+    /// `Some(false)` on cancel or Escape, and `None` while still open.
+    #[track_caller]
+    pub fn confirm_dialog(
+        &mut self,
+        title: impl AsRef<str>,
+        message: impl AsRef<str>,
+        confirm_label: impl AsRef<str>,
+        destructive: bool,
+    ) -> Option<bool> {
+        let t = self.ext.theme;
+        let mut decision = None;
+        if self.escape_pressed() {
+            decision = Some(false);
+        }
+        self.modal(title, |ui| {
+            ui.label(message.as_ref());
+            let actions = Style::default().row().gap(t.space_sm).justify(Justify::End);
+            ui.container(actions, |ui| {
+                if ui.add(Button::new("Cancel")).clicked() {
+                    decision = Some(false);
+                }
+                let style = if destructive {
+                    Style::default().bg(t.danger).fg(Color::WHITE)
+                } else {
+                    Style::default().bg(t.accent).fg(t.on_accent)
+                };
+                if ui
+                    .add(Button::new(confirm_label.as_ref()).style(style))
+                    .clicked()
+                {
+                    decision = Some(true);
+                }
+            });
+        });
+        decision
+    }
+
+    /// A rounded placeholder block for loading states.
+    #[track_caller]
+    pub fn skeleton(&mut self, width: f32, height: f32, radius: f32) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .size(width.max(0.0), height.max(0.0))
+            .radius(radius.max(0.0))
+            .bg(t.track);
+        self.container(s, |_| {});
+    }
+
+    /// A compact rounded status badge.
+    #[track_caller]
+    pub fn badge(&mut self, text: impl AsRef<str>) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .padding(Edges::symmetric(8.0, 2.0))
+            .radius(999.0)
+            .bg(t.accent)
+            .align(Align::Center)
+            .justify(Justify::Center);
+        self.container(s, |ui| {
+            ui.label_styled(
+                text.as_ref(),
+                Style::default().fg(t.on_accent).font_size(12.0),
+            );
+        });
+    }
+
+    /// A selectable, optionally removable chip/tag. Returns `(clicked, removed)`.
+    #[track_caller]
+    pub fn chip(&mut self, text: impl AsRef<str>, selected: bool, removable: bool) -> (bool, bool) {
+        let t = self.ext.theme;
+        let mut clicked = false;
+        let mut removed = false;
+        let s = Style::default()
+            .row()
+            .gap(4.0)
+            .padding(Edges::symmetric(8.0, 3.0))
+            .radius(999.0)
+            .align(Align::Center)
+            .bg(if selected { t.accent } else { t.surface_raised })
+            .border(if selected { t.accent } else { t.border });
+        let fg = if selected { t.on_accent } else { t.text };
+        self.container(s, |ui| {
+            clicked = ui
+                .add(
+                    Button::new(text.as_ref()).style(
+                        Style::default()
+                            .bg(Color::TRANSPARENT)
+                            .fg(fg)
+                            .padding(Edges::symmetric(2.0, 0.0)),
+                    ),
+                )
+                .clicked();
+            if removable {
+                removed = ui
+                    .add(
+                        Button::new("×")
+                            .accessibility_label(format!("Remove {}", text.as_ref()))
+                            .style(
+                                Style::default()
+                                    .bg(Color::TRANSPARENT)
+                                    .fg(fg)
+                                    .padding(Edges::symmetric(2.0, 0.0)),
+                            ),
+                    )
+                    .clicked();
+            }
+        });
+        (clicked, removed)
+    }
+
+    /// A breadcrumb trail. Returns the index of the clicked segment, if any.
+    #[track_caller]
+    pub fn breadcrumb(&mut self, items: &[impl AsRef<str>]) -> Option<usize> {
+        let t = self.ext.theme;
+        let mut clicked = None;
+        let row = Style::default().row().gap(4.0).align(Align::Center);
+        self.container(row, |ui| {
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    ui.label_styled("/", Style::default().fg(t.text_muted));
+                }
+                ui.key(i as u64);
+                let is_last = i + 1 == items.len();
+                let s = Style::default()
+                    .bg(Color::TRANSPARENT)
+                    .fg(if is_last { t.text } else { t.text_muted })
+                    .padding(Edges::symmetric(4.0, 2.0));
+                if ui.add(Button::new(item.as_ref()).style(s)).clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
+        clicked
+    }
+
+    /// A pagination bar over `0..total_pages`. Returns `true` when `*page` changed.
+    #[track_caller]
+    pub fn pagination(&mut self, page: &mut usize, total_pages: usize) -> bool {
+        let t = self.ext.theme;
+        let total = total_pages.max(1);
+        *page = (*page).min(total - 1);
+        let mut changed = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            if ui.add(Button::new("Prev").enabled(*page > 0)).clicked() {
+                *page = page.saturating_sub(1);
+                changed = true;
+            }
+            ui.label_styled(
+                format!("{} / {total}", *page + 1),
+                Style::default().fg(t.text_muted),
+            );
+            if ui
+                .add(Button::new("Next").enabled(*page + 1 < total))
+                .clicked()
+            {
+                *page = (*page + 1).min(total - 1);
+                changed = true;
+            }
+        });
+        changed
+    }
+
+    /// A discrete star rating picker (`0..=max`). Returns `true` when `*value` changed.
+    #[track_caller]
+    pub fn rating(&mut self, value: &mut usize, max: usize) -> bool {
+        let t = self.ext.theme;
+        let max = max.max(1);
+        *value = (*value).min(max);
+        let mut changed = false;
+        let row = Style::default().row().gap(2.0).align(Align::Center);
+        self.container(row, |ui| {
+            for i in 1..=max {
+                ui.key(i as u64);
+                let filled = i <= *value;
+                let s = Style::default()
+                    .bg(Color::TRANSPARENT)
+                    .fg(if filled { t.accent } else { t.text_muted })
+                    .padding(Edges::symmetric(2.0, 2.0));
+                if ui
+                    .add(
+                        Button::new(if filled { "★" } else { "☆" })
+                            .accessibility_label(format!("{i} of {max} stars"))
+                            .style(s),
+                    )
+                    .clicked()
+                    && *value != i
+                {
+                    *value = i;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    /// A bordered raised-surface card container.
+    #[track_caller]
+    pub fn card(&mut self, f: impl FnOnce(&mut Self)) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .bg(t.surface_raised)
+            .border(t.border)
+            .radius(t.radius_lg)
+            .padding_all(t.space_md)
+            .gap(t.space_sm);
+        self.container(s, f);
+    }
+
+    /// A titled group-box container.
+    #[track_caller]
+    pub fn labeled_frame(&mut self, title: impl AsRef<str>, f: impl FnOnce(&mut Self)) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .bg(t.surface)
+            .border(t.border)
+            .radius(t.radius_md)
+            .padding_all(t.space_md)
+            .gap(t.space_sm);
+        self.container(s, |ui| {
+            ui.label_styled(title.as_ref(), Style::default().fg(t.text_muted));
+            f(ui);
+        });
+    }
+
+    /// A slim horizontal status bar container.
+    #[track_caller]
+    pub fn status_bar(&mut self, f: impl FnOnce(&mut Self)) {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .row()
+            .gap(t.space_md)
+            .align(Align::Center)
+            .padding(Edges::symmetric(t.space_md, 4.0))
+            .bg(t.surface)
+            .border(t.border);
+        self.container(s, f);
+    }
+
+    /// A dual-value range slider keeping `*low <= *high` within `min..=max`.
+    /// Returns `true` when either bound changed.
+    #[track_caller]
+    pub fn range_slider(&mut self, low: &mut f64, high: &mut f64, min: f64, max: f64) -> bool {
+        let t = self.ext.theme;
+        let (min, max) = (
+            if min.is_finite() { min } else { 0.0 },
+            if max.is_finite() { max } else { 1.0 },
+        );
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let span = (hi - lo).max(f64::EPSILON);
+        let mut changed = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let nl = ((*low).clamp(lo, hi) - lo) / span;
+            let (ml, next_l) = ui.slider(nl, Style::default().size(100.0, 20.0));
+            if ml {
+                let v = (lo + next_l * span).clamp(lo, (*high).clamp(lo, hi));
+                if (v - *low).abs() > 1e-12 {
+                    *low = v;
+                    changed = true;
+                }
+            }
+            ui.label_styled("–", Style::default().fg(t.text_muted));
+            let nh = ((*high).clamp(lo, hi) - lo) / span;
+            let (mh, next_h) = ui.slider(nh, Style::default().size(100.0, 20.0));
+            if mh {
+                let v = (lo + next_h * span).clamp((*low).clamp(lo, hi), hi);
+                if (v - *high).abs() > 1e-12 {
+                    *high = v;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    /// An exclusive accordion group: opening one section closes any other.
+    /// `open` holds the currently expanded index, if any.
+    #[track_caller]
+    pub fn accordion(
+        &mut self,
+        open: &mut Option<usize>,
+        titles: &[impl AsRef<str>],
+        mut body: impl FnMut(&mut Self, usize),
+    ) {
+        let t = self.ext.theme;
+        self.container(Style::default().gap(t.space_sm), |ui| {
+            for (i, title) in titles.iter().enumerate() {
+                ui.key(i as u64);
+                let is_open = *open == Some(i);
+                let header = Style::default()
+                    .row()
+                    .gap(t.space_sm)
+                    .padding(Edges::symmetric(10.0, 6.0))
+                    .radius(t.radius_md)
+                    .bg(if is_open { t.surface_raised } else { t.surface })
+                    .border(t.border);
+                let clicked = ui.add(Button::new(title.as_ref()).style(header)).clicked();
+                if clicked {
+                    *open = if is_open { None } else { Some(i) };
+                }
+                if *open == Some(i) {
+                    let inner = Style::default()
+                        .padding(Edges {
+                            left: t.space_lg,
+                            top: t.space_sm,
+                            bottom: t.space_sm,
+                            right: t.space_sm,
+                        })
+                        .gap(t.space_sm);
+                    ui.container(inner, |ui| body(ui, i));
+                }
+            }
+        });
+    }
+
+    /// A selectable list tile with a title and muted subtitle. Returns `true` when clicked.
+    #[track_caller]
+    pub fn list_tile(
+        &mut self,
+        title: impl AsRef<str>,
+        subtitle: impl AsRef<str>,
+        selected: bool,
+    ) -> bool {
+        let t = self.ext.theme;
+        let id = self.node_id_peek(Kind::Container);
+        let hit = self.activated(id) | self.key_activated(id);
+        let s = Style::default()
+            .padding(Edges::symmetric(t.space_md, t.space_sm))
+            .radius(t.radius_md)
+            .gap(2.0)
+            .bg(if selected {
+                t.accent
+            } else {
+                Color::TRANSPARENT
+            });
+        let fg = if selected { t.on_accent } else { t.text };
+        let sub_fg = if selected { t.on_accent } else { t.text_muted };
+        self.container(s, |ui| {
+            ui.label_styled(title.as_ref(), Style::default().fg(fg));
+            if !subtitle.as_ref().is_empty() {
+                ui.label_styled(
+                    subtitle.as_ref(),
+                    Style::default().fg(sub_fg).font_size(12.0),
+                );
+            }
+        });
+        self.set_access(id, AccessRole::Button, title.as_ref());
+        hit
+    }
+
+    /// An inline banner/callout box with a title and body message.
+    #[track_caller]
+    pub fn callout(&mut self, title: impl AsRef<str>, body: impl AsRef<str>, is_error: bool) {
+        let t = self.ext.theme;
+        let accent = if is_error { t.danger } else { t.accent };
+        let s = Style::default()
+            .padding_all(t.space_md)
+            .radius(t.radius_md)
+            .gap(4.0)
+            .bg(t.surface_raised)
+            .border(accent);
+        self.container(s, |ui| {
+            ui.label_styled(title.as_ref(), Style::default().fg(accent));
+            ui.label_styled(body.as_ref(), Style::default().fg(t.text));
+        });
+    }
+
+    /// A two-column key/value description list.
+    #[track_caller]
+    pub fn description_list(&mut self, items: &[(&str, &str)]) {
+        let t = self.ext.theme;
+        self.container(Style::default().gap(4.0), |ui| {
+            for (k, v) in items {
+                let row = Style::default().row().gap(t.space_md).align(Align::Center);
+                ui.container(row, |ui| {
+                    ui.label_styled(*k, Style::default().fg(t.text_muted).width(120.0));
+                    ui.label(*v);
+                });
+            }
+        });
+    }
+
+    /// A horizontal wizard/stepper progress indicator over `steps`.
+    #[track_caller]
+    pub fn wizard_steps(&mut self, current: usize, steps: &[impl AsRef<str>]) {
+        let t = self.ext.theme;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            for (i, label) in steps.iter().enumerate() {
+                if i > 0 {
+                    ui.label_styled("→", Style::default().fg(t.text_muted));
+                }
+                let (prefix, fg) = if i < current {
+                    ("✓ ", t.accent)
+                } else if i == current {
+                    ("● ", t.text)
+                } else {
+                    ("○ ", t.text_muted)
+                };
+                ui.label_styled(
+                    format!("{prefix}{}", label.as_ref()),
+                    Style::default().fg(fg),
+                );
+            }
+        });
+    }
+
+    /// A compact muted label showing the word and character count of `text`.
+    #[track_caller]
+    pub fn text_counter(&mut self, text: &str) {
+        let t = self.ext.theme;
+        let words = text.split_whitespace().count();
+        let chars = text.chars().count();
+        self.label_styled(
+            format!("{words} words · {chars} chars"),
+            Style::default().fg(t.text_muted).font_size(12.0),
+        );
+    }
+
+    /// A circular avatar displaying short `initials` at `size` logical pixels.
+    #[track_caller]
+    pub fn avatar(&mut self, initials: impl AsRef<str>, size: f32) {
+        let t = self.ext.theme;
+        let sz = size.max(16.0);
+        let s = Style::default()
+            .size(sz, sz)
+            .radius(sz / 2.0)
+            .bg(t.accent)
+            .align(Align::Center)
+            .justify(Justify::Center);
+        self.container(s, |ui| {
+            ui.label_styled(
+                initials.as_ref(),
+                Style::default()
+                    .fg(t.on_accent)
+                    .font_size((sz * 0.42).max(10.0)),
+            );
+        });
+    }
+
+    /// A segmented OTP/PIN input accepting up to `digits` ASCII digits.
+    /// Returns `true` when `code` changed.
+    #[track_caller]
+    pub fn otp_input(&mut self, code: &mut String, digits: usize) -> bool {
+        let t = self.ext.theme;
+        let n = digits.clamp(1, 12);
+        let before = code.clone();
+        let mut changed = false;
+        self.container(Style::default().gap(t.space_sm), |ui| {
+            let row = Style::default().row().gap(6.0).align(Align::Center);
+            ui.container(row, |ui| {
+                let chars: Vec<char> = code.chars().collect();
+                for i in 0..n {
+                    let ch = chars.get(i).copied().unwrap_or(' ');
+                    let cell = Style::default()
+                        .size(28.0, 34.0)
+                        .radius(t.radius_sm)
+                        .bg(t.surface)
+                        .border(if i == chars.len() { t.focus } else { t.border })
+                        .align(Align::Center)
+                        .justify(Justify::Center);
+                    ui.container(cell, |ui| {
+                        let mut s = [0u8; 4];
+                        let txt = ch.encode_utf8(&mut s);
+                        ui.label(txt);
+                    });
+                }
+            });
+            ui.text_input(code, "Code", Style::default().width((n as f32) * 34.0));
+            code.retain(|c| c.is_ascii_digit());
+            code.truncate(n);
+            changed = *code != before;
+        });
+        changed
+    }
+
+    /// A muted label displaying a human-readable relative time (`just now`,
+    /// `5m ago`, `3h ago`, `2d ago`).
+    #[track_caller]
+    pub fn relative_time_label(&mut self, seconds_ago: u64) {
+        let t = self.ext.theme;
+        let text = if seconds_ago < 60 {
+            "just now".to_owned()
+        } else if seconds_ago < 3600 {
+            format!("{}m ago", seconds_ago / 60)
+        } else if seconds_ago < 86_400 {
+            format!("{}h ago", seconds_ago / 3600)
+        } else {
+            format!("{}d ago", seconds_ago / 86_400)
+        };
+        self.label_styled(text, Style::default().fg(t.text_muted).font_size(12.0));
+    }
+
+    /// A compact autosave status indicator (`Saving…`, `Save failed`, or `Saved`).
+    #[track_caller]
+    pub fn autosave_status(&mut self, saving: bool, failed: bool) {
+        let t = self.ext.theme;
+        let (text, color) = if failed {
+            ("Save failed", t.danger)
+        } else if saving {
+            ("Saving…", t.accent)
+        } else {
+            ("Saved", t.text_muted)
+        };
+        self.label_styled(text, Style::default().fg(color).font_size(12.0));
+    }
+
+    /// A two-step destructive confirmation button: the first click arms it;
+    /// the second click confirms and returns `true`.
+    #[track_caller]
+    pub fn confirm_action_button(&mut self, label: impl AsRef<str>, armed: &mut bool) -> bool {
+        let t = self.ext.theme;
+        let text = if *armed {
+            format!("Confirm {}", label.as_ref())
+        } else {
+            label.as_ref().to_owned()
+        };
+        let style = if *armed {
+            Style::default().bg(t.danger).fg(Color::WHITE)
+        } else {
+            Style::default()
+                .bg(t.surface_raised)
+                .fg(t.danger)
+                .border(t.danger)
+        };
+        if self.add(Button::new(text).style(style)).clicked() {
+            if *armed {
+                *armed = false;
+                return true;
+            }
+            *armed = true;
+        }
+        false
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -1682,7 +4317,7 @@ impl<M> Ui<'_, M> {
     /// ```
     pub fn last_focused(&self) -> bool {
         self.last_node_id()
-            .is_some_and(|id| *self.focus == Some(id))
+            .is_some_and(|id| self.requested_focus.or(*self.focus) == Some(id))
     }
 }
 
@@ -1854,7 +4489,7 @@ mod tests {
         assert_eq!(h.app.model.radio, 1);
         h.click_text("Wi-Fi");
         assert!(h.app.model.on);
-        assert!(h.find_access(AccessRole::Button, "Wi-Fi: on").is_some());
+        assert!(h.find_access(AccessRole::Switch, "Wi-Fi: on").is_some());
         h.click_text("Two");
         assert_eq!(h.app.model.tab, 1);
         assert!(!h.texts().contains(&"Hidden body".to_owned()));
@@ -1870,7 +4505,7 @@ mod tests {
     #[test]
     fn toggle_works_from_the_keyboard() {
         let mut h = TestHarness::<KitApp>::new(Kit::default(), VP);
-        let sw = h.find_access(AccessRole::Button, "Wi-Fi: off").unwrap();
+        let sw = h.find_access(AccessRole::Switch, "Wi-Fi: off").unwrap();
         // Tab until the switch has focus, then press Space.
         for _ in 0..8 {
             if h.focused_access().is_some_and(|n| n.id == sw.id) {
@@ -1960,9 +4595,9 @@ mod tests {
     #[test]
     fn opening_a_popup_does_not_shift_later_widget_ids() {
         let mut h = TestHarness::<KitApp>::new(Kit::default(), VP);
-        let before = h.find_access(AccessRole::Button, "Wi-Fi: off").unwrap().id;
+        let before = h.find_access(AccessRole::Switch, "Wi-Fi: off").unwrap().id;
         h.click_text("Apple");
-        let after = h.find_access(AccessRole::Button, "Wi-Fi: off").unwrap().id;
+        let after = h.find_access(AccessRole::Switch, "Wi-Fi: off").unwrap().id;
         assert_eq!(before, after);
     }
 
@@ -2355,7 +4990,7 @@ mod tests {
         );
         h.click_text("Locked agree");
         assert!(h.app.model.agree, "disabled checkbox did not flip");
-        let node = h.find_access(AccessRole::Button, "Locked agree").unwrap();
+        let node = h.find_access(AccessRole::CheckBox, "Locked agree").unwrap();
         assert!(node.disabled, "checkbox exported as disabled");
         h.click_text("Locked Wi-Fi");
         assert!(h.app.model.wifi, "disabled toggle did not flip");
@@ -2414,7 +5049,7 @@ mod tests {
             .expect("slider in a11y tree")
             .id;
         let check_id = h
-            .find_access(AccessRole::Button, "Show password")
+            .find_access(AccessRole::CheckBox, "Show password")
             .unwrap()
             .id;
         for _ in 0..32 {
@@ -2440,5 +5075,983 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn tree_item_toggles_and_selects() {
+        struct State {
+            expanded: bool,
+            selected: bool,
+        }
+        struct TreeApp;
+        impl Program for TreeApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.tree_item(1, "src", &mut m.expanded, m.selected, true)
+                    == TreeItemEvent::Selected
+                {
+                    m.selected = true;
+                }
+            }
+        }
+        let mut h = TestHarness::<TreeApp>::new(
+            State {
+                expanded: false,
+                selected: false,
+            },
+            VP,
+        );
+        let toggle = h
+            .find_access(AccessRole::Button, "Toggle src")
+            .unwrap()
+            .rect;
+        h.click_at(center(toggle));
+        assert!(h.app.model.expanded);
+
+        let row = h.find_access(AccessRole::Button, "src").unwrap().rect;
+        h.click_at(center(row));
+        assert!(h.app.model.selected);
+    }
+
+    #[test]
+    fn image_placeholder_exposes_alt_text() {
+        struct ImgApp;
+        impl Program for ImgApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.image_placeholder(120.0, 80.0, "Avatar preview", 8.0);
+            }
+        }
+        let h = TestHarness::<ImgApp>::new((), VP);
+        let node = h
+            .find_access(AccessRole::Generic, "Avatar preview")
+            .expect("placeholder in a11y tree");
+        assert!((node.rect.w - 120.0).abs() < 1.0);
+        assert!((node.rect.h - 80.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn snap_scroll_and_refresh_bar() {
+        assert_eq!(Ui::<()>::snap_scroll_offset(47.0, 50.0, 200.0), 50.0);
+        assert_eq!(Ui::<()>::snap_scroll_offset(22.0, 50.0, 200.0), 0.0);
+        assert_eq!(Ui::<()>::snap_scroll_offset(240.0, 50.0, 200.0), 200.0);
+        assert_eq!(Ui::<()>::snap_scroll_offset(33.0, 0.0, 100.0), 33.0);
+
+        struct State {
+            refreshing: bool,
+            count: usize,
+        }
+        struct RefApp;
+        impl Program for RefApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.refresh_bar(m.refreshing, "Refreshing...") {
+                    m.count += 1;
+                    m.refreshing = true;
+                }
+            }
+        }
+        let mut h = TestHarness::<RefApp>::new(
+            State {
+                refreshing: false,
+                count: 0,
+            },
+            VP,
+        );
+        let btn = h.find_access(AccessRole::Button, "Refresh").unwrap().rect;
+        h.click_at(center(btn));
+        assert_eq!(h.app.model.count, 1);
+        assert!(h.app.model.refreshing);
+        h.frame(&FrameInput::default());
+        assert!(h.find_access(AccessRole::Button, "Refresh").is_none());
+    }
+
+    #[test]
+    fn rich_menu_handles_checked_shortcut_and_disabled() {
+        struct State {
+            picked: Option<usize>,
+        }
+        struct MenuApp;
+        impl Program for MenuApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let entries = [
+                    RichMenuEntry::Item {
+                        label: "Save",
+                        shortcut: Some("Ctrl+S"),
+                        checked: None,
+                        disabled: false,
+                    },
+                    RichMenuEntry::Separator,
+                    RichMenuEntry::Item {
+                        label: "Wrap",
+                        shortcut: None,
+                        checked: Some(true),
+                        disabled: false,
+                    },
+                    RichMenuEntry::Item {
+                        label: "Delete",
+                        shortcut: None,
+                        checked: None,
+                        disabled: true,
+                    },
+                ];
+                if let Some(i) = ui.rich_menu(&entries) {
+                    m.picked = Some(i);
+                }
+            }
+        }
+        let mut h = TestHarness::<MenuApp>::new(State { picked: None }, VP);
+        let del = h.find_access(AccessRole::Button, "Delete").unwrap().rect;
+        h.click_at(center(del));
+        assert_eq!(h.app.model.picked, None);
+
+        let wrap = h.find_access(AccessRole::Button, "[x] Wrap").unwrap().rect;
+        h.click_at(center(wrap));
+        assert_eq!(h.app.model.picked, Some(2));
+    }
+
+    #[test]
+    fn flow_grid_renders_all_cells() {
+        struct GridApp;
+        impl Program for GridApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.flow_grid(2, 5, 4.0, |ui, i| {
+                    ui.label(format!("C{i}"));
+                });
+            }
+        }
+        let h = TestHarness::<GridApp>::new((), VP);
+        let c0 = h.app.find_rect("C0").unwrap();
+        let c1 = h.app.find_rect("C1").unwrap();
+        let c2 = h.app.find_rect("C2").unwrap();
+        let c4 = h.app.find_rect("C4").unwrap();
+        assert!((c0.y - c1.y).abs() < 1.0);
+        assert!(c2.y > c0.y);
+        assert!(c4.y > c2.y);
+    }
+
+    #[test]
+    fn command_palette_grouped_filters_and_picks() {
+        struct State {
+            query: String,
+            picked: Option<String>,
+        }
+        struct CmdApp;
+        impl Program for CmdApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let entries = [
+                    CommandEntry::new("file.save", "File", "Save File", Some("Ctrl+S"), false),
+                    CommandEntry::new("view.zoom", "View", "Zoom In", Some("Ctrl++"), true),
+                ];
+                if let Some(id) = ui.command_palette_grouped(&mut m.query, &entries) {
+                    m.picked = Some(id.to_owned());
+                }
+            }
+        }
+        let mut h = TestHarness::<CmdApp>::new(
+            State {
+                query: String::new(),
+                picked: None,
+            },
+            VP,
+        );
+        assert!(h
+            .find_access(AccessRole::Button, "Save File  [Ctrl+S]")
+            .is_some());
+        let zoom = h
+            .find_access(AccessRole::Button, "Zoom In  [Ctrl++]")
+            .unwrap()
+            .rect;
+        h.click_at(center(zoom));
+        assert_eq!(h.app.model.picked.as_deref(), Some("view.zoom"));
+        // Filter excludes Save File.
+        h.app.model.query = "zoom".into();
+        h.frame(&FrameInput::default());
+        assert!(h
+            .find_access(AccessRole::Button, "Save File  [Ctrl+S]")
+            .is_none());
+    }
+
+    #[test]
+    fn hyperlink_fires_and_exposes_url() {
+        struct State {
+            opened: bool,
+        }
+        struct LinkApp;
+        impl Program for LinkApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.hyperlink("Docs", "https://example.test/docs") {
+                    m.opened = true;
+                }
+            }
+        }
+        let mut h = TestHarness::<LinkApp>::new(State { opened: false }, VP);
+        let rect = h
+            .find_access(AccessRole::Button, "Docs (https://example.test/docs)")
+            .expect("hyperlink in a11y tree")
+            .rect;
+        h.click_at(center(rect));
+        assert!(h.app.model.opened);
+    }
+
+    #[test]
+    fn aspect_box_and_positioned_overlay() {
+        struct AspectApp;
+        impl Program for AspectApp {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.aspect_box(160.0, 16.0 / 9.0, Style::default(), |ui| {
+                    ui.label("16:9");
+                });
+                ui.positioned_overlay(42, Point::new(20.0, 30.0), Style::default(), |ui| {
+                    ui.label("Pinned");
+                });
+            }
+        }
+        let h = TestHarness::<AspectApp>::new((), VP);
+        let pinned = h.app.find_rect("Pinned").expect("overlay label");
+        assert!((pinned.x - 20.0).abs() < 1.0);
+        assert!((pinned.y - 30.0).abs() < 1.0);
+        let inner = h.app.find_rect("16:9").expect("aspect child");
+        assert!(inner.w <= 160.0);
+    }
+
+    #[test]
+    fn popover_toggles_and_closes_on_escape() {
+        struct State {
+            open: bool,
+            action: usize,
+        }
+        struct PopApp;
+        impl Program for PopApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.popover(&mut m.open, "Info", |ui| {
+                    if ui.button("Apply") {
+                        m.action += 1;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<PopApp>::new(
+            State {
+                open: false,
+                action: 0,
+            },
+            VP,
+        );
+        assert!(h.find_access(AccessRole::Button, "Apply").is_none());
+        let trigger = h.find_access(AccessRole::Button, "Info").unwrap().rect;
+        h.click_at(center(trigger));
+        assert!(h.app.model.open);
+        let apply = h.find_access(AccessRole::Button, "Apply").unwrap().rect;
+        h.click_at(center(apply));
+        assert_eq!(h.app.model.action, 1);
+        h.press(KeyAction::Escape);
+        assert!(!h.app.model.open);
+    }
+
+    #[test]
+    fn tooltip_placement_flips_and_shows_on_focus() {
+        let vp = Size::new(200.0, 100.0);
+        let tip = Size::new(60.0, 20.0);
+        // Near top edge: flips to Bottom.
+        let p = TooltipPlacement::Top.position_for(Rect::new(80.0, 2.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.y >= 26.0);
+        // Near bottom edge: flips to Top.
+        let p =
+            TooltipPlacement::Bottom.position_for(Rect::new(80.0, 78.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.y <= 54.0);
+        // Near left edge: flips to Right.
+        let p = TooltipPlacement::Left.position_for(Rect::new(2.0, 40.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.x >= 46.0);
+        // Near right edge: flips to Left.
+        let p =
+            TooltipPlacement::Right.position_for(Rect::new(158.0, 40.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.x <= 94.0);
+    }
+
+    #[test]
+    fn input_filter_and_validated_text_input() {
+        assert_eq!(InputFilter::Digits.sanitize("a1b2c3d4", Some(3)), "123");
+        assert_eq!(
+            InputFilter::AsciiAlphanumeric.sanitize("hi_there! 42", None),
+            "hithere42"
+        );
+        assert_eq!(
+            InputFilter::Identifier.sanitize("my-app_1.0!", None),
+            "my-app_1.0"
+        );
+
+        struct State {
+            code: String,
+        }
+        struct ValidApp;
+        impl Program for ValidApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let _ = ui.validated_text_input(
+                    &mut m.code,
+                    "PIN",
+                    InputFilter::Digits,
+                    Some(4),
+                    |s| {
+                        if s.len() == 4 {
+                            Ok(())
+                        } else {
+                            Err("Enter 4 digits")
+                        }
+                    },
+                );
+            }
+        }
+        let mut h = TestHarness::<ValidApp>::new(
+            State {
+                code: "12ab345".into(),
+            },
+            VP,
+        );
+        assert_eq!(h.app.model.code, "12ab345");
+        assert!(h.click_text("12ab345"));
+        h.command(EditCommand::SelectAll);
+        h.type_text("12xy345");
+        assert_eq!(h.app.model.code, "1234");
+    }
+
+    #[test]
+    fn split_button_and_button_group_interact() {
+        struct State {
+            menu_open: bool,
+            primary_clicks: usize,
+            chosen_opt: Option<usize>,
+            group_click: Option<usize>,
+        }
+        struct SplitApp;
+        impl Program for SplitApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                match ui.split_button(&mut m.menu_open, "Save", &["Save As", "Export"]) {
+                    SplitButtonEvent::Primary => m.primary_clicks += 1,
+                    SplitButtonEvent::Option(i) => m.chosen_opt = Some(i),
+                    SplitButtonEvent::None => {}
+                }
+                if let Some(i) = ui.button_group(&["Cut", "Copy", "Paste"]) {
+                    m.group_click = Some(i);
+                }
+            }
+        }
+        let mut h = TestHarness::<SplitApp>::new(
+            State {
+                menu_open: false,
+                primary_clicks: 0,
+                chosen_opt: None,
+                group_click: None,
+            },
+            VP,
+        );
+        let save = h.find_access(AccessRole::Button, "Save").unwrap().rect;
+        h.click_at(center(save));
+        assert_eq!(h.app.model.primary_clicks, 1);
+
+        let toggle = h
+            .find_access(AccessRole::Button, "Save options")
+            .unwrap()
+            .rect;
+        h.click_at(center(toggle));
+        assert!(h.app.model.menu_open);
+
+        let export = h.find_access(AccessRole::Button, "Export").unwrap().rect;
+        h.click_at(center(export));
+        assert_eq!(h.app.model.chosen_opt, Some(1));
+        assert!(!h.app.model.menu_open);
+
+        let copy = h.find_access(AccessRole::Button, "Copy").unwrap().rect;
+        h.click_at(center(copy));
+        assert_eq!(h.app.model.group_click, Some(1));
+    }
+
+    #[test]
+    fn drawer_opens_and_dismisses_with_esc_or_close() {
+        struct State {
+            open: bool,
+            edge: SheetEdge,
+            dismissed: usize,
+        }
+        struct DrawerApp;
+        impl Program for DrawerApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.drawer(&mut m.open, m.edge, "Filters", 220.0, |ui| {
+                    ui.label("Drawer body");
+                }) {
+                    m.dismissed += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<DrawerApp>::new(
+            State {
+                open: true,
+                edge: SheetEdge::Right,
+                dismissed: 0,
+            },
+            VP,
+        );
+        assert!(h.find_access(AccessRole::Button, "Close").is_some());
+        h.press(KeyAction::Escape);
+        assert!(!h.app.model.open);
+        assert_eq!(h.app.model.dismissed, 1);
+
+        // Reopen as bottom sheet and close via button.
+        h.app.model.open = true;
+        h.app.model.edge = SheetEdge::Bottom;
+        h.frame(&FrameInput::default());
+        let close = h.find_access(AccessRole::Button, "Close").unwrap().rect;
+        h.click_at(center(close));
+        assert!(!h.app.model.open);
+        assert_eq!(h.app.model.dismissed, 2);
+    }
+
+    #[test]
+    fn nav_rail_bottom_nav_and_fab_interact() {
+        struct State {
+            rail: usize,
+            bottom: usize,
+            fab_clicks: usize,
+        }
+        struct NavApp;
+        impl Program for NavApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let items = [NavItem::new("H", "Home"), NavItem::new("S", "Settings")];
+                let _ = ui.navigation_rail(&mut m.rail, &items);
+                let bottom_items = [NavItem::new("F", "Feed"), NavItem::new("P", "Profile")];
+                let _ = ui.bottom_nav(&mut m.bottom, &bottom_items);
+                if ui.fab("+", FabCorner::BottomRight) {
+                    m.fab_clicks += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<NavApp>::new(
+            State {
+                rail: 0,
+                bottom: 0,
+                fab_clicks: 0,
+            },
+            VP,
+        );
+        let settings = h.find_access(AccessRole::Button, "Settings").unwrap().rect;
+        h.click_at(center(settings));
+        assert_eq!(h.app.model.rail, 1);
+
+        let profile = h.find_access(AccessRole::Button, "Profile").unwrap().rect;
+        h.click_at(center(profile));
+        assert_eq!(h.app.model.bottom, 1);
+
+        let fab = h.find_access(AccessRole::Button, "+").unwrap().rect;
+        h.click_at(center(fab));
+        assert_eq!(h.app.model.fab_clicks, 1);
+    }
+
+    #[test]
+    fn alert_dialog_and_toast_countdown_interact() {
+        struct State {
+            alert_open: bool,
+            acked: usize,
+            toast_action: usize,
+            toast_dismissed: usize,
+        }
+        struct AlertToastApp;
+        impl Program for AlertToastApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                match ui.toast_with_progress(
+                    "Deleted item",
+                    ToastLevel::Warning,
+                    2.5,
+                    5.0,
+                    Some("Undo"),
+                ) {
+                    ToastResponse::Action => m.toast_action += 1,
+                    ToastResponse::Dismissed => m.toast_dismissed += 1,
+                    ToastResponse::None => {}
+                }
+                if ui.alert_dialog(&mut m.alert_open, "Notice", "Saved locally.", "OK") {
+                    m.acked += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<AlertToastApp>::new(
+            State {
+                alert_open: true,
+                acked: 0,
+                toast_action: 0,
+                toast_dismissed: 0,
+            },
+            VP,
+        );
+        assert!(h
+            .find_access(AccessRole::ProgressBar, "Time remaining")
+            .is_some());
+        h.press(KeyAction::Escape);
+        assert!(!h.app.model.alert_open);
+        assert_eq!(h.app.model.acked, 1);
+        // Settle frame so modal clears before clicking toast buttons.
+        h.frame(&FrameInput::default());
+        let undo = h.find_access(AccessRole::Button, "Undo").unwrap().rect;
+        h.click_at(center(undo));
+        assert_eq!(h.app.model.toast_action, 1);
+        let dismiss = h.find_access(AccessRole::Button, "Dismiss").unwrap().rect;
+        h.click_at(center(dismiss));
+        assert_eq!(h.app.model.toast_dismissed, 1);
+    }
+
+    #[test]
+    fn widgets_pack_7_interactions() {
+        struct Pack7State {
+            mode: usize,
+            left: Vec<String>,
+            right: Vec<String>,
+            split: f64,
+            toc: usize,
+            remaining: usize,
+            loaded: usize,
+        }
+        struct Pack7App;
+        impl Program for Pack7App {
+            type Model = Pack7State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let _ = ui.toggle_group(&mut m.mode, &["Day", "Week"]);
+                let _ = ui.transfer_list(&mut m.left, &mut m.right, "Available", "Selected");
+                let _ = ui.before_after_slider(&mut m.split, "Before", "After");
+                let _ = ui.toc_outline(&[(0, "Intro"), (1, "Details")], &mut m.toc);
+                if ui.infinite_scroll_sentinel(m.remaining, "Load more") {
+                    m.remaining = 0;
+                    m.loaded += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<Pack7App>::new(
+            Pack7State {
+                mode: 0,
+                left: vec!["Alpha".into()],
+                right: vec!["Beta".into()],
+                split: 0.4,
+                toc: 0,
+                remaining: 5,
+                loaded: 0,
+            },
+            Size { w: 600.0, h: 600.0 },
+        );
+        let week = h.find_access(AccessRole::Button, "Week").unwrap().rect;
+        h.click_at(center(week));
+        assert_eq!(h.app.model.mode, 1);
+
+        let alpha = h.find_access(AccessRole::Button, "Alpha").unwrap().rect;
+        h.click_at(center(alpha));
+        assert!(h.app.model.left.is_empty());
+        assert_eq!(h.app.model.right, vec!["Beta", "Alpha"]);
+
+        let details = h.find_access(AccessRole::Button, "Details").unwrap().rect;
+        h.click_at(center(details));
+        assert_eq!(h.app.model.toc, 1);
+
+        let more = h
+            .find_access(AccessRole::Button, "Load more (5)")
+            .unwrap()
+            .rect;
+        h.click_at(center(more));
+        assert_eq!(h.app.model.remaining, 0);
+        assert_eq!(h.app.model.loaded, 1);
+    }
+
+    #[test]
+    fn widgets_pack_6_battery_signal_and_sparkline() {
+        struct AppM;
+        impl Program for AppM {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.battery_indicator(0.75, true);
+                    ui.battery_indicator(f32::NAN, false);
+                    ui.signal_strength(3, 5);
+                    ui.sparkline(&[1.0, 4.0, f32::NAN, 2.0], 24.0);
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new((), Size::new(320.0, 240.0));
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "75%+"));
+        assert!(h.texts().iter().any(|t| t == "0%"));
+        assert!(h.frame(&FrameInput::default()).skipped);
+    }
+
+    #[test]
+    fn widgets_pack_5_avatar_otp_relative_time_autosave_confirm_button() {
+        #[derive(Default)]
+        struct M {
+            code: String,
+            armed: bool,
+            confirmed: bool,
+            saving: bool,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.avatar("GD", 32.0);
+                    ui.otp_input(&mut m.code, 4);
+                    ui.relative_time_label(300);
+                    ui.autosave_status(m.saving, false);
+                    if ui.confirm_action_button("Reset", &mut m.armed) {
+                        m.confirmed = true;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(M::default(), Size::new(400.0, 400.0));
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "GD"));
+        assert!(h.texts().iter().any(|t| t == "5m ago"));
+        assert!(h.texts().iter().any(|t| t == "Saved"));
+
+        h.type_text("12a345");
+        assert_eq!(
+            h.app.model.code, "1234",
+            "OTP filters non-digits and caps length"
+        );
+
+        assert!(h.click_text("Reset"));
+        assert!(h.app.model.armed && !h.app.model.confirmed);
+        assert!(h.click_text("Confirm Reset"));
+        assert!(!h.app.model.armed && h.app.model.confirmed);
+    }
+
+    #[test]
+    fn widgets_pack_4_range_accordion_tile_callout_description_wizard_counter() {
+        #[derive(Default)]
+        struct M {
+            low: f64,
+            high: f64,
+            open: Option<usize>,
+            selected: bool,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.range_slider(&mut m.low, &mut m.high, 0.0, 100.0);
+                    ui.accordion(&mut m.open, &["First", "Second"], |ui, i| {
+                        ui.label_fmt(format_args!("Body {i}"));
+                    });
+                    if ui.list_tile("Profile", "Edit details", m.selected) {
+                        m.selected = !m.selected;
+                    }
+                    ui.callout("Warning", "Check settings", true);
+                    ui.description_list(&[("Version", "0.2.3")]);
+                    ui.wizard_steps(1, &["Account", "Plan", "Done"]);
+                    ui.text_counter("hello world");
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(
+            M {
+                low: 20.0,
+                high: 80.0,
+                open: Some(0),
+                selected: false,
+            },
+            Size::new(400.0, 480.0),
+        );
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "Body 0"));
+        assert!(!h.texts().iter().any(|t| t == "Body 1"));
+        assert!(h.texts().iter().any(|t| t == "2 words · 11 chars"));
+        assert!(h.texts().iter().any(|t| t == "Check settings"));
+        assert!(h.texts().iter().any(|t| t == "0.2.3"));
+
+        // Opening second accordion section closes the first.
+        assert!(h.click_text("Second"));
+        assert_eq!(h.app.model.open, Some(1));
+        assert!(!h.texts().iter().any(|t| t == "Body 0"));
+        assert!(h.texts().iter().any(|t| t == "Body 1"));
+
+        // Clicking list tile toggles selection.
+        assert!(h.click_text("Profile"));
+        assert!(h.app.model.selected);
+    }
+
+    #[test]
+    fn widgets_pack_3_badge_chip_breadcrumb_pagination_rating_containers() {
+        #[derive(Default)]
+        struct M {
+            chip_clicked: bool,
+            chip_removed: bool,
+            crumb: Option<usize>,
+            page: usize,
+            stars: usize,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.card(|ui| {
+                        ui.badge("NEW");
+                        ui.skeleton(80.0, 12.0, 4.0);
+                        let (c, r) = ui.chip("rust", true, true);
+                        m.chip_clicked |= c;
+                        m.chip_removed |= r;
+                    });
+                    ui.labeled_frame("Nav", |ui| {
+                        if let Some(i) = ui.breadcrumb(&["Home", "Docs", "Widgets"]) {
+                            m.crumb = Some(i);
+                        }
+                        ui.pagination(&mut m.page, 3);
+                        ui.rating(&mut m.stars, 5);
+                    });
+                    ui.status_bar(|ui| {
+                        ui.label("Ready");
+                    });
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(M::default(), Size::new(400.0, 400.0));
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "NEW"));
+        assert!(h.texts().iter().any(|t| t == "1 / 3"));
+        assert!(h.texts().iter().any(|t| t == "Ready"));
+
+        assert!(h.click_text("rust"));
+        assert!(h.app.model.chip_clicked);
+        let rm = h.find_access(AccessRole::Button, "Remove rust").unwrap();
+        assert!(h.click_access(rm.id));
+        assert!(h.app.model.chip_removed);
+
+        assert!(h.click_text("Docs"));
+        assert_eq!(h.app.model.crumb, Some(1));
+
+        assert!(h.click_text("Next"));
+        assert_eq!(h.app.model.page, 1);
+
+        let star = h.find_access(AccessRole::Button, "4 of 5 stars").unwrap();
+        assert!(h.click_access(star.id));
+        assert_eq!(h.app.model.stars, 4);
+    }
+
+    #[test]
+    fn searchable_combo_multi_select_slider_stepped_and_confirm_dialog() {
+        #[derive(Default)]
+        struct M {
+            choice: usize,
+            filter: String,
+            multi: [bool; 3],
+            vol: f64,
+            confirm_open: bool,
+            decision: Option<bool>,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.searchable_combo_box(
+                        &mut m.choice,
+                        &mut m.filter,
+                        &["Apple", "Banana", "Cherry"],
+                    );
+                    ui.multi_select(&mut m.multi, &["A", "B", "C"], "Pick tags");
+                    ui.slider_stepped(&mut m.vol, 0.0, 10.0, 2.5, "Volume");
+                });
+                if m.confirm_open {
+                    if let Some(d) = ui.confirm_dialog("Delete?", "Cannot undo.", "Delete", true) {
+                        m.decision = Some(d);
+                        m.confirm_open = false;
+                    }
+                }
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(
+            M {
+                vol: 5.0,
+                confirm_open: true,
+                ..M::default()
+            },
+            VP,
+        );
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "5.00"));
+        assert!(h.texts().iter().any(|t| t == "Delete?"));
+        h.press(KeyAction::Escape);
+        assert_eq!(h.app.model.decision, Some(false));
+        assert!(!h.app.model.confirm_open);
+        h.frame(&FrameInput::default()); // settle modal close
+
+        // Open searchable combo and pick Cherry via filtering.
+        assert!(h.click_text("Apple"));
+        h.frame(&FrameInput::default());
+        h.type_text("che");
+        assert!(h.click_text("Cherry"));
+        assert_eq!(h.app.model.choice, 2);
+
+        // Open multi-select and toggle two items.
+        assert!(h.click_text("Pick tags"));
+        h.frame(&FrameInput::default());
+        assert!(h.click_text("A"));
+        assert!(h.click_text("C"));
+        assert_eq!(h.app.model.multi, [true, false, true]);
+    }
+
+    #[test]
+    fn search_tri_checkbox_variants_and_icon_button() {
+        #[derive(Default)]
+        struct M {
+            query: String,
+            submitted: u32,
+            state: CheckState,
+            danger_clicks: u32,
+            icon_clicks: u32,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default(), |ui| {
+                    let (_, sub) = ui.search_field(&mut m.query, "Search");
+                    if sub {
+                        m.submitted += 1;
+                    }
+                    ui.tri_checkbox(&mut m.state, "Select all");
+                    if ui.button_variant("Delete", ButtonVariant::Danger) {
+                        m.danger_clicks += 1;
+                    }
+                    if ui.icon_button("+", "Add item") {
+                        m.icon_clicks += 1;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(
+            M {
+                state: CheckState::Indeterminate,
+                ..M::default()
+            },
+            VP,
+        );
+        h.frame(&FrameInput::default());
+        h.type_text("rust");
+        assert_eq!(h.app.model.query, "rust");
+        h.press(KeyAction::Enter);
+        assert_eq!(h.app.model.submitted, 1);
+        assert!(h.find_access(AccessRole::Button, "Clear search").is_some());
+        h.press(KeyAction::Escape);
+        assert!(h.app.model.query.is_empty());
+
+        // Tri-state checkbox: Indeterminate -> Checked -> Unchecked -> Checked.
+        assert!(h
+            .find_access(AccessRole::Button, "Select all (mixed)")
+            .is_some());
+        assert!(h.click_text("Select all"));
+        assert_eq!(h.app.model.state, CheckState::Checked);
+        assert!(h.click_text("Select all"));
+        assert_eq!(h.app.model.state, CheckState::Unchecked);
+
+        // Danger button variant and icon button with mandatory a11y label.
+        assert!(h.click_text("Delete"));
+        assert_eq!(h.app.model.danger_clicks, 1);
+        let add = h
+            .find_access(AccessRole::Button, "Add item")
+            .expect("icon button");
+        assert!(h.click_access(add.id));
+        assert_eq!(h.app.model.icon_clicks, 1);
     }
 }

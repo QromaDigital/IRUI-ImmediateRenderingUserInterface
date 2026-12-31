@@ -290,11 +290,14 @@ impl<F: Fetch> Updater<F> {
         })
     }
 
-    /// Confirms the running build is healthy. Call once the first visible frame renders.
+    /// Confirms the running build is healthy. Call once the first visible frame
+    /// renders. A pending update is only confirmed when
+    /// [`UpdaterConfig::current_version`] is the version it installed.
     pub fn confirm_healthy(&self) -> Result<(), UpdateError> {
-        self.slots().confirm_healthy()?;
+        let running = &self.config.current_version;
+        self.slots().confirm_version_healthy(running)?;
         if let Some(kept) = self.kept() {
-            kept.confirm_healthy()?;
+            kept.confirm_version_healthy(running)?;
         }
         Ok(())
     }
@@ -683,29 +686,135 @@ fn make_executable(path: &Path) -> Result<(), UpdateError> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|e| save_err(path, e))
 }
 
+/// Configuration for [`HttpFetch`].
+#[cfg(feature = "http")]
+#[derive(Debug, Clone)]
+pub struct HttpFetchConfig {
+    /// Global request timeout. Defaults to 300 seconds.
+    pub timeout: std::time::Duration,
+    /// Extra HTTP headers sent only to `header_origin`.
+    pub headers: Vec<(String, String)>,
+    /// HTTPS origin allowed to receive `headers`, e.g. `https://updates.example`.
+    /// Required when headers are configured. Requests carrying headers do not follow redirects.
+    pub header_origin: Option<String>,
+    /// Optional HTTP/HTTPS proxy URL (for example `http://proxy.internal:8080`).
+    pub proxy: Option<String>,
+}
+
+#[cfg(feature = "http")]
+impl Default for HttpFetchConfig {
+    fn default() -> Self {
+        Self {
+            timeout: std::time::Duration::from_secs(300),
+            headers: Vec::new(),
+            header_origin: None,
+            proxy: None,
+        }
+    }
+}
+
 /// HTTPS transport with timeouts, size caps, progress callbacks, and HTTP `Range`
 /// resumable downloads (feature `http`).
 #[cfg(feature = "http")]
 pub struct HttpFetch {
     agent: ureq::Agent,
+    headers: Vec<(String, String)>,
+    header_origin: Option<(String, u16)>,
+}
+
+#[cfg(feature = "http")]
+fn https_origin(uri: &ureq::http::Uri) -> Option<(String, u16)> {
+    let authority = uri.authority()?;
+    if uri.scheme_str() != Some("https") || authority.as_str().contains('@') {
+        return None;
+    }
+    let host = authority.host();
+    let port = match &authority.as_str()[host.len()..] {
+        "" => 443,
+        suffix => suffix.strip_prefix(':')?.parse().ok()?,
+    };
+    Some((host.to_ascii_lowercase(), port))
+}
+
+#[cfg(feature = "http")]
+impl HttpFetch {
+    /// Builds an [`HttpFetch`] from `config`, validating the proxy and the
+    /// required HTTPS origin for custom headers.
+    pub fn with_config(config: HttpFetchConfig) -> Result<Self, UpdateError> {
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build();
+        let mut builder = ureq::Agent::config_builder()
+            .https_only(true)
+            .tls_config(tls)
+            .timeout_global(Some(config.timeout))
+            .http_status_as_error(false);
+        if let Some(ref proxy_url) = config.proxy {
+            let proxy = ureq::Proxy::new(proxy_url).map_err(|_| UpdateError::Network {
+                url: "<proxy>".into(),
+                message: "invalid proxy URL".into(),
+            })?;
+            builder = builder.proxy(Some(proxy));
+        }
+        let header_origin = if config.headers.is_empty() {
+            None
+        } else {
+            let origin = config.header_origin.as_deref().unwrap_or_default();
+            Some(
+                origin
+                    .parse::<ureq::http::Uri>()
+                    .ok()
+                    .filter(|uri| uri.path() == "/" && uri.query().is_none())
+                    .and_then(|uri| https_origin(&uri))
+                    .ok_or_else(|| UpdateError::Network {
+                        url: "<header origin>".into(),
+                        message: "custom headers require an explicit HTTPS origin".into(),
+                    })?,
+            )
+        };
+        Ok(Self {
+            agent: builder.build().new_agent(),
+            headers: config.headers,
+            header_origin,
+        })
+    }
+
+    fn request(&self, url: &str) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+        let mut req = self.agent.get(url);
+        if self.header_origin.is_some()
+            && url.parse().ok().and_then(|uri| https_origin(&uri)) == self.header_origin
+        {
+            // Custom header names may carry credentials too; redirect handling
+            // cannot safely assume only Authorization needs to be stripped.
+            req = req.config().max_redirects(0).build();
+            for (name, value) in &self.headers {
+                req = req.header(name.as_str(), value.as_str());
+            }
+        }
+        req
+    }
 }
 
 #[cfg(feature = "http")]
 impl Default for HttpFetch {
     fn default() -> Self {
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build();
-        let agent = ureq::Agent::config_builder()
-            .https_only(true)
-            .tls_config(tls)
-            .timeout_global(Some(std::time::Duration::from_secs(300)))
-            .http_status_as_error(false)
-            .build()
-            .new_agent();
-        Self { agent }
+        Self::with_config(HttpFetchConfig::default()).expect("default HttpFetchConfig is valid")
     }
+}
+
+#[cfg(feature = "http")]
+fn content_range_starts_at(header: &str, expected_start: u64) -> bool {
+    let Some(rest) = header.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range_part, _total)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some((start, _end)) = range_part.split_once('-') else {
+        return false;
+    };
+    start.trim().parse::<u64>().ok() == Some(expected_start)
 }
 
 #[cfg(feature = "http")]
@@ -716,8 +825,7 @@ impl Fetch for HttpFetch {
             message,
         };
         let mut response = self
-            .agent
-            .get(url)
+            .request(url)
             .call()
             .map_err(|e| network(e.to_string()))?;
         match response.status().as_u16() {
@@ -746,7 +854,7 @@ impl Fetch for HttpFetch {
             message,
         };
         let existing_len = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-        let mut req = self.agent.get(url);
+        let mut req = self.request(url);
         if existing_len > 0 && existing_len < max_bytes {
             req = req.header("Range", &format!("bytes={existing_len}-"));
         }
@@ -754,14 +862,34 @@ impl Fetch for HttpFetch {
         let status = response.status().as_u16();
         let (mut downloaded, resuming) = match status {
             204 | 404 => return Ok(None),
-            206 if existing_len > 0 => (existing_len, true),
+            206 if existing_len > 0 => {
+                let valid_range = response
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|cr| content_range_starts_at(cr, existing_len));
+                if valid_range {
+                    (existing_len, true)
+                } else {
+                    // Server returned an unexpected Content-Range; restart cleanly from byte 0.
+                    let _ = fs::remove_file(dest);
+                    response = self
+                        .request(url)
+                        .call()
+                        .map_err(|e| network(e.to_string()))?;
+                    match response.status().as_u16() {
+                        204 | 404 => return Ok(None),
+                        200 => (0u64, false),
+                        other => return Err(network(format!("HTTP status {other}"))),
+                    }
+                }
+            }
             200 => (0u64, false),
             416 => {
                 // Stale partial file; restart from byte 0.
                 let _ = fs::remove_file(dest);
                 response = self
-                    .agent
-                    .get(url)
+                    .request(url)
                     .call()
                     .map_err(|e| network(e.to_string()))?;
                 match response.status().as_u16() {
@@ -815,5 +943,56 @@ impl Fetch for HttpFetch {
         drop(file);
         let bytes = fs::read(dest).map_err(|e| save_err(dest, e))?;
         Ok(Some(bytes))
+    }
+}
+
+#[cfg(all(test, feature = "http"))]
+mod http_tests {
+    use super::*;
+
+    #[test]
+    fn validates_content_range_and_http_fetch_config() {
+        assert!(content_range_starts_at("bytes 1024-2047/4096", 1024));
+        assert!(!content_range_starts_at("bytes 0-2047/4096", 1024));
+        assert!(!content_range_starts_at("items 1024-2047/4096", 1024));
+        assert!(!content_range_starts_at("bytes */4096", 1024));
+
+        let ok = HttpFetch::with_config(HttpFetchConfig {
+            timeout: std::time::Duration::from_secs(15),
+            headers: vec![("User-Agent".into(), "irui-test/1.0".into())],
+            header_origin: Some("https://updates.example".into()),
+            proxy: None,
+        })
+        .unwrap();
+        assert!(ok
+            .request("https://UPDATES.example:443/feed")
+            .headers_ref()
+            .unwrap()
+            .contains_key("user-agent"));
+        for url in [
+            "https://cdn.example/artifact",
+            "https://updates.example:444/feed",
+        ] {
+            assert!(!ok
+                .request(url)
+                .headers_ref()
+                .unwrap()
+                .contains_key("user-agent"));
+        }
+        assert!(HttpFetch::with_config(HttpFetchConfig {
+            headers: vec![("Authorization".into(), "fixture".into())],
+            ..HttpFetchConfig::default()
+        })
+        .is_err());
+
+        let bad_proxy = HttpFetch::with_config(HttpFetchConfig {
+            proxy: Some("https://fixture-user:fixture-secret@bad host:80".into()),
+            ..HttpFetchConfig::default()
+        });
+        let Err(error) = bad_proxy else {
+            panic!("malformed proxy accepted")
+        };
+        assert!(error.to_string().contains("<proxy>"));
+        assert!(!error.to_string().contains("fixture-secret"));
     }
 }

@@ -32,8 +32,13 @@ USAGE:
       Creates <dir>/sparkle.key (Sparkle Ed25519 seed) and prints sparkle-pubkey.
 
   irui-bundle package [--package <name>] [--formats nsis,wix,deb,rpm,appimage,app,dmg,archive]
-      Builds the release binary and runs cargo-packager (`cargo install cargo-packager --locked`).
-      `rpm` and `archive` are built directly by irui-bundle.
+                      [--target <triple>] [--profile <name>] [--features <f1,f2>] [--bin <name>]
+      Builds the binary and runs cargo-packager (`cargo install cargo-packager --locked`).
+      `rpm` and `archive` are built directly by irui-bundle and do not accept
+      metadata resources or external-binaries. Use `archive --dir` for a staged app.
+
+  irui-bundle doctor [--package <name>]
+      Checks cargo, cargo-packager, and [package.metadata.irui-bundle] readiness.
 
   irui-bundle archive --dir <dist-dir> --entrypoint <rel-bin> --out <bundle.tar.gz>
                       --version <x.y.z>
@@ -61,6 +66,9 @@ USAGE:
   irui-bundle verify --feed <feed.json> --artifact <file> --channel <stable|beta|nightly>
                      [--pubkey <base64-pubkey>]
       Verifies a feed JSON and artifact offline against a minisign public key.
+
+  irui-bundle check [--package <name>] [--json true|false]
+      Validates [package.metadata.irui-bundle] and reports packaging readiness.
 ";
 
 #[derive(Debug, thiserror::Error)]
@@ -157,6 +165,27 @@ fn run(cmd: &mut Command) -> Result<(), CliError> {
     }
 }
 
+fn write_secret_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), CliError> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| other(e.to_string()))?;
+    file.write_all(contents.as_ref())
+        .map_err(|e| other(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| other(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn keygen(args: &Args) -> Result<(), CliError> {
     let dir = PathBuf::from(args.require("out")?);
     let path = dir.join("update.key");
@@ -168,7 +197,7 @@ fn keygen(args: &Args) -> Result<(), CliError> {
     }
     let keys = sign::keygen(env("IRUI_BUNDLE_KEY_PASSWORD")?)?;
     fs::create_dir_all(&dir).map_err(|e| other(e.to_string()))?;
-    fs::write(&path, keys.secret_key_box).map_err(|e| other(e.to_string()))?;
+    write_secret_file(&path, keys.secret_key_box)?;
     println!(
         "Secret key written to {} — keep it out of git and back it up offline.",
         path.display()
@@ -191,7 +220,7 @@ fn sparkle_keygen(args: &Args) -> Result<(), CliError> {
     }
     let (seed, public) = appcast::sparkle_keygen();
     fs::create_dir_all(&dir).map_err(|e| other(e.to_string()))?;
-    fs::write(&path, seed).map_err(|e| other(e.to_string()))?;
+    write_secret_file(&path, seed)?;
     println!(
         "Sparkle key written to {}; keep it out of git and back it up offline.",
         path.display()
@@ -200,21 +229,83 @@ fn sparkle_keygen(args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn target_platform(triple: &str) -> Result<(String, String), CliError> {
+    // Rust's cfg values match current_target() on the selected target even
+    // when the triple uses different names (e.g. darwin or i686).
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let output = Command::new(rustc)
+        .args(["--print", "cfg", "--target", triple])
+        .output()
+        .map_err(|e| other(format!("could not query target {triple}: {e}")))?;
+    if !output.status.success() {
+        return Err(other(format!(
+            "could not query target {triple}: {}",
+            String::from_utf8_lossy(&output.stderr).trim(),
+        )));
+    }
+    let cfg = String::from_utf8_lossy(&output.stdout);
+    let get = |prefix| {
+        cfg.lines()
+            .find_map(|line| line.strip_prefix(prefix)?.strip_suffix('"'))
+            .map(str::to_owned)
+            .ok_or_else(|| other(format!("rustc did not report {prefix} for target {triple}")))
+    };
+    Ok((get("target_os=\"")?, get("target_arch=\"")?))
+}
+
 fn package(args: &Args) -> Result<(), CliError> {
     let meta = cargo_metadata()?;
-    let pkg = metadata::select_package(&meta, args.get("package"))?;
+    let mut pkg = metadata::select_package(&meta, args.get("package"))?;
+    if let Some(formats) = args.get("formats") {
+        pkg.config.formats = formats.split(',').map(str::to_owned).collect();
+    }
+    pkg.config.validate().map_err(other)?;
     let target_dir = serde_json::from_str::<serde_json::Value>(&meta)
         .ok()
         .and_then(|v| v["target_directory"].as_str().map(PathBuf::from))
         .ok_or_else(|| other("cargo metadata did not report target_directory"))?;
-    run(Command::new("cargo").args(["build", "--release", "-p", &pkg.name]))?;
+    let profile = args.get("profile").unwrap_or("release");
+    let target_triple = args.get("target");
+    let base_name = args.get("bin").unwrap_or(&pkg.name);
+    let wants_rpm = pkg.config.formats.iter().any(|f| f == "rpm");
+    let wants_archive = pkg.config.formats.iter().any(|f| f == "archive");
+    let (target_os, target_arch) = match target_triple {
+        Some(triple) if wants_rpm || wants_archive => target_platform(triple)?,
+        _ => (std::env::consts::OS.into(), std::env::consts::ARCH.into()),
+    };
+    let mut build_cmd = Command::new("cargo");
+    build_cmd.args(["build", "-p", &pkg.name]);
+    if profile == "release" {
+        build_cmd.arg("--release");
+    } else if profile != "dev" && profile != "debug" {
+        build_cmd.args(["--profile", profile]);
+    }
+    if let Some(t) = target_triple {
+        build_cmd.args(["--target", t]);
+    }
+    if let Some(feats) = args.get("features") {
+        build_cmd.args(["--features", feats]);
+    }
+    if let Some(bin) = args.get("bin") {
+        build_cmd.args(["--bin", bin]);
+    }
+    run(&mut build_cmd)?;
 
+    let profile_dir = match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        other => other,
+    };
+    let bin_dir = match target_triple {
+        Some(t) => target_dir.join(t).join(profile_dir),
+        None => target_dir.join(profile_dir),
+    };
     let out_dir = target_dir.join("irui-bundle");
     let paths = packager::Paths {
-        binaries_dir: target_dir.join("release").to_string_lossy().into_owned(),
+        binaries_dir: bin_dir.to_string_lossy().into_owned(),
         out_dir: out_dir.to_string_lossy().into_owned(),
     };
-    let config = packager::packager_config(&pkg, &paths)?;
+    let config = packager::packager_config(&pkg, &paths, base_name, target_triple)?;
     fs::create_dir_all(&out_dir).map_err(|e| other(e.to_string()))?;
     let config_path = out_dir.join("packager.json");
     fs::write(
@@ -226,41 +317,29 @@ fn package(args: &Args) -> Result<(), CliError> {
     let manifest_dir = Path::new(&pkg.manifest_path)
         .parent()
         .unwrap_or(Path::new("."));
-    let requested: Vec<String> = match args.get("formats") {
-        Some(f) => f.split(',').map(str::to_owned).collect(),
-        None => pkg.config.formats.clone(),
-    };
-    metadata::check_formats(&pkg.config, &requested).map_err(other)?;
-    let wants_rpm = requested.iter().any(|f| f == "rpm");
-    let wants_archive = requested.iter().any(|f| f == "archive");
+    let requested = pkg.config.formats.clone();
     let packager_formats: Vec<String> = requested
         .into_iter()
         .filter(|f| f != "rpm" && f != "archive")
         .collect();
 
-    let binary_name = if cfg!(windows) {
-        format!("{}.exe", pkg.name)
+    let binary_name = if target_os == "windows" {
+        format!("{base_name}.exe")
     } else {
-        pkg.name.clone()
+        base_name.to_owned()
     };
-    let bin_path = target_dir.join("release").join(&binary_name);
+    let bin_path = bin_dir.join(&binary_name);
 
     if wants_rpm {
-        let rpm_path = rpm::build_rpm(
-            &pkg,
-            &bin_path,
-            manifest_dir,
-            &out_dir,
-            std::env::consts::ARCH,
-        )?;
+        let rpm_path = rpm::build_rpm(&pkg, &bin_path, manifest_dir, &out_dir, &target_arch)?;
         println!("Built {}", rpm_path.display());
     }
     if wants_archive {
+        let target = format!("{target_os}-{target_arch}");
         let stage = out_dir.join("archive-stage");
         let _ = fs::remove_dir_all(&stage);
         fs::create_dir_all(&stage).map_err(|e| other(e.to_string()))?;
         fs::copy(&bin_path, stage.join(&binary_name)).map_err(|e| other(e.to_string()))?;
-        let target = irui_autoupdate::current_target();
         let archive_path = out_dir.join(format!("{}-{}-{target}.tar.gz", pkg.name, pkg.version));
         archive::build_archive(&stage, &binary_name, &pkg.version, &archive_path)?;
         let _ = fs::remove_dir_all(&stage);
@@ -588,6 +667,47 @@ fn appcast_command(args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn doctor_command(args: &Args) -> Result<(), CliError> {
+    let cargo_ok = Command::new("cargo")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let packager_ok = Command::new("cargo")
+        .args(["packager", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    println!(
+        "cargo:          {}",
+        if cargo_ok { "ok" } else { "missing" }
+    );
+    println!(
+        "cargo-packager: {}",
+        if packager_ok {
+            "ok"
+        } else {
+            "missing (optional; install with `cargo install cargo-packager --locked`)"
+        }
+    );
+    let meta = cargo_metadata()?;
+    let pkg = metadata::select_package(&meta, args.get("package"))?;
+    pkg.config.validate().map_err(CliError::Usage)?;
+    println!("package:        {} {}", pkg.name, pkg.version);
+    println!("identifier:     {}", pkg.config.identifier);
+    println!("formats:        {}", pkg.config.formats.join(", "));
+    println!(
+        "updater:        {}",
+        if pkg.config.update.is_some() {
+            "configured"
+        } else {
+            "not configured"
+        }
+    );
+    if !cargo_ok {
+        return Err(other("cargo not found on PATH"));
+    }
+    Ok(())
+}
+
 fn verify_command(args: &Args) -> Result<(), CliError> {
     let feed_path = PathBuf::from(args.require("feed")?);
     let artifact_path = PathBuf::from(args.require("artifact")?);
@@ -617,6 +737,45 @@ fn verify_command(args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn check_command(args: &Args) -> Result<(), CliError> {
+    let meta = cargo_metadata()?;
+    let pkg = metadata::select_package(&meta, args.get("package"))?;
+    pkg.config.validate().map_err(CliError::Usage)?;
+    let json = matches!(args.get("json"), Some("true") | Some("1"));
+    let report = format_check_report(&pkg, json);
+    println!("{report}");
+    Ok(())
+}
+
+fn format_check_report(pkg: &metadata::PackageInfo, json: bool) -> String {
+    let has_update = pkg.config.update.is_some();
+    let has_sparkle = pkg
+        .config
+        .update
+        .as_ref()
+        .and_then(|u| u.sparkle_pubkey.as_deref())
+        .is_some();
+    let product = pkg.config.product_name.as_deref().unwrap_or(&pkg.name);
+    if json {
+        serde_json::json!({
+            "package": pkg.name,
+            "version": pkg.version.to_string(),
+            "product_name": product,
+            "has_update_pubkey": has_update,
+            "has_sparkle_pubkey": has_sparkle,
+        })
+        .to_string()
+    } else {
+        format!(
+            "OK: {} v{} (product: {product})\n  update pubkey: {}\n  sparkle pubkey: {}",
+            pkg.name,
+            pkg.version,
+            if has_update { "configured" } else { "missing" },
+            if has_sparkle { "configured" } else { "missing" },
+        )
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let raw = match raw.first().map(String::as_str) {
@@ -628,11 +787,13 @@ fn main() -> ExitCode {
             "keygen" => keygen(&args),
             "sparkle-keygen" => sparkle_keygen(&args),
             "package" => package(&args),
+            "doctor" => doctor_command(&args),
             "archive" => archive_command(&args),
             "delta" => delta_command(&args),
             "sign" => sign_command(&args),
             "appcast" => appcast_command(&args),
             "verify" => verify_command(&args),
+            "check" => check_command(&args),
             "help" | "--help" | "-h" => {
                 print!("{HELP}");
                 Ok(())
@@ -646,6 +807,23 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packaging_platform_uses_the_explicit_target_cfg() {
+        for (triple, os, arch) in [
+            ("aarch64-unknown-linux-gnu", "linux", "aarch64"),
+            ("x86_64-pc-windows-msvc", "windows", "x86_64"),
+            ("i686-unknown-linux-gnu", "linux", "x86"),
+            ("aarch64-apple-darwin", "macos", "aarch64"),
+        ] {
+            assert_eq!(target_platform(triple).unwrap(), (os.into(), arch.into()));
         }
     }
 }

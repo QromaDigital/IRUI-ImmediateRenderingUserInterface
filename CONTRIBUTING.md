@@ -31,8 +31,9 @@ a passing command can contain skipped tests. `gpu_required` records whether
 `IRUI_REQUIRE_GPU` was set; `separate_gpu_job` records the scheduling option.
 Neither field certifies that a GPU test ran.
 
-GitHub also checks Linux feature combinations and runs the AppKit, GTK, and
-Windows GPU suites. The GPU job requires an adapter for readback tests.
+GitHub checks Linux feature combinations and runs the GTK and Windows GPU
+suites. macOS jobs and AppKit cross-checks are disabled. The GPU job requires
+an adapter for readback tests.
 For all-feature checks on Linux, install the GTK4 development library
 (`libgtk-4-dev` on Debian and Ubuntu).
 [Testing](TESTING.md) covers headless tests and native smoke runs.
@@ -66,8 +67,8 @@ vulnerabilities using [the security policy](SECURITY.md).
    crate versions that are already on crates.io.
 4. Run `gh workflow run published-consumer.yml -f version=MAJOR.MINOR.PATCH`
    after the registry upload succeeds. The workflow installs the released CLI
-   from crates.io and builds and tests an `irui new demo` project on Windows,
-   Linux and macOS.
+   from crates.io and builds and tests an `irui new demo` project on Windows
+   and Linux.
 
 For a brand-new workspace crate, a registry owner uploads its first version
 with a local crates.io token, then registers this repository's `publish.yml`

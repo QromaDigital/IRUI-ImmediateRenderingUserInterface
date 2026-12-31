@@ -18,6 +18,8 @@ pub mod delta;
 pub mod install;
 pub mod kept;
 pub mod manifest;
+pub mod policy;
+pub mod recovery;
 pub mod slots;
 pub mod updater;
 pub mod verify;
@@ -29,12 +31,12 @@ pub use manifest::{
 };
 pub use semver::Version;
 pub use slots::{Pending, SlotError, Slots, Startup, State};
-#[cfg(feature = "http")]
-pub use updater::HttpFetch;
 pub use updater::{
     app_bundle_of, current_target, feed_url, CheckOutcome, DownloadProgress, Fetch, Installed,
     UpdateError, Updater, UpdaterConfig,
 };
+#[cfg(feature = "http")]
+pub use updater::{HttpFetch, HttpFetchConfig};
 pub use verify::{
     delta_trusted_comment, trusted_comment, verify_artifact, verify_artifact_with_any,
     verify_delta_with_any, verify_sha256, VerifyError,

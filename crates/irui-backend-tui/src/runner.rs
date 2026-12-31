@@ -7,20 +7,48 @@
 
 use crate::terminal::TerminalDevice;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
-use irui_core::core::{KeyAction, Point, Size};
+use irui_core::core::{KeyAction, KeyModifiers as ShortcutMods, Point, Size};
+use irui_core::text_edit::{EditCommand, KeyMods};
 use irui_frontends::ui::{App, FrameInput, Program};
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::Instant;
 
 /// Map one crossterm event to a frame input. `Resize` maps to `None`
-/// (the runner resizes `App` + device itself); Ctrl-modified chars
-/// map to `None` (the runner intercepts Ctrl-C as quit).
+/// (the runner resizes `App` + device itself), as does Ctrl-C (the runner
+/// quits on it).
 pub fn event_to_frame(ev: &Event, cell_w: f32, cell_h: f32) -> Option<FrameInput> {
     match ev {
         Event::Key(k) if k.kind != KeyEventKind::Release => {
-            let mut f = FrameInput::default();
+            let (mods, shortcut_mods) = modifiers(k.modifiers);
+            let mut f = FrameInput {
+                mods,
+                ..Default::default()
+            };
+            let ShortcutMods {
+                ctrl, alt, shift, ..
+            } = shortcut_mods;
             match k.code {
-                KeyCode::Char(_) if k.modifiers.contains(KeyModifiers::CONTROL) => return None,
+                // Ctrl+Alt is AltGr on Windows layouts, which types characters.
+                KeyCode::Char(c) if ctrl != alt => {
+                    let c = c.to_ascii_lowercase();
+                    if ctrl && c == 'c' {
+                        return None;
+                    }
+                    (f.shortcut_key, f.shortcut_mods) = (Some(c), shortcut_mods);
+                    // No cut: there is no clipboard here to keep the text.
+                    if ctrl {
+                        f.command = match c {
+                            'a' => Some(EditCommand::SelectAll),
+                            'z' if shift => Some(EditCommand::Redo),
+                            'z' => Some(EditCommand::Undo),
+                            'y' => Some(EditCommand::Redo),
+                            _ => None,
+                        };
+                    }
+                }
+                KeyCode::F(n @ 1..=12) => f.function_key = Some(n),
+                KeyCode::Up => f.key = Some(KeyAction::Up),
+                KeyCode::Down => f.key = Some(KeyAction::Down),
                 KeyCode::Char(c) => {
                     if c == ' ' {
                         f.key = Some(KeyAction::Space);
@@ -46,12 +74,21 @@ pub fn event_to_frame(ev: &Event, cell_w: f32, cell_h: f32) -> Option<FrameInput
         Event::Mouse(m) => {
             let mut f = FrameInput {
                 mouse: Some(Point::new(m.column as f32 * cell_w, m.row as f32 * cell_h)),
+                mods: modifiers(m.modifiers).0,
                 ..Default::default()
             };
+            // One wheel notch scrolls as far as it does in a window.
+            const NOTCH: f32 = 28.0;
             match m.kind {
                 MouseEventKind::Down(MouseButton::Left) => {
                     (f.click_edge, f.mouse_down) = (true, true)
                 }
+                MouseEventKind::Down(MouseButton::Right) => f.right_click = true,
+                MouseEventKind::Down(MouseButton::Middle) => f.middle_click = true,
+                MouseEventKind::ScrollUp => f.scroll_y = -NOTCH,
+                MouseEventKind::ScrollDown => f.scroll_y = NOTCH,
+                MouseEventKind::ScrollLeft => f.scroll_x = -NOTCH,
+                MouseEventKind::ScrollRight => f.scroll_x = NOTCH,
                 MouseEventKind::Drag(MouseButton::Left) => f.mouse_down = true,
                 MouseEventKind::Up(MouseButton::Left) | MouseEventKind::Moved => {}
                 _ => return None,
@@ -66,9 +103,28 @@ pub fn event_to_frame(ev: &Event, cell_w: f32, cell_h: f32) -> Option<FrameInput
     }
 }
 
+fn modifiers(m: KeyModifiers) -> (KeyMods, ShortcutMods) {
+    let (ctrl, alt, shift) = (
+        m.contains(KeyModifiers::CONTROL),
+        m.contains(KeyModifiers::ALT),
+        m.contains(KeyModifiers::SHIFT),
+    );
+    (
+        KeyMods { shift, word: ctrl },
+        ShortcutMods {
+            ctrl,
+            alt,
+            shift,
+            meta: m.contains(KeyModifiers::SUPER),
+        },
+    )
+}
+
 fn is_quit(ev: &Event) -> bool {
     matches!(ev, Event::Key(k) if k.kind != KeyEventKind::Release
-        && k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL))
+        && k.code == KeyCode::Char('c')
+        && k.modifiers.contains(KeyModifiers::CONTROL)
+        && !k.modifiers.contains(KeyModifiers::ALT))
 }
 
 #[derive(Default)]
@@ -86,7 +142,10 @@ impl PointerState {
         };
         if let Event::Mouse(m) = event {
             self.position = frame.mouse;
-            if !matches!(m.kind, MouseEventKind::Moved) {
+            if let MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Drag(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left) = m.kind
+            {
                 self.is_down = frame.mouse_down;
             }
         }
@@ -212,12 +271,46 @@ mod tests {
         );
         assert!(ev(&Event::Resize(80, 24)).is_none());
 
+        for (c, act) in [
+            (KeyCode::Up, KeyAction::Up),
+            (KeyCode::Down, KeyAction::Down),
+        ] {
+            assert_eq!(ev(&key(c)).unwrap().key, Some(act));
+        }
+        assert_eq!(ev(&key(KeyCode::F(5))).unwrap().function_key, Some(5));
+        let altgr = Event::Key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert!(!is_quit(&altgr));
+        assert_eq!(ev(&altgr).unwrap().text, "c");
+        let undo = ev(&Event::Key(KeyEvent::new(
+            KeyCode::Char('z'),
+            KeyModifiers::CONTROL,
+        )))
+        .unwrap();
+        assert_eq!(
+            (undo.command, undo.shortcut_key, undo.text.as_str()),
+            (Some(EditCommand::Undo), Some('z'), "")
+        );
+        let wheel = ev(&mouse(MouseEventKind::ScrollDown)).unwrap();
+        assert!(wheel.scroll_y > 0.0 && !wheel.click_edge);
+        assert!(
+            ev(&mouse(MouseEventKind::Down(MouseButton::Right)))
+                .unwrap()
+                .right_click
+        );
+
         let mut ptr = PointerState::default();
         let down = ptr
             .frame(&mouse(MouseEventKind::Down(MouseButton::Left)), 8.0, 16.0)
             .unwrap();
         assert!(down.click_edge && down.mouse_down);
-        for e in [key(KeyCode::Char('x')), Event::Resize(80, 24)] {
+        for e in [
+            key(KeyCode::Char('x')),
+            Event::Resize(80, 24),
+            mouse(MouseEventKind::ScrollDown),
+        ] {
             let f = ptr.frame(&e, 8.0, 16.0).unwrap();
             assert!(f.mouse == down.mouse && f.mouse_down && !f.click_edge);
         }

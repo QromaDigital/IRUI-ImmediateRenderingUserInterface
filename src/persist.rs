@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// A load or save failure, with the file it concerns.
 #[derive(Debug)]
@@ -80,15 +81,26 @@ pub fn config_dir(app: &str) -> Option<PathBuf> {
     base.map(|b| b.join(app))
 }
 
-fn hash(bytes: &[u8]) -> u64 {
-    irui_core::core::fnv1a(0xcbf2_9ce4_8422_2325, bytes)
+/// Size and modification time, to notice a file changed behind the store.
+type Stamp = (u64, SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// What the store knows is on disk for one key.
+#[derive(Debug, Clone)]
+struct Saved {
+    bytes: Vec<u8>,
+    stamp: Option<Stamp>,
 }
 
 /// A folder of JSON documents, one per key.
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
-    saved: HashMap<String, u64>,
+    saved: HashMap<String, Saved>,
 }
 
 impl Store {
@@ -135,6 +147,8 @@ impl Store {
         recover: bool,
     ) -> Result<Option<T>, PersistError> {
         let path = self.path(key);
+        // Before the read, so a write in between shows up as a change.
+        let stamp = stamp(&path);
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -145,7 +159,7 @@ impl Store {
         };
         match serde_json::from_slice(&bytes) {
             Ok(value) => {
-                self.saved.insert(key.to_owned(), hash(&bytes));
+                self.saved.insert(key.to_owned(), Saved { bytes, stamp });
                 Ok(Some(value))
             }
             Err(_) if recover => {
@@ -168,8 +182,9 @@ impl Store {
         self.load_inner(key, true).map(Option::unwrap_or_default)
     }
 
-    /// Save `value` under `key`. Returns `Ok(false)` without touching the
-    /// disk when the JSON equals what was last loaded or saved for `key`.
+    /// Save `value` under `key`. Returns `Ok(false)` without writing when the
+    /// JSON equals what was last loaded or saved for `key` and the file has
+    /// not been changed or deleted since.
     pub fn save<T: Serialize + ?Sized>(
         &mut self,
         key: &str,
@@ -179,13 +194,96 @@ impl Store {
         let mut bytes =
             serde_json::to_vec_pretty(value).map_err(|e| PersistError::Format(path.clone(), e))?;
         bytes.push(b'\n');
-        let h = hash(&bytes);
-        if self.saved.get(key) == Some(&h) {
+        let unchanged = self.saved.get(key).is_some_and(|saved| {
+            saved.bytes == bytes && saved.stamp.is_some() && saved.stamp == stamp(&path)
+        });
+        if unchanged {
             return Ok(false);
         }
-        write_atomic(&path, &bytes).map_err(|e| PersistError::Io(path, e))?;
-        self.saved.insert(key.to_owned(), h);
+        write_atomic(&path, &bytes).map_err(|e| PersistError::Io(path.clone(), e))?;
+        let stamp = stamp(&path);
+        self.saved.insert(key.to_owned(), Saved { bytes, stamp });
         Ok(true)
+    }
+
+    /// Save `value` wrapped in a `$schema_version` envelope so future loads can
+    /// migrate older formats cleanly.
+    pub fn save_versioned<T: Serialize + ?Sized>(
+        &mut self,
+        key: &str,
+        version: u32,
+        value: &T,
+    ) -> Result<bool, PersistError> {
+        #[derive(Serialize)]
+        struct Envelope<'a, V: ?Sized> {
+            #[serde(rename = "$schema_version")]
+            version: u32,
+            data: &'a V,
+        }
+        self.save(
+            key,
+            &Envelope {
+                version,
+                data: value,
+            },
+        )
+    }
+
+    /// Load a schema-versioned document saved with [`save_versioned`](Self::save_versioned).
+    ///
+    /// - Returns `Ok(None)` when the file does not exist.
+    /// - Deserializes `data` directly when `$schema_version == current_version`.
+    /// - Calls `migrate(found_version, raw_value)` for older versions (passing `0`
+    ///   for unversioned legacy JSON files).
+    /// - Returns an error when the file has a newer version than `current_version`.
+    pub fn load_versioned<T: DeserializeOwned>(
+        &mut self,
+        key: &str,
+        current_version: u32,
+        migrate: impl FnOnce(u32, serde_json::Value) -> Result<T, PersistError>,
+    ) -> Result<Option<T>, PersistError> {
+        let Some(raw) = self.load::<serde_json::Value>(key)? else {
+            return Ok(None);
+        };
+        let path = self.path(key);
+        let found = match raw.get("$schema_version") {
+            None => None,
+            Some(v) => {
+                let n = v
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        PersistError::Io(
+                            path.clone(),
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!("invalid $schema_version: {v}"),
+                            ),
+                        )
+                    })?;
+                Some(n)
+            }
+        };
+        match found {
+            Some(v) if v > current_version => Err(PersistError::Io(
+                path,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("schema version {v} is newer than supported version {current_version}"),
+                ),
+            )),
+            Some(v) if v == current_version => {
+                let data = raw.get("data").cloned().unwrap_or(serde_json::Value::Null);
+                serde_json::from_value(data)
+                    .map(Some)
+                    .map_err(|e| PersistError::Format(path, e))
+            }
+            Some(v) => {
+                let data = raw.get("data").cloned().unwrap_or(raw);
+                migrate(v, data).map(Some)
+            }
+            None => migrate(0, raw).map(Some),
+        }
     }
 
     /// Delete `key`'s file. Returns whether it existed.
@@ -230,7 +328,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temp = {
         const ERROR_ACCESS_DENIED: i32 = 5;
         const ERROR_SHARING_VIOLATION: i32 = 32;
-        const RETRY_DELAYS_MS: [u64; 5] = [5, 10, 20, 40, 80];
+        const RETRY_DELAYS_MS: [u64; 6] = [5, 10, 20, 40, 80, 160];
 
         let mut temp = temp;
         for delay in RETRY_DELAYS_MS {
@@ -314,6 +412,18 @@ mod tests {
             .unwrap()
             .all(|e| { !e.unwrap().file_name().to_string_lossy().contains(".tmp") }));
         assert!(s2.remove("settings").unwrap() && !s2.remove("settings").unwrap());
+    }
+
+    #[test]
+    fn save_restores_a_file_changed_or_deleted_behind_the_store() {
+        let scratch = tempfile::tempdir().unwrap();
+        let mut s = Store::at(scratch.path());
+        assert!(s.save("k", "value").unwrap());
+        std::fs::remove_file(s.path("k")).unwrap();
+        assert!(s.save("k", "value").unwrap(), "deleted: write again");
+        std::fs::write(s.path("k"), "\"someone else\"\n").unwrap();
+        assert!(s.save("k", "value").unwrap(), "edited: write again");
+        assert_eq!(s.load::<String>("k").unwrap().as_deref(), Some("value"));
     }
 
     #[test]
@@ -415,5 +525,57 @@ mod tests {
         if let Some(d) = config_dir("irui-test") {
             assert_eq!(d.file_name().unwrap(), "irui-test");
         }
+    }
+
+    #[test]
+    fn versioned_store_round_trips_migrates_and_rejects_future_schema() {
+        #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+        struct V2 {
+            name: String,
+            count: u32,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::at(dir.path());
+        assert_eq!(
+            store
+                .load_versioned::<V2>("cfg", 2, |_, _| panic!("no file"))
+                .unwrap(),
+            None
+        );
+        // Save v1 and migrate to v2.
+        store
+            .save_versioned("cfg", 1, &serde_json::json!({"name": "irui"}))
+            .unwrap();
+        let migrated = store
+            .load_versioned("cfg", 2, |v, val| {
+                assert_eq!(v, 1);
+                Ok(V2 {
+                    name: val["name"].as_str().unwrap().to_owned(),
+                    count: 10,
+                })
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            migrated,
+            V2 {
+                name: "irui".into(),
+                count: 10,
+            }
+        );
+        // Save v2 and load directly without calling migrate.
+        store.save_versioned("cfg", 2, &migrated).unwrap();
+        let loaded = store
+            .load_versioned::<V2>("cfg", 2, |_, _| panic!("should not migrate"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded, migrated);
+        // Future version (v3) is rejected.
+        store
+            .save_versioned("cfg", 3, &serde_json::json!({}))
+            .unwrap();
+        assert!(store
+            .load_versioned::<V2>("cfg", 2, |_, _| panic!("should reject"))
+            .is_err());
     }
 }

@@ -7,11 +7,17 @@
 #[cfg(test)]
 use crate::wgpu_resources::surface_config;
 use crate::wgpu_resources::{
-    buf, map_read, present_surface, request_offscreen, request_surface, rgba8, tex2d, tex_view,
+    buf, map_read, present_surface_checked, request_offscreen, request_surface_with_options, rgba8,
+    tex2d, tex_view, PresentOutcome,
 };
+pub use crate::wgpu_resources::{PresentPreference, SurfaceOptions};
 use crate::GpuError;
+#[cfg(feature = "shaped-text")]
+pub use glyph_atlas::AtlasStats;
 use irui_core::core::*;
 use irui_core::render::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use wgpu::{
     BindGroup, BindGroupEntry, BindGroupLayout, BindGroupLayoutEntry, BindingResource, BindingType,
     Buffer, BufferUsages, Device, Extent3d, Queue, Surface, SurfaceConfiguration, Texture,
@@ -150,6 +156,16 @@ enum DrawCmd {
 struct GpuImage {
     source: ImageData,
     bind_group: Option<BindGroup>,
+    origin: ImageOrigin,
+}
+
+enum ImageOrigin {
+    Registered,
+    /// The store supplies the active texture and may temporarily hide a
+    /// manually registered image at the same key.
+    Store {
+        registered: Option<ImageData>,
+    },
 }
 
 /// One instanced quad (Glacex-style): a shared unit-quad vertex buffer plus
@@ -761,10 +777,137 @@ fn bgl(binding: u32, visibility: wgpu::ShaderStages, ty: BindingType) -> BindGro
     }
 }
 
+/// Policy describing how a host runner responds to GPU surface/device errors (`P53`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FallbackPolicy {
+    /// Retry transient surface errors up to a threshold, then switch to CPU rendering.
+    #[default]
+    AutoFallbackToCpu,
+    /// Keep retrying surface reconfiguration indefinitely.
+    Retry,
+    /// Surface the error immediately instead of falling back.
+    Fail,
+}
+
+/// Action recommended by [`decide_gpu_recovery`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// Keep using the GPU renderer normally.
+    Continue,
+    /// Reconfigure the surface and retry the frame.
+    Reconfigure,
+    /// Switch presentation to the CPU (`softbuffer`) backend.
+    FallbackToCpu,
+    /// Abort presentation and report the error.
+    Abort,
+}
+
+/// Decide how to recover from a GPU frame error or device loss (`P53`).
+pub const fn decide_gpu_recovery(
+    device_lost: bool,
+    consecutive_failures: u32,
+    policy: FallbackPolicy,
+) -> RecoveryDecision {
+    if device_lost {
+        return match policy {
+            FallbackPolicy::AutoFallbackToCpu => RecoveryDecision::FallbackToCpu,
+            FallbackPolicy::Retry | FallbackPolicy::Fail => RecoveryDecision::Abort,
+        };
+    }
+    if consecutive_failures == 0 {
+        return RecoveryDecision::Continue;
+    }
+    match policy {
+        FallbackPolicy::AutoFallbackToCpu if consecutive_failures >= 3 => {
+            RecoveryDecision::FallbackToCpu
+        }
+        FallbackPolicy::Fail => RecoveryDecision::Abort,
+        _ => RecoveryDecision::Reconfigure,
+    }
+}
+
+/// Intersect two pixel scissor rects `[x, y, w, h]`. Returns `None` if empty.
+fn clip_scissor(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
+    let y1 = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
+    if x1 > x0 && y1 > y0 {
+        Some([x0, y0, x1 - x0, y1 - y0])
+    } else {
+        None
+    }
+}
+
+/// Convert a logical damage `Rect` into a clamped pixel scissor `[x, y, w, h]`.
+fn damage_to_scissor(r: Rect, target_size: [u32; 2]) -> Option<[u32; 4]> {
+    let (x, y, w, h) = r.pixel_bounds(target_size[0], target_size[1])?;
+    (w > 0 && h > 0).then_some([x, y, w, h])
+}
+
+/// Per-frame GPU upload and atlas metrics recorded by [`WgpuRenderer`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuFrameStats {
+    /// Total instances built for the frame.
+    pub instance_count: usize,
+    /// Number of instances written to the GPU buffer this frame.
+    pub instances_uploaded: usize,
+    /// Bytes written to the GPU instance buffer this frame.
+    pub upload_bytes: usize,
+    /// Total byte size of the frame's instance array.
+    pub total_bytes: usize,
+    /// Number of distinct contiguous byte ranges uploaded.
+    pub upload_ranges: usize,
+}
+
+impl GpuFrameStats {
+    /// Fraction of instance bytes saved by range diffing, in `[0.0, 1.0]`.
+    pub fn saved_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            1.0
+        } else {
+            1.0 - (self.upload_bytes as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Find contiguous changed instance ranges (`start..end` in instance indices),
+/// coalescing runs separated by at most `gap_tolerance` unchanged instances to
+/// avoid tiny back-to-back queue uploads.
+fn diff_instance_ranges<const STRIDE: usize>(
+    prev: &[[u8; STRIDE]],
+    cur: &[[u8; STRIDE]],
+    gap_tolerance: usize,
+) -> Vec<std::ops::Range<usize>> {
+    debug_assert_eq!(prev.len(), cur.len());
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < cur.len() {
+        if prev[i] != cur[i] {
+            let start = i;
+            i += 1;
+            while i < cur.len() && prev[i] != cur[i] {
+                i += 1;
+            }
+            if let Some(last) = ranges.last_mut() {
+                if start.saturating_sub(last.end) <= gap_tolerance {
+                    last.end = i;
+                    continue;
+                }
+            }
+            ranges.push(start..i);
+        } else {
+            i += 1;
+        }
+    }
+    ranges
+}
+
 /// wgpu renderer for the batched scene: rounded rectangles as instanced quads, text from a glyph atlas. Draws to a window surface or an offscreen texture.
 pub struct WgpuRenderer {
     device: Device,
     queue: Queue,
+    device_lost: Arc<AtomicBool>,
     pipeline: wgpu::RenderPipeline,
     img_pipeline: wgpu::RenderPipeline,
     bind_group: BindGroup,
@@ -775,6 +918,7 @@ pub struct WgpuRenderer {
     instances: Vec<InstanceData>,
     draw_cmds: Vec<DrawCmd>,
     prev_instance_bytes: Vec<u8>,
+    last_frame_stats: GpuFrameStats,
     surface: Option<SurfaceTarget>,
     offscreen: Option<(Texture, TextureView)>,
     viewport: Size,
@@ -785,6 +929,10 @@ pub struct WgpuRenderer {
     linearize: bool,
     /// Frames submitted so far.
     pub frames_presented: u64,
+    /// The last frame was dropped to reconfigure the surface.
+    pub(crate) surface_lost: bool,
+    /// Count of surface reconfigurations triggered by lost/outdated/suboptimal frames.
+    pub surface_reconfigures: u64,
     profiler: Option<TimestampProfiler>,
     last_gpu_us: Option<f64>,
     bind_layout: BindGroupLayout,
@@ -976,6 +1124,7 @@ impl WgpuRenderer {
         Self {
             device,
             queue,
+            device_lost: Arc::new(AtomicBool::new(false)),
             pipeline,
             img_pipeline,
             bind_group,
@@ -986,6 +1135,7 @@ impl WgpuRenderer {
             instances: Vec::new(),
             draw_cmds: Vec::new(),
             prev_instance_bytes: Vec::new(),
+            last_frame_stats: GpuFrameStats::default(),
             surface: None,
             offscreen: None,
             viewport,
@@ -994,6 +1144,8 @@ impl WgpuRenderer {
             adapter_name,
             linearize: format.has_srgb_suffix(),
             frames_presented: 0,
+            surface_lost: false,
+            surface_reconfigures: 0,
             profiler: None,
             last_gpu_us: None,
             bind_layout,
@@ -1099,32 +1251,79 @@ impl WgpuRenderer {
         Ok(r)
     }
 
+    /// Surface renderer for a winit window using typed [`SurfaceOptions`].
+    pub fn for_surface_with_options(
+        inst: &wgpu::Instance,
+        surface: Surface<'static>,
+        w: u32,
+        h: u32,
+        options: SurfaceOptions,
+    ) -> Result<Self, GpuError> {
+        let (dev, q, cfg, name, lost) =
+            request_surface_with_options(inst, &surface, "irui-gpu", true, w, h, options, |fs| {
+                fs.iter()
+                    .copied()
+                    .find(|f| {
+                        matches!(
+                            f,
+                            TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
+                        )
+                    })
+                    .or_else(|| fs.first().copied())
+            })?;
+        let mut r = Self::finish(dev, q, cfg.format, Size::new(w as f32, h as f32), name);
+        r.device_lost = lost;
+        r.surface = Some(SurfaceTarget {
+            surface,
+            config: cfg,
+        });
+        Ok(r)
+    }
+
     /// Surface renderer for a winit window.
     /// Set `IRUI_PRESENT_MODE=mailbox` before creation to prefer the newest
     /// pending frame. Defaults to FIFO and uses FIFO if Mailbox is unavailable.
+    /// Prefer [`Self::for_surface_with_options`] for typed configuration.
     pub fn for_surface(
         inst: &wgpu::Instance,
         surface: Surface<'static>,
         w: u32,
         h: u32,
     ) -> Result<Self, GpuError> {
-        let (dev, q, cfg, name) = request_surface(inst, &surface, "irui-gpu", true, w, h, |fs| {
-            fs.iter()
-                .copied()
-                .find(|f| {
-                    matches!(
-                        f,
-                        TextureFormat::Bgra8UnormSrgb | TextureFormat::Rgba8UnormSrgb
-                    )
-                })
-                .or_else(|| fs.first().copied())
-        })?;
-        let mut r = Self::finish(dev, q, cfg.format, Size::new(w as f32, h as f32), name);
-        r.surface = Some(SurfaceTarget {
+        let pref = std::env::var("IRUI_PRESENT_MODE")
+            .map(|s| PresentPreference::from_env_str(&s))
+            .unwrap_or_default();
+        Self::for_surface_with_options(
+            inst,
             surface,
-            config: cfg,
-        });
-        Ok(r)
+            w,
+            h,
+            SurfaceOptions {
+                present_mode: pref,
+                ..SurfaceOptions::default()
+            },
+        )
+    }
+
+    /// Active wgpu present mode for a windowed renderer, or `None` when offscreen.
+    pub fn present_mode(&self) -> Option<wgpu::PresentMode> {
+        self.surface.as_ref().map(|s| s.config.present_mode)
+    }
+
+    /// Returns `true` if the underlying GPU device has reported loss.
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
+    }
+
+    /// Instance upload metrics from the most recent frame.
+    pub fn last_frame_stats(&self) -> GpuFrameStats {
+        self.last_frame_stats
+    }
+
+    /// Snapshot of the dynamic glyph atlas usage and eviction count, if active.
+    #[cfg(feature = "shaped-text")]
+    pub fn atlas_stats(&self) -> Option<AtlasStats> {
+        self.dynamic.as_ref().map(glyph_atlas::DynamicAtlas::stats)
     }
 
     /// Shared wgpu 31 device.
@@ -1148,23 +1347,51 @@ impl WgpuRenderer {
     /// Upload an RGBA8 image under `path` so `DisplayItem::Image` renders its
     /// pixels on the GPU.
     pub fn register_image(&mut self, path: &str, image: &ImageData) {
-        self.upload_image_key(image_key(path), image);
+        self.upload_image_key(image_key(path), image, ImageOrigin::Registered);
     }
 
-    /// Upload new or replaced images from an [`ImageStore`] to GPU textures.
+    /// Upload new or replaced images from an [`ImageStore`] to GPU textures,
+    /// and free the textures of images it no longer holds. Images given to
+    /// [`register_image`](Self::register_image) stay.
     pub fn sync_images(&mut self, images: &ImageStore) {
-        for (&key, img) in images {
-            let up_to_date = self
-                .image_textures
-                .get(&key)
-                .is_some_and(|g| g.source.shares_pixels(img));
-            if !up_to_date {
-                self.upload_image_key(key, img);
+        let mut restore = Vec::new();
+        self.image_textures.retain(|&key, image| {
+            if let ImageOrigin::Store { registered } = &mut image.origin {
+                if !images.contains_key(&key) {
+                    if let Some(source) = registered.take() {
+                        restore.push((key, source));
+                    }
+                    return false;
+                }
             }
+            true
+        });
+        for (key, img) in restore {
+            self.upload_image_key(key, &img, ImageOrigin::Registered);
+        }
+        for (&key, img) in images {
+            if let Some(texture) = self.image_textures.get_mut(&key) {
+                if texture.source.shares_pixels(img) {
+                    if matches!(texture.origin, ImageOrigin::Registered) {
+                        texture.origin = ImageOrigin::Store {
+                            registered: Some(texture.source.clone()),
+                        };
+                    }
+                    continue;
+                }
+            }
+            let registered =
+                self.image_textures
+                    .remove(&key)
+                    .and_then(|texture| match texture.origin {
+                        ImageOrigin::Registered => Some(texture.source),
+                        ImageOrigin::Store { registered } => registered,
+                    });
+            self.upload_image_key(key, img, ImageOrigin::Store { registered });
         }
     }
 
-    fn upload_image_key(&mut self, key: u64, img: &ImageData) {
+    fn upload_image_key(&mut self, key: u64, img: &ImageData, origin: ImageOrigin) {
         let (width, height) = (img.width(), img.height());
         let limit = self.device.limits().max_texture_dimension_2d;
         if width > limit || height > limit {
@@ -1174,6 +1401,7 @@ impl WgpuRenderer {
                 GpuImage {
                     source: img.clone(),
                     bind_group: None,
+                    origin,
                 },
             );
             return;
@@ -1221,6 +1449,7 @@ impl WgpuRenderer {
             GpuImage {
                 source: img.clone(),
                 bind_group: Some(bind_group),
+                origin,
             },
         );
     }
@@ -1304,32 +1533,41 @@ impl WgpuRenderer {
         }
         if !self.instances.is_empty() {
             const STRIDE: usize = InstanceData::STRIDE;
+            const GAP_TOLERANCE: usize = 8;
             let reallocated = self.ensure_vbuf((self.instances.len() * STRIDE) as u64);
             let bytes = InstanceData::upload_bytes(&self.instances);
             let vbuf = self.vbuf.as_ref().unwrap();
+            let mut uploaded = 0usize;
+            let mut upload_ranges = 0usize;
             if reallocated || self.prev_instance_bytes.len() != bytes.len() {
                 self.queue.write_buffer(vbuf, 0, &bytes);
+                uploaded = bytes.len();
+                upload_ranges = 1;
                 self.prev_instance_bytes.clear();
                 self.prev_instance_bytes.extend_from_slice(&bytes);
             } else {
                 let (cur, _) = bytes.as_chunks::<STRIDE>();
                 let (prev, _) = self.prev_instance_bytes.as_chunks::<STRIDE>();
-                if let Some(first) = cur.iter().zip(prev).position(|(a, b)| a != b) {
-                    let last_rev = cur
-                        .iter()
-                        .rev()
-                        .zip(prev.iter().rev())
-                        .position(|(a, b)| a != b)
-                        .unwrap();
-                    let start = first * STRIDE;
-                    let end = (cur.len() - last_rev) * STRIDE;
+                for range in diff_instance_ranges(prev, cur, GAP_TOLERANCE) {
+                    let start = range.start * STRIDE;
+                    let end = range.end * STRIDE;
                     self.queue
                         .write_buffer(vbuf, start as u64, &bytes[start..end]);
                     self.prev_instance_bytes[start..end].copy_from_slice(&bytes[start..end]);
+                    uploaded += end - start;
+                    upload_ranges += 1;
                 }
             }
+            self.last_frame_stats = GpuFrameStats {
+                instance_count: self.instances.len(),
+                instances_uploaded: uploaded / STRIDE,
+                upload_bytes: uploaded,
+                total_bytes: bytes.len(),
+                upload_ranges,
+            };
         } else {
             self.prev_instance_bytes.clear();
+            self.last_frame_stats = GpuFrameStats::default();
         }
         let [r, g, b, _] = c4_lin(self.clear_color, self.linearize);
         let mut enc = self
@@ -1476,6 +1714,136 @@ impl WgpuRenderer {
         }
     }
 
+    /// Render only the damaged pixel regions into the retained offscreen target (`P50`).
+    ///
+    /// Uses `LoadOp::Load` and hardware scissor rects clipped to each damage
+    /// rectangle, clearing each damaged region to `clear_color` before drawing
+    /// intersecting commands so untouched pixels are preserved on the GPU.
+    /// Returns `Ok(true)` if any damaged region was rendered, or `Ok(false)` if
+    /// `damage` contained no non-empty on-screen rects.
+    pub fn draw_offscreen_damage(
+        &mut self,
+        items: &[DisplayItem],
+        inr: &Interner,
+        damage: &[Rect],
+    ) -> Result<bool, GpuError> {
+        let Some((_, view)) = self.offscreen.as_ref().map(|(t, v)| (t, v.clone())) else {
+            return Err(GpuError::NotOffscreen);
+        };
+        let scissors: Vec<[u32; 4]> = damage
+            .iter()
+            .filter_map(|&r| damage_to_scissor(r, self.target_size))
+            .collect();
+        if scissors.is_empty() {
+            return Ok(false);
+        }
+        // Build scene with one background-clear quad prepended per damage rect.
+        let mut expanded = Vec::with_capacity(scissors.len() + items.len());
+        for s in &scissors {
+            expanded.push(DisplayItem::Rect {
+                rect: Rect::new(s[0] as f32, s[1] as f32, s[2] as f32, s[3] as f32),
+                color: self.clear_color,
+                radius: 0.0,
+                border: None,
+            });
+        }
+        expanded.extend_from_slice(items);
+        self.glyph_instances(&expanded, inr);
+
+        #[cfg(feature = "shaped-text")]
+        if let Some(atlas) = &mut self.dynamic {
+            atlas.upload(&self.queue);
+        }
+        if !self.instances.is_empty() {
+            const STRIDE: usize = InstanceData::STRIDE;
+            self.ensure_vbuf((self.instances.len() * STRIDE) as u64);
+            let bytes = InstanceData::upload_bytes(&self.instances);
+            let vbuf = self.vbuf.as_ref().unwrap();
+            self.queue.write_buffer(vbuf, 0, &bytes);
+            self.prev_instance_bytes.clear();
+            self.prev_instance_bytes.extend_from_slice(&bytes);
+        }
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("irui-damage-enc"),
+            });
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("irui-damage-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+                occlusion_query_set: None,
+            });
+            if !self.draw_cmds.is_empty() {
+                let vbuf = self.vbuf.as_ref().unwrap();
+                pass.set_vertex_buffer(0, self.quad_buf.slice(..));
+                pass.set_vertex_buffer(1, vbuf.slice(..));
+                let mut active_main = false;
+                for &dmg in &scissors {
+                    for &cmd in &self.draw_cmds {
+                        match cmd {
+                            DrawCmd::Instanced {
+                                start,
+                                end,
+                                scissor,
+                            } => {
+                                let Some(clipped) = clip_scissor(scissor, dmg) else {
+                                    continue;
+                                };
+                                if !active_main {
+                                    pass.set_pipeline(&self.pipeline);
+                                    pass.set_bind_group(0, &self.bind_group, &[]);
+                                    active_main = true;
+                                }
+                                pass.set_scissor_rect(
+                                    clipped[0], clipped[1], clipped[2], clipped[3],
+                                );
+                                pass.draw(0..6, start..end);
+                            }
+                            DrawCmd::Image {
+                                key,
+                                instance,
+                                scissor,
+                            } => {
+                                let Some(clipped) = clip_scissor(scissor, dmg) else {
+                                    continue;
+                                };
+                                if let Some(bind_group) = self
+                                    .image_textures
+                                    .get(&key)
+                                    .and_then(|image| image.bind_group.as_ref())
+                                {
+                                    pass.set_pipeline(&self.img_pipeline);
+                                    pass.set_bind_group(0, bind_group, &[]);
+                                    active_main = false;
+                                    pass.set_scissor_rect(
+                                        clipped[0], clipped[1], clipped[2], clipped[3],
+                                    );
+                                    pass.draw(0..6, instance..instance + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.queue.submit(Some(enc.finish()));
+        self.frames_presented += 1;
+        Ok(true)
+    }
+
     /// Read back the offscreen target as RGBA8 rows (tightly packed).
     pub fn read_offscreen(&self) -> Result<(u32, u32, Vec<u8>), GpuError> {
         let (tex, _) = self.offscreen.as_ref().ok_or(GpuError::NotOffscreen)?;
@@ -1512,13 +1880,20 @@ impl GpuDevice for WgpuRenderer {
         let Some(st) = self.surface.take() else {
             return;
         };
-        present_surface(
+        let outcome = present_surface_checked(
             &st.surface,
             &self.device.clone(),
             &self.queue.clone(),
             Some(&st.config),
             |v| self.draw_into(v),
         );
+        self.surface_lost = matches!(outcome, PresentOutcome::Reconfigured);
+        if matches!(
+            outcome,
+            PresentOutcome::Reconfigured | PresentOutcome::PresentedAndReconfigured
+        ) {
+            self.surface_reconfigures += 1;
+        }
         self.surface = Some(st);
     }
 }
@@ -1563,6 +1938,151 @@ mod tests {
         if cfg!(target_endian = "little") {
             assert_eq!(bytes.as_ptr(), instances.as_ptr().cast());
         }
+    }
+
+    #[test]
+    fn gpu_recovery_policy_decisions() {
+        assert_eq!(
+            decide_gpu_recovery(false, 0, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::Continue
+        );
+        assert_eq!(
+            decide_gpu_recovery(false, 1, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::Reconfigure
+        );
+        assert_eq!(
+            decide_gpu_recovery(false, 3, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::FallbackToCpu
+        );
+        assert_eq!(
+            decide_gpu_recovery(true, 0, FallbackPolicy::AutoFallbackToCpu),
+            RecoveryDecision::FallbackToCpu
+        );
+        assert_eq!(
+            decide_gpu_recovery(true, 0, FallbackPolicy::Fail),
+            RecoveryDecision::Abort
+        );
+        assert_eq!(
+            decide_gpu_recovery(false, 5, FallbackPolicy::Retry),
+            RecoveryDecision::Reconfigure
+        );
+    }
+
+    #[test]
+    fn offscreen_damage_scissor_matches_full_redraw() {
+        let Some(mut gpu) = test_offscreen(64, 48) else {
+            return;
+        };
+        let mut ref_gpu = test_offscreen(64, 48).unwrap();
+        let bg = Color::rgb(20, 22, 28);
+        gpu.set_clear_color(bg);
+        ref_gpu.set_clear_color(bg);
+        let inr = Interner::new();
+
+        let initial = [
+            DisplayItem::Rect {
+                rect: Rect::new(4.0, 4.0, 20.0, 16.0),
+                color: Color::rgb(200, 50, 50),
+                radius: 0.0,
+                border: None,
+            },
+            DisplayItem::Rect {
+                rect: Rect::new(36.0, 20.0, 20.0, 16.0),
+                color: Color::rgb(50, 180, 90),
+                radius: 0.0,
+                border: None,
+            },
+        ];
+        gpu.draw(&[], &initial, &inr);
+
+        let updated = [
+            initial[0].clone(),
+            DisplayItem::Rect {
+                rect: Rect::new(36.0, 20.0, 20.0, 16.0),
+                color: Color::rgb(40, 120, 250),
+                radius: 0.0,
+                border: None,
+            },
+        ];
+        assert!(gpu
+            .draw_offscreen_damage(&updated, &inr, &[Rect::new(36.0, 20.0, 20.0, 16.0)])
+            .unwrap());
+        ref_gpu.draw(&[], &updated, &inr);
+
+        let got = gpu.read_offscreen().unwrap().2;
+        let expected = ref_gpu.read_offscreen().unwrap().2;
+        assert_eq!(got, expected);
+
+        assert!(!gpu
+            .draw_offscreen_damage(&updated, &inr, &[Rect::new(200.0, 200.0, 10.0, 10.0)])
+            .unwrap());
+    }
+
+    #[test]
+    fn diff_instance_ranges_coalesces_nearby_and_splits_distant() {
+        let a = [[0u8; 4]; 20];
+        let mut b = a;
+        assert!(diff_instance_ranges(&a, &b, 2).is_empty());
+
+        b[1] = [1; 4];
+        assert_eq!(diff_instance_ranges(&a, &b, 2), vec![1..2]);
+
+        // Gap of 2 (indices 2, 3) is within tolerance 2 -> coalesced.
+        b[4] = [2; 4];
+        assert_eq!(diff_instance_ranges(&a, &b, 2), vec![1..5]);
+
+        // Distant edit at 18 -> separate range instead of uploading 5..18.
+        b[18] = [3; 4];
+        assert_eq!(diff_instance_ranges(&a, &b, 2), vec![1..5, 18..19]);
+
+        let stats = GpuFrameStats {
+            instance_count: 100,
+            instances_uploaded: 10,
+            upload_bytes: 560,
+            total_bytes: 5600,
+            upload_ranges: 2,
+        };
+        assert!((stats.saved_ratio() - 0.9).abs() < 1e-5);
+        assert_eq!(GpuFrameStats::default().saved_ratio(), 1.0);
+    }
+
+    #[test]
+    fn present_preference_resolves_with_fifo_fallback() {
+        use wgpu::PresentMode::{AutoNoVsync, AutoVsync, Fifo, Mailbox};
+        assert_eq!(
+            PresentPreference::from_env_str("MAILBOX"),
+            PresentPreference::Mailbox
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("immediate"),
+            PresentPreference::Immediate
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("auto_vsync"),
+            PresentPreference::AutoVsync
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("auto_no_vsync"),
+            PresentPreference::AutoNoVsync
+        );
+        assert_eq!(
+            PresentPreference::from_env_str("bogus"),
+            PresentPreference::Fifo
+        );
+        assert_eq!(PresentPreference::Immediate.resolve(&[Fifo]), Fifo);
+        assert_eq!(
+            PresentPreference::AutoVsync.resolve(&[AutoVsync, Fifo]),
+            AutoVsync
+        );
+        assert_eq!(
+            PresentPreference::AutoNoVsync.resolve(&[AutoNoVsync, Fifo]),
+            AutoNoVsync
+        );
+        assert_eq!(
+            PresentPreference::Mailbox.resolve(&[Mailbox, Fifo]),
+            Mailbox
+        );
+        assert_eq!(PresentPreference::Mailbox.resolve(&[Fifo]), Fifo);
     }
 
     #[test]
@@ -1753,6 +2273,43 @@ mod tests {
         };
         assert_eq!(span(-50.0), (40..60).collect::<Vec<_>>());
         assert_eq!(span(50.0), (140..160).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn textures_of_removed_images_are_freed() {
+        let Some(mut gpu) = test_offscreen(8, 8) else {
+            return;
+        };
+        let img = ImageData::new(1, 1, vec![255; 4]).unwrap();
+        gpu.register_image("mine.png", &img);
+        let mut store = ImageStore::default();
+        store.insert(image_key("app.png"), img);
+        gpu.sync_images(&store);
+        assert_eq!(gpu.image_textures.len(), 2);
+        store.clear();
+        gpu.sync_images(&store);
+        assert_eq!(gpu.image_textures.len(), 1);
+        assert!(gpu.image_textures.contains_key(&image_key("mine.png")));
+    }
+
+    #[test]
+    fn removing_store_images_restores_manual_registrations_at_the_same_key() {
+        let Some(mut gpu) = test_offscreen(8, 8) else {
+            return;
+        };
+        let original = ImageData::new(1, 1, vec![255, 0, 0, 255]).unwrap();
+        let replacement = ImageData::new(1, 1, vec![0, 255, 0, 255]).unwrap();
+        let key = image_key("shared.png");
+        let mut store = ImageStore::default();
+        gpu.register_image("shared.png", &original);
+        store.insert(key, original.clone());
+        gpu.sync_images(&store);
+        store.insert(key, replacement.clone());
+        gpu.sync_images(&store);
+        assert!(gpu.image_textures[&key].source.shares_pixels(&replacement));
+        store.clear();
+        gpu.sync_images(&store);
+        assert!(gpu.image_textures[&key].source.shares_pixels(&original));
     }
 
     #[test]

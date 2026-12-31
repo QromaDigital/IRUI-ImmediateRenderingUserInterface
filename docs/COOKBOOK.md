@@ -1,0 +1,98 @@
+# IRUI Cookbook
+
+Practical patterns for common desktop, embedded, and headless-tested apps.
+
+## 1. Validated Form
+
+Combine `FieldState<T>` (or `Ui::validated_text_input`) with an inline error label:
+
+```rust
+fn view(model: &mut Model, ui: &mut Ui<'_, Msg>) {
+    let valid = !model.email.trim().is_empty() && model.email.contains('@');
+    ui.text_input(&mut model.email, "Email", Style::default());
+    if !valid && model.submitted {
+        ui.label_styled("Enter a valid email address", Style::default().fg(ui.theme().danger));
+    }
+    if ui.button("Submit") {
+        model.submitted = true;
+    }
+}
+```
+
+## 2. Typed Multi-Screen Routing
+
+Keep a `NavStack<Route>` in your model (`irui_core::router`):
+
+```rust
+#[derive(Clone, PartialEq, Eq)]
+enum Route { Home, Settings, Detail(u64) }
+
+// Navigate forward:
+model.nav.push(Route::Detail(id));
+// Navigate back (never pops root):
+model.nav.pop();
+// Render active route:
+match model.nav.current() {
+    Route::Home => view_home(model, ui),
+    Route::Settings => view_settings(model, ui),
+    Route::Detail(id) => view_detail(model, *id, ui),
+}
+```
+
+## 3. Stale-While-Revalidate Async Queries
+
+Use `Resource<T, E>` (`irui_core::resource`) to preserve prior data while refetching:
+
+```rust
+match &model.profile {
+    Resource::Idle => ui.label("Not loaded"),
+    Resource::Loading(Some(prev)) => ui.label(format!("Refreshing {}...", prev.name)),
+    Resource::Loading(None) => ui.label("Loading..."),
+    Resource::Ready(profile) => ui.label(&profile.name),
+    Resource::Error(err) => ui.label_styled(err, Style::default().fg(ui.theme().danger)),
+}
+```
+
+## 4. Settings & Theme Toggle
+
+Toggle between light and dark themes while keeping a custom brand accent:
+
+```rust
+if ui.button("Toggle theme") {
+    let next = ui.theme().toggled();
+    ui.set_theme(next);
+}
+```
+
+## 5. Master-Detail Layout
+
+Render a sidebar list next to a detail pane with `ui.row`:
+
+```rust
+ui.row(Style::default().direction(Direction::Row).gap(12.0), |ui| {
+    ui.column(Style::default().width(200.0).gap(4.0), |ui| {
+        for (i, item) in model.items.iter().enumerate() {
+            if ui.button(&item.title) {
+                model.selected = i;
+            }
+        }
+    });
+    if let Some(active) = model.items.get(model.selected) {
+        ui.column(Style::default().gap(6.0), |ui| {
+            ui.label(&active.title);
+            ui.label(&active.body);
+        });
+    }
+});
+```
+
+## 6. Deterministic Headless Testing
+
+Use `TestHarness` with `FakeClock`, `FakeClipboard` / `FakeHttpClient`, and pixel snapshots:
+
+```rust
+let mut h = TestHarness::<MyApp>::new(Model::default(), Size::new(640.0, 480.0));
+let rect = h.find_access(AccessRole::Button, "Submit").unwrap().rect;
+h.click_at(Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
+h.assert_a11y_snapshot("after_submit");
+```

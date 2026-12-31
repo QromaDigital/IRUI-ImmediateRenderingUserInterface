@@ -139,6 +139,31 @@ methods! {
         }
         /// Width times height, treating negative sizes as zero.
         #[inline(always)] pub fn area(&self) -> f32 { self.w.max(0.0) * self.h.max(0.0) }
+        /// Overflow-safe pixel area rounded up, or `None` if non-finite or overflowing `u64`.
+        #[inline]
+        pub fn checked_pixel_area(&self) -> Option<u64> {
+            if !(self.w.is_finite() && self.h.is_finite()) {
+                return None;
+            }
+            if self.w <= 0.0 || self.h <= 0.0 {
+                return Some(0);
+            }
+            // `u64::MAX as f32` rounds up to 2^64, so check before `ceilf`
+            // (whose `no_std` `floorf` helper saturates above `i32::MAX`).
+            if self.w >= u64::MAX as f32 || self.h >= u64::MAX as f32 {
+                return None;
+            }
+            // Every finite `f32 >= 2^24` is already an exact integer.
+            let w = if self.w >= 16_777_216.0 { self.w } else { ceilf(self.w) };
+            let h = if self.h >= 16_777_216.0 { self.h } else { ceilf(self.h) };
+            (w as u64).checked_mul(h as u64)
+        }
+        /// Returns a finite rectangle with non-negative dimensions (`NaN`/`Inf` become `0.0`).
+        #[inline]
+        pub fn sanitized(self) -> Rect {
+            let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+            Rect::new(fin(self.x), fin(self.y), fin(self.w).max(0.0), fin(self.h).max(0.0))
+        }
         /// The smallest rectangle covering both. An empty side is ignored.
         #[inline(always)] pub fn union(&self, o: Rect) -> Rect {
             if self.is_empty() { return o; }
@@ -523,6 +548,56 @@ impl StyleId {
     pub const DEFAULT: Self = Self(0);
 }
 
+/// Where a label's lines sit inside its box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TextAlign {
+    /// Against the left edge.
+    #[default]
+    Start,
+    /// In the middle.
+    Center,
+    /// Against the right edge.
+    End,
+}
+
+/// How a label's text is laid out and decorated. Applies to labels; other
+/// widgets ignore it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct TextStyle {
+    /// Horizontal alignment of each line. A label only as wide as its text
+    /// (in a row, for example) has nowhere to move it.
+    pub align: TextAlign,
+    /// Draw a line under the text.
+    pub underline: bool,
+    /// Draw a line through the text.
+    pub strikethrough: bool,
+    /// Keep to one line (or the last line of `max_lines`) and end it with
+    /// `...` when it does not fit, instead of wrapping further.
+    pub ellipsis: bool,
+    /// Disable soft word wrapping.
+    pub no_wrap: bool,
+    /// Bold weight hint for text renderers.
+    pub bold: bool,
+    /// Italic slant hint for text renderers.
+    pub italic: bool,
+    /// Maximum number of wrapped lines (`0` = unlimited).
+    pub max_lines: u16,
+    /// Line-height multiplier in percent (`0` = default `125`, i.e. `1.25×`).
+    pub line_height_pct: u16,
+}
+
+impl TextStyle {
+    /// Effective line-height multiplier (`1.25` when unset).
+    #[inline]
+    pub fn line_height(self) -> f32 {
+        if self.line_height_pct == 0 {
+            1.25
+        } else {
+            self.line_height_pct as f32 / 100.0
+        }
+    }
+}
+
 /// Layout and paint properties for one node. Build one with the chained setters, starting from `Style::default()`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Style {
@@ -578,6 +653,8 @@ pub struct Style {
     /// Equal-track grid column count (Taffy-style grid, simplified): when
     /// set on a container, children flow row-major into `cols` equal tracks.
     pub grid_cols: Option<usize>,
+    /// Alignment, decoration and overflow of label text.
+    pub text: TextStyle,
 }
 
 impl Default for Style {
@@ -608,6 +685,7 @@ impl Default for Style {
             font_size: 14.0,
             radius: 0.0,
             grid_cols: None,
+            text: TextStyle::default(),
         }
     }
 }
@@ -616,6 +694,41 @@ impl Style {
     /// The `fg` of [`Style::default`]. A theme treats this value as "not
     /// set" and replaces it with its own text color; any other color is kept.
     pub const DEFAULT_FG: Color = Color::rgb(0xe6, 0xe6, 0xeb);
+
+    /// A copy with every NaN number replaced by that field's default, so it
+    /// can be compared: NaN never equals itself.
+    pub(crate) fn without_nan(&self) -> Self {
+        let mut s = self.clone();
+        let or = |v: f32, default: f32| if v.is_nan() { default } else { v };
+        let edges = |e: Edges| Edges {
+            top: or(e.top, 0.0),
+            right: or(e.right, 0.0),
+            bottom: or(e.bottom, 0.0),
+            left: or(e.left, 0.0),
+        };
+        let keep = |v: Option<f32>| v.filter(|v| !v.is_nan());
+        s.border_width = or(s.border_width, 1.0);
+        s.opacity = or(s.opacity, 1.0);
+        s.padding = edges(s.padding);
+        s.margin = edges(s.margin);
+        s.gap = or(s.gap, 0.0);
+        s.grow = or(s.grow, 0.0);
+        s.width = keep(s.width);
+        s.height = keep(s.height);
+        s.min_width = keep(s.min_width);
+        s.max_width = keep(s.max_width);
+        s.min_height = keep(s.min_height);
+        s.max_height = keep(s.max_height);
+        s.font_size = or(s.font_size, 14.0);
+        s.radius = or(s.radius, 0.0);
+        if let Some(shadow) = &mut s.shadow {
+            shadow.offset.x = or(shadow.offset.x, 0.0);
+            shadow.offset.y = or(shadow.offset.y, 0.0);
+            shadow.blur = or(shadow.blur, 0.0);
+            shadow.spread = or(shadow.spread, 0.0);
+        }
+        s
+    }
 
     /// Sets the background fill.
     pub fn bg(mut self, v: Color) -> Self {
@@ -646,6 +759,11 @@ impl Style {
     /// Sets the space between neighbouring children.
     pub fn gap(mut self, v: f32) -> Self {
         self.gap = v;
+        self
+    }
+    /// Iced-style proportional fill weight (mapped to `grow`).
+    pub fn fill_portion(mut self, weight: u16) -> Self {
+        self.grow = weight.max(1) as f32;
         self
     }
     /// Sets the main axis for children.
@@ -701,6 +819,53 @@ impl Style {
     /// Sets the text size in logical pixels.
     pub fn font_size(mut self, v: f32) -> Self {
         self.font_size = v;
+        self
+    }
+    /// Sets the horizontal alignment of label text.
+    pub fn text_align(mut self, v: TextAlign) -> Self {
+        self.text.align = v;
+        self
+    }
+    /// Underlines label text.
+    pub fn underline(mut self) -> Self {
+        self.text.underline = true;
+        self
+    }
+    /// Draws a line through label text.
+    pub fn strikethrough(mut self) -> Self {
+        self.text.strikethrough = true;
+        self
+    }
+    /// Truncates a label with `...` instead of wrapping it.
+    pub fn ellipsis(mut self) -> Self {
+        self.text.ellipsis = true;
+        self
+    }
+    /// Limits a wrapped label to at most `n` lines (`0` = unlimited).
+    pub fn max_lines(mut self, n: u16) -> Self {
+        self.text.max_lines = n;
+        self
+    }
+    /// Disables soft word wrapping for label text.
+    pub fn no_wrap(mut self) -> Self {
+        self.text.no_wrap = true;
+        self
+    }
+    /// Sets the line-height multiplier for label text (clamped to `0.5..=5.0`).
+    pub fn line_height(mut self, multiplier: f32) -> Self {
+        if multiplier.is_finite() && multiplier > 0.0 {
+            self.text.line_height_pct = (multiplier.clamp(0.5, 5.0) * 100.0) as u16;
+        }
+        self
+    }
+    /// Hints bold weight for label text.
+    pub fn bold(mut self) -> Self {
+        self.text.bold = true;
+        self
+    }
+    /// Hints italic slant for label text.
+    pub fn italic(mut self) -> Self {
+        self.text.italic = true;
         self
     }
     /// Sets the corner radius.
@@ -826,6 +991,19 @@ impl Style {
             let m1 = mix_u64(opt_f(self.min_height), opt_f(self.max_height));
             c3 = (c3 ^ mix_u64(m0, m1)).wrapping_mul(K3);
         }
+        if self.text != TextStyle::default() {
+            let t = self.text;
+            let bits = (t.align as u64)
+                | ((t.underline as u64) << 2)
+                | ((t.strikethrough as u64) << 3)
+                | ((t.ellipsis as u64) << 4)
+                | ((t.no_wrap as u64) << 5)
+                | ((t.bold as u64) << 6)
+                | ((t.italic as u64) << 7)
+                | ((t.max_lines as u64) << 16)
+                | ((t.line_height_pct as u64) << 32);
+            c3 = (c3 ^ (bits | 1 << 8)).wrapping_mul(K3);
+        }
         let h = (c0 ^ c1.rotate_left(17)) ^ (c2.rotate_left(31) ^ c3.rotate_left(47));
         h ^ (h >> 29)
     }
@@ -847,6 +1025,59 @@ pub fn mix_u64(mut h: u64, v: u64) -> u64 {
 
 /// Stable node identity within a frame's structure (path + kind + text).
 pub type NodeId = u64;
+
+/// Best-effort zeroing of `bytes` under `#![forbid(unsafe_code)]`.
+///
+/// Uses a compiler fence and `black_box` to discourage dead-store elimination,
+/// though safe Rust cannot guarantee this in the presence of LLVM optimizations
+/// (unlike volatile writes). For cryptographic secrets, prefer the `zeroize` crate.
+#[inline(never)]
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        *b = 0;
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    core::hint::black_box(bytes);
+}
+
+/// Best-effort zeroing of a `String`'s UTF-8 buffer before clearing it.
+/// See [`zeroize_bytes`] for the safe-Rust guarantee caveat.
+#[inline(never)]
+pub fn zeroize_string(s: &mut alloc::string::String) {
+    let mut owned = core::mem::take(s).into_bytes();
+    zeroize_bytes(&mut owned);
+    owned.clear();
+    *s = alloc::string::String::from_utf8(owned).unwrap_or_default();
+}
+
+/// A bidirectional optic (`get` / `get_mut`) for editing nested model fields.
+pub struct Lens<S, T> {
+    get: alloc::boxed::Box<dyn Fn(&S) -> &T>,
+    get_mut: alloc::boxed::Box<dyn Fn(&mut S) -> &mut T>,
+}
+
+impl<S, T> Lens<S, T> {
+    /// Creates a new lens from immutable and mutable field accessors.
+    pub fn new(
+        get: impl Fn(&S) -> &T + 'static,
+        get_mut: impl Fn(&mut S) -> &mut T + 'static,
+    ) -> Self {
+        Self {
+            get: alloc::boxed::Box::new(get),
+            get_mut: alloc::boxed::Box::new(get_mut),
+        }
+    }
+    /// Projects an immutable reference to the focused field.
+    #[inline]
+    pub fn get<'a>(&self, source: &'a S) -> &'a T {
+        (self.get)(source)
+    }
+    /// Projects a mutable reference to the focused field.
+    #[inline]
+    pub fn get_mut<'a>(&self, source: &'a mut S) -> &'a mut T {
+        (self.get_mut)(source)
+    }
+}
 
 #[cfg(all(test, feature = "std"))]
 mod tests {
@@ -919,5 +1150,46 @@ mod tests {
         assert_eq!(Color::from([1, 2, 3]), Color::rgb(1, 2, 3));
         assert_eq!(Color::from((1, 2, 3)), Color::rgb(1, 2, 3));
         assert_eq!(<[u8; 4]>::from(Color::rgba(1, 2, 3, 4)), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn rect_safety_zeroize_and_lens_helpers() {
+        let bad = Rect::new(f32::NAN, f32::INFINITY, -5.0, f32::NAN).sanitized();
+        assert_eq!(bad, Rect::EMPTY);
+        assert_eq!(
+            Rect::new(0.0, 0.0, 10.2, 5.0).checked_pixel_area(),
+            Some(55)
+        );
+        assert_eq!(
+            Rect::new(0.0, 0.0, f32::INFINITY, 1.0).checked_pixel_area(),
+            None
+        );
+        assert_eq!(
+            Rect::new(0.0, 0.0, (1u128 << 64) as f32, 1.0).checked_pixel_area(),
+            None
+        );
+        assert_eq!(
+            Rect::new(0.0, 0.0, (1u64 << 32) as f32, 2.0).checked_pixel_area(),
+            Some(1u64 << 33)
+        );
+        assert_eq!(Style::default().fill_portion(3).grow, 3.0);
+
+        let mut buf = *b"hunter2";
+        zeroize_bytes(&mut buf);
+        assert_eq!(buf, [0u8; 7]);
+        let mut secret = alloc::string::String::from("hunter2");
+        zeroize_string(&mut secret);
+        assert!(secret.is_empty());
+
+        struct Model {
+            name: alloc::string::String,
+        }
+        let lens = Lens::new(|m: &Model| &m.name, |m: &mut Model| &mut m.name);
+        let mut m = Model {
+            name: "irui".into(),
+        };
+        assert_eq!(lens.get(&m), "irui");
+        lens.get_mut(&mut m).push('!');
+        assert_eq!(m.name, "irui!");
     }
 }

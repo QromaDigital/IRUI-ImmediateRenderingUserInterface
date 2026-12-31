@@ -132,6 +132,30 @@ impl<T> History<T> {
     pub fn limit(&self) -> usize {
         self.limit
     }
+    /// Borrow the snapshot that [`undo`](Self::undo) would restore next.
+    pub fn peek_undo(&self) -> Option<&T> {
+        self.undo.back()
+    }
+    /// Borrow the snapshot that [`redo`](Self::redo) would restore next.
+    pub fn peek_redo(&self) -> Option<&T> {
+        self.redo.last()
+    }
+    /// Undo up to `steps` times, returning the number of steps actually applied.
+    pub fn undo_steps(&mut self, current: &mut T, steps: usize) -> usize {
+        let mut applied = 0;
+        while applied < steps && self.undo(current) {
+            applied += 1;
+        }
+        applied
+    }
+    /// Redo up to `steps` times, returning the number of steps actually applied.
+    pub fn redo_steps(&mut self, current: &mut T, steps: usize) -> usize {
+        let mut applied = 0;
+        while applied < steps && self.redo(current) {
+            applied += 1;
+        }
+        applied
+    }
     /// Forget every step, for example after loading a new document.
     pub fn clear(&mut self) {
         self.undo.clear();
@@ -199,6 +223,21 @@ mod tests {
         h.edit(&mut s, |s| *s = 9);
         assert!(!h.can_redo());
         assert!(h.undo(&mut s) && s == 2);
+    }
+
+    #[test]
+    fn peek_and_multi_step_undo_redo() {
+        let mut s = 0;
+        let mut h = History::new(10);
+        for v in 1..=3 {
+            h.edit(&mut s, |s| *s = v);
+        }
+        assert_eq!(h.peek_undo(), Some(&2));
+        assert_eq!(h.undo_steps(&mut s, 5), 3);
+        assert_eq!(s, 0);
+        assert_eq!(h.peek_redo(), Some(&1));
+        assert_eq!(h.redo_steps(&mut s, 2), 2);
+        assert_eq!(s, 2);
     }
 
     #[test]

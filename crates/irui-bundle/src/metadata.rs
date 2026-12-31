@@ -11,6 +11,12 @@ pub struct BundleConfig {
     pub product_name: Option<String>,
     #[serde(default)]
     pub icons: Vec<String>,
+    /// Extra resource files or directories copied into the bundle (`D37`).
+    #[serde(default)]
+    pub resources: Vec<String>,
+    /// Sidecar binaries bundled alongside the main executable (`D37`).
+    #[serde(default)]
+    pub external_binaries: Vec<String>,
     /// Package format names (`nsis`, `wix`, `deb`, `rpm`, `appimage`, `app`, `dmg`, `archive`).
     #[serde(default)]
     pub formats: Vec<String>,
@@ -189,8 +195,91 @@ pub fn select_package(
     }
 }
 
+// Only inspect the authority; braces in the path are placeholders replaced later.
+fn valid_https_authority(authority: &str) -> bool {
+    let valid_port = |port: &str| {
+        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    };
+    if let Some(literal) = authority.strip_prefix('[') {
+        return literal.split_once(']').is_some_and(|(host, suffix)| {
+            host.parse::<std::net::Ipv6Addr>().is_ok()
+                && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port))
+        });
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) if valid_port(port) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .split('.')
+        .all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
+impl BundleConfig {
+    /// Validate bundle metadata beyond schema parsing (identifier format,
+    /// update endpoint placeholders, and format-specific prerequisites).
+    pub fn validate(&self) -> Result<(), String> {
+        let id = &self.identifier;
+        if id.is_empty()
+            || id.starts_with('.')
+            || id.ends_with('.')
+            || id.contains("..")
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(
+                "identifier must be non-empty and contain only ASCII letters, digits, '.', '-', or '_'"
+                    .into(),
+            );
+        }
+        if let Some(u) = &self.update {
+            let Some(after_scheme) = u.endpoint.strip_prefix("https://") else {
+                return Err("update.endpoint must use https://".into());
+            };
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            if !valid_https_authority(authority)
+                || u.endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f)
+            {
+                return Err("update.endpoint must have a valid https:// host without whitespace or control characters".into());
+            }
+            if !u.endpoint.contains("{channel}") || !u.endpoint.contains("{target}") {
+                return Err(
+                    "update.endpoint must contain both {channel} and {target} placeholders".into(),
+                );
+            }
+            if u.pubkey.trim().is_empty() {
+                return Err("update.pubkey must not be empty".into());
+            }
+            if u.channels.is_empty() {
+                return Err("update.channels must list at least one channel".into());
+            }
+        }
+        check_formats(self, &self.formats)
+    }
+}
+
 /// Pre-flight checks that catch configuration mistakes before running a release build.
 pub fn check_formats(config: &BundleConfig, formats: &[String]) -> Result<(), String> {
+    if !config.resources.is_empty() || !config.external_binaries.is_empty() {
+        if let Some(format) = formats
+            .iter()
+            .find(|f| matches!(f.as_str(), "rpm" | "archive"))
+        {
+            return Err(format!(
+                "the {format} format does not support resources or external-binaries"
+            ));
+        }
+    }
     if config.icons.is_empty() && formats.iter().any(|f| f == "appimage") {
         return Err(
             "the appimage format needs a square PNG icon: add icons = [\"icons/icon.png\"] (512x512) to [package.metadata.irui-bundle]"
@@ -211,6 +300,23 @@ mod tests {
               "metadata": { "irui-bundle": table } }
         ]})
         .to_string()
+    }
+
+    #[test]
+    fn authority_requires_a_host_and_a_valid_port() {
+        for valid in ["localhost", "example.com:443", "[::1]:8443"] {
+            assert!(valid_https_authority(valid), "{valid}");
+        }
+        for invalid in [
+            ":",
+            ":443",
+            "host:",
+            "host:65536",
+            "[::not-an-ip]",
+            "user@host",
+        ] {
+            assert!(!valid_https_authority(invalid), "{invalid}");
+        }
     }
 
     #[test]
@@ -241,5 +347,60 @@ mod tests {
             select_package(&typo, None),
             Err(MetadataError::Invalid { .. })
         ));
+    }
+
+    #[test]
+    fn validate_catches_bad_identifier_and_endpoint() {
+        let good = cargo_meta(serde_json::json!({
+            "identifier": "com.example.app",
+            "formats": ["nsis"],
+            "update": {
+                "pubkey": "RWQ",
+                "endpoint": "https://updates.example/{channel}/{target}.json",
+                "channels": ["stable"]
+            }
+        }));
+        assert!(select_package(&good, None)
+            .unwrap()
+            .config
+            .validate()
+            .is_ok());
+
+        for identifier in ["has space", " com.example.app", "com.example.app "] {
+            let bad_id = cargo_meta(serde_json::json!({ "identifier": identifier }));
+            assert!(select_package(&bad_id, None)
+                .unwrap()
+                .config
+                .validate()
+                .is_err());
+        }
+
+        let bad_http = cargo_meta(serde_json::json!({
+            "identifier": "com.example.app",
+            "update": {
+                "pubkey": "RWQ",
+                "endpoint": "http://insecure.example/{channel}/{target}.json",
+                "channels": ["stable"]
+            }
+        }));
+        assert!(select_package(&bad_http, None)
+            .unwrap()
+            .config
+            .validate()
+            .is_err());
+
+        let missing_ph = cargo_meta(serde_json::json!({
+            "identifier": "com.example.app",
+            "update": {
+                "pubkey": "RWQ",
+                "endpoint": "https://updates.example/latest.json",
+                "channels": ["stable"]
+            }
+        }));
+        assert!(select_package(&missing_ph, None)
+            .unwrap()
+            .config
+            .validate()
+            .is_err());
     }
 }

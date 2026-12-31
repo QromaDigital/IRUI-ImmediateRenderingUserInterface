@@ -71,11 +71,19 @@ impl AppInner {
         }
         let text = || self.interner.resolve(node.text).to_owned();
         Some(match node.kind {
-            Kind::Button | Kind::Checkbox => (AccessRole::Button, text()),
+            Kind::Button => (AccessRole::Button, text()),
+            Kind::Checkbox => (AccessRole::CheckBox, text()),
             Kind::Slider => (AccessRole::Slider, text()),
             Kind::Progress => (
                 AccessRole::ProgressBar,
-                format!("{:.0}%", node.value.clamp(0.0, 1.0) * 100.0),
+                format!(
+                    "{:.0}%",
+                    if node.value.is_finite() {
+                        node.value.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    } * 100.0
+                ),
             ),
             Kind::TextInput => (AccessRole::TextInput, text()),
             Kind::Label => (AccessRole::Text, text()),
@@ -110,6 +118,7 @@ impl AppInner {
                     .customs
                     .get(&id)
                     .is_some_and(|widget| widget.focusable());
+            let st = self.access_state.get(&id).copied().unwrap_or_default();
             emit(
                 AccessNode {
                     id,
@@ -120,6 +129,19 @@ impl AppInner {
                     focused: self.focus == Some(id),
                     disabled: node.is_disabled(),
                     focusable,
+                    checked: (node.kind == Kind::Checkbox).then_some(node.checked),
+                    value: matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
+                        if node.value.is_finite() {
+                            node.value.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }),
+                    expanded: st.expanded,
+                    selected: st.selected,
+                    invalid: st.invalid,
+                    required: st.required,
+                    live: st.live,
                 },
                 depth,
             );
@@ -137,6 +159,14 @@ impl<P: Program> App<P> {
         let mut nodes = Vec::new();
         self.inner.visit_access(|node, _| nodes.push(node));
         nodes
+    }
+
+    #[cfg(feature = "accesskit")]
+    pub(crate) fn access_scrollable(&self, id: NodeId) -> bool {
+        self.inner
+            .access_state
+            .get(&id)
+            .is_some_and(|state| state.scrollable)
     }
 
     /// Wire-ready snapshot of the whole arena tree for the patch protocol: every node with parent link, kind, resolved
@@ -191,7 +221,130 @@ impl<P: Program> App<P> {
     }
 }
 
+/// Severity of an [`AuditIssue`] reported by [`App::audit_ui`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditSeverity {
+    /// Likely broken accessibility or usability.
+    Error,
+    /// Potential layout or accessibility concern.
+    Warning,
+}
+
+/// Category of an [`AuditIssue`] reported by [`App::audit_ui`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditKind {
+    /// An interactive control has no accessible label.
+    MissingLabel,
+    /// Multiple enabled interactive controls share the same role and label.
+    DuplicateLabel,
+    /// An enabled interactive control is smaller than 24x24 logical pixels.
+    TinyTarget,
+    /// An interactive control has zero width or height.
+    ZeroSizeControl,
+    /// A node extends past the right or bottom edge of the viewport.
+    OverflowViewport,
+}
+
+/// One layout or accessibility lint issue found by [`App::audit_ui`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuditIssue {
+    /// Severity level.
+    pub severity: AuditSeverity,
+    /// Issue category.
+    pub kind: AuditKind,
+    /// Offending node id.
+    pub node_id: NodeId,
+    /// Human-readable description.
+    pub message: String,
+    /// Node bounds at the time of the audit.
+    pub rect: Rect,
+}
+
+impl<P: Program> App<P> {
+    /// Runs layout and accessibility lints over the last frame's tree:
+    /// missing labels, duplicate interactive labels, tiny targets (< 24×24),
+    /// zero-size controls, and viewport overflow.
+    pub fn audit_ui(&self) -> Vec<AuditIssue> {
+        let mut issues = Vec::new();
+        let vp = self.viewport;
+        let nodes = self.accessibility_tree();
+        let mut seen: FastMap<(u8, String), NodeId> = FastMap::default();
+        let mut reported_dup: FastMap<(u8, String), bool> = FastMap::default();
+
+        for n in &nodes {
+            let interactive = n.role.is_clickable()
+                || matches!(n.role, AccessRole::Slider | AccessRole::TextInput);
+            if interactive && !n.disabled {
+                if n.label.trim().is_empty() {
+                    issues.push(AuditIssue {
+                        severity: AuditSeverity::Error,
+                        kind: AuditKind::MissingLabel,
+                        node_id: n.id,
+                        message: format!("{:?} has no accessible label", n.role),
+                        rect: n.rect,
+                    });
+                } else {
+                    let key = (n.role as u8, n.label.clone());
+                    if seen.contains_key(&key) && !reported_dup.contains_key(&key) {
+                        reported_dup.insert(key, true);
+                        issues.push(AuditIssue {
+                            severity: AuditSeverity::Warning,
+                            kind: AuditKind::DuplicateLabel,
+                            node_id: n.id,
+                            message: format!("duplicate {:?} label {:?}", n.role, n.label),
+                            rect: n.rect,
+                        });
+                    } else {
+                        seen.insert(key, n.id);
+                    }
+                }
+                if n.rect.w <= 0.0 || n.rect.h <= 0.0 {
+                    issues.push(AuditIssue {
+                        severity: AuditSeverity::Error,
+                        kind: AuditKind::ZeroSizeControl,
+                        node_id: n.id,
+                        message: format!("{:?} {:?} has zero size", n.role, n.label),
+                        rect: n.rect,
+                    });
+                } else if n.rect.w < 24.0 || n.rect.h < 24.0 {
+                    issues.push(AuditIssue {
+                        severity: AuditSeverity::Warning,
+                        kind: AuditKind::TinyTarget,
+                        node_id: n.id,
+                        message: format!(
+                            "{:?} {:?} is {:.0}x{:.0} (below 24x24)",
+                            n.role, n.label, n.rect.w, n.rect.h
+                        ),
+                        rect: n.rect,
+                    });
+                }
+            }
+            if vp.w > 0.0
+                && vp.h > 0.0
+                && (n.rect.right() > vp.w + 1.0 || n.rect.bottom() > vp.h + 1.0)
+            {
+                issues.push(AuditIssue {
+                    severity: AuditSeverity::Warning,
+                    kind: AuditKind::OverflowViewport,
+                    node_id: n.id,
+                    message: format!(
+                        "{:?} {:?} overflows viewport {}x{}",
+                        n.role, n.label, vp.w, vp.h
+                    ),
+                    rect: n.rect,
+                });
+            }
+        }
+        issues
+    }
+}
+
 impl<P: Program> TestHarness<P> {
+    /// Runs [`App::audit_ui`] on the harness's app.
+    pub fn audit_ui(&self) -> Vec<AuditIssue> {
+        self.app.audit_ui()
+    }
+
     /// Deterministic indented rendering of the accessibility tree
     /// (parent-link depth), suitable for snapshot assertions.
     pub fn a11y_snapshot(&self) -> String {
@@ -215,5 +368,74 @@ impl<P: Program> TestHarness<P> {
             output.push('\n');
         });
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_flags_an_unlabeled_checkbox() {
+        struct Check;
+        impl Program for Check {
+            type Model = bool;
+            type Msg = ();
+            fn update(_: &mut bool, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(value: &mut bool, ui: &mut Ui<'_, ()>) {
+                ui.checkbox(value, "");
+            }
+        }
+        let mut app = App::<Check>::new(false, Size::new(100.0, 80.0));
+        app.frame(&FrameInput::default());
+        assert!(app
+            .audit_ui()
+            .iter()
+            .any(|issue| issue.kind == AuditKind::MissingLabel));
+    }
+
+    #[test]
+    fn non_finite_access_values_keep_their_accessibility_states() {
+        struct Controls;
+        impl Program for Controls {
+            type Model = ();
+            type Msg = ();
+
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.slider(f64::NAN, Style::default());
+                let slider = ui.last_node_id().expect("slider node");
+                ui.set_access_expanded(slider, true);
+                ui.set_access_selected(slider, true);
+                ui.set_invalid_last(true);
+                ui.set_required_last(true);
+                ui.announce_last(AccessLive::Polite);
+                ui.progress(f64::NAN, Style::default());
+            }
+        }
+
+        let mut harness = TestHarness::<Controls>::new((), Size::new(300.0, 200.0));
+        harness.frame(&FrameInput::default());
+        let nodes = harness.app.accessibility_tree();
+        let slider = nodes
+            .iter()
+            .find(|node| node.role == AccessRole::Slider)
+            .unwrap();
+        assert_eq!(slider.value, Some(0.0));
+        assert_eq!(slider.expanded, Some(true));
+        assert_eq!(slider.selected, Some(true));
+        assert!(slider.invalid && slider.required);
+        assert_eq!(slider.live, AccessLive::Polite);
+        let progress = nodes
+            .iter()
+            .find(|node| node.role == AccessRole::ProgressBar)
+            .unwrap();
+        assert_eq!(progress.value, Some(0.0));
+        assert_eq!(progress.label, "0%");
     }
 }

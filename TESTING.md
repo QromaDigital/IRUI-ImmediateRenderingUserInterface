@@ -2,6 +2,9 @@
 
 Run the [CI checks](CONTRIBUTING.md) with `python scripts/check.py`.
 
+Hosted jobs run on Windows and Linux. macOS runners and AppKit cross-checks
+are disabled; run AppKit tests manually on a Mac when needed.
+
 ## Test a widget headlessly
 
 Use [`TestHarness`](crates/irui-frontends/src/ui.rs) to drive clicks,
@@ -56,6 +59,11 @@ before the runner exits.
 On Linux, [scripts/linux_window_smoke.sh](scripts/linux_window_smoke.sh) checks
 OpenGL windows on X11 and Wayland, and what happens without a graphics driver.
 CI runs it on every change; it needs a machine with no Vulkan driver installed.
+Screenshots poll for more than 50,000 background-colored pixels for up to ten
+seconds, so driver/compositor startup cannot race a single fixed-time capture.
+A blank window, failed capture, or early app exit still fails the check. Run
+`python -m unittest discover -s scripts -p test_wait_for_window.py` to check
+the bounded capture logic without a Linux display.
 
 ## Inspect a frame in Perfetto
 

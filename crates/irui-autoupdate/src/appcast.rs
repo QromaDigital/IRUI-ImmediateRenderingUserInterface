@@ -12,7 +12,9 @@ use quick_xml::events::Event;
 use quick_xml::Reader;
 use semver::Version;
 
-use crate::manifest::{Channel, Format, ManifestError, Release};
+use crate::manifest::{
+    parse_rfc3339_utc, validate_file_name, Channel, Format, ManifestError, Release,
+};
 use crate::verify::VerifyError;
 
 fn text_of(reader: &mut Reader<&[u8]>, end: &str) -> Result<String, ManifestError> {
@@ -49,9 +51,35 @@ struct Item {
     pub_date: Option<String>,
     url: Option<String>,
     signature: Option<String>,
+    minimum_os: Option<String>,
+    maximum_os: Option<String>,
+    os: Option<String>,
+    expires_at: Option<String>,
+    rollout_percent: Option<String>,
+    min_version: Option<String>,
 }
 
 impl Item {
+    /// Whether a Mac running `os_version` can run this item. An unknown host
+    /// version rules nothing out.
+    fn runs_on(&self, os_version: Option<&str>) -> bool {
+        if self.os.as_deref().is_some_and(|os| os != "macos") {
+            return false;
+        }
+        let Some(host) = os_version else {
+            return true;
+        };
+        let at_least = self
+            .minimum_os
+            .as_deref()
+            .is_none_or(|min| dotted(host) >= dotted(min));
+        let at_most = self
+            .maximum_os
+            .as_deref()
+            .is_none_or(|max| dotted(host) <= dotted(max));
+        at_least && at_most
+    }
+
     fn into_release(self) -> Result<Release, ManifestError> {
         let raw = self
             .short_version
@@ -69,10 +97,34 @@ impl Item {
         if !url.starts_with("https://") {
             return Err(ManifestError::InsecureUrl(url));
         }
+        validate_file_name(&url)?;
         let signature = self
             .signature
             .filter(|s| !s.trim().is_empty())
             .ok_or(ManifestError::MissingSignature)?;
+        if let Some(ts) = &self.expires_at {
+            let _ = parse_rfc3339_utc(ts)?;
+        }
+        let rollout_percent = match self.rollout_percent {
+            Some(raw) => {
+                let pct: u8 = raw
+                    .trim()
+                    .parse()
+                    .map_err(|_| ManifestError::Json(format!("appcast rollout_percent: {raw}")))?;
+                if !(1..=100).contains(&pct) {
+                    return Err(ManifestError::InvalidRolloutPercent(pct));
+                }
+                Some(pct)
+            }
+            None => None,
+        };
+        let min_version = match self.min_version {
+            Some(raw) => Some(
+                Version::parse(raw.strip_prefix('v').unwrap_or(&raw))
+                    .map_err(|_| ManifestError::Version(raw))?,
+            ),
+            None => None,
+        };
         Ok(Release {
             version,
             channel,
@@ -82,9 +134,9 @@ impl Item {
             sha256: None,
             notes: self.notes,
             pub_date: self.pub_date,
-            expires_at: None,
-            min_version: None,
-            rollout_percent: None,
+            expires_at: self.expires_at,
+            min_version,
+            rollout_percent,
             yanked: false,
             revoked_versions: vec![],
             deltas: vec![],
@@ -92,8 +144,32 @@ impl Item {
     }
 }
 
-/// Parses every `<item>` of a Sparkle `appcast.xml`.
+/// `"14.2"` as `[14, 2, 0]`, so versions compare by number.
+fn dotted(version: &str) -> [u32; 3] {
+    let mut out = [0; 3];
+    for (slot, part) in out.iter_mut().zip(version.trim().split('.')) {
+        *slot = part.parse().unwrap_or(0);
+    }
+    out
+}
+
+/// The running macOS version, from the system's own property list.
+fn host_os_version() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let plist = std::fs::read_to_string("/System/Library/CoreServices/SystemVersion.plist").ok()?;
+    plist_string(&plist, "ProductVersion")
+}
+
+/// Parses every `<item>` of a Sparkle `appcast.xml` that this machine can run:
+/// items outside `sparkle:minimumSystemVersion`/`maximumSystemVersion`, or for
+/// another `sparkle:os`, are skipped.
 pub fn parse_appcast(xml: &str) -> Result<Vec<Release>, ManifestError> {
+    parse_for_os(xml, host_os_version().as_deref())
+}
+
+fn parse_for_os(xml: &str, os_version: Option<&str>) -> Result<Vec<Release>, ManifestError> {
     let mut reader = Reader::from_str(xml);
     let mut releases = Vec::new();
     let mut item: Option<Item> = None;
@@ -106,7 +182,9 @@ pub fn parse_appcast(xml: &str) -> Result<Vec<Release>, ManifestError> {
             Event::Start(e) if e.name().as_ref() == "item" => item = Some(Item::default()),
             Event::End(e) if e.name().as_ref() == "item" => {
                 if let Some(done) = item.take() {
-                    releases.push(done.into_release()?);
+                    if done.runs_on(os_version) {
+                        releases.push(done.into_release()?);
+                    }
                 }
             }
             Event::Start(e) | Event::Empty(e) if item.is_some() => {
@@ -123,6 +201,7 @@ pub fn parse_appcast(xml: &str) -> Result<Vec<Release>, ManifestError> {
                             "sparkle:edSignature" => it.signature = Some(value),
                             "sparkle:version" => it.version = Some(value),
                             "sparkle:shortVersionString" => it.short_version = Some(value),
+                            "sparkle:os" => it.os = Some(value),
                             _ => {}
                         }
                     }
@@ -134,6 +213,11 @@ pub fn parse_appcast(xml: &str) -> Result<Vec<Release>, ManifestError> {
                     "sparkle:channel" => &mut it.channel,
                     "description" => &mut it.notes,
                     "pubDate" => &mut it.pub_date,
+                    "sparkle:minimumSystemVersion" => &mut it.minimum_os,
+                    "sparkle:maximumSystemVersion" => &mut it.maximum_os,
+                    "sparkle:expiresAt" | "irui:expiresAt" => &mut it.expires_at,
+                    "sparkle:rolloutPercent" | "irui:rolloutPercent" => &mut it.rollout_percent,
+                    "irui:minVersion" => &mut it.min_version,
                     _ => continue,
                 };
                 if is_start {
@@ -172,7 +256,12 @@ pub fn verify_ed_signature(
 
 /// Reads `CFBundleShortVersionString` from an XML `Info.plist`.
 pub fn bundle_short_version(info_plist: &str) -> Option<String> {
-    let mut reader = Reader::from_str(info_plist);
+    plist_string(info_plist, "CFBundleShortVersionString")
+}
+
+/// The `<string>` following `<key>wanted</key>` in an XML property list.
+fn plist_string(plist: &str, wanted: &str) -> Option<String> {
+    let mut reader = Reader::from_str(plist);
     let mut last_key = None;
     loop {
         match reader.read_event().ok()? {
@@ -181,7 +270,7 @@ pub fn bundle_short_version(info_plist: &str) -> Option<String> {
             }
             Event::Start(e) if e.name().as_ref() == "string" => {
                 let value = text_of(&mut reader, "string").ok()?;
-                if last_key.as_deref() == Some("CFBundleShortVersionString") {
+                if last_key.as_deref() == Some(wanted) {
                     return Some(value);
                 }
                 last_key = None;
@@ -217,6 +306,18 @@ mod tests {
 </rss>"#;
 
     #[test]
+    fn skips_items_this_os_cannot_run() {
+        let cast = CAST.replace(
+            "<sparkle:version>1.2.0</sparkle:version>",
+            "<sparkle:version>1.2.0</sparkle:version>\
+             <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>",
+        );
+        assert_eq!(parse_for_os(&cast, Some("13.6.1")).unwrap().len(), 1);
+        assert_eq!(parse_for_os(&cast, Some("14.2")).unwrap().len(), 2);
+        assert_eq!(parse_for_os(&cast, None).unwrap().len(), 2);
+    }
+
+    #[test]
     fn parses_items_channels_and_plist() {
         let rs = parse_appcast(CAST).unwrap();
         assert_eq!(rs.len(), 2);
@@ -227,5 +328,29 @@ mod tests {
             <key>CFBundleShortVersionString</key><string>1.2.0</string>
         </dict></plist>"#;
         assert_eq!(bundle_short_version(plist).as_deref(), Some("1.2.0"));
+    }
+
+    #[test]
+    fn parses_expiry_rollout_and_min_version() {
+        let cast = CAST.replace(
+            "<sparkle:version>1.2.0</sparkle:version>",
+            "<sparkle:version>1.2.0</sparkle:version>\
+             <irui:expiresAt>2027-06-01T00:00:00Z</irui:expiresAt>\
+             <irui:rolloutPercent>40</irui:rolloutPercent>\
+             <irui:minVersion>1.0.0</irui:minVersion>",
+        );
+        let rs = parse_appcast(&cast).unwrap();
+        assert_eq!(rs[0].expires_at.as_deref(), Some("2027-06-01T00:00:00Z"));
+        assert_eq!(rs[0].rollout_percent, Some(40));
+        assert_eq!(rs[0].min_version, Some(Version::new(1, 0, 0)));
+
+        let bad_rollout = CAST.replace(
+            "<sparkle:version>1.2.0</sparkle:version>",
+            "<sparkle:version>1.2.0</sparkle:version><irui:rolloutPercent>0</irui:rolloutPercent>",
+        );
+        assert_eq!(
+            parse_appcast(&bad_rollout),
+            Err(ManifestError::InvalidRolloutPercent(0))
+        );
     }
 }

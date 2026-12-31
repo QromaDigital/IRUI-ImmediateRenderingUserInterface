@@ -39,8 +39,14 @@ text edit damaged the full screen (caught by
   is wrong only when a leaf overflows its ancestor — damage rects are
   screen-space and items are redrawn clipped to them, so ancestors'
   items intersecting the damage are repainted too.
-- Containers that clip (future) must join the damage propagation
-  explicitly; there are none today (documented limitation).
+- Containers that clip (`Style::clip`, scroll areas) put clip items in the
+  scene, and repainting replays them inside each damage rect.
+- Paint that can leave a node's layout rect (shadows, shaped glyph ink) is
+  tracked on top of the rect comparison.
+- Hover highlight is chosen at paint time, so its damage comes from the same
+  layout as the paint.
+- `tests/clip_damage.rs` and `tests/damage_oracle.rs` check that partial
+  repaints give the same pixels as full ones.
 
 ## Alternatives considered
 

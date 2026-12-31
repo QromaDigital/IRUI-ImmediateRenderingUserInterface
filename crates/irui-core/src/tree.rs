@@ -38,6 +38,11 @@ pub enum Kind {
 /// was measured to fit exactly.
 const WRAP_SLACK: f32 = 0.01;
 
+/// Thickness of an underline or strike-through.
+fn decoration_width(font_size: f32) -> f32 {
+    (font_size / 14.0).max(1.0)
+}
+
 #[doc(hidden)]
 pub fn measure_label(
     cache: &mut TextCache,
@@ -99,8 +104,34 @@ pub struct AccessInfo {
 /// Accessibility role of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessRole {
-    /// A pressable button (also used for checkboxes).
+    /// A pressable button.
     Button,
+    /// A checkable box.
+    CheckBox,
+    /// One option in a mutually exclusive group.
+    RadioButton,
+    /// An on/off toggle switch.
+    Switch,
+    /// A drop-down selector.
+    ComboBox,
+    /// A tab in a tab strip.
+    Tab,
+    /// A menu button or menu container.
+    Menu,
+    /// An actionable item inside a menu.
+    MenuItem,
+    /// A modal or non-modal dialog.
+    Dialog,
+    /// A section heading.
+    Heading,
+    /// A hyperlink.
+    Link,
+    /// A list container.
+    List,
+    /// A hierarchical tree container.
+    Tree,
+    /// A data table container.
+    Table,
     /// A slider.
     Slider,
     /// An editable text field.
@@ -111,6 +142,36 @@ pub enum AccessRole {
     Text,
     /// A container or custom control with no more specific role.
     Generic,
+}
+
+impl AccessRole {
+    /// Whether this role can be activated like a button by assistive tech.
+    pub const fn is_clickable(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::CheckBox
+                | Self::RadioButton
+                | Self::Switch
+                | Self::ComboBox
+                | Self::Tab
+                | Self::Menu
+                | Self::MenuItem
+                | Self::Link
+        )
+    }
+}
+
+/// Politeness level for live-region screen-reader announcements.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccessLive {
+    /// Not a live region.
+    #[default]
+    Off,
+    /// Announce updates when the user is idle.
+    Polite,
+    /// Interrupt the user to announce urgent updates.
+    Assertive,
 }
 
 /// Pointer state passed to [`CustomWidget::on_event`].
@@ -352,6 +413,82 @@ pub struct AccessNode {
     pub disabled: bool,
     /// Whether the control can take keyboard focus.
     pub focusable: bool,
+    /// Whether a checkbox or radio button is ticked; `None` for anything else.
+    pub checked: Option<bool>,
+    /// How far a slider or progress bar is filled, from 0 to 1.
+    pub value: Option<f64>,
+    /// Whether a collapsible section, combo box, menu or tree item is open.
+    pub expanded: Option<bool>,
+    /// Whether a tab, radio button or selectable row is currently selected.
+    pub selected: Option<bool>,
+    /// Whether a form field currently fails validation.
+    pub invalid: bool,
+    /// Whether a form field requires a value.
+    pub required: bool,
+    /// Live-region politeness for screen-reader announcements.
+    pub live: AccessLive,
+}
+
+/// Return every accessibility node whose bounds contain `point`, from smallest
+/// area to largest. Equal-area nodes use reverse input order, so a child listed
+/// after its parent takes precedence when their bounds are identical.
+pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode> {
+    let mut hits: Vec<&AccessNode> = nodes
+        .iter()
+        .rev()
+        .filter(|n| n.rect.contains(point))
+        .collect();
+    hits.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
+    hits
+}
+
+/// Incremental delta between two accessibility tree snapshots.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AccessDiff {
+    /// Nodes present in `next` that were not in `prev`.
+    pub added: Vec<AccessNode>,
+    /// Ids present in `prev` that are no longer in `next`.
+    pub removed: Vec<NodeId>,
+    /// Nodes present in both snapshots whose role, label, rect, parent, or
+    /// state flags changed.
+    pub updated: Vec<AccessNode>,
+}
+
+impl AccessDiff {
+    /// True when the accessibility tree is unchanged between snapshots.
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.updated.is_empty()
+    }
+}
+
+/// Compute an O(n) incremental diff from `prev` to `next`.
+pub fn diff_access_trees(prev: &[AccessNode], next: &[AccessNode]) -> AccessDiff {
+    let mut old_by_id: FastMap<NodeId, &AccessNode> = FastMap::default();
+    for n in prev {
+        old_by_id.insert(n.id, n);
+    }
+    let mut added = Vec::new();
+    let mut updated = Vec::new();
+    for n in next {
+        match old_by_id.remove(&n.id) {
+            None => added.push(n.clone()),
+            Some(old) => {
+                if old != n {
+                    updated.push(n.clone());
+                }
+            }
+        }
+    }
+    let removed = prev
+        .iter()
+        .filter(|n| old_by_id.contains_key(&n.id))
+        .map(|n| n.id)
+        .collect();
+    AccessDiff {
+        added,
+        removed,
+        updated,
+    }
 }
 
 /// Appends `child` to `parent`'s intrusive child list in `arena`.
@@ -603,13 +740,21 @@ pub fn hash_subtree_tracked(
 const MAX_LAYOUT_CACHE_ENTRIES: usize = 65_536;
 
 /// Measured sizes keyed by subtree hash and available size, so unchanged subtrees skip measuring.
-#[derive(Default)]
 pub struct LayoutCache {
-    map: FastMap<(u64, u32, u32), Size>,
+    map: crate::core::BoundedCache<(u64, u32, u32), Size>,
     /// Lookups answered from the cache.
     pub hits: u64,
     /// Lookups that had to measure.
     pub misses: u64,
+}
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            map: crate::core::BoundedCache::new(MAX_LAYOUT_CACHE_ENTRIES),
+            hits: 0,
+            misses: 0,
+        }
+    }
 }
 impl LayoutCache {
     /// Forgets every measurement.
@@ -645,8 +790,37 @@ impl LayoutCtx<'_> {
         let s = match n.kind {
             Kind::Label => {
                 let aw = avail.w - pad.horizontal();
-                let ts = measure_label(self.text, self.interner, n.text, st.font_size, aw);
-                sz(ts.w + pad.horizontal(), ts.h + pad.vertical())
+                let lh = st.text.line_height();
+                let ts = if st.text.ellipsis && st.text.max_lines <= 1 {
+                    // One line, never wider than the space it has.
+                    let full = self.text.measure_size(self.interner, n.text, st.font_size);
+                    let w = if aw > 0.0 { full.w.min(aw) } else { full.w };
+                    sz(w, st.font_size * lh)
+                } else if st.text.no_wrap {
+                    let full = self.text.measure_size(self.interner, n.text, st.font_size);
+                    sz(full.w, st.font_size * lh)
+                } else {
+                    let raw = measure_label(self.text, self.interner, n.text, st.font_size, aw);
+                    let denom = st.font_size * 1.25;
+                    let lines_est = if denom > 0.0 {
+                        (raw.h / denom).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let capped = if st.text.max_lines > 0 {
+                        lines_est.min(st.text.max_lines as f32)
+                    } else {
+                        lines_est
+                    };
+                    sz(raw.w, capped * st.font_size * lh)
+                };
+                // Room for the underline, which sits below the line box.
+                let under = if st.text.underline {
+                    2.0 * decoration_width(st.font_size)
+                } else {
+                    0.0
+                };
+                sz(ts.w + pad.horizontal(), ts.h + under + pad.vertical())
             }
             Kind::Button | Kind::TextInput => {
                 let ts = self.text.measure_size(self.interner, n.text, st.font_size);
@@ -745,9 +919,6 @@ impl LayoutCtx<'_> {
                 nst.height.unwrap_or(inner.h + pad.vertical()),
             ))
         };
-        if self.cache.map.len() >= MAX_LAYOUT_CACHE_ENTRIES {
-            self.cache.map.clear();
-        }
         self.cache.map.insert(key, size);
         size
     }
@@ -1238,9 +1409,6 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                 raw
             }
         };
-        if self.cache.map.len() >= MAX_LAYOUT_CACHE_ENTRIES {
-            self.cache.map.clear();
-        }
         self.cache.map.insert(key, size);
         self.cur_measured[idx] = MeasuredSlot {
             hash: node.hash,
@@ -1933,7 +2101,9 @@ pub fn build_scene_flat<F>(
                                 .text
                                 .measure_size(self.interner, cn.text, st.font_size)
                                 .w;
-                            if max_w <= 0.0 || sw <= max_w + WRAP_SLACK {
+                            if st.text == TextStyle::default()
+                                && (max_w <= 0.0 || sw <= max_w + WRAP_SLACK)
+                            {
                                 self.items.push(DisplayItem::Text(TextItem {
                                     origin: Point::new(
                                         cr.x + st.padding.left,
@@ -2185,31 +2355,48 @@ impl Default for SpatialIndex {
     }
 }
 impl SpatialIndex {
+    fn cells(
+        &self,
+        rect: Rect,
+    ) -> (
+        core::ops::RangeInclusive<i32>,
+        core::ops::RangeInclusive<i32>,
+    ) {
+        let cell = |coordinate| floorf(coordinate / self.cell) as i32;
+        (
+            cell(rect.x)..=cell(rect.right()),
+            cell(rect.y)..=cell(rect.bottom()),
+        )
+    }
+
+    fn cell_count(x: &core::ops::RangeInclusive<i32>, y: &core::ops::RangeInclusive<i32>) -> u64 {
+        let span = |range: &core::ops::RangeInclusive<i32>| {
+            (i64::from(*range.end()) - i64::from(*range.start()) + 1).max(0) as u64
+        };
+        span(x).saturating_mul(span(y))
+    }
+
+    fn index_rect(&mut self, rect: Rect, pos: usize, id: NodeId) {
+        let (x, y) = self.cells(rect);
+        if Self::cell_count(&x, &y) > 64 {
+            self.large.push((pos, id));
+            return;
+        }
+        for cx in x {
+            for cy in y.clone() {
+                self.map.entry((cx, cy)).or_default().push((pos, id));
+            }
+        }
+    }
+
     /// Indexes `rects` for hit testing; `order` is paint order, so later entries are on top.
     pub fn build(rects: &FastMap<NodeId, Rect>, order: &[NodeId]) -> Self {
         let mut ix = Self::default();
-        let cell = ix.cell;
         for (pos, &id) in order.iter().enumerate() {
             let Some(r) = rects.get(&id).filter(|r| !r.is_empty()) else {
                 continue;
             };
-            let (x0, x1) = (
-                floorf(r.x / cell) as i32,
-                floorf((r.right() - 0.01) / cell) as i32,
-            );
-            let (y0, y1) = (
-                floorf(r.y / cell) as i32,
-                floorf((r.bottom() - 0.01) / cell) as i32,
-            );
-            if ((x1 - x0 + 1) * (y1 - y0 + 1)).max(0) > 64 {
-                ix.large.push((pos, id));
-            } else {
-                for cx in x0..=x1 {
-                    for cy in y0..=y1 {
-                        ix.map.entry((cx, cy)).or_default().push((pos, id));
-                    }
-                }
-            }
+            ix.index_rect(*r, pos, id);
         }
         ix
     }
@@ -2217,31 +2404,13 @@ impl SpatialIndex {
     #[doc(hidden)]
     pub fn build_flat(nodes: &[Node], rects: &[Rect], order: &[u32]) -> Self {
         let mut ix = Self::default();
-        let cell = ix.cell;
         for (pos, &idx) in order.iter().enumerate() {
             let idx = idx as usize;
             let r = rects[idx];
             if r.is_empty() {
                 continue;
             }
-            let id = nodes[idx].id;
-            let (x0, x1) = (
-                floorf(r.x / cell) as i32,
-                floorf((r.right() - 0.01) / cell) as i32,
-            );
-            let (y0, y1) = (
-                floorf(r.y / cell) as i32,
-                floorf((r.bottom() - 0.01) / cell) as i32,
-            );
-            if ((x1 - x0 + 1) * (y1 - y0 + 1)).max(0) > 64 {
-                ix.large.push((pos, id));
-            } else {
-                for cx in x0..=x1 {
-                    for cy in y0..=y1 {
-                        ix.map.entry((cx, cy)).or_default().push((pos, id));
-                    }
-                }
-            }
+            ix.index_rect(r, pos, nodes[idx].id);
         }
         ix
     }
@@ -2263,6 +2432,38 @@ impl SpatialIndex {
         cand.into_iter()
             .map(|(_, id)| id)
             .filter(|id| rects.get(id).is_some_and(|r| r.contains(p)))
+            .collect()
+    }
+
+    /// Deduplicated node ids whose rects intersect `area`, topmost (latest
+    /// paint order) first. Useful for damage intersection and viewport culling.
+    pub fn query_rect(&self, area: Rect, rects: &FastMap<NodeId, Rect>) -> Vec<NodeId> {
+        if area.is_empty() {
+            return Vec::new();
+        }
+        let (x, y) = self.cells(area);
+        let mut cand = self.large.clone();
+        if Self::cell_count(&x, &y) > self.map.len() as u64 {
+            for (&(cx, cy), bucket) in &self.map {
+                if x.contains(&cx) && y.contains(&cy) {
+                    cand.extend_from_slice(bucket);
+                }
+            }
+        } else {
+            for cx in x {
+                for cy in y.clone() {
+                    if let Some(bucket) = self.map.get(&(cx, cy)) {
+                        cand.extend_from_slice(bucket);
+                    }
+                }
+            }
+        }
+        cand.sort_unstable_by_key(|e| core::cmp::Reverse(e.0));
+        let mut seen = FastMap::default();
+        cand.into_iter()
+            .map(|(_, id)| id)
+            .filter(|id| seen.insert(*id, ()).is_none())
+            .filter(|id| rects.get(id).is_some_and(|r| !r.intersect(area).is_empty()))
             .collect()
     }
 }
@@ -2496,6 +2697,39 @@ impl SceneCtx<'_> {
         }));
     }
 
+    /// One line of a label, aligned within `max_w` and decorated.
+    fn push_label_line(&mut self, x: f32, y: f32, text: InternId, st: &Style, max_w: f32) {
+        let t = st.text;
+        if t.align == TextAlign::Start && !t.underline && !t.strikethrough {
+            self.push_text(x, y, text, st);
+            return;
+        }
+        let w = self.text.measure_size(self.interner, text, st.font_size).w;
+        let slack = (max_w - w).max(0.0);
+        let x = x + match t.align {
+            TextAlign::Start => 0.0,
+            TextAlign::Center => slack / 2.0,
+            TextAlign::End => slack,
+        };
+        self.push_text(x, y, text, st);
+        let (fs, width) = (st.font_size, decoration_width(st.font_size));
+        // The built-in font fills its whole line box, so the underline goes
+        // just below it and the strike through its middle.
+        let under = (t.underline, fs * 1.25 + width / 2.0);
+        for (on, at) in [under, (t.strikethrough, fs * 0.625)] {
+            if on && w > 0.0 {
+                // On a pixel centre, so a one-pixel line stays solid.
+                let y = floorf(y + at) + 0.5;
+                self.items.push(DisplayItem::Line {
+                    a: Point::new(x, y),
+                    b: Point::new(x + w, y),
+                    width,
+                    color: self.tint(st.fg),
+                });
+            }
+        }
+    }
+
     fn emit_bar(&mut self, track: Rect, st: &Style, value: f64) -> f32 {
         self.push_rect(
             track,
@@ -2722,21 +2956,40 @@ impl SceneCtx<'_> {
                     .measure_size(self.interner, node.text, st.font_size)
                     .w;
                 let (x, y0) = (rect.x + st.padding.left, rect.y + st.padding.top);
-                if max_w <= 0.0 || sw <= max_w + WRAP_SLACK {
-                    self.push_text(x, y0, node.text, st);
+                let fits = max_w <= 0.0 || sw <= max_w + WRAP_SLACK;
+                let fs = st.font_size;
+                let lh = st.text.line_height();
+                if st.text.ellipsis && st.text.max_lines <= 1 {
+                    let multiline = self.interner.resolve(node.text).contains('\n');
+                    let id = if max_w <= 0.0 || (fits && !multiline) {
+                        node.text
+                    } else {
+                        self.text
+                            .ellipsize_cached(self.interner, node.text, fs, max_w)
+                    };
+                    self.push_label_line(x, y0, id, st, max_w);
+                } else if st.text.no_wrap
+                    || (fits
+                        && !(st.text.max_lines > 0
+                            && self.interner.resolve(node.text).contains('\n')))
+                {
+                    self.push_label_line(x, y0, node.text, st, max_w);
                 } else {
-                    let color = self.tint(st.fg);
-                    let fs = st.font_size;
                     let lines = self
                         .text
-                        .wrap_lines_cached(self.interner, node.text, fs, max_w);
-                    for (i, &id) in lines.iter().enumerate() {
-                        self.items.push(DisplayItem::Text(TextItem {
-                            origin: Point::new(x, y0 + i as f32 * fs * 1.25),
-                            text: id,
-                            size: fs,
-                            color,
-                        }));
+                        .wrap_lines_cached(self.interner, node.text, fs, max_w)
+                        .to_vec();
+                    let limit = if st.text.max_lines > 0 {
+                        (st.text.max_lines as usize).min(lines.len())
+                    } else {
+                        lines.len()
+                    };
+                    let truncated = st.text.max_lines > 0 && lines.len() > limit;
+                    for (i, mut id) in lines.into_iter().take(limit).enumerate() {
+                        if truncated && st.text.ellipsis && i + 1 == limit {
+                            id = self.text.ellipsize_cached(self.interner, id, fs, max_w);
+                        }
+                        self.push_label_line(x, y0 + i as f32 * fs * lh, id, st, max_w);
                     }
                 }
             }
@@ -2986,6 +3239,118 @@ pub fn build_scene_ex_vp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_access_trees_reports_added_removed_updated() {
+        let mk = |id, label: &str, focused| AccessNode {
+            id,
+            parent: None,
+            role: AccessRole::Button,
+            label: String::from(label),
+            rect: Rect::new(0.0, 0.0, 40.0, 20.0),
+            focused,
+            disabled: false,
+            focusable: true,
+            checked: None,
+            value: None,
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: AccessLive::Off,
+        };
+        let prev = vec![
+            mk(1, "Keep", false),
+            mk(2, "Old", false),
+            mk(3, "Gone", false),
+        ];
+        let next = vec![
+            mk(1, "Keep", false),
+            mk(2, "New", true),
+            mk(4, "Added", false),
+        ];
+        let d = diff_access_trees(&prev, &next);
+        assert!(!d.is_empty());
+        assert_eq!(d.added.iter().map(|n| n.id).collect::<Vec<_>>(), [4]);
+        assert_eq!(d.removed, [3]);
+        assert_eq!(d.updated.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
+        assert!(diff_access_trees(&next, &next).is_empty());
+    }
+
+    #[test]
+    fn inspect_access_at_orders_innermost_first() {
+        let outer = AccessNode {
+            id: 1,
+            parent: None,
+            role: AccessRole::Generic,
+            label: String::from("Outer"),
+            rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+            focused: false,
+            disabled: false,
+            focusable: false,
+            checked: None,
+            value: None,
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: AccessLive::Off,
+        };
+        let inner = AccessNode {
+            id: 2,
+            parent: Some(1),
+            role: AccessRole::Button,
+            label: String::from("Inner"),
+            rect: Rect::new(20.0, 20.0, 60.0, 30.0),
+            focused: false,
+            disabled: false,
+            focusable: true,
+            checked: None,
+            value: None,
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: AccessLive::Off,
+        };
+        let mut equal_bounds = inner.clone();
+        equal_bounds.rect = outer.rect;
+        let equal = [outer.clone(), equal_bounds];
+        let hits = inspect_access_at(&equal, Point::new(40.0, 30.0));
+        assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
+
+        let nodes = [outer, inner];
+        let hits = inspect_access_at(&nodes, Point::new(40.0, 30.0));
+        assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn spatial_index_query_rect_intersects_and_dedups() {
+        let mut rects = FastMap::default();
+        rects.insert(1, Rect::new(0.0, 0.0, 200.0, 200.0)); // spans multiple cells
+        rects.insert(2, Rect::new(100.0, 100.0, 80.0, 80.0));
+        rects.insert(3, Rect::new(500.0, 500.0, 40.0, 40.0));
+        let ix = SpatialIndex::build(&rects, &[1, 2, 3]);
+        let hits = ix.query_rect(Rect::new(50.0, 50.0, 100.0, 100.0), &rects);
+        assert_eq!(hits, [2, 1]);
+        assert!(ix
+            .query_rect(Rect::new(0.0, 0.0, 0.0, 10.0), &rects)
+            .is_empty());
+    }
+
+    #[test]
+    fn spatial_index_handles_thin_and_large_rectangles() {
+        let mut rects = FastMap::default();
+        let boundary = SpatialIndex::default().cell;
+        let thin = Rect::new(boundary, boundary, 0.005, 0.005);
+        let area = Rect::new(-1.0e12, -1.0e12, 2.0e12, 2.0e12);
+        rects.insert(1, thin);
+        rects.insert(2, area);
+
+        let index = SpatialIndex::build(&rects, &[2, 1, 1]);
+        assert_eq!(index.query_rect(thin, &rects), [1, 2]);
+        assert_eq!(index.query_rect(area, &rects), [1, 2]);
+    }
 
     #[test]
     fn flat_diff_detects_moved_and_changed_lazy_regions() {

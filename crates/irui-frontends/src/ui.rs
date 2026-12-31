@@ -4001,9 +4001,10 @@ impl<P: Program> App<P> {
     pub fn devtools(&self) -> Option<&crate::devtools::DevTools> {
         self.inner.devtools.as_ref()
     }
-    /// Remove overlays and recording and return to normal idle behavior.
+    /// Stop developer tools and schedule one frame to erase visible overlays.
     pub fn disable_devtools(&mut self) {
-        if self.inner.devtools.take().is_some() {
+        if let Some(tools) = self.inner.devtools.take() {
+            self.inner.settle |= tools.overlay_was_visible;
             self.inner.last_root_hash = None;
             self.inner.pending_force.push(ROOT_ID);
         }

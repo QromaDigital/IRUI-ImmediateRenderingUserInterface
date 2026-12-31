@@ -28,8 +28,8 @@ pub use crate::text_edit::EditCommand;
 pub use crate::theme::{Theme, ThemeMode};
 pub use crate::tree::{AccessInfo, AccessRole, CustomWidget, WidgetEvent};
 pub use crate::ui::{
-    required_error, App, Date, FrameInput, Program, ScrollAreaState, ScrollController, TestHarness,
-    TextView, Ui,
+    required_error, App, ButtonVariant, CheckState, Date, FrameInput, Program, ScrollAreaState,
+    ScrollController, TestHarness, TextView, Ui,
 };
 pub use crate::widget::{
     Button, Checkbox, Label, Response, ScrollArea, ScrollAreaOutput, Slider, TextEdit, Widget,

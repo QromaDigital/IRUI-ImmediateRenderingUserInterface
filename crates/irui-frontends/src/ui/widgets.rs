@@ -210,6 +210,32 @@ impl CustomWidget for SpinnerIcon {
 }
 
 /// Moving segment for [`Ui::progress_indeterminate`].
+/// Visual style variant for [`Ui::button_variant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ButtonVariant {
+    /// Filled accent button for the primary action.
+    #[default]
+    Primary,
+    /// Raised surface with border for secondary actions.
+    Secondary,
+    /// Transparent background until hovered for subtle actions.
+    Ghost,
+    /// Destructive action button tinted with the theme's danger color.
+    Danger,
+}
+
+/// Three-state value for [`Ui::tri_checkbox`] (e.g. a "select all" control).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CheckState {
+    /// Nothing selected.
+    #[default]
+    Unchecked,
+    /// Everything selected.
+    Checked,
+    /// Some (not all) items selected.
+    Indeterminate,
+}
+
 struct IndeterminateBar {
     phase: f32,
     fill: Color,
@@ -1813,6 +1839,129 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A search text input with an inline clear button (`×`). Clears on
+    /// Escape or clicking `×`. Returns `(changed, submitted)` where `submitted`
+    /// is true when Enter is pressed while focused.
+    #[track_caller]
+    pub fn search_field(
+        &mut self,
+        query: &mut String,
+        placeholder: impl AsRef<str>,
+    ) -> (bool, bool) {
+        let t = self.ext.theme;
+        let mut changed = false;
+        let mut submitted = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let input_style = Style::default().grow(1.0);
+            changed |= ui.text_input(query, placeholder.as_ref(), input_style);
+            if ui.last_submitted() {
+                submitted = true;
+            } else if ui.last_focused()
+                && ui.input().key == Some(KeyAction::Escape)
+                && !query.is_empty()
+            {
+                query.clear();
+                changed = true;
+            }
+            if !query.is_empty() && ui.icon_button("×", "Clear search") {
+                query.clear();
+                changed = true;
+            }
+        });
+        (changed, submitted)
+    }
+
+    /// A tri-state checkbox (`Unchecked`, `Checked`, `Indeterminate`). Clicking
+    /// or pressing Space/Enter while focused transitions `Indeterminate` and
+    /// `Unchecked` to `Checked`, and `Checked` to `Unchecked`. Returns `true`
+    /// when `state` changed.
+    #[track_caller]
+    pub fn tri_checkbox(&mut self, state: &mut CheckState, label: impl AsRef<str>) -> bool {
+        let t = self.ext.theme;
+        let label = label.as_ref();
+        let id = self.node_id_peek(Kind::Container);
+        let hit = self.activated(id) | self.key_activated(id);
+        if hit {
+            *state = match *state {
+                CheckState::Unchecked | CheckState::Indeterminate => CheckState::Checked,
+                CheckState::Checked => CheckState::Unchecked,
+            };
+        }
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let filled = !matches!(*state, CheckState::Unchecked);
+            let box_style = Style::default()
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .align(Align::Center)
+                .justify(Justify::Center)
+                .bg(if filled { t.accent } else { t.surface })
+                .border(if *ui.focus == Some(id) {
+                    t.focus
+                } else if filled {
+                    t.accent
+                } else {
+                    t.border
+                });
+            ui.container(box_style, |ui| {
+                let mark = match *state {
+                    CheckState::Unchecked => "",
+                    CheckState::Checked => "✓",
+                    CheckState::Indeterminate => "−",
+                };
+                if !mark.is_empty() {
+                    ui.label_styled(mark, Style::default().fg(t.on_accent).font_size(12.0));
+                }
+            });
+            ui.label(label);
+        });
+        let desc = match *state {
+            CheckState::Unchecked => "unchecked",
+            CheckState::Checked => "checked",
+            CheckState::Indeterminate => "mixed",
+        };
+        self.set_access(id, AccessRole::Button, format!("{label} ({desc})"));
+        hit
+    }
+
+    /// A button styled with a semantic [`ButtonVariant`]. Returns `true` when clicked.
+    #[track_caller]
+    pub fn button_variant(&mut self, text: impl AsRef<str>, variant: ButtonVariant) -> bool {
+        let t = self.ext.theme;
+        let s = match variant {
+            ButtonVariant::Primary => Style::default().bg(t.accent).fg(t.on_accent),
+            ButtonVariant::Secondary => Style::default()
+                .bg(t.surface_raised)
+                .fg(t.text)
+                .border(t.border),
+            ButtonVariant::Ghost => Style::default().bg(Color::TRANSPARENT).fg(t.text),
+            ButtonVariant::Danger => Style::default().bg(t.danger).fg(Color::WHITE),
+        };
+        self.add(Button::new(text.as_ref()).style(s)).clicked()
+    }
+
+    /// A compact square icon button with a mandatory accessibility label.
+    #[track_caller]
+    pub fn icon_button(
+        &mut self,
+        icon_text: impl AsRef<str>,
+        accessibility_label: impl AsRef<str>,
+    ) -> bool {
+        let t = self.ext.theme;
+        let s = Style::default()
+            .bg(Color::TRANSPARENT)
+            .fg(t.text)
+            .padding(Edges::symmetric(6.0, 4.0))
+            .radius(t.radius_sm);
+        self.add(
+            Button::new(icon_text.as_ref())
+                .style(s)
+                .accessibility_label(accessibility_label.as_ref()),
+        )
+        .clicked()
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -2582,5 +2731,73 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn search_tri_checkbox_variants_and_icon_button() {
+        #[derive(Default)]
+        struct M {
+            query: String,
+            submitted: u32,
+            state: CheckState,
+            danger_clicks: u32,
+            icon_clicks: u32,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default(), |ui| {
+                    let (_, sub) = ui.search_field(&mut m.query, "Search");
+                    if sub {
+                        m.submitted += 1;
+                    }
+                    ui.tri_checkbox(&mut m.state, "Select all");
+                    if ui.button_variant("Delete", ButtonVariant::Danger) {
+                        m.danger_clicks += 1;
+                    }
+                    if ui.icon_button("+", "Add item") {
+                        m.icon_clicks += 1;
+                    }
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(
+            M {
+                state: CheckState::Indeterminate,
+                ..M::default()
+            },
+            VP,
+        );
+        h.frame(&FrameInput::default());
+        h.type_text("rust");
+        assert_eq!(h.app.model.query, "rust");
+        h.press(KeyAction::Enter);
+        assert_eq!(h.app.model.submitted, 1);
+        assert!(h.find_access(AccessRole::Button, "Clear search").is_some());
+        h.press(KeyAction::Escape);
+        assert!(h.app.model.query.is_empty());
+
+        // Tri-state checkbox: Indeterminate -> Checked -> Unchecked -> Checked.
+        assert!(h
+            .find_access(AccessRole::Button, "Select all (mixed)")
+            .is_some());
+        assert!(h.click_text("Select all"));
+        assert_eq!(h.app.model.state, CheckState::Checked);
+        assert!(h.click_text("Select all"));
+        assert_eq!(h.app.model.state, CheckState::Unchecked);
+
+        // Danger button variant and icon button with mandatory a11y label.
+        assert!(h.click_text("Delete"));
+        assert_eq!(h.app.model.danger_clicks, 1);
+        let add = h
+            .find_access(AccessRole::Button, "Add item")
+            .expect("icon button");
+        assert!(h.click_access(add.id));
+        assert_eq!(h.app.model.icon_clicks, 1);
     }
 }

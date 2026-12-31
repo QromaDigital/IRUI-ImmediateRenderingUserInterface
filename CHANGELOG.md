@@ -79,6 +79,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Form widgets: password fields, number inputs, a form-field wrapper with help
   and error text, a spinner, and disabled states. A masked password cannot be
   copied or cut.
+- Additional form and button widgets: `Ui::search_field` (clear on `×` or
+  Escape, submit on Enter), `Ui::tri_checkbox` (`CheckState::Indeterminate`),
+  `Ui::button_variant` (`ButtonVariant::Primary`/`Secondary`/`Ghost`/`Danger`),
+  and `Ui::icon_button` (mandatory accessibility label).
 
 - Label text styles: `Style::text_align`, `underline`, `strikethrough` and
   `ellipsis` (one line ending in `...`), and the CSS properties `text-align`,

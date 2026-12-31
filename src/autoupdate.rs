@@ -25,7 +25,57 @@ pub use irui_autoupdate::{
 };
 
 use crate::effect::{AbortHandle, Task};
-pub use irui_autoupdate::policy::{UpdatePolicy, UpdateSchedule};
+pub use irui_autoupdate::policy::{ScheduleCheckpoint, UpdatePolicy, UpdateSchedule};
+
+type PolicyError = Arc<Mutex<Option<String>>>;
+
+fn load_schedule(config: &UpdaterConfig) -> (Option<UpdateSchedule>, u64, PolicyError) {
+    let mut schedule = config.check_interval_secs.map(UpdateSchedule::new);
+    let error = Arc::new(Mutex::new(None));
+    let mut snooze = 0;
+    if let (Some(schedule), Some(path)) = (&mut schedule, &config.schedule_state_path) {
+        match ScheduleCheckpoint::load(path) {
+            Ok(Some(checkpoint)) => snooze = checkpoint.restore(schedule),
+            Ok(None) => {}
+            Err(failure) => set_policy_error(&error, failure),
+        }
+    }
+    (schedule, snooze, error)
+}
+
+fn set_policy_error(slot: &PolicyError, failure: std::io::Error) {
+    let message = format!("Update schedule could not be persisted or restored: {failure}");
+    eprintln!("irui: {message}");
+    *slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
+}
+
+fn persist_schedule(
+    schedule: &UpdateSchedule,
+    snooze: u64,
+    path: Option<&Path>,
+    error: &PolicyError,
+) {
+    if let Some(path) = path {
+        if let Err(failure) = ScheduleCheckpoint::new(schedule, snooze).save(path) {
+            set_policy_error(error, failure);
+        }
+    }
+}
+
+fn guarded_content<M, R>(
+    ui: &mut crate::Ui<'_, M>,
+    required: bool,
+    content: impl FnOnce(&mut crate::Ui<'_, M>) -> R,
+) -> Option<R> {
+    if required {
+        ui.label("An update is required before you can continue. Use the update controls to install or check again.");
+        None
+    } else {
+        Some(content(ui))
+    }
+}
 
 fn now_secs() -> u64 {
     std::time::SystemTime::now()
@@ -205,6 +255,7 @@ pub struct UpdateController<F: Fetch + Send + Sync + 'static> {
     timer_generation: u64,
     check_dismissed: bool,
     snoozed_until: u64,
+    policy_error: PolicyError,
 }
 
 impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
@@ -217,7 +268,7 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
     pub fn new(updater: Updater<F>) -> (Self, Result<Startup, UpdateError>) {
         let startup = updater.on_startup();
         let status = startup_to_status(&startup);
-        let schedule = updater.config.check_interval_secs.map(UpdateSchedule::new);
+        let (schedule, snoozed_until, policy_error) = load_schedule(&updater.config);
         let controller = Self {
             updater: Arc::new(updater),
             status,
@@ -231,7 +282,8 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
             schedule_timer: None,
             timer_generation: 0,
             check_dismissed: false,
-            snoozed_until: 0,
+            snoozed_until,
+            policy_error,
         };
         (controller, startup)
     }
@@ -325,6 +377,12 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
                 self.checking = false;
                 if let Some(schedule) = &mut self.schedule {
                     record_check(schedule, self.snoozed_until, res.is_ok());
+                    persist_schedule(
+                        schedule,
+                        self.snoozed_until,
+                        self.updater.config.schedule_state_path.as_deref(),
+                        &self.policy_error,
+                    );
                 }
                 if !self.check_dismissed
                     && !self.installing
@@ -416,6 +474,12 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
                 if let Some(schedule) = &mut self.schedule {
                     self.snoozed_until = now_secs().saturating_add(self.updater.config.snooze_secs);
                     schedule.snooze(now_secs(), self.updater.config.snooze_secs);
+                    persist_schedule(
+                        schedule,
+                        self.snoozed_until,
+                        self.updater.config.schedule_state_path.as_deref(),
+                        &self.policy_error,
+                    );
                 }
                 self.check_dismissed = self.checking;
                 self.status = UpdateStatus::Idle;
@@ -427,6 +491,24 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
     /// Whether the application must block normal operation until updated.
     pub fn update_required(&self) -> bool {
         self.updater.update_required()
+    }
+
+    /// Render application content only when the mandatory-version policy permits it.
+    /// Keep update banners/actions outside this closure so recovery stays available.
+    pub fn guard<M, R>(
+        &self,
+        ui: &mut crate::Ui<'_, M>,
+        content: impl FnOnce(&mut crate::Ui<'_, M>) -> R,
+    ) -> Option<R> {
+        guarded_content(ui, self.update_required(), content)
+    }
+
+    /// Last checkpoint I/O/format error, retained independently of install status.
+    pub fn policy_error(&self) -> Option<String> {
+        self.policy_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn next_scheduled_check(&mut self) -> Task<UpdateMsg> {
@@ -551,6 +633,8 @@ fn banner_with_restart_error(status: &UpdateStatus, error: Option<&str>) -> Upda
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct ScheduledState {
+    path: Option<PathBuf>,
+    policy_error: PolicyError,
     schedule: UpdateSchedule,
     stopped: bool,
     snoozed_until: u64,
@@ -594,6 +678,7 @@ pub struct ImmediateUpdater<F: Fetch + Send + Sync + 'static> {
     exit_requested: Arc<AtomicBool>,
     installing: Arc<AtomicBool>,
     schedule: Option<ScheduledChecks>,
+    policy_error: PolicyError,
 }
 
 impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
@@ -610,12 +695,15 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
             startup,
             Ok(Startup::RollbackStarted { .. })
         )));
-        let schedule = updater.config.check_interval_secs.map(|interval| {
+        let (restored, snoozed_until, policy_error) = load_schedule(&updater.config);
+        let schedule = restored.map(|schedule| {
             Arc::new((
                 Mutex::new(ScheduledState {
-                    schedule: UpdateSchedule::new(interval),
+                    schedule,
                     stopped: false,
-                    snoozed_until: 0,
+                    snoozed_until,
+                    path: updater.config.schedule_state_path.clone(),
+                    policy_error: policy_error.clone(),
                 }),
                 std::sync::Condvar::new(),
             ))
@@ -627,6 +715,7 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
             exit_requested,
             installing: Arc::default(),
             schedule,
+            policy_error,
         };
         handle.start_schedule();
         (handle, startup)
@@ -681,6 +770,24 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
     /// Whether normal application operation must wait for an update.
     pub fn update_required(&self) -> bool {
         self.updater.update_required()
+    }
+
+    /// Render application content only when the mandatory-version policy permits it.
+    /// Keep update banners/actions outside this closure so recovery stays available.
+    pub fn guard<M, R>(
+        &self,
+        ui: &mut crate::Ui<'_, M>,
+        content: impl FnOnce(&mut crate::Ui<'_, M>) -> R,
+    ) -> Option<R> {
+        guarded_content(ui, self.update_required(), content)
+    }
+
+    /// Last checkpoint I/O/format error, retained independently of install status.
+    pub fn policy_error(&self) -> Option<String> {
+        self.policy_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Registers a thread-safe callback invoked whenever background work
@@ -800,6 +907,12 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
         if let Some(state) = &mut scheduled {
             let snoozed_until = state.snoozed_until;
             record_check(&mut state.schedule, snoozed_until, result.is_ok());
+            persist_schedule(
+                &state.schedule,
+                state.snoozed_until,
+                state.path.as_deref(),
+                &state.policy_error,
+            );
         }
         let mut current = status
             .lock()
@@ -947,6 +1060,12 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
                         let snooze = self.updater.config.snooze_secs;
                         state.snoozed_until = now.saturating_add(snooze);
                         state.schedule.snooze(now, snooze);
+                        persist_schedule(
+                            &state.schedule,
+                            state.snoozed_until,
+                            state.path.as_deref(),
+                            &state.policy_error,
+                        );
                     }
                     current.check_dismissed = current.checking;
                     current.status = UpdateStatus::Idle;
@@ -1101,6 +1220,100 @@ mod tests {
         h.frame(&FrameInput::default());
         assert_eq!(h.app.model.status(), UpdateStatus::Idle);
     }
+    #[test]
+    fn schedules_survive_controller_restart_and_errors_remain_observable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = UpdaterConfig::new(
+            vec![],
+            "https://example.com/feed",
+            Channel::Stable,
+            Version::new(1, 0, 0),
+            dir.path().join("app"),
+        );
+        cfg.check_interval_secs = Some(60);
+        cfg.snooze_secs = 600;
+        cfg.schedule_state_path = Some(dir.path().join("schedule.json"));
+        let (mut first, _) =
+            UpdateController::new(Updater::new(cfg.clone(), StaticFetch(HashMap::new())));
+        let _ = first.update(UpdateMsg::Dismiss);
+        let _ = first.update(UpdateMsg::Checked(Err("offline".into())));
+        let expected = first.schedule.clone();
+        let snooze = first.snoozed_until;
+        drop(first);
+        let (second, _) =
+            UpdateController::new(Updater::new(cfg.clone(), StaticFetch(HashMap::new())));
+        assert_eq!(second.schedule, expected);
+        assert_eq!(second.snoozed_until, snooze);
+        let (immediate, _) =
+            ImmediateUpdater::new(Updater::new(cfg.clone(), StaticFetch(HashMap::new())));
+        {
+            let schedule = immediate.schedule.as_ref().unwrap().0.lock().unwrap();
+            assert_eq!(Some(schedule.schedule.clone()), expected);
+            assert_eq!(schedule.snoozed_until, snooze);
+        }
+        immediate.handle_action(UpdateBannerAction::Dismiss);
+        let checkpoint = ScheduleCheckpoint::load(cfg.schedule_state_path.as_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let mut restored = UpdateSchedule::new(120);
+        assert!(checkpoint.restore(&mut restored) >= snooze);
+        assert_eq!(restored.interval_secs, 120);
+        drop(immediate);
+        drop(second);
+        std::fs::write(cfg.schedule_state_path.as_ref().unwrap(), b"invalid").unwrap();
+        let (broken, _) =
+            UpdateController::new(Updater::new(cfg.clone(), StaticFetch(HashMap::new())));
+        assert!(broken.policy_error().unwrap().contains("schedule"));
+        cfg.schedule_state_path = Some(dir.path().to_owned());
+        let (mut unwritable, _) =
+            UpdateController::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+        let _ = unwritable.update(UpdateMsg::Dismiss);
+        assert!(unwritable.policy_error().is_some());
+    }
+
+    #[test]
+    fn mandatory_guard_omits_normal_controls_and_retains_update_actions() {
+        struct Guarded;
+        impl Program for Guarded {
+            type Model = UpdateController<StaticFetch>;
+            type Msg = UpdateMsg;
+            fn update(model: &mut Self::Model, msg: UpdateMsg) -> Task<UpdateMsg> {
+                model.update(msg)
+            }
+            fn view(model: &mut Self::Model, ui: &mut Ui<'_, UpdateMsg>) {
+                model.guard(ui, |ui| {
+                    ui.button("Normal action");
+                });
+                ui.button("Check for update");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = UpdaterConfig::new(
+            vec![],
+            "https://example.com/feed",
+            Channel::Stable,
+            Version::new(1, 0, 0),
+            dir.path().join("app"),
+        );
+        cfg.policy = Some(UpdatePolicy {
+            mandatory_below: Some(Version::new(2, 0, 0)),
+            ..Default::default()
+        });
+        let (controller, _) = UpdateController::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+        let mut harness = TestHarness::<Guarded>::new(controller, Size::new(640.0, 240.0));
+        assert!(!harness.click_text("Normal action"));
+        assert!(harness.click_text("Check for update"));
+        assert!(harness
+            .texts()
+            .iter()
+            .any(|text| text.contains("required before")));
+        let mut cfg = harness.app.model.updater.config.clone();
+        cfg.current_version = Version::new(2, 0, 0);
+        harness.app.model.updater = Arc::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+        harness.frame(&FrameInput::default());
+        assert!(harness.click_text("Normal action"));
+    }
+
     #[test]
     fn scheduled_controller_respects_snooze_and_offers_mandatory_retry() {
         let dir = tempfile::tempdir().unwrap();

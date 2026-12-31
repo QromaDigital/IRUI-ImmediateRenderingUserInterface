@@ -54,6 +54,12 @@ fn view(state: &DemoState, ui: &mut Ui<'_, UpdateMsg>) {
         {
             ui.pending.push(UpdateMsg::CheckNow);
         }
+        state.updates.guard(ui, |ui| {
+            ui.label("Normal application content is available.");
+        });
+        if let Some(error) = state.updates.policy_error() {
+            ui.label(error);
+        }
         if state.updates.should_exit() {
             ui.request_exit();
         }
@@ -84,6 +90,7 @@ fn build_demo(exe: &std::path::Path) -> (DemoState, Startup) {
         exe,
     );
     cfg.check_interval_secs = Some(3600);
+    cfg.schedule_state_path = Some(exe.with_extension("schedule.json"));
     let (updates, startup) = UpdateController::new(Updater::new(cfg, MockServer(files)));
     (
         DemoState {

@@ -1307,6 +1307,126 @@ impl<'a, M> Ui<'a, M> {
         self.next_key = Some(fnv1a(0x2545_f491_4f6c_dd1d, name.as_bytes()) ^ 0x5c09_e700);
         self.container(Style::default(), f);
     }
+    /// Renders a child view using a sub-message type `N`, mapping every message
+    /// it queues into `M` with `f` (Elm's `Element::map`).
+    ///
+    /// Nested calls work, and widget state, focus, layout, and `scope` keys
+    /// are shared seamlessly with the parent `Ui`.
+    #[track_caller]
+    pub fn map<N>(&mut self, f: impl FnMut(N) -> M, view: impl FnOnce(&mut Ui<'_, N>)) {
+        let mut child: Ui<'_, N> = Ui {
+            arena: self.arena,
+            styles: self.styles,
+            carets: self.carets,
+            scroll_offsets: self.scroll_offsets,
+            interner: self.interner,
+            prev_rects: match &self.prev_rects {
+                PrevRects::Map(m) => PrevRects::Map(m),
+                PrevRects::Lazy {
+                    cell,
+                    nodes,
+                    rects,
+                    extra,
+                    linear_probes,
+                } => PrevRects::Lazy {
+                    cell,
+                    nodes,
+                    rects,
+                    extra,
+                    linear_probes: std::cell::Cell::new(linear_probes.get()),
+                },
+            },
+            input: self.input,
+            needs_region_hit_test: self.needs_region_hit_test,
+            viewport: self.viewport,
+            customs: self.customs,
+            access: self.access,
+            capture: self.capture,
+            bindings: self.bindings,
+            signal_column: std::mem::take(&mut self.signal_column),
+            motions: self.motions,
+            focus: self.focus,
+            prev_focus: self.prev_focus,
+            focus_target: self.focus_target,
+            focusables: self.focusables,
+            focused_button: self.focused_button,
+            memo: self.memo,
+            lazy_slots: std::mem::take(&mut self.lazy_slots),
+            built_regions: std::mem::take(&mut self.built_regions),
+            lazy_node_delta: self.lazy_node_delta,
+            allow_lazy_memo: self.allow_lazy_memo,
+            prev_arena_nodes: self.prev_arena_nodes,
+            prev_arena_rects: self.prev_arena_rects,
+            prev_arena_epoch: self.prev_arena_epoch,
+            cur_arena_epoch: self.cur_arena_epoch,
+            label_theme_text: self.label_theme_text,
+            label_style_id: self.label_style_id,
+            label_style_hash: self.label_style_hash,
+            button_theme_key: self.button_theme_key,
+            button_style_id: self.button_style_id,
+            button_style_hash: self.button_style_hash,
+            loc_counts: std::mem::take(&mut self.loc_counts),
+            fmt_buf: std::mem::take(&mut self.fmt_buf),
+            stack: std::mem::take(&mut self.stack),
+            region_depth: self.region_depth,
+            region_nested_buf: std::mem::take(&mut self.region_nested_buf),
+            next_key: self.next_key.take(),
+            next_motion: self.next_motion.take(),
+            context: self.context,
+            pending: Vec::new(),
+            force_damage: std::mem::take(&mut self.force_damage),
+            ext: std::mem::take(&mut self.ext),
+            edit_states: std::mem::take(&mut self.edit_states),
+            clipboard_out: self.clipboard_out.take(),
+            ime_area: self.ime_area.take(),
+            text_cache: self.text_cache,
+            exit_requested: self.exit_requested,
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| view(&mut child)));
+        if let (
+            PrevRects::Lazy {
+                linear_probes: dst, ..
+            },
+            PrevRects::Lazy {
+                linear_probes: src, ..
+            },
+        ) = (&self.prev_rects, &child.prev_rects)
+        {
+            dst.set(src.get());
+        }
+        self.needs_region_hit_test = child.needs_region_hit_test;
+        self.signal_column = child.signal_column;
+        self.prev_focus = child.prev_focus;
+        self.focus_target = child.focus_target;
+        self.focused_button = child.focused_button;
+        self.lazy_slots = child.lazy_slots;
+        self.built_regions = child.built_regions;
+        self.lazy_node_delta = child.lazy_node_delta;
+        self.allow_lazy_memo = child.allow_lazy_memo;
+        self.label_theme_text = child.label_theme_text;
+        self.label_style_id = child.label_style_id;
+        self.label_style_hash = child.label_style_hash;
+        self.button_theme_key = child.button_theme_key;
+        self.button_style_id = child.button_style_id;
+        self.button_style_hash = child.button_style_hash;
+        self.loc_counts = child.loc_counts;
+        self.fmt_buf = child.fmt_buf;
+        self.stack = child.stack;
+        self.region_depth = child.region_depth;
+        self.region_nested_buf = child.region_nested_buf;
+        self.next_key = child.next_key;
+        self.next_motion = child.next_motion;
+        self.force_damage = child.force_damage;
+        self.ext = child.ext;
+        self.edit_states = child.edit_states;
+        self.clipboard_out = child.clipboard_out;
+        self.ime_area = child.ime_area;
+        self.exit_requested = child.exit_requested;
+        if let Err(payload) = res {
+            std::panic::resume_unwind(payload);
+        }
+        self.pending.extend(child.pending.into_iter().map(f));
+    }
     /// A text label.
     #[track_caller]
     #[inline]
@@ -5986,6 +6106,72 @@ mod tests {
         assert_eq!(h.app.cursor_icon(), CursorIcon::Text);
         h.frame(&FrameInput::default()); // mouse: None (CursorLeft)
         assert_eq!(h.app.cursor_icon(), CursorIcon::Default);
+    }
+
+    #[test]
+    fn subview_map_translates_child_messages() {
+        #[derive(Clone, Debug, PartialEq)]
+        enum ChildMsg {
+            Inc,
+            Nested(bool),
+        }
+        #[derive(Clone, Debug, PartialEq)]
+        enum ParentMsg {
+            Child(ChildMsg),
+        }
+        struct MappedModel {
+            count: i32,
+            toggled: bool,
+            test_unwind: bool,
+        }
+        struct MappedApp;
+        impl Program for MappedApp {
+            type Model = MappedModel;
+            type Msg = ParentMsg;
+            fn update(model: &mut Self::Model, msg: Self::Msg) -> Task<Self::Msg> {
+                match msg {
+                    ParentMsg::Child(ChildMsg::Inc) => model.count += 1,
+                    ParentMsg::Child(ChildMsg::Nested(v)) => model.toggled = v,
+                }
+                Task::none()
+            }
+            fn view(model: &mut Self::Model, ui: &mut Ui<'_, Self::Msg>) {
+                if std::mem::take(&mut model.test_unwind) {
+                    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        ui.map(ParentMsg::Child, |sub| {
+                            sub.pending.push(ChildMsg::Inc);
+                            panic!("child view failed");
+                        });
+                    }));
+                    assert!(failure.is_err());
+                }
+                ui.map(ParentMsg::Child, |sub| {
+                    sub.add(crate::widget::Button::new("Plus").on_press(ChildMsg::Inc));
+                    sub.map(ChildMsg::Nested, |leaf| {
+                        let mut flag = model.toggled;
+                        if leaf.checkbox(&mut flag, "Flag") {
+                            leaf.pending.push(flag);
+                        }
+                    });
+                });
+            }
+        }
+        let mut h = TestHarness::<MappedApp>::new(
+            MappedModel {
+                count: 0,
+                toggled: false,
+                test_unwind: true,
+            },
+            Size::new(300.0, 200.0),
+        );
+        h.frame(&FrameInput::default());
+        assert_eq!(h.app.model.count, 0, "discard messages from a failed child");
+        let plus = rect_center(h.app.find_rect("Plus").unwrap());
+        h.click_at(plus);
+        assert_eq!(h.app.model.count, 1);
+        let flag = rect_center(h.app.find_rect("Flag").unwrap());
+        h.click_at(flag);
+        assert!(h.app.model.toggled);
     }
 
     #[test]

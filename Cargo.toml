@@ -123,7 +123,7 @@ uikit = ["dep:irui-backend-os", "irui-backend-os/uikit"]
 # HTML-subset front end (`irui::html`).
 html = ["irui-frontends/html"]
 # Browser patch protocol and LiveView projection (`irui::web`).
-web = ["dep:irui-backend-web"]
+web = ["dep:irui-backend-web", "irui-frontends/web"]
 # Strip renderer for microcontrollers (`irui::baremetal`).
 baremetal = ["dep:irui-backend-baremetal"]
 # Save/load app state as JSON in the platform config folder (persist.rs).

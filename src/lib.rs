@@ -162,7 +162,10 @@ pub use irui_backend_os::windows_host::run as run_native;
 pub use irui_backend_os::HostError;
 /// The browser patch protocol and LiveView projection (feature `web`).
 #[cfg(feature = "web")]
-pub use irui_backend_web as web;
+pub mod web {
+    pub use irui_backend_web::*;
+    pub use irui_frontends::web::{WebApp, WebError};
+}
 /// Build a view from a subset of HTML (feature `html`).
 #[cfg(feature = "html")]
 pub use irui_frontends::html;

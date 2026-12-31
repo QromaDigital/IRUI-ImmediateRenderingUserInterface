@@ -1,0 +1,109 @@
+"""Real-browser transport regression: python -m unittest -v test_socket.
+
+Requires Playwright and its Chromium browser. The codec/session Rust tests
+remain independent of a browser installation.
+"""
+import http.client
+import queue
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from urllib.parse import urlsplit
+from playwright.sync_api import sync_playwright, expect
+
+
+class SocketBrowserTest(unittest.TestCase):
+    def test_shared_input_ime_reconnect_and_styles(self):
+        with tempfile.TemporaryFile(mode="w+") as errors, subprocess.Popen(
+            [sys.executable, "-u", "serve_socket.py"],
+            cwd=Path(__file__).resolve().parent,
+            stdout=subprocess.PIPE, stderr=errors, text=True,
+        ) as server:
+            origin = None
+            try:
+                urls = queue.Queue()
+                threading.Thread(target=lambda: urls.put(server.stdout.readline()), daemon=True).start()
+                origin = urls.get(timeout=180).strip()
+                self.assertTrue(origin.startswith("http://127.0.0.1:"), origin)
+                with sync_playwright() as playwright:
+                    browser = playwright.chromium.launch(headless=True)
+                    try:
+                        context = browser.new_context()
+                        first, second = context.new_page(), context.new_page()
+                        js_errors = []
+                        first.on("pageerror", lambda error: js_errors.append(str(error)))
+                        first.goto(origin)
+                        second.goto(origin)
+                        for page in [first, second]:
+                            expect(page.locator("#app")).to_contain_text("Count: 0")
+                        first.get_by_role("button", name="Increase", exact=True).click()
+                        expect(second.locator("#app")).to_contain_text("Count: 1")
+                        count = first.locator("#app span").filter(has_text="Count: 1")
+                        expect(count).to_have_css("font-weight", "700")
+                        expect(count).to_have_css("text-decoration-line", "underline")
+                        field = first.locator('input[type="text"]')
+                        expect(field).to_have_value("")
+                        field.fill("shared note")
+                        expect(second.locator('input[type="text"]')).to_have_value("shared note")
+                        first.get_by_role("checkbox", name="Enabled").check()
+                        expect(second.get_by_role("checkbox", name="Enabled")).to_be_checked()
+                        first.locator('input[type="range"]').fill("0.75")
+                        expect(second.locator("#app")).to_contain_text("level: 0.75")
+
+                        # A stale snapshot arriving during composition must not
+                        # replace the committed text or lose its focused field.
+                        field.focus()
+                        field.dispatch_event("compositionstart")
+                        field.fill("日本語")
+                        second.get_by_role("button", name="Increase", exact=True).click()
+                        first.wait_for_function("window.iruiClient.pendingHtml !== null")
+                        field.dispatch_event("compositionend")
+                        expect(first.locator('input[type="text"]')).to_have_value("日本語")
+                        expect(second.locator("#app")).to_contain_text("Note: 日本語")
+                        expect(first.locator('input[type="text"]')).to_be_focused()
+
+                        first.evaluate("window.iruiClient.close(); window.iruiClient.connect()")
+                        first.wait_for_function("!window.iruiClient.awaitingSnapshot")
+                        expect(first.locator("#app")).to_contain_text("Count: 2")
+                        expect(first.locator('input[type="text"]')).to_have_value("日本語")
+                        second.get_by_role("button", name="Decrease", exact=True).focus()
+                        second.keyboard.press("Enter")
+                        expect(first.locator("#app")).to_contain_text("Count: 1")
+                        self.assertEqual(js_errors, [])
+                        first.evaluate("window.iruiClient.close()")
+                        second.evaluate("window.iruiClient.close()")
+                        context.close()
+                    finally:
+                        browser.close()
+                url = urlsplit(origin)
+                connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+                connection.request("GET", "/ws", headers={"Origin": "http://wrong.example"})
+                self.assertEqual(connection.getresponse().status, 403)
+                connection.close()
+            except Exception:
+                errors.seek(0)
+                print(errors.read(), file=sys.stderr)
+                raise
+            finally:
+                if origin:
+                    url = urlsplit(origin)
+                    connection = http.client.HTTPConnection(url.hostname, url.port, timeout=5)
+                    try:
+                        connection.request("POST", "/shutdown", headers={"Origin": origin})
+                        connection.getresponse().read()
+                    finally:
+                        connection.close()
+                else:
+                    server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -166,6 +166,20 @@ pub struct SessionStore {
 }
 
 impl SessionStore {
+    /// Queue a shared scene change for every connected client. Owners must
+    /// resynchronize clients returned here; their existing queue stays intact.
+    pub fn broadcast(&mut self, patch: &Patch) -> Vec<(String, EnqueueError)> {
+        self.sessions
+            .iter_mut()
+            .filter_map(|(id, session)| {
+                session
+                    .enqueue_patch(patch.clone())
+                    .err()
+                    .map(|error| (id.clone(), error))
+            })
+            .collect()
+    }
+
     /// Create a store capped at `max_sessions` concurrent sessions.
     pub fn new(max_sessions: usize) -> Self {
         Self {

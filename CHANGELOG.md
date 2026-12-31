@@ -123,6 +123,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 
+- Added `Ui::searchable_combo_box` (filterable dropdown), `Ui::multi_select`
+  (checkbox dropdown), `Ui::slider_stepped` (step snapping + value label), and
+  `Ui::confirm_dialog` (modal confirm/cancel with Escape support and
+  destructive styling).
+
 ### Fixed
 
 - `irui-core`: dropping the last clone of a `Signal` recycles its version-table

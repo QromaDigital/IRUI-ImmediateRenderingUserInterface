@@ -18,6 +18,8 @@ impl<M> Ui<'_, M> {
     }
 
     /// Render one rich paragraph with word wrapping and explicit newline support.
+    /// Oversized words split at grapheme boundaries with the `grapheme` feature.
+    /// Without it, oversized non-ASCII words stay intact.
     /// A clicked link returns its URL; opening it remains the application's choice.
     #[track_caller]
     pub fn rich_label_wrapped(&mut self, rich: &RichText, width: f32) -> Option<String> {
@@ -62,14 +64,14 @@ impl<M> Ui<'_, M> {
         // Keep separators pending until the next word either fits or wraps.
         // Paragraph edges and explicit newlines instead preserve source space.
         for token in chars.chunk_by(|a, b| {
-            a.0 != '\n' && b.0 != '\n' && a.0.is_whitespace() == b.0.is_whitespace()
+            a.0 != '\n' && b.0 != '\n' && is_wrap_separator(a.0) == is_wrap_separator(b.0)
         }) {
             if token[0].0 == '\n' {
                 empty_height = line_height(token[0].1);
                 append_wrapped(&mut lines, &mut line, space, empty_height, width, &measure);
                 lines.push((std::mem::take(&mut line), empty_height));
                 space = &[];
-            } else if token[0].0.is_whitespace() {
+            } else if is_wrap_separator(token[0].0) {
                 space = token;
             } else {
                 let prefix = line.len();
@@ -135,6 +137,38 @@ impl<M> Ui<'_, M> {
 
 type StyledChar = (char, usize);
 
+fn is_wrap_separator(ch: char) -> bool {
+    // Unicode glue spaces must stay with their word.
+    ch.is_whitespace() && !matches!(ch, '\u{00a0}' | '\u{2007}' | '\u{202f}')
+}
+
+fn wrap_units(chars: &[StyledChar]) -> impl Iterator<Item = &[StyledChar]> {
+    #[cfg(feature = "grapheme")]
+    let text = chars.iter().map(|c| c.0).collect::<String>();
+    #[cfg(feature = "grapheme")]
+    let mut byte = 0;
+    let mut remaining = chars;
+    #[cfg(not(feature = "grapheme"))]
+    let ascii = chars.iter().all(|c| c.0.is_ascii());
+    std::iter::from_fn(move || {
+        if remaining.is_empty() {
+            return None;
+        }
+        #[cfg(feature = "grapheme")]
+        let count = {
+            let rest = &text[byte..];
+            let end = irui_layout::grapheme::next_grapheme_boundary(rest, 0);
+            byte += end;
+            rest[..end].chars().count()
+        };
+        #[cfg(not(feature = "grapheme"))]
+        let count = if ascii { 1 } else { remaining.len() };
+        let (unit, rest) = remaining.split_at(count);
+        remaining = rest;
+        Some(unit)
+    })
+}
+
 fn append_wrapped(
     lines: &mut Vec<(Vec<StyledChar>, f32)>,
     line: &mut Vec<StyledChar>,
@@ -152,12 +186,13 @@ fn append_wrapped(
         return;
     }
     line.truncate(prefix);
-    for &ch in chars {
-        line.push(ch);
-        if line.len() > 1 && measure(line) > width {
-            line.pop();
+    for unit in wrap_units(chars) {
+        let prefix = line.len();
+        line.extend_from_slice(unit);
+        if prefix != 0 && measure(line) > width {
+            line.truncate(prefix);
             lines.push((std::mem::take(line), empty_height));
-            line.push(ch);
+            line.extend_from_slice(unit);
         }
     }
 }
@@ -209,6 +244,62 @@ mod tests {
 
     use crate::ui::{App, FrameInput, Program};
     use irui_core::core::Size;
+
+    #[test]
+    fn non_breaking_spaces_keep_their_words_together() {
+        struct Paragraph;
+        impl Program for Paragraph {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                for (space, width) in [('\u{00a0}', 42.1), ('\u{2007}', 48.0), ('\u{202f}', 48.0)] {
+                    let text = format!("x 10{space}kg");
+                    ui.rich_label_wrapped(&RichText::new().plain(&text), width);
+                }
+            }
+        }
+        let mut app = App::<Paragraph>::new((), Size::new(100.0, 160.0));
+        app.frame(&FrameInput::default());
+        assert_eq!(
+            app.scene_texts(),
+            [
+                "x",
+                "10\u{00a0}kg",
+                "x",
+                "10\u{2007}kg",
+                "x",
+                "10\u{202f}kg"
+            ]
+        );
+    }
+
+    #[test]
+    fn emergency_wrap_preserves_graphemes_and_span_assignments() {
+        for text in ["e\u{0301}", "👩\u{200d}🚀", "🇨🇦"] {
+            let cluster: Vec<_> = text
+                .chars()
+                .enumerate()
+                .map(|(span, ch)| (ch, span))
+                .collect();
+            let mut lines = Vec::new();
+            let mut line = vec![('x', cluster.len())];
+            let mut word = cluster.clone();
+            word.push(('y', cluster.len()));
+            append_wrapped(&mut lines, &mut line, &word, 1.0, 1.0, &|s| s.len() as f32);
+            assert_eq!(lines[0].0, [('x', cluster.len())]);
+            if cfg!(feature = "grapheme") {
+                assert_eq!(lines.len(), 2);
+                assert_eq!(lines[1].0, cluster);
+                assert_eq!(line, [('y', cluster.len())]);
+            } else {
+                assert_eq!(lines.len(), 1);
+                assert_eq!(line, word);
+            }
+        }
+    }
 
     #[test]
     fn preserves_explicit_whitespace_and_measures_shaped_wrap_candidates() {

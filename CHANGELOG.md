@@ -211,6 +211,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   compatibility, full `Kind`/`Align`/`Justify`/`Direction` round-trips,
   every-prefix truncation sweep, and all `ClientKey` variants.
 
+- `irui-core::dnd_schema` (`no_std`): typed `DragPayload` / `DragSession` with
+  insertion indicators (`W41`), plus schema-driven `FieldRule` /
+  `validate_field` validation (List 4 #59 / `W9`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

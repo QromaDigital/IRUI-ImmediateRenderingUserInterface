@@ -29,6 +29,7 @@ pub mod core;
 pub mod error;
 pub mod debug_overlay;
 pub mod data_view;
+pub mod dnd_schema;
 pub mod executor;
 pub mod form;
 pub mod fuzzy;
@@ -83,6 +84,10 @@ pub use panel::{ColorOrder, PanelConfig, PanelRotation};
 pub use data_view::{
     nice_ticks, simulate_cvd, CvdKind, PlotBounds, TableSelection, VariableHeightIndex,
 };
+pub use dnd_schema::{
+    validate_field, DragPayload, DragSession, DropEffect, DropPosition, FieldRule, ValidationError,
+};
+pub use executor::{Executor, TaskId};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

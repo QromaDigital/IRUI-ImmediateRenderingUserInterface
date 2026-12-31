@@ -133,6 +133,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `Ui::confirm_dialog` (modal confirm/cancel with Escape support and
   destructive styling).
 
+- Added `Ui::skeleton`, `Ui::badge`, `Ui::chip`, `Ui::breadcrumb`,
+  `Ui::pagination`, `Ui::rating`, `Ui::card`, `Ui::labeled_frame`, and
+  `Ui::status_bar`.
+
 ### Fixed
 
 - `irui-core`: dropping the last clone of a `Signal` recycles its version-table

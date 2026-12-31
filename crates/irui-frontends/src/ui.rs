@@ -4060,6 +4060,12 @@ impl<P: Program> App<P> {
             self.inner.focus = id;
         }
     }
+    /// Clear keyboard focus after platform focus loss, suppressing automatic
+    /// text field focus until focus moves again.
+    pub fn clear_keyboard_focus(&mut self) {
+        self.inner.focus = None;
+        self.inner.ext.suppress_autofocus = true;
+    }
     /// Store a typed ambient context readable via `Ui::context::<T>()`.
     pub fn set_context<T: Any + Send + 'static>(&mut self, ctx: T) {
         self.inner.context = Some(Box::new(ctx));
@@ -7404,6 +7410,22 @@ mod tests {
             h.focused_access().map(|n| n.label),
             Some("First".to_owned())
         );
+
+        let second = h
+            .access_nodes()
+            .into_iter()
+            .find(|n| n.label == "Second")
+            .unwrap()
+            .id;
+        h.app.set_focus_by_id(Some(second));
+        h.frame(&FrameInput::default());
+        assert_eq!(h.focused_access().map(|n| n.id), Some(second));
+        h.app.clear_keyboard_focus();
+        h.frame(&FrameInput::default());
+        assert!(h.focused_access().is_none());
+        h.app.set_focus_by_id(Some(second));
+        h.frame(&FrameInput::default());
+        assert_eq!(h.focused_access().map(|n| n.id), Some(second));
     }
 
     #[test]

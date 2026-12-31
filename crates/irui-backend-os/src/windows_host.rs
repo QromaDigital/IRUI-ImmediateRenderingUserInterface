@@ -427,7 +427,8 @@ impl Win32Host {
 
     /// Report this host's focused projected control on the owning UI thread.
     /// Call after a native focus change and pass the result to the app's
-    /// `set_focus_by_id`. No focus, foreign windows, and unmapped HWNDs return `None`.
+    /// `set_focus_by_id` or `clear_keyboard_focus`. No focus, foreign windows,
+    /// and unmapped HWNDs return `None`.
     pub fn focused_node(&self) -> Option<NodeId> {
         // SAFETY: GetFocus queries the calling thread's focused window.
         let h = unsafe { GetFocus() };
@@ -862,7 +863,13 @@ impl<P: Program> Win32App<P> {
             .unwrap_or_default();
         let focus = host.focused_node();
         let focus_changed = core::mem::replace(&mut self.native_focus, focus) != focus;
-        self.app.set_focus_by_id(focus);
+        if focus_changed {
+            if let Some(id) = focus {
+                self.app.set_focus_by_id(Some(id));
+            } else {
+                self.app.clear_keyboard_focus();
+            }
+        }
         if resized {
             self.sync_size();
         }
@@ -870,9 +877,12 @@ impl<P: Program> Win32App<P> {
             .app
             .wake_deadline()
             .is_some_and(|t| t <= Instant::now());
-        let mut painted = resized || focus_changed;
+        // A frame can change a raw binding without changing the displayed
+        // snapshot (for example, two passwords with the same length).
+        let mut framed = false;
         if inputs.is_empty() && (resized || focus_changed || woke || due) {
-            painted |= !self.app.frame(&FrameInput::default()).skipped;
+            self.app.frame(&FrameInput::default());
+            framed = true;
         }
         for event in inputs {
             let mut input = FrameInput::default();
@@ -885,15 +895,17 @@ impl<P: Program> Win32App<P> {
                     input.access_value = Some((id, AccessValue::Number(value)))
                 }
             }
-            painted |= !self.app.frame(&input).skipped;
+            self.app.frame(&input);
+            framed = true;
         }
         #[cfg(feature = "automation")]
         if let Some(automation) = &self.automation {
             automation.poll_with(&mut self.app, |app, input| {
-                painted |= !app.frame(input).skipped;
+                app.frame(input);
+                framed = true;
             });
         }
-        if painted {
+        if framed {
             self.project();
         }
         !self.app.exit_requested()
@@ -1281,6 +1293,121 @@ mod tests {
         unsafe { send(w.host().root, WM_CLOSE, 0, 0) };
         assert!(!w.pump(false));
         assert!(unsafe { IsWindow(Some(w.host().root)) }.as_bool());
+    }
+
+    struct TextFields;
+    impl Program for TextFields {
+        type Model = (String, String);
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.text_input(&mut model.0, "First", Style::default());
+            ui.password_input(&mut model.1, "Second", Style::default());
+        }
+    }
+
+    #[test]
+    fn native_focus_loss_leaves_both_text_fields_unfocused() {
+        let mut w = Win32App::<TextFields>::new(
+            (String::new(), String::new()),
+            "focus",
+            Size::new(240.0, 120.0),
+        )
+        .unwrap();
+        let second = w
+            .app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.label == "Second")
+            .unwrap();
+        let edit = w.host().hwnd_of(second.id).unwrap();
+        let _ = unsafe { SetFocus(Some(edit)) };
+        assert!(w.pump(false));
+        assert!(w
+            .app
+            .accessibility_tree()
+            .iter()
+            .any(|n| n.id == second.id && n.focused));
+
+        let _ = unsafe { SetFocus(None) };
+        assert!(w.pump(false));
+        assert_eq!(w.host().focused_node(), None);
+        assert!(!w.app.accessibility_tree().iter().any(|n| n.focused));
+    }
+
+    #[test]
+    fn skipped_wake_frame_synchronizes_the_raw_password() {
+        let mut w = Win32App::<TextFields>::new(
+            (String::new(), "abc".into()),
+            "password",
+            Size::new(240.0, 120.0),
+        )
+        .unwrap();
+        let second = w
+            .app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.role == irui_core::tree::AccessRole::TextInput && n.label == "•••")
+            .unwrap();
+        let edit = w.host().hwnd_of(second.id).unwrap();
+        assert!(w.pump(false));
+        assert_eq!(read_edit(edit).as_deref(), Some("abc"));
+
+        let skipped = w.app.stats.skipped_frames;
+        w.app.model.1 = "xyz".into();
+        w.app.wake_in(std::time::Duration::ZERO);
+        assert!(w.pump(false));
+        assert_eq!(w.app.stats.skipped_frames, skipped + 1);
+        assert_eq!(read_edit(edit).as_deref(), Some("xyz"));
+    }
+
+    #[cfg(feature = "automation")]
+    #[test]
+    fn automation_focus_survives_until_a_separate_typing_pump() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::Duration;
+
+        let mut w = Win32App::<TextFields>::new(
+            (String::new(), String::new()),
+            "automation focus",
+            Size::new(240.0, 120.0),
+        )
+        .unwrap();
+        let fields = w.app.accessibility_tree();
+        let id = |name| fields.iter().find(|n| n.label == name).unwrap().id;
+        let first = w.host().hwnd_of(id("First")).unwrap();
+        let second = w.host().hwnd_of(id("Second")).unwrap();
+        let _ = unsafe { SetFocus(Some(first)) };
+        assert!(w.pump(false));
+        assert_eq!(w.host().focused_node(), Some(id("First")));
+
+        let addr = w.enable_automation("127.0.0.1:0").unwrap();
+        let request = |w: &mut Win32App<TextFields>, command: String| {
+            let client = std::thread::spawn(move || -> std::io::Result<String> {
+                let mut stream = std::net::TcpStream::connect(addr)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.write_all(command.as_bytes())?;
+                let mut reply = String::new();
+                BufReader::new(stream).read_line(&mut reply)?;
+                Ok(reply)
+            });
+            while !client.is_finished() {
+                assert!(w.pump(false));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let reply = client.join().unwrap().unwrap();
+            assert!(reply.contains("\"ok\":true"), "{reply}");
+        };
+
+        request(
+            &mut w,
+            format!("{{\"cmd\":\"focus\",\"node\":\"{}\"}}\n", id("Second")),
+        );
+        request(&mut w, "{\"cmd\":\"type\",\"text\":\"abc\"}\n".into());
+        assert_eq!(read_edit(first).as_deref(), Some(""));
+        assert_eq!(read_edit(second).as_deref(), Some("abc"));
     }
 
     #[cfg(feature = "automation")]

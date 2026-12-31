@@ -546,9 +546,31 @@ pub struct TextStyle {
     pub underline: bool,
     /// Draw a line through the text.
     pub strikethrough: bool,
-    /// Keep to one line and end it with `...` when it does not fit, instead
-    /// of wrapping.
+    /// Keep to one line (or the last line of `max_lines`) and end it with
+    /// `...` when it does not fit, instead of wrapping further.
     pub ellipsis: bool,
+    /// Disable soft word wrapping.
+    pub no_wrap: bool,
+    /// Bold weight hint for text renderers.
+    pub bold: bool,
+    /// Italic slant hint for text renderers.
+    pub italic: bool,
+    /// Maximum number of wrapped lines (`0` = unlimited).
+    pub max_lines: u16,
+    /// Line-height multiplier in percent (`0` = default `125`, i.e. `1.25×`).
+    pub line_height_pct: u16,
+}
+
+impl TextStyle {
+    /// Effective line-height multiplier (`1.25` when unset).
+    #[inline]
+    pub fn line_height(self) -> f32 {
+        if self.line_height_pct == 0 {
+            1.25
+        } else {
+            self.line_height_pct as f32 / 100.0
+        }
+    }
 }
 
 /// Layout and paint properties for one node. Build one with the chained setters, starting from `Style::default()`.
@@ -789,6 +811,33 @@ impl Style {
         self.text.ellipsis = true;
         self
     }
+    /// Limits a wrapped label to at most `n` lines (`0` = unlimited).
+    pub fn max_lines(mut self, n: u16) -> Self {
+        self.text.max_lines = n;
+        self
+    }
+    /// Disables soft word wrapping for label text.
+    pub fn no_wrap(mut self) -> Self {
+        self.text.no_wrap = true;
+        self
+    }
+    /// Sets the line-height multiplier for label text (clamped to `0.5..=5.0`).
+    pub fn line_height(mut self, multiplier: f32) -> Self {
+        if multiplier.is_finite() && multiplier > 0.0 {
+            self.text.line_height_pct = (multiplier.clamp(0.5, 5.0) * 100.0) as u16;
+        }
+        self
+    }
+    /// Hints bold weight for label text.
+    pub fn bold(mut self) -> Self {
+        self.text.bold = true;
+        self
+    }
+    /// Hints italic slant for label text.
+    pub fn italic(mut self) -> Self {
+        self.text.italic = true;
+        self
+    }
     /// Sets the corner radius.
     pub fn radius(mut self, v: f32) -> Self {
         self.radius = v;
@@ -917,8 +966,13 @@ impl Style {
             let bits = (t.align as u64)
                 | ((t.underline as u64) << 2)
                 | ((t.strikethrough as u64) << 3)
-                | ((t.ellipsis as u64) << 4);
-            c3 = (c3 ^ (bits | 1 << 5)).wrapping_mul(K3);
+                | ((t.ellipsis as u64) << 4)
+                | ((t.no_wrap as u64) << 5)
+                | ((t.bold as u64) << 6)
+                | ((t.italic as u64) << 7)
+                | ((t.max_lines as u64) << 16)
+                | ((t.line_height_pct as u64) << 32);
+            c3 = (c3 ^ (bits | 1 << 8)).wrapping_mul(K3);
         }
         let h = (c0 ^ c1.rotate_left(17)) ^ (c2.rotate_left(31) ^ c3.rotate_left(47));
         h ^ (h >> 29)

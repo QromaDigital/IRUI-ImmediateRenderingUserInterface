@@ -728,13 +728,29 @@ impl LayoutCtx<'_> {
         let s = match n.kind {
             Kind::Label => {
                 let aw = avail.w - pad.horizontal();
-                let ts = if st.text.ellipsis {
+                let lh = st.text.line_height();
+                let ts = if st.text.ellipsis && st.text.max_lines <= 1 {
                     // One line, never wider than the space it has.
                     let full = self.text.measure_size(self.interner, n.text, st.font_size);
                     let w = if aw > 0.0 { full.w.min(aw) } else { full.w };
-                    sz(w, st.font_size * 1.25)
+                    sz(w, st.font_size * lh)
+                } else if st.text.no_wrap {
+                    let full = self.text.measure_size(self.interner, n.text, st.font_size);
+                    sz(full.w, st.font_size * lh)
                 } else {
-                    measure_label(self.text, self.interner, n.text, st.font_size, aw)
+                    let raw = measure_label(self.text, self.interner, n.text, st.font_size, aw);
+                    let denom = st.font_size * 1.25;
+                    let lines_est = if denom > 0.0 {
+                        (raw.h / denom).max(1.0)
+                    } else {
+                        1.0
+                    };
+                    let capped = if st.text.max_lines > 0 {
+                        lines_est.min(st.text.max_lines as f32)
+                    } else {
+                        lines_est
+                    };
+                    sz(raw.w, capped * st.font_size * lh)
                 };
                 // Room for the underline, which sits below the line box.
                 let under = if st.text.underline {
@@ -2849,7 +2865,8 @@ impl SceneCtx<'_> {
                 let (x, y0) = (rect.x + st.padding.left, rect.y + st.padding.top);
                 let fits = max_w <= 0.0 || sw <= max_w + WRAP_SLACK;
                 let fs = st.font_size;
-                if st.text.ellipsis {
+                let lh = st.text.line_height();
+                if st.text.ellipsis && st.text.max_lines <= 1 {
                     let multiline = self.interner.resolve(node.text).contains('\n');
                     let id = if max_w <= 0.0 || (fits && !multiline) {
                         node.text
@@ -2858,15 +2875,28 @@ impl SceneCtx<'_> {
                             .ellipsize_cached(self.interner, node.text, fs, max_w)
                     };
                     self.push_label_line(x, y0, id, st, max_w);
-                } else if fits {
+                } else if st.text.no_wrap
+                    || (fits
+                        && !(st.text.max_lines > 0
+                            && self.interner.resolve(node.text).contains('\n')))
+                {
                     self.push_label_line(x, y0, node.text, st, max_w);
                 } else {
                     let lines = self
                         .text
                         .wrap_lines_cached(self.interner, node.text, fs, max_w)
                         .to_vec();
-                    for (i, id) in lines.into_iter().enumerate() {
-                        self.push_label_line(x, y0 + i as f32 * fs * 1.25, id, st, max_w);
+                    let limit = if st.text.max_lines > 0 {
+                        (st.text.max_lines as usize).min(lines.len())
+                    } else {
+                        lines.len()
+                    };
+                    let truncated = st.text.max_lines > 0 && lines.len() > limit;
+                    for (i, mut id) in lines.into_iter().take(limit).enumerate() {
+                        if truncated && st.text.ellipsis && i + 1 == limit {
+                            id = self.text.ellipsize_cached(self.interner, id, fs, max_w);
+                        }
+                        self.push_label_line(x, y0 + i as f32 * fs * lh, id, st, max_w);
                     }
                 }
             }

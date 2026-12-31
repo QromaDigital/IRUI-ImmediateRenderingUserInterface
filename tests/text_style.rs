@@ -92,3 +92,46 @@ fn decorations_add_one_line_each_and_changing_them_repaints() {
     assert_eq!(lines(&h), 2);
     assert!(h.frame(&FrameInput::default()).skipped);
 }
+
+#[test]
+fn max_lines_no_wrap_and_line_height() {
+    let wrapped = draw::<Styled>(Style::default());
+    assert!(texts(&wrapped).len() >= 3);
+
+    let capped = draw::<Styled>(Style::default().max_lines(2));
+    assert_eq!(texts(&capped).len(), 2);
+
+    let capped_ellipsis = draw::<Styled>(Style::default().max_lines(2).ellipsis());
+    let ce = texts(&capped_ellipsis);
+    assert_eq!(ce.len(), 2);
+
+    let unwrapped = draw::<Styled>(Style::default().no_wrap());
+    assert_eq!(texts(&unwrapped).len(), 1);
+    assert_eq!(texts(&unwrapped)[0].0, LONG);
+
+    let tall = draw::<Styled>(Style::default().line_height(2.0).max_lines(2));
+    let ys: Vec<f32> = tall
+        .app
+        .scene()
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::Text(t) => Some(t.origin.y),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ys.len(), 2);
+    assert!(
+        (ys[1] - ys[0] - 28.0).abs() < 0.01,
+        "2.0 * 14.0 = 28.0: {ys:?}"
+    );
+}
+
+#[test]
+fn bold_and_italic_affect_style_hash_and_repaint() {
+    let mut h = draw::<Short>(Style::default());
+    h.app.model = Style::default().bold();
+    assert!(!h.frame(&FrameInput::default()).skipped);
+    h.app.model = Style::default().bold().italic();
+    assert!(!h.frame(&FrameInput::default()).skipped);
+    assert!(h.frame(&FrameInput::default()).skipped);
+}

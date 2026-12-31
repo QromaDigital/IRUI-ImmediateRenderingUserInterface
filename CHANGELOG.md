@@ -81,6 +81,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `text-decoration` and `text-overflow` in the HTML frontend. `Style` has a new
   `text` field, so a `Style { .. }` literal without `..Style::default()` no
   longer compiles. LiveView does not send text styles yet.
+- Additional label text style options on `TextStyle`: `Style::max_lines`,
+  `no_wrap`, `line_height`, `bold` and `italic`.
 
 - `App::remove_image` forgets a registered image. The GPU backend frees its
   texture; before, textures stayed for the life of the window.

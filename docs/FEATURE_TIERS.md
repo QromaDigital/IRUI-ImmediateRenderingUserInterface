@@ -1,0 +1,16 @@
+# IRUI Cargo Feature Tiers (`P30`)
+
+Choose the smallest feature set matching your target. `irui-core` itself has
+zero dependencies and supports `#![no_std]` + `alloc`.
+
+| Tier | Cargo configuration | Use case |
+|---|---|---|
+| **Bare-metal / MCU** | `irui-core` + `irui-backend-baremetal` (`--no-default-features`) | STM32/ESP32/RP2040, strip rendering, no OS |
+| **Headless / tests / CI** | `irui` with `default-features = false` | Fast unit/snapshot tests, CPU offscreen PPM |
+| **Automation / MCP CLI** | `irui` with `--no-default-features --features mcp` | `irui` CLI + MCP stdio server |
+| **Desktop (default)** | `irui` (default: `window`, `accesskit-winit`, `shaped-text`, `clipboard`, `grapheme`) | Native HiDPI wgpu window + accessibility + shaped text |
+| **Desktop + CPU fallback** | default + `softbuffer` | Falls back to CPU window when no GPU driver is available |
+| **Full editing** | default + `rope`, `taffy-layout`, `file-dialog`, `persist` | Editors, large docs, JSON state store |
+| **Updater** | `autoupdate` (+ optional `autoupdate-http`, `autoupdate-delta`) | Signed updates, channels, delta patches, rollback |
+| **Terminal (experimental)** | `--no-default-features --features tui` | ANSI/crossterm terminal UI |
+| **Win32 native controls** | `--features win32` (Windows only) | Native Win32 host projection |

@@ -6,6 +6,21 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- GTK, AppKit and UIKit native-control runners now connect Program/App input,
+  focus, resize, effects and deadlines to the platform event loop. Native
+  application builders dispatch by platform; idle apps block on OS wakeups.
+
+- Existing docking, variable-height lists, typed drag/drop, column layouts,
+  calendar/Gantt, knob/XY and node-graph models now have live frontend widgets
+  consuming input, focus and accessibility with model-owned state.
+
+- Optional `qr` feature encodes real content and renders reusable QR symbols
+  with quiet zones, accessible descriptions and content-based damage tracking.
+
+- `MultiWindowApp` connects `WindowManager` to real OS windows with independent
+  app/input/accessibility state, dynamic window commands, shared signals and
+  close interception. Optional per-window automation exercises the real surfaces.
+
 - Updater controllers apply scheduled checks, optional snooze and mandatory
   update dismissal policy. Downloads consume bandwidth limits and can execute
   verified multi-hop delta plans from configured historical releases.

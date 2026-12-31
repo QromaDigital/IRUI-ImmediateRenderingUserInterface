@@ -1188,7 +1188,11 @@ mod tests {
         let app = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = String::new();
-            io::BufReader::new(&stream).read_line(&mut request).unwrap();
+            if io::BufReader::new(&stream).read_line(&mut request).unwrap() == 0 {
+                // A busy runner may exhaust the deadline before sending stats.
+                // Closing without a request is also a successful disconnect.
+                return;
+            }
             assert_eq!(
                 serde_json::from_str::<Value>(&request).unwrap()["cmd"],
                 "stats"

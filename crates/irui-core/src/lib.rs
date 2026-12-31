@@ -31,6 +31,7 @@ pub mod fuzzy;
 pub mod geom;
 pub mod history;
 pub mod i18n;
+pub mod key;
 pub mod keymap;
 pub mod render;
 pub mod ring;
@@ -59,6 +60,7 @@ pub use executor::{CancelToken, Executor, FakeClock, TaskId};
 pub use keymap::{KeyBinding, ShortcutConflict, ShortcutEntry, ShortcutRegistry};
 pub use geom::{zeroize_bytes, zeroize_string, Lens};
 pub use form::FieldState;
+pub use key::WidgetKey;
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

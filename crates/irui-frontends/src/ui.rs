@@ -3590,9 +3590,10 @@ struct AppInner {
     last_root_hash: Option<u64>,
     wake_at: Option<Instant>,
     motion_wake_at: Option<Instant>,
-    /// The last frame handled input or messages, so the view may have read
-    /// state before it changed: run one more frame to show the result.
+    /// Input or focus changes may need one more frame to show their result.
     settle: bool,
+    /// Messages ran after building the view, so its snapshot may be stale.
+    settle_after_messages: bool,
     last_root: usize,
     last_hover: Option<NodeId>,
     last_mouse: Option<Point>,
@@ -3611,7 +3612,7 @@ struct AppInner {
 
 impl AppInner {
     fn settle_at(&self) -> Option<Instant> {
-        self.settle.then(Instant::now)
+        (self.settle || self.settle_after_messages).then(Instant::now)
     }
     #[inline]
     fn prev_nodes(&self) -> &[Node] {
@@ -3927,6 +3928,11 @@ impl<P: Program> App<P> {
             .chain(self.inner.settle_at())
             .chain(self.effects.deadline())
             .min()
+    }
+    /// Whether hosts should refresh the view before using the tree for another action.
+    #[doc(hidden)]
+    pub fn needs_message_settle(&self) -> bool {
+        self.inner.settle_after_messages
     }
     /// Spawn a cooperative task stepped once per frame (before the view).
     pub fn spawn_task(
@@ -4728,7 +4734,8 @@ impl<P: Program> App<P> {
         let flow_children = attach_floating(d, root);
 
         let had_msgs = !pending.is_empty();
-        self.inner.settle = had_msgs || input.has_edge_events() || focus_requested_rebuild;
+        self.inner.settle = input.has_edge_events() || focus_requested_rebuild;
+        self.inner.settle_after_messages = had_msgs;
         for m in pending {
             self.update(m);
         }

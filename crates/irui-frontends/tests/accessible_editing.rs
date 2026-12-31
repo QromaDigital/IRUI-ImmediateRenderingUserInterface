@@ -6,6 +6,7 @@ struct Model {
     check: CheckState,
     number: f64,
     number_range: (f64, f64),
+    number_step: f64,
     text: String,
     visible: bool,
 }
@@ -18,7 +19,14 @@ impl Program for Controls {
     fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
         ui.tri_checkbox(&mut model.check, "Select all");
         let (min, max) = model.number_range;
-        ui.drag_value(&mut model.number, min, max, 5.0, " kg", Style::default());
+        ui.drag_value(
+            &mut model.number,
+            min,
+            max,
+            model.number_step,
+            " kg",
+            Style::default(),
+        );
         if model.visible {
             ui.key(42);
             ui.text_input(&mut model.text, "Name", Style::default());
@@ -31,6 +39,7 @@ fn harness() -> TestHarness<Controls> {
             check: CheckState::Indeterminate,
             number: 25.0,
             number_range: (10.0, 100.0),
+            number_step: 5.0,
             text: String::new(),
             visible: true,
         },
@@ -170,5 +179,44 @@ fn numeric_accessibility_matches_the_display_and_recovers_nonfinite_models() {
             });
             assert_eq!(h.app.model.number, expected + 5.0);
         }
+    }
+}
+
+#[cfg(feature = "accesskit")]
+#[test]
+fn overflowing_accesskit_steps_reach_finite_bounds() {
+    use accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+    use irui_frontends::extend::accesskit_widget_action;
+
+    for (lo, hi, start, action, expected) in [
+        (0.0, 1.5e308, 1e308, Action::Increment, 1.5e308),
+        (-1.5e308, -1e308, -1e308, Action::Decrement, -1.5e308),
+    ] {
+        let mut h = harness();
+        let id = h.get_by_role(AccessRole::Slider, "25 kg").id;
+        h.app.model.number = start;
+        h.app.model.number_range = (lo, hi);
+        h.app.model.number_step = 1e308;
+        h.frame(&FrameInput::default());
+        let request = |action, data| ActionRequest {
+            action,
+            data,
+            target_tree: TreeId::ROOT,
+            target_node: NodeId(id),
+        };
+        assert!(accesskit_widget_action(
+            &h.app,
+            request(
+                Action::SetValue,
+                Some(ActionData::NumericValue(f64::INFINITY))
+            ),
+        )
+        .is_none());
+        let access_value = accesskit_widget_action(&h.app, request(action, None));
+        h.frame(&FrameInput {
+            access_value,
+            ..Default::default()
+        });
+        assert_eq!(h.app.model.number, expected);
     }
 }

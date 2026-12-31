@@ -94,7 +94,7 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
         // On a window surface the renderer submits a frame only after acquiring
         // a surface texture, then presents it before returning from draw.
         let before = r.frames_presented;
-        let stats = app.frame_with_present(&self.extras.take_frame(input), r, |r| {
+        let stats = app.frame_with_present(&self.extras.take_frame(input, app), r, |r| {
             r.frames_presented != before
         });
         if !stats.skipped {
@@ -108,7 +108,7 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
         self.extras.after_frame(app);
     }
     fn wake_deadline(&self, app: Option<std::time::Instant>) -> Option<std::time::Instant> {
-        self.retry.wake_deadline(app)
+        self.extras.wake_deadline(self.retry.wake_deadline(app))
     }
     fn paste(&self) -> Option<String> {
         self.extras.paste()

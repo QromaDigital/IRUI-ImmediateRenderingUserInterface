@@ -60,7 +60,7 @@ pub use render::{
 };
 pub use text_doc::{DocEdit, Document, Lines, Pos};
 pub use text_edit::{EditCommand, EditState, KeyMods, Motion, Segmenter, TextBuffer};
-pub use theme::{Breakpoint, Density, SafeAreaInsets, StateColors, Theme, ThemeMode};
+pub use theme::{Breakpoint, Density, SafeAreaInsets, StateColors, Theme, ThemeMode, WidgetStateStyle};
 pub use tree::{
     arrange_ex, build_scene_ex, build_scene_ex_vp, capture_subtree, diff, diff_access_trees,
     hash_subtree, measure, measure_ex, AccessDiff, AccessInfo, AccessNode, AccessRole,

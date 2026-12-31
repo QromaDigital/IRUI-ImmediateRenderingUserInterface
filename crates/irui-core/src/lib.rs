@@ -38,6 +38,8 @@ pub mod input_filter;
 pub mod key;
 pub mod keymap;
 pub mod render;
+#[cfg(feature = "std")]
+pub mod shared_signal;
 pub mod ring;
 pub mod router;
 pub mod resource;
@@ -46,7 +48,7 @@ pub mod text_edit;
 pub mod theme;
 pub mod tree;
 
-pub use anim::{Easing, Keyframes, Spring};
+pub use anim::{Easing, Keyframes, RepaintScheduler, Spring};
 pub use backend::{Frame, IRUIBackend};
 #[cfg(feature = "std")]
 pub use core::{
@@ -72,6 +74,8 @@ pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
 };
+#[cfg(feature = "std")]
+pub use shared_signal::SharedSignal;
 pub use ring::RingBuffer;
 pub use router::NavStack;
 pub use resource::Resource;

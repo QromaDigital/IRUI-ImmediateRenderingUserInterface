@@ -159,6 +159,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   monochrome (threshold and 4×4 Bayer ordered dither), and transport-aware
   damage merging (`TransportCost`, `merge_damage_for_transport`).
 
+- Thread-safe external-store bridge `SharedSignal<T>` (`irui-core`, feature
+  `std`) with non-cloning `with()`, `set_if_changed()`, version polling, and
+  wakeup callback registration.
+- Coalesced delayed-repaint scheduler `RepaintScheduler` (`irui-core`,
+  `no_std`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

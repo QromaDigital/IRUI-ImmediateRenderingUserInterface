@@ -100,6 +100,24 @@ Custom hosts can call `App::enable_perfetto_trace()` and then write to any
 latest 256 frames and records timings, counts and source categories, not
 text or input payloads. Tracing is off by default.
 
+## Native control runners
+
+`cargo test --locked -p irui-backend-os --features windows` checks the shared
+native app lifecycle and live Win32 controls on Windows. On Linux, run
+`xvfb-run -a cargo test --locked -p irui-backend-os --features gtk`: the GTK
+runtime test now drives a real button through NativeApp, then runs the actual
+blocking GLib host until an app effect deadline requests exit. The existing
+Linux GTK CI job executes it. This Windows checkout cannot run GTK locally.
+
+AppKit and UIKit runner code can be checked with `cargo check` / `cargo clippy`
+for `x86_64-apple-darwin --features appkit` and
+`aarch64-apple-ios --features uikit`. These checks do not establish native
+behavior on an Apple device, and no macOS jobs are enabled by this change.
+On a macOS desktop, `cargo test --locked -p irui-backend-os --features appkit`
+also checks live text edits, hidden-versus-closed window state, and a real
+AppKit runner exiting from a delayed task without keyboard or mouse input.
+The exit regression has a ten-second watchdog to bound a stalled native loop.
+
 ## Runtime GPU recovery
 
 Build `happy_path` with `softbuffer,automation`, then run
@@ -115,3 +133,13 @@ failure, device loss or repeated presentation failures when `softbuffer` is
 enabled. Direct GPU runners retain retry behavior unless explicitly passed
 `FallbackPolicy::AutoFallbackToCpu`. Minimized windows do not trigger recovery.
 Actual hardware device loss remains distinct from the injected recovery test.
+
+## Multiple native windows
+
+Build `cargo build --locked --example multi_window --features softbuffer,automation`,
+then run `python scripts/multi_window_smoke.py target/debug/examples/multi_window`
+(append `.exe` on Windows; prefix `xvfb-run -a` on headless Linux).
+The smoke opens two actual OS windows with separate automation ports and verifies
+independent input, shared signals, resizing, close interception, continued
+operation of the remaining window, and return to idle. Ports are opt-in through
+`IRUI_MULTI_AUTOMATION_DIR`; each address file is created once and never overwritten.

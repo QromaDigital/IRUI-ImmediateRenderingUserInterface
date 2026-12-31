@@ -108,7 +108,11 @@ pub struct VariableHeightIndex {
 impl VariableHeightIndex {
     /// Build an index for `count` rows initially sized to `default_height`.
     pub fn new(count: usize, default_height: f32) -> Self {
-        let h = default_height.max(0.0);
+        let h = if default_height.is_finite() {
+            default_height.max(0.0)
+        } else {
+            0.0
+        };
         let mut idx = Self {
             heights: vec![0.0; count],
             tree: vec![0.0; count + 1],
@@ -172,7 +176,7 @@ impl VariableHeightIndex {
     /// Find the first row whose bottom edge exceeds `scroll_y`.
     pub fn row_at_offset(&self, scroll_y: f64) -> usize {
         let n = self.heights.len();
-        if n == 0 || scroll_y <= 0.0 {
+        if n == 0 || scroll_y < 0.0 {
             return 0;
         }
         let (mut lo, mut hi) = (0usize, n);
@@ -190,15 +194,17 @@ impl VariableHeightIndex {
     /// Visible row range intersecting `[scroll_y, scroll_y + viewport_h]`.
     pub fn visible_range(&self, scroll_y: f64, viewport_h: f64) -> Range<usize> {
         let n = self.heights.len();
-        if n == 0 || viewport_h <= 0.0 {
+        if n == 0 || viewport_h <= 0.0 || self.total_height() <= 0.0 {
             return 0..0;
         }
         let start = self.row_at_offset(scroll_y);
         let bottom = scroll_y + viewport_h;
-        let mut end = start;
-        while end < n && self.offset_of(end) < bottom {
-            end += 1;
-        }
+        let end = if bottom >= self.total_height() {
+            n
+        } else {
+            let row = self.row_at_offset(bottom);
+            row + usize::from(self.offset_of(row) < bottom)
+        };
         start..end
     }
 }

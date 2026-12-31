@@ -201,7 +201,7 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
                 RecoveryDecision::Continue | RecoveryDecision::Reconfigure => {}
             }
         }
-        let frame = self.extras.take_frame(input);
+        let frame = self.extras.take_frame(input, app);
         #[cfg(feature = "cpu-fallback")]
         if let Some(cpu) = &mut self.cpu {
             let mut error = None;
@@ -258,7 +258,7 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
         if self.is_minimized() {
             None
         } else {
-            self.retry.wake_deadline(app)
+            self.extras.wake_deadline(self.retry.wake_deadline(app))
         }
     }
     fn paste(&self) -> Option<String> {

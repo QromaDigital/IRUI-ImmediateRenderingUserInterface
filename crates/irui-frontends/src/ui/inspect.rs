@@ -129,13 +129,19 @@ impl AppInner {
                     focused: self.focus == Some(id),
                     disabled: node.is_disabled(),
                     focusable,
-                    checked: (node.kind == Kind::Checkbox).then_some(node.checked),
-                    value: matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
-                        if node.value.is_finite() {
-                            node.value.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
+                    checked: st
+                        .checked
+                        .or_else(|| (node.kind == Kind::Checkbox).then_some(node.checked)),
+                    checked_mixed: st.checked_mixed,
+                    value_range: st.numeric.map(|(_, min, max, step)| (min, max, step)),
+                    value: st.numeric.map(|(value, _, _, _)| value).or_else(|| {
+                        matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
+                            if node.value.is_finite() {
+                                node.value.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            }
+                        })
                     }),
                     expanded: st.expanded,
                     selected: st.selected,

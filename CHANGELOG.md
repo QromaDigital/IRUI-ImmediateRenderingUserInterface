@@ -10,6 +10,14 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   presentation after GPU loss or repeated surface failures. Model, input,
   accessibility and effect state survive the transition; minimized windows
   remain asleep. Presentation errors are returned to the caller.
+- Tri-state checkboxes export the CheckBox role and mixed state to AccessKit
+  and automation. Numeric drag controls export their actual range and step;
+  native accessibility increment, decrement and set-value actions update them.
+- `App::set_edit_history_retention` connects `HiddenEditCache` to text fields.
+  The default still drops hidden field state; `KeepFrames` and `KeepAlways`
+  preserve cursor and undo state when a field with a stable key returns.
+- `AccessNode` adds `checked_mixed` and `value_range`; manual struct literals
+  must supply these fields (`false` and `None` for non-applicable nodes).
 
 ### Security
 

@@ -415,8 +415,12 @@ pub struct AccessNode {
     pub focusable: bool,
     /// Whether a checkbox or radio button is ticked; `None` for anything else.
     pub checked: Option<bool>,
-    /// How far a slider or progress bar is filled, from 0 to 1.
+    /// Whether the checkbox represents a mixture of checked and unchecked items.
+    pub checked_mixed: bool,
+    /// Current numeric value. Built-in sliders and progress bars use 0 to 1.
     pub value: Option<f64>,
+    /// Numeric minimum, maximum, and increment. Absent for non-numeric controls.
+    pub value_range: Option<(f64, f64, f64)>,
     /// Whether a collapsible section, combo box, menu or tree item is open.
     pub expanded: Option<bool>,
     /// Whether a tab, radio button or selectable row is currently selected.
@@ -3252,7 +3256,9 @@ mod tests {
             disabled: false,
             focusable: true,
             checked: None,
+            checked_mixed: false,
             value: None,
+            value_range: None,
             expanded: None,
             selected: None,
             invalid: false,
@@ -3289,7 +3295,9 @@ mod tests {
             disabled: false,
             focusable: false,
             checked: None,
+            checked_mixed: false,
             value: None,
+            value_range: None,
             expanded: None,
             selected: None,
             invalid: false,
@@ -3306,7 +3314,9 @@ mod tests {
             disabled: false,
             focusable: true,
             checked: None,
+            checked_mixed: false,
             value: None,
+            value_range: None,
             expanded: None,
             selected: None,
             invalid: false,

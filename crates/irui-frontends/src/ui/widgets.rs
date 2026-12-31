@@ -1990,6 +1990,24 @@ impl<M> Ui<'_, M> {
         );
     }
 
+    /// A clickable hyperlink button styled with the theme's accent color and
+    /// pointer cursor. Returns `true` when activated; the caller decides how
+    /// to open `url`.
+    #[track_caller]
+    pub fn hyperlink(&mut self, label: &str, url: &str) -> bool {
+        let t = self.ext.theme;
+        let style = Style::default()
+            .bg(Color::rgba(0, 0, 0, 0))
+            .fg(t.accent)
+            .padding(Edges::symmetric(2.0, 2.0))
+            .cursor(CursorIcon::Pointer);
+        let clicked = self.add(Button::new(label).style(style)).clicked();
+        if let Some(id) = self.last_node_id() {
+            self.set_access(id, AccessRole::Button, format!("{label} ({url})"));
+        }
+        clicked
+    }
+
     /// A container whose height is derived from `width / ratio` (clamping
     /// invalid or non-positive ratios to `1.0`).
     #[track_caller]
@@ -4662,6 +4680,33 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn hyperlink_fires_and_exposes_url() {
+        struct State {
+            opened: bool,
+        }
+        struct LinkApp;
+        impl Program for LinkApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.hyperlink("Docs", "https://example.test/docs") {
+                    m.opened = true;
+                }
+            }
+        }
+        let mut h = TestHarness::<LinkApp>::new(State { opened: false }, VP);
+        let rect = h
+            .find_access(AccessRole::Button, "Docs (https://example.test/docs)")
+            .expect("hyperlink in a11y tree")
+            .rect;
+        h.click_at(center(rect));
+        assert!(h.app.model.opened);
     }
 
     #[test]

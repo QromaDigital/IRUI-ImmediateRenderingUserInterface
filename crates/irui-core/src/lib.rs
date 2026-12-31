@@ -37,6 +37,7 @@ pub mod fuzzy;
 pub mod geom;
 pub mod history;
 pub mod i18n;
+pub mod kit_models;
 pub mod prelude;
 pub mod panel;
 pub mod input_filter;
@@ -94,6 +95,10 @@ pub use editor_layout::{
     TrackSize,
 };
 pub use executor::{Executor, TaskId};
+pub use kit_models::{
+    matches_css_selector, parse_markdown, DateRange, GraphEdge, GraphNode, KanbanBoard, KanbanCard,
+    KanbanColumn, LogBuffer, LogEntry, LogLevel, MarkdownBlock, NodeGraph, SignaturePad,
+};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

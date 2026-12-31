@@ -252,6 +252,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   hidden, reorder, column virtualization), `TreeModelState`, and `GlyphRangeSet`
   for embedded font subsetting (`W37`, `W38`, `W39`, `P42`).
 
+- `irui-core::kit_models` (`no_std`): `DateRange`, `KanbanBoard`, `LogBuffer`,
+  `NodeGraph`, `SignaturePad`, `parse_markdown` (`MarkdownBlock`), and
+  `matches_css_selector`.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

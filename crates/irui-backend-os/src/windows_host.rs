@@ -864,10 +864,10 @@ impl<P: Program> Win32App<P> {
         let focus = host.focused_node();
         let focus_changed = core::mem::replace(&mut self.native_focus, focus) != focus;
         if focus_changed {
+            // Some native controls, such as default buttons, are outside the app focus ring.
+            self.app.clear_keyboard_focus();
             if let Some(id) = focus {
                 self.app.set_focus_by_id(Some(id));
-            } else {
-                self.app.clear_keyboard_focus();
             }
         }
         if resized {
@@ -1305,36 +1305,39 @@ mod tests {
         fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
             ui.text_input(&mut model.0, "First", Style::default());
             ui.password_input(&mut model.1, "Second", Style::default());
+            ui.button("Done");
         }
     }
 
     #[test]
-    fn native_focus_loss_leaves_both_text_fields_unfocused() {
+    fn native_focus_outside_app_ring_leaves_both_text_fields_unfocused() {
         let mut w = Win32App::<TextFields>::new(
             (String::new(), String::new()),
             "focus",
             Size::new(240.0, 120.0),
         )
         .unwrap();
-        let second = w
-            .app
-            .accessibility_tree()
-            .into_iter()
-            .find(|n| n.label == "Second")
-            .unwrap();
+        let fields = w.app.accessibility_tree();
+        let second = fields.iter().find(|n| n.label == "Second").unwrap();
+        let button = fields.iter().find(|n| n.label == "Done").unwrap();
+        assert!(!button.focusable);
         let edit = w.host().hwnd_of(second.id).unwrap();
-        let _ = unsafe { SetFocus(Some(edit)) };
-        assert!(w.pump(false));
-        assert!(w
-            .app
-            .accessibility_tree()
-            .iter()
-            .any(|n| n.id == second.id && n.focused));
+        let done = w.host().hwnd_of(button.id).unwrap();
 
-        let _ = unsafe { SetFocus(None) };
-        assert!(w.pump(false));
-        assert_eq!(w.host().focused_node(), None);
-        assert!(!w.app.accessibility_tree().iter().any(|n| n.focused));
+        for (target, expected) in [(Some(done), Some(button.id)), (None, None)] {
+            let _ = unsafe { SetFocus(Some(edit)) };
+            assert!(w.pump(false));
+            assert!(w
+                .app
+                .accessibility_tree()
+                .iter()
+                .any(|n| n.id == second.id && n.focused));
+
+            let _ = unsafe { SetFocus(target) };
+            assert!(w.pump(false));
+            assert_eq!(w.host().focused_node(), expected);
+            assert!(!w.app.accessibility_tree().iter().any(|n| n.focused));
+        }
     }
 
     #[test]

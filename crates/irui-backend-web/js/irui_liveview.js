@@ -65,7 +65,9 @@ export class IruiLiveViewClient {
     const id = control?.getAttribute?.("data-irui-id");
     if (id == null || control.disabled) return;
     if (control.type === "checkbox") this.send({ tag: 2, id, checked: control.checked });
-    else if (control.type === "range") this.send({ tag: 3, id, value: Number(control.value) });
+    else if (control.type === "range" || control.type === "number") {
+      if (control.value !== "" && Number.isFinite(control.valueAsNumber)) this.send({ tag: 3, id, value: control.valueAsNumber });
+    }
     else if (control.tagName === "TEXTAREA" || (control.tagName === "INPUT" && control.type !== "file")) this.send({ tag: 1, id, value: control.value });
   }
 
@@ -173,6 +175,14 @@ export class IruiLiveViewClient {
     const template = document.createElement("template");
     template.innerHTML = html;
     IruiLiveViewClient.sanitizeFragment(template.content);
+
+    // Password values never travel from the server. Retain local edits only
+    // while that password remains set; explicit model clearing discards them.
+    for (const input of this.root.querySelectorAll('input[type="password"][data-irui-id]')) {
+      const replacement = Array.from(template.content.querySelectorAll('input[type="password"][data-irui-id]'))
+        .find(next => next.getAttribute("data-irui-id") === input.getAttribute("data-irui-id"));
+      if (replacement?.getAttribute("data-irui-password-empty") === "false") replacement.value = input.value;
+    }
 
     const escapeId = (val) =>
       typeof CSS !== "undefined" && typeof CSS.escape === "function"

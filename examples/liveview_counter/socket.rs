@@ -3,7 +3,7 @@
 use irui_core::core::{Size, Style};
 use irui_frontends::{
     effect::Task,
-    ui::{Program, Ui},
+    ui::{CheckState, Program, Ui},
     web::WebApp,
     widget::Button,
 };
@@ -15,6 +15,9 @@ struct Model {
     note: String,
     enabled: bool,
     level: f64,
+    password: String,
+    mixed: CheckState,
+    number: f64,
 }
 struct Counter;
 impl Program for Counter {
@@ -63,12 +66,40 @@ impl Program for Counter {
                 "Note: {} | enabled: {} | level: {:.2}",
                 model.note, model.enabled, model.level
             ));
+            ui.tri_checkbox(&mut model.mixed, "Mixed checkbox");
+            ui.drag_value(
+                &mut model.number,
+                10.0,
+                100.0,
+                5.0,
+                "",
+                Style::default().height(44.0),
+            );
+            ui.password_input(
+                &mut model.password,
+                "Password",
+                Style::default().height(44.0),
+            );
+            ui.label(format!(
+                "Password length: {}",
+                model.password.chars().count()
+            ));
+            ui.add(Button::new("Disabled action").enabled(false).on_press(1000));
         });
     }
 }
 
 fn main() -> io::Result<()> {
-    let mut app = WebApp::<Counter>::new(Model::default(), Size::new(480.0, 320.0), 16);
+    let mut app = WebApp::<Counter>::new(
+        Model {
+            password: "preset-password".into(),
+            mixed: CheckState::Indeterminate,
+            number: 45.0,
+            ..Model::default()
+        },
+        Size::new(480.0, 640.0),
+        16,
+    );
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     loop {

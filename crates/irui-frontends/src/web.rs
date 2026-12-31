@@ -7,6 +7,9 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::ui::{AccessValue, App, FrameInput, Program};
+use irui_backend_web::controls::{
+    BrowserFrame, ControlState, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY,
+};
 use irui_backend_web::{diff, liveview::*, session::SessionStore};
 use irui_core::{
     core::*,
@@ -39,21 +42,26 @@ pub struct WebApp<P: Program> {
     resync: BTreeSet<String>,
     previous: Vec<NodeSnapshot>,
     viewport: (f32, f32),
+    controls: Vec<ControlState>,
 }
 impl<P: Program> WebApp<P> {
     /// Build the initial scene, with no redundant CPU framebuffer.
     pub fn new(model: P::Model, viewport: Size, max_sessions: usize) -> Self {
         let mut app = App::<P>::new(model, viewport);
         app.set_cpu_render(false);
+        app.collect_native_text_bindings();
         app.frame(&FrameInput::default());
         let previous = app.arena_snapshot();
-        Self {
+        let mut driver = Self {
             app,
             sessions: SessionStore::new(max_sessions),
             resync: BTreeSet::new(),
             previous,
             viewport: (viewport.w, viewport.h),
-        }
+            controls: Vec::new(),
+        };
+        driver.controls = driver.collect_controls();
+        driver
     }
 
     /// Read app state for diagnostics. Mutations should go through `update`.
@@ -204,18 +212,59 @@ impl<P: Program> WebApp<P> {
 
     fn publish(&mut self) {
         let next = self.app.arena_snapshot();
+        let controls = self.collect_controls();
         let patch = diff(
             &self.previous,
             &next,
             (self.app.viewport.w, self.app.viewport.h),
         );
-        if !patch.is_empty() || self.viewport != (self.app.viewport.w, self.app.viewport.h) {
+        if !patch.is_empty()
+            || controls != self.controls
+            || self.viewport != (self.app.viewport.w, self.app.viewport.h)
+        {
             for (id, _) in self.sessions.broadcast(&patch) {
                 self.resync.insert(id);
             }
         }
         self.previous = next;
+        self.controls = controls;
         self.viewport = (self.app.viewport.w, self.app.viewport.h);
+    }
+
+    fn collect_controls(&self) -> Vec<ControlState> {
+        self.app
+            .accessibility_tree()
+            .into_iter()
+            .map(|node| {
+                let mut flags = (u16::from(node.disabled) * DISABLED)
+                    | (u16::from(node.focusable) * FOCUSABLE)
+                    | (u16::from(node.checked_mixed) * MIXED);
+                let text = self
+                    .app
+                    .native_text_binding(node.id)
+                    .and_then(|(text, masked)| {
+                        if masked {
+                            flags |= PASSWORD;
+                            if text.is_empty() {
+                                flags |= PASSWORD_EMPTY;
+                            }
+                            None
+                        } else {
+                            Some(text.to_owned())
+                        }
+                    });
+                ControlState {
+                    id: node.id,
+                    role: node.role,
+                    label: node.label,
+                    flags,
+                    checked: node.checked,
+                    value: node.value,
+                    range: node.value_range,
+                    text,
+                }
+            })
+            .collect()
     }
 
     /// Drain one client's coalesced update. A slow client's budget overflow
@@ -247,13 +296,32 @@ impl<P: Program> WebApp<P> {
             )
             .with_seq(seq);
             let mut bytes = b"IRUS".to_vec();
-            bytes.extend(patch.encode());
+            bytes.extend(
+                BrowserFrame {
+                    patch,
+                    controls: self.controls.clone(),
+                }
+                .encode(),
+            );
             if bytes.len() > 4 * 1024 * 1024 {
                 return Err(WebError::Input("snapshot exceeds 4 MiB".into()));
             }
             Ok(Some(bytes))
         } else {
-            Ok(session.take_pending().map(|patch| patch.encode()))
+            let bytes = session.take_pending().map(|patch| {
+                BrowserFrame {
+                    patch,
+                    controls: self.controls.clone(),
+                }
+                .encode()
+            });
+            if bytes
+                .as_ref()
+                .is_some_and(|bytes| bytes.len() > 4 * 1024 * 1024)
+            {
+                return Err(WebError::Input("browser frame exceeds 4 MiB".into()));
+            }
+            Ok(bytes)
         }
     }
 }

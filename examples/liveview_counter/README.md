@@ -34,6 +34,14 @@ python3 -m unittest discover -s examples/liveview_counter -p test_socket.py -v
 
 The original HTTP counter remains available below.
 
+The WebSocket driver wraps arena patches in bounded IRUF v1 frames containing
+the current control semantics. Mixed checkboxes, numeric domains and disabled
+states survive projection even when their layout nodes are containers. Raw
+password values are never included: server-filled password inputs start empty,
+and typing replaces the password rather than editing snapshot bullets. Local
+password edits survive subsequent patches; clearing the model clears editors.
+The Chromium test covers these controls as well as shared input and reconnects.
+
 Run from the repository root with Rust (1.96 or newer) and Python 3:
 
 ```sh

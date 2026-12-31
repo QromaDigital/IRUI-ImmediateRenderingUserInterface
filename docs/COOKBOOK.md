@@ -2,6 +2,13 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+LiveView transports use the `IRUF` semantic envelope around the existing `IRUI`
+arena patch. `BrowserFrame` carries real control roles, checked/mixed states,
+disabled flags, numeric domains and ordinary editor values independently of
+layout kinds. Password values remain server-side: browser password editors
+start empty and replace the stored value when edited. See the WebSocket counter
+example and its Chromium regression for a complete transport integration.
+
 Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
 width or the viewport. In a computed-width pane, pass its available content
 width to `ui.rich_label_wrapped(&rich, width)`. Span colours, sizes, emphasis,

@@ -106,6 +106,7 @@ pub fn decode_resync_request(bytes: &[u8]) -> Result<ResyncRequest, DecodeError>
 #[derive(Debug, Default)]
 pub struct LiveView {
     state: BTreeMap<u64, NodeSnapshot>,
+    controls: BTreeMap<u64, crate::controls::ControlState>,
     expected_seq: Option<u64>,
 }
 
@@ -120,10 +121,32 @@ impl LiveView {
         self.expected_seq
     }
     /// Decode one wire patch and apply it; returns the change count
-    /// (removes + upserts). Decode and sequence failures leave the
+    /// (removes + upserts, plus one when the semantic snapshot changes).
+    /// Decode and sequence failures leave the
     /// state untouched.
     pub fn apply_wire(&mut self, bytes: &[u8]) -> Result<usize, LiveViewError> {
-        self.apply_patch(&Patch::decode(bytes)?)
+        if bytes.starts_with(b"IRUF") {
+            let frame = crate::controls::BrowserFrame::decode(bytes)?;
+            for control in &frame.controls {
+                let exists = frame.patch.upserts.iter().any(|node| node.id == control.id)
+                    || self.state.contains_key(&control.id)
+                        && !frame.patch.removes.contains(&control.id);
+                if !exists {
+                    return Err(crate::DecodeError::InvalidData("control node is absent").into());
+                }
+            }
+            let changes = self.apply_patch(&frame.patch)?;
+            let controls = frame
+                .controls
+                .into_iter()
+                .map(|control| (control.id, control))
+                .collect();
+            let semantics_changed = self.controls != controls;
+            self.controls = controls;
+            Ok(changes + usize::from(semantics_changed))
+        } else {
+            self.apply_patch(&Patch::decode(bytes)?)
+        }
     }
     /// Apply a decoded patch. Sequenced patches must arrive in order
     /// (first one sets the baseline); unsequenced (v1) patches always
@@ -188,6 +211,7 @@ impl LiveView {
     /// expected sequence baseline after a reconnect or gap.
     pub fn replace_snapshot(&mut self, snapshot: &[NodeSnapshot], seq: Option<u64>) {
         self.state = crate::to_state(snapshot);
+        self.controls.clear();
         self.expected_seq = seq.map(|s| s.wrapping_add(1));
     }
     /// Build a [`ResyncRequest`] describing the session's last cleanly applied sequence.
@@ -203,7 +227,7 @@ impl LiveView {
     }
     /// Project the current tree to an HTML string.
     pub fn html(&self) -> String {
-        project(&self.state)
+        project_with_controls(&self.state, &self.controls)
     }
 }
 
@@ -275,7 +299,12 @@ fn write_escaped(out: &mut String, text: &str) {
     }
 }
 
-fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
+fn write_attrs(
+    s: &mut String,
+    node: &NodeSnapshot,
+    origin: Point,
+    control: Option<&crate::controls::ControlState>,
+) {
     let r = &node.rect;
     let _ = write!(
         s,
@@ -353,6 +382,94 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
         let _ = write!(s, ";display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:{};overflow:hidden", text.max_lines);
     }
     s.push('"');
+    if let Some(control) = control {
+        use crate::controls::{role_name, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY};
+        use irui_core::tree::AccessRole;
+        let tag = semantic_tag(node, Some(control));
+        if let Some(role) = role_name(control.role) {
+            let _ = write!(s, " role=\"{role}\"");
+        }
+        s.push_str(" aria-label=\"");
+        write_escaped(s, &control.label);
+        s.push('"');
+        if control.flags & DISABLED != 0 {
+            s.push_str(" aria-disabled=\"true\"");
+            if matches!(tag, "input" | "button") {
+                s.push_str(" disabled");
+            }
+        }
+        if control.flags & FOCUSABLE != 0 && !matches!(tag, "input" | "button") {
+            let _ = write!(
+                s,
+                " tabindex=\"{}\"",
+                if control.flags & DISABLED != 0 { -1 } else { 0 }
+            );
+        }
+        if tag == "button" {
+            s.push_str(" type=\"button\"");
+        }
+        match control.role {
+            AccessRole::TextInput => {
+                let password = control.flags & PASSWORD != 0;
+                let _ = write!(
+                    s,
+                    " type=\"{}\" value=\"",
+                    if password { "password" } else { "text" }
+                );
+                if !password {
+                    write_escaped(s, control.text.as_deref().unwrap_or(""));
+                }
+                s.push('"');
+                if password {
+                    let _ = write!(
+                        s,
+                        " data-irui-password-empty=\"{}\"",
+                        control.flags & PASSWORD_EMPTY != 0
+                    );
+                }
+                return;
+            }
+            AccessRole::CheckBox | AccessRole::RadioButton | AccessRole::Switch => {
+                let _ = write!(
+                    s,
+                    " aria-checked=\"{}\"",
+                    if control.flags & MIXED != 0 {
+                        "mixed"
+                    } else if control.checked == Some(true) {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                );
+                if tag == "input" {
+                    s.push_str(" type=\"checkbox\"");
+                    if control.checked == Some(true) {
+                        s.push_str(" checked");
+                    }
+                }
+                return;
+            }
+            AccessRole::Slider => {
+                let _ = write!(
+                    s,
+                    " type=\"{}\" value=\"{}\"",
+                    if node.kind == Kind::Slider {
+                        "range"
+                    } else {
+                        "number"
+                    },
+                    control.value.unwrap_or(node.value)
+                );
+                if let Some((min, max, step)) = control.range {
+                    let _ = write!(s, " min=\"{min}\" max=\"{max}\" step=\"{step}\"");
+                } else {
+                    s.push_str(" step=\"any\"");
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     let pct = (node.value.clamp(0.0, 1.0) * 100.0) as i32;
     match node.kind {
         Kind::TextInput => {
@@ -402,6 +519,13 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
 /// are relative to each parent's arena origin. The decimal `data-irui-id`
 /// attribute carries the node's full 64-bit ID for client events.
 pub fn project(state: &BTreeMap<u64, NodeSnapshot>) -> String {
+    project_with_controls(state, &BTreeMap::new())
+}
+
+fn project_with_controls(
+    state: &BTreeMap<u64, NodeSnapshot>,
+    controls: &BTreeMap<u64, crate::controls::ControlState>,
+) -> String {
     let mut children: BTreeMap<Option<u64>, Vec<&NodeSnapshot>> = BTreeMap::new();
     for node in state.values() {
         children
@@ -415,15 +539,44 @@ pub fn project(state: &BTreeMap<u64, NodeSnapshot>) -> String {
     let mut html = String::new();
     if let Some(roots) = children.get(&None) {
         for root in roots {
-            render_node(root, &children, Point::new(0.0, 0.0), 0, &mut html);
+            render_node(
+                root,
+                &children,
+                controls,
+                Point::new(0.0, 0.0),
+                0,
+                &mut html,
+            );
         }
     }
     html
 }
 
+fn semantic_tag(
+    node: &NodeSnapshot,
+    control: Option<&crate::controls::ControlState>,
+) -> &'static str {
+    use irui_core::tree::AccessRole;
+    match control.map(|control| control.role) {
+        Some(AccessRole::Slider) => "input",
+        Some(
+            AccessRole::CheckBox
+            | AccessRole::RadioButton
+            | AccessRole::Switch
+            | AccessRole::Button
+            | AccessRole::Link
+            | AccessRole::Tab
+            | AccessRole::MenuItem
+            | AccessRole::ComboBox,
+        ) if node.kind != Kind::Checkbox => "button",
+        _ => tag_for(node.kind),
+    }
+}
+
 fn render_node(
     node: &NodeSnapshot,
     children: &BTreeMap<Option<u64>, Vec<&NodeSnapshot>>,
+    controls: &BTreeMap<u64, crate::controls::ControlState>,
     origin: Point,
     depth: usize,
     html: &mut String,
@@ -431,10 +584,11 @@ fn render_node(
     if depth > MAX_DEPTH {
         return;
     }
-    let tag = tag_for(node.kind);
+    let control = controls.get(&node.id);
+    let tag = semantic_tag(node, control);
     html.push('<');
     html.push_str(tag);
-    write_attrs(html, node, origin);
+    write_attrs(html, node, origin, control);
     html.push('>');
     if matches!(tag, "input" | "img") {
         return;
@@ -443,7 +597,7 @@ fn render_node(
     if let Some(kids) = children.get(&Some(node.id)) {
         let origin = Point::new(node.rect.x, node.rect.y);
         for kid in kids {
-            render_node(kid, children, origin, depth + 1, html);
+            render_node(kid, children, controls, origin, depth + 1, html);
         }
     }
     let _ = write!(html, "</{tag}>");

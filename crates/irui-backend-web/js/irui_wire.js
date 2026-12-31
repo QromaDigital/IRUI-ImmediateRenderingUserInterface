@@ -4,6 +4,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const NONE = (1n << 64n) - 1n;
 const LIMIT = 4096;
+const ROLES = ["button", "checkbox", "radio", "switch", "combobox", "tab", "menu", "menuitem", "dialog", "heading", "link", "list", "tree", "table", "slider", "textbox", "progressbar", null, null];
 
 class Reader {
   constructor(bytes) {
@@ -49,7 +50,33 @@ class Reader {
 
 export function decodePatch(bytes) {
   const reader = new Reader(bytes);
-  if (decoder.decode(reader.take(4)) !== "IRUI") throw new Error("Invalid patch magic");
+  const magic = decoder.decode(reader.take(4));
+  if (magic === "IRUF") {
+    if (reader.byte() !== 1) throw new Error("Unsupported browser frame version");
+    const embedded = reader.take(reader.count(4 * 1024 * 1024));
+    if (decoder.decode(embedded.subarray(0, 4)) !== "IRUI") throw new Error("Invalid embedded patch");
+    const patch = decodePatch(embedded);
+    const ids = new Set();
+    patch.controls = Array.from({ length: reader.count() }, () => {
+      const id = reader.u64().toString();
+      if (ids.has(id)) throw new Error("Duplicate control identity");
+      ids.add(id);
+      const role = ROLES[reader.tag(18)];
+      const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
+      const flags = reader.u16();
+      if (flags & ~31) throw new Error("Unknown control flags");
+      const checked = reader.optional(() => reader.tag(1) === 1);
+      const value = reader.optional(() => reader.float(8));
+      const range = reader.optional(() => [reader.float(8), reader.float(8), reader.float(8)]);
+      if (range && (range[0] > range[1] || range[2] <= 0)) throw new Error("Invalid numeric range");
+      const text = reader.optional(() => decoder.decode(reader.take(reader.count(1024 * 1024))));
+      if ((flags & 8) && text !== null) throw new Error("Password text must not be transported");
+      return { id, role, label, flags, checked, value, range, text };
+    });
+    if (reader.offset !== reader.bytes.length) throw new Error("Trailing browser frame bytes");
+    return patch;
+  }
+  if (magic !== "IRUI") throw new Error("Invalid patch magic");
   const version = reader.byte();
   if (![1, 2, 3].includes(version)) throw new Error("Unsupported patch version");
   const flags = reader.byte();
@@ -92,6 +119,11 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
   const next = snapshot ? new Map() : new Map(nodes);
   for (const id of patch.removes) next.delete(id);
   for (const node of patch.upserts) next.set(node.id, node);
+  if (patch.controls) {
+    const controls = new Map(patch.controls.map(control => [control.id, control]));
+    for (const node of next.values()) next.set(node.id, { ...node, control: controls.get(node.id) ?? null });
+    for (const id of controls.keys()) if (!next.has(id)) throw new Error("Control node is absent");
+  }
   if (next.size > LIMIT) throw new Error("Scene exceeds node budget");
   for (const node of next.values()) {
     const seen = new Set([node.id]);
@@ -130,16 +162,36 @@ export function sceneHtml(nodes) {
     if (t & 12) css.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
     if (t & 16) css.push("text-overflow:ellipsis", "overflow:hidden");
     if (s.maxLines > 1) css.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
-    const tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
+    const control = node.control;
+    const numeric = control?.role === "slider";
+    const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
+    const action = ["button", "link", "tab", "menuitem", "combobox"].includes(control?.role);
+    let tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
+    if (numeric) tag = "input";
+    else if ((checkable || action) && tag !== "input") tag = "button";
     let attrs = ` data-irui-id="${node.id}" style="${css.join(";")}"`;
-    if ([3, 4, 5].includes(node.kind)) attrs += ` aria-label="${escapeHtml(node.text || (node.kind === 5 ? "Slider" : "Text input"))}"`;
+    if (control) {
+      if (control.role && !numeric) attrs += ` role="${control.role}"`;
+      if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
+      if (control.flags & 1) attrs += ` aria-disabled="true"${tag === "button" || tag === "input" ? " disabled" : ""}`;
+      if (control.flags & 2 && !["button", "input"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
+      if (checkable) attrs += ` aria-checked="${control.flags & 4 ? "mixed" : Boolean(control.checked)}"`;
+    } else if ([3, 4, 5].includes(node.kind)) attrs += ` aria-label="${escapeHtml(node.text || (node.kind === 5 ? "Slider" : "Text input"))}"`;
+    if (tag === "button") attrs += ' type="button"';
     if (node.kind === 3) {
       // Existing snapshot contract: irui_frontends::ui::PLACEHOLDER_FG.
       const placeholder = s.foreground.slice(0, 3).join(",") === "138,138,149";
-      attrs += ` type="text" value="${placeholder ? "" : escapeHtml(node.text)}"${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
+      const password = Boolean(control?.flags & 8);
+      const value = password ? "" : control?.text ?? (placeholder ? "" : node.text);
+      attrs += ` type="${password ? "password" : "text"}" value="${escapeHtml(value)}"${password ? ` data-irui-password-empty="${Boolean(control.flags & 16)}"` : ""}${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
     }
-    if (node.kind === 4) attrs += ` type="checkbox" aria-checked="${node.checked}"${node.checked ? " checked" : ""}`;
-    if (node.kind === 5) attrs += ` type="range" min="0" max="1" step="any" value="${node.value}" aria-valuenow="${node.value}"`;
+    if (node.kind === 4) attrs += ` type="checkbox"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
+    if (numeric) {
+      const value = control.value ?? node.value;
+      attrs += ` type="${node.kind === 5 ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;
+      if (control.range) attrs += ` min="${control.range[0]}" max="${control.range[1]}" step="${control.range[2]}" aria-valuemin="${control.range[0]}" aria-valuemax="${control.range[1]}"`;
+      else attrs += ' step="any"';
+    } else if (node.kind === 5) attrs += ` type="range" min="0" max="1" step="any" value="${node.value}" aria-valuenow="${node.value}"`;
     if (node.kind === 6) attrs += ` role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="${node.value}"`;
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

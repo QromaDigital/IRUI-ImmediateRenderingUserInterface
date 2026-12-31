@@ -26,6 +26,7 @@ pub mod panels;
 mod perfetto;
 pub mod snapshot;
 pub mod table;
+pub mod test_fakes;
 pub mod ui;
 pub mod widget;
 #[cfg(feature = "winit-input")]

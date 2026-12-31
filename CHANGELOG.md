@@ -74,6 +74,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Fixed
 
+- A deeply nested view no longer overflows the stack and closes the app.
+  Containers past 100 levels are laid out flat in the 100th.
+
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`
   (`5.15.1 -> 5.15.2`), and `zvariant_utils` (`4.2.1`) in `Cargo.lock` to clear
   RUSTSEC-2026-0740 and RUSTSEC-2026-0741 in `cargo-deny`.

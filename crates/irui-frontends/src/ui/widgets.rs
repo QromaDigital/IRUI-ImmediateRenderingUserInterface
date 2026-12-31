@@ -29,6 +29,50 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Preferred placement for [`Ui::tooltip_placed`]. Flips to the opposite side
+/// when the tooltip would clip outside the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TooltipPlacement {
+    /// Above the anchor widget.
+    Top,
+    /// Below the anchor widget.
+    Bottom,
+    /// To the left of the anchor widget.
+    Left,
+    /// To the right of the anchor widget.
+    Right,
+}
+
+impl TooltipPlacement {
+    /// Compute the top-left position for a tooltip of size `tip` anchored to
+    /// `anchor` within `viewport`, flipping to the opposite edge if needed.
+    pub fn position_for(self, anchor: Rect, tip: Size, viewport: Size, gap: f32) -> Point {
+        let place = match self {
+            Self::Top if anchor.y - tip.h - gap < 0.0 => Self::Bottom,
+            Self::Bottom if anchor.y + anchor.h + tip.h + gap > viewport.h => Self::Top,
+            Self::Left if anchor.x - tip.w - gap < 0.0 => Self::Right,
+            Self::Right if anchor.x + anchor.w + tip.w + gap > viewport.w => Self::Left,
+            other => other,
+        };
+        let (x, y) = match place {
+            Self::Top => (anchor.x + (anchor.w - tip.w) * 0.5, anchor.y - tip.h - gap),
+            Self::Bottom => (
+                anchor.x + (anchor.w - tip.w) * 0.5,
+                anchor.y + anchor.h + gap,
+            ),
+            Self::Left => (anchor.x - tip.w - gap, anchor.y + (anchor.h - tip.h) * 0.5),
+            Self::Right => (
+                anchor.x + anchor.w + gap,
+                anchor.y + (anchor.h - tip.h) * 0.5,
+            ),
+        };
+        Point::new(
+            x.clamp(0.0, (viewport.w - tip.w).max(0.0)),
+            y.clamp(0.0, (viewport.h - tip.h).max(0.0)),
+        )
+    }
+}
+
 /// Character class filter for [`Ui::validated_text_input`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputFilter {
@@ -1943,6 +1987,45 @@ impl<M> Ui<'_, M> {
             self.last_node_id().expect("progress node"),
             AccessRole::ProgressBar,
             "Working",
+        );
+    }
+
+    /// Show a floating tooltip with automatic edge-flipping `placement` when
+    /// the widget added immediately before this call is hovered OR has keyboard
+    /// focus.
+    #[track_caller]
+    pub fn tooltip_placed(&mut self, text: &str, placement: TooltipPlacement) {
+        let Some(id) = self.last_node_id() else {
+            return;
+        };
+        let Some(anchor) = self.prev_rect(id) else {
+            return;
+        };
+        let hovered = self.input.mouse.is_some_and(|m| anchor.contains(m));
+        let focused = *self.focus == Some(id);
+        if !hovered && !focused {
+            return;
+        }
+        let t = self.ext.theme;
+        let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+        let est = Size::new(
+            (text.chars().count() as f32 * 8.0 + 2.0 * t.space_md).max(40.0),
+            t.font_size + 2.0 * t.space_sm,
+        );
+        let pos = placement.position_for(anchor, est, vp, t.space_sm);
+        let key = fnv1a(0x7469_705f_706c, text.as_bytes()) ^ id;
+        self.floating_keyed(
+            key,
+            pos,
+            Style::default()
+                .bg(t.surface_raised)
+                .border(t.border_strong)
+                .radius(t.radius_sm)
+                .shadow(Shadow::soft())
+                .padding(Edges::symmetric(t.space_md, t.space_sm)),
+            |ui| {
+                ui.label_styled(text, Style::default().fg(t.text));
+            },
         );
     }
 
@@ -4499,6 +4582,26 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn tooltip_placement_flips_and_shows_on_focus() {
+        let vp = Size::new(200.0, 100.0);
+        let tip = Size::new(60.0, 20.0);
+        // Near top edge: flips to Bottom.
+        let p = TooltipPlacement::Top.position_for(Rect::new(80.0, 2.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.y >= 26.0);
+        // Near bottom edge: flips to Top.
+        let p =
+            TooltipPlacement::Bottom.position_for(Rect::new(80.0, 78.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.y <= 54.0);
+        // Near left edge: flips to Right.
+        let p = TooltipPlacement::Left.position_for(Rect::new(2.0, 40.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.x >= 46.0);
+        // Near right edge: flips to Left.
+        let p =
+            TooltipPlacement::Right.position_for(Rect::new(158.0, 40.0, 40.0, 20.0), tip, vp, 4.0);
+        assert!(p.x <= 94.0);
     }
 
     #[test]

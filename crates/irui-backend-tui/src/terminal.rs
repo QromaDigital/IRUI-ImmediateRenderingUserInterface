@@ -246,25 +246,26 @@ impl<W: std::io::Write> GpuDevice for TerminalDevice<W> {
                                     break 'outer;
                                 }
                             }
-                            for (dx, ch) in [terminal_char(ch), WIDE_TAIL]
-                                .into_iter()
-                                .take(w as usize)
-                                .enumerate()
-                            {
+                            let glyph_cols = col..col + w;
+                            col += w;
+                            let clip = *clips.last().expect("base clip");
+                            // Check the full glyph before replacing either half of a wide cell pair.
+                            if !glyph_cols.clone().all(|x| {
                                 let rect = Rect::new(
-                                    f32::from(col + dx as u16) * self.cell_w,
+                                    f32::from(x) * self.cell_w,
                                     f32::from(row) * self.cell_h,
                                     self.cell_w,
                                     self.cell_h,
                                 );
-                                if clips.last().expect("base clip").intersect(rect).is_empty() {
-                                    continue;
-                                }
-                                let cell = &mut self.grid[idx(col + dx as u16, row)];
+                                !clip.intersect(rect).is_empty()
+                            }) {
+                                continue;
+                            }
+                            for (x, ch) in glyph_cols.zip([terminal_char(ch), WIDE_TAIL]) {
+                                let cell = &mut self.grid[idx(x, row)];
                                 (cell.ch, cell.fg, cell.bold, cell.italic) =
                                     (ch, (t.color.r, t.color.g, t.color.b), t.bold, t.italic);
                             }
-                            col += w;
                         }
                     }
                 }
@@ -778,6 +779,32 @@ mod tests {
         terminal.draw(&[], &[fill, text, over], &names);
         let out = String::from_utf8(terminal.out).unwrap();
         assert!(out.contains(" !") && !out.contains('世'), "{out:?}");
+    }
+
+    #[test]
+    fn partial_clip_does_not_replace_either_half_of_a_wide_glyph() {
+        let mut inr = Interner::new();
+        let old = text_item(&mut inr, "界", 0.0);
+        let overlay = text_item(&mut inr, "世A", 0.0);
+        for (x, width, expected_last) in [(0.0, 8.0, ' '), (8.0, 16.0, 'A')] {
+            let mut terminal = TerminalDevice::new(Vec::new(), 3, 1);
+            terminal.draw(
+                &[],
+                &[
+                    old.clone(),
+                    DisplayItem::PushClip {
+                        rect: Rect::new(x, 0.0, width, 16.0),
+                    },
+                    overlay.clone(),
+                    DisplayItem::PopClip,
+                ],
+                &inr,
+            );
+            assert_eq!(terminal.prev[0].ch, '界');
+            assert_eq!(terminal.prev[1].ch, WIDE_TAIL);
+            assert_eq!(terminal.prev[2].ch, expected_last);
+            assert!(!String::from_utf8_lossy(&terminal.out).contains('世'));
+        }
     }
 
     #[test]

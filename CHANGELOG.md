@@ -217,6 +217,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `expect_text`, and `expect_absent` with explicit ambiguity and missing-node
   error messages.
 
+- Complete index of all 33 examples in `examples/README.md`.
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

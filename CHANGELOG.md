@@ -261,6 +261,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - `irui-core::creative_models` (`no_std`): `KnobState`, `XyPadState`,
   `format_hex_row`, `CanvasCamera` (`zoom_at`), and `StorySpec`.
 
+- `irui-frontends::stubs`: `ClipboardStub`, `FileDialogStub` (`D17`), and
+  bounded `DiagnosticLog` ring for MCP introspection (`D21`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

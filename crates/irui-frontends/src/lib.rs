@@ -27,6 +27,7 @@ pub mod panels;
 mod perfetto;
 pub mod recorder;
 pub mod snapshot;
+pub mod stubs;
 pub mod table;
 pub mod test_fakes;
 pub mod ui;

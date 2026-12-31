@@ -514,8 +514,6 @@ macro_rules! define_winit_runner_extras {
             #[cfg(feature = "accesskit-winit")]
             adapter: Option<accesskit_winit::Adapter>,
             #[cfg(feature = "accesskit-winit")]
-            pending_click: Option<irui_core::core::NodeId>,
-            #[cfg(feature = "accesskit-winit")]
             pending_actions: std::collections::VecDeque<accesskit::ActionRequest>,
             #[cfg(feature = "ui-events-winit")]
             reducer: ui_events_winit::WindowEventReducer,
@@ -558,10 +556,6 @@ macro_rules! define_winit_runner_extras {
                             false
                         }
                         accesskit_winit::WindowEvent::ActionRequested(req) => match req.action {
-                            accesskit::Action::Click => {
-                                self.pending_click = Some(req.target_node.0);
-                                true
-                            }
                             accesskit::Action::Focus => {
                                 if let Some(a) = _app {
                                     a.set_focus_by_id(Some(req.target_node.0));
@@ -603,17 +597,26 @@ macro_rules! define_winit_runner_extras {
                 let ptr = Some(self.ui_input.take());
                 #[cfg(not(feature = "ui-events-winit"))]
                 let ptr = None;
+                let frame = input.take_frame(ptr, None);
                 #[cfg(feature = "accesskit-winit")]
-                let click = self.pending_click.take();
-                #[cfg(not(feature = "accesskit-winit"))]
-                let click = None;
-                let frame = input.take_frame(ptr, click);
-                #[cfg(feature = "accesskit-winit")]
-                let frame = $crate::ui::FrameInput {
-                    // Resolve relative actions against the tree from the previous frame.
-                    access_value: std::iter::from_fn(|| self.pending_actions.pop_front())
-                        .find_map(|req| $crate::extend::accesskit_widget_action(_app, req)),
-                    ..frame
+                let frame = {
+                    let mut frame = frame;
+                    // A prepared input (e.g. automation) may already carry an action.
+                    if frame.access_click.is_none() && frame.access_value.is_none() {
+                        while let Some(req) = self.pending_actions.pop_front() {
+                            if req.action == accesskit::Action::Click {
+                                frame.access_click = Some(req.target_node.0);
+                                break;
+                            }
+                            // Resolve relative actions against the tree from the previous frame.
+                            if let Some(value) = $crate::extend::accesskit_widget_action(_app, req)
+                            {
+                                frame.access_value = Some(value);
+                                break;
+                            }
+                        }
+                    }
+                    frame
                 };
                 frame
             }

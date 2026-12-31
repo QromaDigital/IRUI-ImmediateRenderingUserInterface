@@ -263,27 +263,28 @@ mod cpu_present_tests {
 
         struct Controls;
         impl Program for Controls {
-            type Model = f64;
+            type Model = (f64, Option<f64>);
             type Msg = ();
 
-            fn update(_: &mut f64, _: ()) -> Task<()> {
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
                 Task::none()
             }
 
-            fn view(value: &mut f64, ui: &mut Ui<'_, ()>) {
+            fn view((value, submitted): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.button("Submit") {
+                    *submitted = Some(*value);
+                }
                 ui.drag_value(value, 10.0, 100.0, 5.0, "", Style::default());
             }
         }
 
-        let mut app = App::<Controls>::new(25.0, Size::new(200.0, 120.0));
+        let mut app = App::<Controls>::new((25.0, None), Size::new(200.0, 120.0));
         app.frame(&FrameInput::default());
-        let id = app
-            .accessibility_tree()
-            .into_iter()
-            .find(|node| node.role == irui_core::tree::AccessRole::Slider)
-            .unwrap()
-            .id;
-        let event = |action, data| {
+        let nodes = app.accessibility_tree();
+        let id_for = |role| nodes.iter().find(|node| node.role == role).unwrap().id;
+        let slider = id_for(irui_core::tree::AccessRole::Slider);
+        let submit = id_for(irui_core::tree::AccessRole::Button);
+        let event = |id, action, data| {
             RunnerEvent::A11y(accesskit_winit::Event {
                 window_id: winit::window::WindowId::dummy(),
                 window_event: accesskit_winit::WindowEvent::ActionRequested(ActionRequest {
@@ -310,15 +311,29 @@ mod cpu_present_tests {
             ),
         ] {
             for (action, data) in requests {
-                assert!(extras.on_user_event(event(action, data), Some(&mut app)));
+                assert!(extras.on_user_event(event(slider, action, data), Some(&mut app)));
             }
             for expected in expected_values {
                 assert!(extras.wake_deadline(None).is_some());
                 app.frame(&extras.take_frame(&mut input, &app));
-                assert_eq!(app.model, expected);
+                assert_eq!(app.model, (expected, None));
             }
             assert!(extras.wake_deadline(None).is_none());
         }
+
+        let edit = event(
+            slider,
+            Action::SetValue,
+            Some(ActionData::NumericValue(63.0)),
+        );
+        assert!(extras.on_user_event(edit, Some(&mut app)));
+        assert!(extras.on_user_event(event(submit, Action::Click, None), Some(&mut app)));
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (65.0, None));
+        assert!(extras.wake_deadline(None).is_some());
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (65.0, Some(65.0)));
+        assert!(extras.wake_deadline(None).is_none());
     }
 
     #[test]

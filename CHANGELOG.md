@@ -122,6 +122,8 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   command/tool.
 - MCP: added optional `rect: [x, y, w, h]` cropping to `irui_screenshot` and
   added `irui_diff` for semantic accessibility-tree diffs.
+- Automation and MCP: added `resize`/`irui_resize` and `theme`/`irui_set_theme`
+  for live viewport and theme control.
 
 ### Added
 
@@ -178,6 +180,7 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   or contains path separators/control characters are now rejected with
   `ManifestError::InvalidFileName`. Resumed HTTP 206 downloads verify that
   `Content-Range` starts at the existing partial length before appending.
+
 
 
 

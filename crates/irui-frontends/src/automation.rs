@@ -729,6 +729,28 @@ fn run<P: Program>(
             };
             send_frames(app, frame, &[input, idle])
         }
+        "resize" => {
+            let dim = |k: &str| {
+                obj.get(k)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 1.0 && *v <= 8192.0)
+                    .map(|v| v as f32)
+                    .ok_or_else(|| format!("resize needs a finite {k:?} between 1 and 8192"))
+            };
+            let (w, h) = (dim("width")?, dim("height")?);
+            app.resize(irui_core::core::Size::new(w, h));
+            send_frames(app, frame, &[idle])
+        }
+        "theme" => {
+            let mode = str_arg(obj, "mode")?;
+            let theme = match mode {
+                "dark" => irui_core::theme::Theme::dark(),
+                "light" => irui_core::theme::Theme::light(),
+                other => return Err(format!("unknown theme {other:?}; expected dark or light")),
+            };
+            app.set_theme(theme);
+            send_frames(app, frame, &[idle])
+        }
         "screenshot" => {
             let (w, h, rgb) = screenshot(app);
             Ok(json!({ "width": w, "height": h, "format": "rgb8", "rgb": base64_encode(&rgb) }))
@@ -1375,9 +1397,17 @@ mod tests {
             )["ok"],
             true
         );
+        assert_eq!(
+            run(json!({"cmd": "resize", "width": 640.0, "height": 480.0}))["ok"],
+            true
+        );
+        assert_eq!(run(json!({"cmd": "theme", "mode": "light"}))["ok"], true);
+        assert!(run(json!({"cmd": "theme", "mode": "sepia"}))["error"].is_string());
         assert!(
             run(json!({"cmd": "click", "label": "Target", "button": "bogus"}))["error"].is_string()
         );
+
+        assert_eq!(app.viewport, Size::new(640.0, 480.0));
 
         assert_eq!(app.model.right, 1);
         assert_eq!(app.model.middle, 1);

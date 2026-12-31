@@ -360,6 +360,8 @@ impl Server {
             "irui_key" => "key",
             "irui_scroll" => "scroll",
             "irui_focus" => "focus",
+            "irui_resize" => "resize",
+            "irui_set_theme" => "theme",
             _ => return None,
         };
         let mut req = args.clone();
@@ -895,6 +897,13 @@ fn tools() -> Value {
              "shift": {"type": "boolean"},
              "word": {"type": "boolean"}
          }), &["key"]), false),
+        ("irui_resize", "Resize the app viewport to (width, height) logical pixels. Returns the updated tree.",
+         obj(json!({
+             "width": {"type": "number", "minimum": 1, "maximum": 8192},
+             "height": {"type": "number", "minimum": 1, "maximum": 8192}
+         }), &["width", "height"]), false),
+        ("irui_set_theme", "Switch the app theme between dark and light. Returns the updated tree.",
+         obj(json!({"mode": {"enum": ["dark", "light"]}}), &["mode"]), false),
     ];
     #[allow(unused_mut)]
     let mut list: Vec<Value> = specs

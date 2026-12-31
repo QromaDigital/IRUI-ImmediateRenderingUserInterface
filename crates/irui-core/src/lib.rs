@@ -25,6 +25,7 @@ extern crate std;
 pub mod anim;
 pub mod backend;
 pub mod core;
+pub mod error;
 pub mod executor;
 pub mod form;
 pub mod fuzzy;
@@ -59,6 +60,7 @@ pub use core::{
     Point, Rect, ShapedText, Signal, Size, Style, TextAlign, TextCache, TextEditor, TextStyle,
     TextSystem,
 };
+pub use error::IruiError;
 pub use executor::{CancelToken, Executor, FakeClock, TaskId};
 pub use keymap::{KeyBinding, ShortcutConflict, ShortcutEntry, ShortcutRegistry};
 pub use geom::{zeroize_bytes, zeroize_string, Lens};

@@ -29,6 +29,31 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// An entry in [`Ui::navigation_rail`] or [`Ui::bottom_nav`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NavItem<'a> {
+    /// Short icon or glyph text displayed above or before the label.
+    pub icon: &'a str,
+    /// Accessible destination label.
+    pub label: &'a str,
+}
+
+impl<'a> NavItem<'a> {
+    /// Create a navigation destination item.
+    pub const fn new(icon: &'a str, label: &'a str) -> Self {
+        Self { icon, label }
+    }
+}
+
+/// Corner anchor for [`Ui::fab`] (floating action button).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FabCorner {
+    /// Bottom-right corner of the viewport.
+    BottomRight,
+    /// Bottom-left corner of the viewport.
+    BottomLeft,
+}
+
 /// Visual severity level for [`Ui::toast_with_progress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastLevel {
@@ -1862,6 +1887,118 @@ impl<M> Ui<'_, M> {
             AccessRole::ProgressBar,
             "Working",
         );
+    }
+
+    /// A vertical navigation rail for top-level app destinations. Returns
+    /// `true` when the user selects a different destination.
+    #[track_caller]
+    pub fn navigation_rail(&mut self, selected: &mut usize, items: &[NavItem<'_>]) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.column(
+            Style::default()
+                .direction(Direction::Column)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface)
+                .border(t.border)
+                .width(88.0),
+            |ui| {
+                for (i, item) in items.iter().enumerate() {
+                    let active = i == *selected;
+                    let text = if item.icon.is_empty() {
+                        item.label.to_string()
+                    } else {
+                        format!("{} {}", item.icon, item.label)
+                    };
+                    let style = Style::default()
+                        .bg(if active { t.accent } else { t.surface })
+                        .fg(if active { t.on_accent } else { t.text })
+                        .radius(t.radius_md)
+                        .padding(Edges::symmetric(t.space_sm, t.space_sm));
+                    if ui.add(Button::new(text).style(style)).clicked() && !active {
+                        *selected = i;
+                        changed = true;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, item.label);
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// A horizontal bottom navigation bar for top-level app destinations.
+    /// Returns `true` when the user selects a different destination.
+    #[track_caller]
+    pub fn bottom_nav(&mut self, selected: &mut usize, items: &[NavItem<'_>]) -> bool {
+        let t = self.ext.theme;
+        let mut changed = false;
+        self.row(
+            Style::default()
+                .direction(Direction::Row)
+                .gap(t.space_sm)
+                .padding(Edges::all(t.space_sm))
+                .bg(t.surface)
+                .border(t.border)
+                .justify(Justify::SpaceBetween),
+            |ui| {
+                for (i, item) in items.iter().enumerate() {
+                    let active = i == *selected;
+                    let text = if item.icon.is_empty() {
+                        item.label.to_string()
+                    } else {
+                        format!("{} {}", item.icon, item.label)
+                    };
+                    let style = Style::default()
+                        .bg(if active { t.accent } else { t.surface })
+                        .fg(if active { t.on_accent } else { t.text })
+                        .radius(t.radius_md)
+                        .padding(Edges::symmetric(t.space_md, t.space_sm));
+                    if ui.add(Button::new(text).style(style)).clicked() && !active {
+                        *selected = i;
+                        changed = true;
+                    }
+                    if let Some(id) = ui.last_node_id() {
+                        ui.set_access(id, AccessRole::Button, item.label);
+                    }
+                }
+            },
+        );
+        changed
+    }
+
+    /// A floating action button anchored to `corner` of the viewport. Returns
+    /// `true` when clicked.
+    #[track_caller]
+    pub fn fab(&mut self, label: &str, corner: FabCorner) -> bool {
+        let t = self.ext.theme;
+        let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+        let size = 48.0;
+        let pos = match corner {
+            FabCorner::BottomRight => Point::new(
+                (vp.w - size - t.space_lg).max(0.0),
+                (vp.h - size - t.space_lg).max(0.0),
+            ),
+            FabCorner::BottomLeft => Point::new(t.space_lg, (vp.h - size - t.space_lg).max(0.0)),
+        };
+        let mut clicked = false;
+        let key = fnv1a(0x6661_6200, label.as_bytes());
+        self.floating_keyed(key, pos, Style::default(), |ui| {
+            let style = Style::default()
+                .size(size, size)
+                .bg(t.accent)
+                .fg(t.on_accent)
+                .radius(size * 0.5)
+                .shadow(Shadow::elevated())
+                .align(Align::Center)
+                .justify(Justify::Center);
+            if ui.add(Button::new(label).style(style)).clicked() {
+                clicked = true;
+            }
+        });
+        clicked
     }
 
     /// A single-action alert modal dialog with Escape dismissal.
@@ -4015,6 +4152,51 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn nav_rail_bottom_nav_and_fab_interact() {
+        struct State {
+            rail: usize,
+            bottom: usize,
+            fab_clicks: usize,
+        }
+        struct NavApp;
+        impl Program for NavApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let items = [NavItem::new("H", "Home"), NavItem::new("S", "Settings")];
+                let _ = ui.navigation_rail(&mut m.rail, &items);
+                let bottom_items = [NavItem::new("F", "Feed"), NavItem::new("P", "Profile")];
+                let _ = ui.bottom_nav(&mut m.bottom, &bottom_items);
+                if ui.fab("+", FabCorner::BottomRight) {
+                    m.fab_clicks += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<NavApp>::new(
+            State {
+                rail: 0,
+                bottom: 0,
+                fab_clicks: 0,
+            },
+            VP,
+        );
+        let settings = h.find_access(AccessRole::Button, "Settings").unwrap().rect;
+        h.click_at(center(settings));
+        assert_eq!(h.app.model.rail, 1);
+
+        let profile = h.find_access(AccessRole::Button, "Profile").unwrap().rect;
+        h.click_at(center(profile));
+        assert_eq!(h.app.model.bottom, 1);
+
+        let fab = h.find_access(AccessRole::Button, "+").unwrap().rect;
+        h.click_at(center(fab));
+        assert_eq!(h.app.model.fab_clicks, 1);
     }
 
     #[test]

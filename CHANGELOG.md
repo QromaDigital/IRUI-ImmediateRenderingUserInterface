@@ -248,6 +248,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `matching_bracket` (`W45`), `TrackSize`/`resolve_tracks` (`W48`),
   `wrap_flex_items` (`W47`), and `ThrottleGate` (`D65`).
 
+- `irui-core::table_tree` (`no_std`): `ColumnConfig`/`ColumnLayout` (frozen,
+  hidden, reorder, column virtualization), `TreeModelState`, and `GlyphRangeSet`
+  for embedded font subsetting (`W37`, `W38`, `W39`, `P42`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

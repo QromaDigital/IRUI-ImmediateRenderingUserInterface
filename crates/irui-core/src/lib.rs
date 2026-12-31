@@ -43,6 +43,7 @@ pub mod input_filter;
 pub mod key;
 pub mod keymap;
 pub mod render;
+pub mod table_tree;
 pub mod state_machine;
 pub mod rich_text;
 #[cfg(feature = "std")]
@@ -97,6 +98,7 @@ pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,
 };
+pub use table_tree::{ColumnConfig, ColumnLayout, GlyphRangeSet, TreeModelState};
 pub use state_machine::{
     DismissableLayerStack, LayerEntry, MacroEntry, OperatorRegistry, OperatorSpec, PressSource,
     PressState,

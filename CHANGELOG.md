@@ -198,6 +198,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   case-insensitive wildcard `match_glob` (`D18`), and MCP `ToolAnnotation`
   presets (`D22`).
 
+- `irui-autoupdate::policy`: `UpdateSchedule` (periodic checks, exponential
+  backoff, snooze), `UpdatePolicy` (mandatory version floor, prerelease gate,
+  bandwidth limit), and `validate_archive_entry_path` extraction-escape guard
+  (`D46`, `D47`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

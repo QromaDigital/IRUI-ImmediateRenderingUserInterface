@@ -7,11 +7,11 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 mod tests {
-    use irui_backend_os::{apple_host::AppKitHost, NativeHost};
+    use irui_backend_os::{apple_host::AppKitHost, native_app::ControlHost, NativeHost};
     use irui_core::core::{Rect, Style};
     use irui_core::tree::{Kind, NodeSnapshot};
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSButton, NSSlider, NSTextField};
+    use objc2_app_kit::{NSApplication, NSButton, NSSlider, NSTextField, NSTextView};
     use objc2_foundation::NSString;
 
     fn snap(id: u64, parent: Option<u64>, kind: Kind, text: &str, rect: Rect) -> NodeSnapshot {
@@ -78,14 +78,23 @@ mod tests {
         h.set_text_input_value(3, "initial").unwrap();
         unsafe { ed.selectText(None) };
         assert_eq!(h.focused_node(), Some(3));
-        ed.currentEditor()
+        let editor = ed
+            .currentEditor()
             .unwrap()
-            .setString(&NSString::from_str("updated"));
-        assert!(win.makeFirstResponder(None));
-        assert_eq!(
-            (h.next_text_edit(), h.next_text_edit()),
-            (Some((3, "updated".into())), None)
-        );
+            .downcast::<NSTextView>()
+            .unwrap();
+        editor.setString(&NSString::from_str("updated"));
+        editor.didChangeText();
+        assert_eq!(h.next_text_edit(), Some((3, "updated".into())));
+        // An edit the app rejects should restore the model's value.
+        h.set_text_input_value(3, "initial").unwrap();
+        assert_eq!(ed.stringValue().to_string(), "initial");
+        assert_eq!(h.next_text_edit(), None);
+
+        win.orderOut(None);
+        assert!(h.is_open());
+        win.close();
+        assert!(!h.is_open());
 
         let mut ah = AppKitHost::new("Actions", 320, 200);
         ah.upsert(&snap(
@@ -139,5 +148,54 @@ mod tests {
         );
         drop(mh);
         assert!(bar.itemWithTitle(&title).is_none());
+        drop(ah);
+        delayed_exit_returns_without_native_input();
+    }
+
+    fn delayed_exit_returns_without_native_input() {
+        use irui_core::core::Size;
+        use irui_frontends::{effect::Task, ui::Program, ui::Ui};
+        use std::sync::{atomic::AtomicBool, atomic::Ordering, Arc};
+        use std::time::Duration;
+
+        struct Demo;
+        impl Program for Demo {
+            type Model = u8;
+            type Msg = bool;
+            fn update(model: &mut u8, finished: bool) -> Task<bool> {
+                if finished {
+                    *model = 2;
+                    Task::none()
+                } else {
+                    Task::after(Duration::from_millis(30), true)
+                }
+            }
+            fn view(model: &mut u8, ui: &mut Ui<'_, bool>) {
+                if *model == 0 {
+                    *model = 1;
+                    ui.pending.push(false);
+                }
+                ui.label("Exit from an app deadline, without a native event");
+                if *model == 2 {
+                    ui.request_exit();
+                }
+            }
+        }
+        let returned = Arc::new(AtomicBool::new(false));
+        let watched = returned.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            if !watched.load(Ordering::Acquire) {
+                eprintln!("AppKit run did not return after its delayed exit request");
+                std::process::exit(1);
+            }
+        });
+        irui_backend_os::apple_host::run::<Demo>(
+            0,
+            "AppKit deadline exit regression",
+            Size::new(320.0, 200.0),
+        )
+        .unwrap();
+        returned.store(true, Ordering::Release);
     }
 }

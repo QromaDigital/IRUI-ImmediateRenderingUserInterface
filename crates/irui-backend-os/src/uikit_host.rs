@@ -22,8 +22,8 @@ use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_ui_kit::{
-    UIButton, UIButtonType, UIControlEvents, UIControlState, UILabel, UIProgressView, UISlider,
-    UISwitch, UITextField, UITextInputTraits, UIView, UIViewController, UIWindow,
+    UIButton, UIButtonType, UIControlEvents, UIControlState, UILabel, UIProgressView, UIScreen,
+    UISlider, UISwitch, UITextField, UITextInputTraits, UIView, UIViewController, UIWindow,
 };
 
 fn field_text(f: &UITextField) -> String {
@@ -49,6 +49,10 @@ impl UIKitHost {
             NSPoint::new(0.0, 0.0),
             NSSize::new(f64::from(width), f64::from(height)),
         );
+        Self::with_frame(mtm, frame)
+    }
+
+    fn with_frame(mtm: MainThreadMarker, frame: NSRect) -> Self {
         // SAFETY: main-thread designated UIWindow initializer taking CGRect.
         let window: Retained<UIWindow> =
             unsafe { msg_send![UIWindow::alloc(mtm), initWithFrame: frame] };
@@ -306,10 +310,11 @@ objc2::define_class!(
 /// bundle without a separate UIScene delegate. Existing scene-based apps can
 /// embed UIKitHost through native_app::NativeApp instead. A failure inside the
 /// UIKit launch callback or native loop is logged and exits with status 1.
+/// The standalone window uses the device screen bounds instead of the requested size.
 pub fn run<P: irui_frontends::ui::Program + 'static>(
     model: P::Model,
     title: &str,
-    size: irui_core::core::Size,
+    _size: irui_core::core::Size,
 ) -> Result<(), HostError> {
     use objc2::ClassType;
     if MainThreadMarker::new().is_none() {
@@ -327,7 +332,15 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
     }
     LAUNCH.with(|slot| {
         *slot.borrow_mut() = Some(Box::new(move || {
-            let host = UIKitHost::new(&title, size.w.max(1.0) as u32, size.h.max(1.0) as u32);
+            let mtm = MainThreadMarker::new().ok_or_else(|| {
+                HostError::Runtime("UIKit launch must run on the main thread".into())
+            })?;
+            // This runner has no scene delegate. Scene-based embedders supply their own size.
+            #[allow(deprecated)]
+            let bounds = UIScreen::mainScreen(mtm).bounds();
+            let host = UIKitHost::with_frame(mtm, bounds);
+            let size = host._window.bounds().size;
+            let size = irui_core::core::Size::new(size.width as f32, size.height as f32);
             let mut native = crate::native_app::NativeApp::<P, _>::new(
                 model,
                 &title,

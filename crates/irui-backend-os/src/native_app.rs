@@ -1,6 +1,6 @@
 //! Shared app lifecycle used by native-control event-loop hosts.
 use crate::{ControlInput, HostError, NativeHost, Projector, MAX_PENDING};
-use irui_core::core::{NodeId, Size};
+use irui_core::core::{register_wakeup_guard, NodeId, Size, WakeupGuard};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -55,6 +55,7 @@ pub trait ControlHost: NativeHost {
 /// A Program connected to a live native-control projector. Platform loops call
 /// pump after native events, signal/effect wakeups and scheduled deadlines.
 pub struct NativeApp<P: Program, H: ControlHost> {
+    _wakeup_guard: WakeupGuard,
     /// Independent application model, effects and accessibility tree.
     pub app: App<P>,
     projector: Projector<H>,
@@ -82,7 +83,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                 callback();
             }
         };
-        irui_core::core::register_wakeup(post.clone());
+        let wakeup_guard = register_wakeup_guard(post.clone());
         let mut app = App::new(model, size);
         app.set_title(title);
         app.set_cpu_render(false);
@@ -100,6 +101,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                 }
                 None => None,
             },
+            _wakeup_guard: wakeup_guard,
         };
         native.app.frame(&FrameInput::default());
         native.project()?;
@@ -346,5 +348,13 @@ mod tests {
         assert_eq!(native.app.viewport, Size::new(600.0, 300.0));
         native.host().is_open = false;
         assert!(!native.pump().unwrap());
+
+        let signal = irui_core::core::Signal::new(0);
+        let before = wakes.load(Ordering::Relaxed);
+        signal.set(1);
+        assert_eq!(wakes.load(Ordering::Relaxed), before + 1);
+        drop(native);
+        signal.set(2);
+        assert_eq!(wakes.load(Ordering::Relaxed), before + 1);
     }
 }

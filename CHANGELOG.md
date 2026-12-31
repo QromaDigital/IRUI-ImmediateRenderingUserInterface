@@ -227,6 +227,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   constant-time auth & coalescing backpressure queue (`P10`), and
   `StringDictionary` interning (`P12`).
 
+- `irui-frontends::devtools`: toggleable `InspectorState` box-model overlay
+  (`D1`), `SignalGraph` dependency DOT exporter (`D3`), and zero-dep
+  `ReloadTracker` mtime watcher (`D4`, `D5`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

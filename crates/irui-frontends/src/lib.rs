@@ -15,6 +15,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(feature = "automation")]
 pub mod automation;
+pub mod devtools;
 pub mod effect;
 pub mod extend;
 #[cfg(feature = "html")]

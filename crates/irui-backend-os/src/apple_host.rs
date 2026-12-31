@@ -18,10 +18,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSButton, NSButtonType, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem,
-    NSProgressIndicator, NSResponder, NSSecureTextField, NSSecureTextFieldCell, NSSlider,
-    NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSButtonType,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
+    NSMenu, NSMenuItem, NSProgressIndicator, NSResponder, NSSecureTextField, NSSecureTextFieldCell,
+    NSSlider, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -416,8 +416,20 @@ pub fn run<P: irui_frontends::ui::Program + 'static>(
     let mtm = MainThreadMarker::new()
         .ok_or_else(|| HostError::Runtime("AppKit requires the process main thread".into()))?;
     let application = NSApplication::sharedApplication(mtm);
+    if !application.setActivationPolicy(NSApplicationActivationPolicy::Regular) {
+        return Err(HostError::Runtime(
+            "could not set AppKit activation policy".into(),
+        ));
+    }
     application.finishLaunching();
     let host = AppKitHost::new(title, size.w.max(1.0) as u32, size.h.max(1.0) as u32);
+    if objc2::available!(macos = 14.0) {
+        application.activate();
+    } else {
+        // Older macOS versions only provide this activation method.
+        #[allow(deprecated)]
+        application.activateIgnoringOtherApps(true);
+    }
     let mut native = crate::native_app::NativeApp::<P, _>::new(
         model,
         title,

@@ -60,3 +60,37 @@ fn exact_input_frames_roundtrip_combined_actions_and_every_supported_field() {
     malformed["scroll_x"] = serde_json::json!(1e100);
     assert!(decode_frame(&malformed).is_err());
 }
+
+#[test]
+fn exact_frames_preserve_accessibility_number_bits() {
+    let values = [
+        0.009999999999999998,
+        1.0000000000000002,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        f64::MAX,
+    ];
+    let mut recorder = SessionRecorder::new();
+    for number in values {
+        recorder.record(RecordedStep::Frame {
+            input: Box::new(FrameInput {
+                access_value: Some((7, AccessValue::Number(number))),
+                ..Default::default()
+            }),
+        });
+    }
+
+    let events: Vec<serde_json::Value> = serde_json::from_str(&recorder.to_trace_json()).unwrap();
+    assert_eq!(events.len(), values.len());
+    for (event, number) in events.iter().zip(values) {
+        let input = decode_frame(&event["frame"]).unwrap();
+        let Some((7, AccessValue::Number(decoded))) = input.access_value else {
+            panic!("expected a numeric accessibility value for node 7");
+        };
+        assert_eq!(
+            decoded.to_bits(),
+            number.to_bits(),
+            "round trip for {number:e}"
+        );
+    }
+}

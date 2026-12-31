@@ -50,62 +50,44 @@ impl<M> Ui<'_, M> {
         let default_height = Style::default().font_size * 1.25;
         let line_height = |span: usize| styles[span].font_size * styles[span].text.line_height();
         let measure = |chars: &[StyledChar]| {
-            chars
-                .chunk_by(|a, b| a.1 == b.1)
-                .map(|run| {
-                    self.inline_measure(
-                        &run.iter().map(|c| c.0).collect::<String>(),
-                        styles[run[0].1].font_size,
-                    )
-                })
+            visual_runs(chars)
+                .iter()
+                .map(|(span, text)| self.inline_measure(text, styles[*span].font_size))
                 .sum::<f32>()
         };
         let mut lines = Vec::new();
         let mut line = Vec::new();
-        let mut used = 0.0;
         let mut space = &[][..];
         let mut empty_height = default_height;
-        // Keep inter-word space pending until we know the following word fits.
-        // Span boundaries affect measurement and paint, but never break a word.
+        // Keep separators pending until the next word either fits or wraps.
+        // Paragraph edges and explicit newlines instead preserve source space.
         for token in chars.chunk_by(|a, b| {
             a.0 != '\n' && b.0 != '\n' && a.0.is_whitespace() == b.0.is_whitespace()
         }) {
             if token[0].0 == '\n' {
                 empty_height = line_height(token[0].1);
+                append_wrapped(&mut lines, &mut line, space, empty_height, width, &measure);
                 lines.push((std::mem::take(&mut line), empty_height));
-                used = 0.0;
                 space = &[];
             } else if token[0].0.is_whitespace() {
                 space = token;
             } else {
-                let word_width = measure(token);
-                let gap = if line.is_empty() { 0.0 } else { measure(space) };
-                if !line.is_empty() && used + gap + word_width > width {
-                    lines.push((std::mem::take(&mut line), empty_height));
-                    used = 0.0;
-                }
-                if !line.is_empty() {
-                    line.extend_from_slice(space);
-                    used += gap;
+                let prefix = line.len();
+                line.extend_from_slice(space);
+                line.extend_from_slice(token);
+                if measure(&line) > width {
+                    line.truncate(prefix);
+                    if prefix != 0 {
+                        lines.push((std::mem::take(&mut line), empty_height));
+                    } else {
+                        append_wrapped(&mut lines, &mut line, space, empty_height, width, &measure);
+                    }
+                    append_wrapped(&mut lines, &mut line, token, empty_height, width, &measure);
                 }
                 space = &[];
-                if word_width <= width {
-                    line.extend_from_slice(token);
-                    used += word_width;
-                } else {
-                    for ch in token {
-                        let advance = self
-                            .inline_measure(ch.0.encode_utf8(&mut [0; 4]), styles[ch.1].font_size);
-                        if !line.is_empty() && used + advance > width {
-                            lines.push((std::mem::take(&mut line), empty_height));
-                            used = 0.0;
-                        }
-                        line.push(*ch);
-                        used += advance;
-                    }
-                }
             }
         }
+        append_wrapped(&mut lines, &mut line, space, empty_height, width, &measure);
         lines.push((line, empty_height));
 
         let mut clicked = None;
@@ -152,6 +134,33 @@ impl<M> Ui<'_, M> {
 }
 
 type StyledChar = (char, usize);
+
+fn append_wrapped(
+    lines: &mut Vec<(Vec<StyledChar>, f32)>,
+    line: &mut Vec<StyledChar>,
+    chars: &[StyledChar],
+    empty_height: f32,
+    width: f32,
+    measure: &impl Fn(&[StyledChar]) -> f32,
+) {
+    if chars.is_empty() {
+        return;
+    }
+    let prefix = line.len();
+    line.extend_from_slice(chars);
+    if measure(line) <= width {
+        return;
+    }
+    line.truncate(prefix);
+    for &ch in chars {
+        line.push(ch);
+        if line.len() > 1 && measure(line) > width {
+            line.pop();
+            lines.push((std::mem::take(line), empty_height));
+            line.push(ch);
+        }
+    }
+}
 
 fn visual_runs(line: &[StyledChar]) -> Vec<(usize, String)> {
     let logical: String = line.iter().map(|c| c.0).collect();
@@ -200,6 +209,34 @@ mod tests {
 
     use crate::ui::{App, FrameInput, Program};
     use irui_core::core::Size;
+
+    #[test]
+    fn preserves_explicit_whitespace_and_measures_shaped_wrap_candidates() {
+        use irui_core::core::TextSystem;
+        struct NonAdditive;
+        impl TextSystem for NonAdditive {
+            fn measure(&self, text: &str, _: f32) -> Size {
+                let n = text.chars().count();
+                Size::new((8 * n + 4 * n.saturating_sub(1)) as f32, 17.5)
+            }
+        }
+        struct Paragraph;
+        impl Program for Paragraph {
+            type Model = ();
+            type Msg = ();
+            fn update(_: &mut (), _: ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.rich_label_wrapped(&RichText::new().plain(" A \n B "), 80.0);
+                ui.rich_label_wrapped(&RichText::new().plain("abcd"), 16.0);
+            }
+        }
+        let mut app = App::<Paragraph>::new((), Size::new(150.0, 200.0));
+        app.set_text_system(std::rc::Rc::new(NonAdditive));
+        app.frame(&FrameInput::default());
+        assert_eq!(app.scene_texts(), [" A ", " B ", "a", "b", "c", "d"]);
+    }
 
     #[test]
     fn bidi_order_keeps_styles_and_spaces_with_their_spans() {

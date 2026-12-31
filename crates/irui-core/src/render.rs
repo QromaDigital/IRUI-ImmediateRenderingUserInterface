@@ -1801,6 +1801,67 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
         }
     }
 
+    fn draw_bitmap_glyph<const STRIP: bool>(
+        &mut self,
+        t: &TextItem,
+        ch: char,
+        origin: Point,
+        clip: Rect,
+        first: u32,
+    ) {
+        if t.color.a == 0 {
+            return;
+        }
+        if t.color.a == 255 || !(t.bold || t.italic) {
+            bitmap_glyph(t, ch, origin.x, origin.y, |x, y, w, h| {
+                self.fill_at::<STRIP>(Rect::new(x, y, w, h), t.color, 0.0, None, clip, first);
+            });
+            return;
+        }
+
+        // Union the rasterized cells of this glyph before blending, including
+        // rows that touch after rounding their fractional coordinates.
+        let clip = clip.intersect(Rect::new(0.0, 0.0, self.w as f32, self.h as f32));
+        let mut cells = [(0, 0, 0, 0); 35];
+        let mut count = 0;
+        bitmap_glyph(t, ch, origin.x, origin.y, |x, y, w, h| {
+            let r = Rect::new(x, y, w, h).intersect(clip);
+            if !r.is_empty() {
+                cells[count] = (
+                    r.x as i32,
+                    ceilf(r.right()) as i32,
+                    r.y as i32,
+                    ceilf(r.bottom()) as i32,
+                );
+                count += 1;
+            }
+        });
+        let cells = &mut cells[..count];
+        cells.sort_unstable_by_key(|cell| cell.0);
+        let top = cells.iter().map(|c| c.2).min().unwrap_or(0);
+        let bottom = cells.iter().map(|c| c.3).max().unwrap_or(0);
+        let stride = self.w as usize;
+        for y in top..bottom {
+            let row = strip_row::<STRIP>(y as usize, first) * stride;
+            let mut left = 0;
+            let mut right = 0;
+            for &(x0, x1, y0, y1) in cells.iter() {
+                if y < y0 || y >= y1 {
+                    continue;
+                }
+                let (x0, x1) = (x0 as usize, x1 as usize);
+                if x0 > right {
+                    Self::fill_span(&mut self.fb.as_mut()[row + left..row + right], t.color);
+                    self.pixels_written += (right - left) as u64;
+                    left = x0;
+                }
+                right = right.max(x1);
+            }
+            Self::fill_span(&mut self.fb.as_mut()[row + left..row + right], t.color);
+            self.pixels_written += (right - left) as u64;
+        }
+    }
+
     fn draw_text<const STRIP: bool>(
         &mut self,
         t: &TextItem,
@@ -1978,25 +2039,18 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                     let r = Rect::new(x, y + rh, adv * 0.8, lh - 2.0 * rh);
                     self.fill_at::<STRIP>(r, t.color, 0.0, Some(t.color), clip, first);
                 } else {
-                    bitmap_glyph(t, ch, x, y, |x, y, w, h| {
-                        self.fill_at::<STRIP>(
-                            Rect::new(x, y, w, h),
-                            t.color,
-                            0.0,
-                            None,
-                            clip,
-                            first,
-                        );
-                    });
+                    self.draw_bitmap_glyph::<STRIP>(t, ch, Point::new(x, y), clip, first);
                 }
             });
             return;
         }
 
         if t.bold || t.italic {
-            for_each_glyph_cell(t, inr, |x, y, w, h| {
-                self.fill_at::<STRIP>(Rect::new(x, y, w, h), t.color, 0.0, None, clip, first);
-            });
+            let mut x = t.origin.x;
+            for ch in visual_order(text).chars() {
+                self.draw_bitmap_glyph::<STRIP>(t, ch, Point::new(x, t.origin.y), clip, first);
+                x += char_advance(ch, t.size);
+            }
             return;
         }
 
@@ -2566,6 +2620,26 @@ mod tests {
             // The italic top row reaches x=23, far outside the 8px font size.
             assert!(damage.bounds().right() >= 24.0);
         }
+    }
+
+    #[test]
+    fn overlapping_bitmap_cells_apply_text_opacity_once() {
+        let mut inr = Interner::new();
+        let DisplayItem::Text(mut t) = ti(
+            2.25,
+            2.25,
+            inr.get_or_intern("T"),
+            70.0,
+            Color::WHITE.with_alpha(128),
+        ) else {
+            unreachable!()
+        };
+        t.bold = true;
+        let mut r = CpuRenderer::new(64, 96, Color::BLACK);
+        let full = dmg(Rect::new(0.0, 0.0, 64.0, 96.0));
+        r.render_with_sys(&[DisplayItem::Text(t)], &inr, &full, None);
+        assert_eq!((0..64).map(|x| r.pixel(x, 3).r).max(), Some(128));
+        assert_eq!(r.pixel(42, 3).r, 128);
     }
 
     #[test]

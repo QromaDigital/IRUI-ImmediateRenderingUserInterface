@@ -78,7 +78,7 @@ fn rounded_box_sdf(p: vec2<f32>, rect: vec4<f32>, radius: f32) -> f32 {
 }
 
 fn glyph_coverage(f: Vo, x: f32) -> f32 {
-    if x < 0.0 || x >= f.r.z {
+    if x < 0.0 || x > f.r.z {
         return 0.0;
     }
     if f.rk.y < 0.0 {
@@ -105,7 +105,22 @@ fn glyph_coverage(f: Vo, x: f32) -> f32 {
         }
         var coverage = glyph_coverage(f, x);
         if f.rk.x > 0.0 {
-            coverage = max(coverage, glyph_coverage(f, x - f.rk.x));
+            let lo = max(x - f.rk.x, 0.0);
+            let hi = min(x, f.r.z);
+            if lo <= hi {
+                coverage = max(glyph_coverage(f, lo), glyph_coverage(f, hi));
+                if kind > 0.0 {
+                    // Between texel centers, a filtered mask is linear or nearest.
+                    // The maximum lies at an endpoint or a center in the interval.
+                    let count = round((f.param.z - f.param.x) * f32(textureDimensions(atlas).x));
+                    let step = f.r.z / max(count, 1.0);
+                    var center = ceil(lo / step - 0.5) + 0.5;
+                    while center * step < hi && coverage < 1.0 {
+                        coverage = max(coverage, glyph_coverage(f, center * step));
+                        center += 1.0;
+                    }
+                }
+            }
         }
         return vec4<f32>(f.col.rgb, f.col.a * coverage);
     }
@@ -2026,6 +2041,48 @@ mod tests {
             decide_gpu_recovery(false, 5, FallbackPolicy::Retry),
             RecoveryDecision::Reconfigure
         );
+    }
+
+    #[cfg(feature = "shaped-text")]
+    #[test]
+    fn bold_covers_the_gap_between_narrow_glyph_samples() {
+        struct Narrow;
+        impl TextSystem for Narrow {
+            fn measure(&self, _: &str, _: f32) -> Size {
+                Size::new(3.0, 50.0)
+            }
+            fn glyph(&self, _: char, _: f32) -> Option<GlyphImage> {
+                Some(GlyphImage {
+                    width: 1,
+                    height: 5,
+                    left: 0,
+                    top: 45,
+                    advance: 3.0,
+                    alpha: vec![255; 5],
+                })
+            }
+        }
+        let Some(mut gpu) = test_offscreen(32, 32) else {
+            return;
+        };
+        gpu.set_clear_color(Color::BLACK);
+        gpu.set_dynamic_text_system(std::rc::Rc::new(Narrow));
+        let mut inr = Interner::new();
+        let t = TextItem {
+            origin: Point::new(4.0, 4.0),
+            text: inr.get_or_intern("I"),
+            size: 50.0,
+            color: Color::WHITE.with_alpha(128),
+            bold: true,
+            italic: false,
+        };
+        gpu.draw(&[], &[DisplayItem::Text(t)], &inr);
+        let rgba = gpu.read_offscreen().unwrap().2;
+        let red = |x: usize| rgba[(5 * 32 + x) * 4];
+        assert!(red(4) > 0);
+        assert_eq!(red(5), red(4));
+        assert_eq!(red(6), red(4));
+        assert_eq!(red(7), 0);
     }
 
     #[test]

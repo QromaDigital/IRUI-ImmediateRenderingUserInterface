@@ -6,6 +6,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Added
 
+- Form widgets: password fields, number inputs, a form-field wrapper with help
+  and error text, a spinner, and disabled states. A masked password cannot be
+  copied or cut.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

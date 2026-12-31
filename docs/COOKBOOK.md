@@ -96,3 +96,15 @@ let rect = h.find_access(AccessRole::Button, "Submit").unwrap().rect;
 h.click_at(Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
 h.assert_a11y_snapshot("after_submit");
 ```
+
+## QR content
+
+Enable the optional `qr` feature. Encode content once with
+`irui::qr::QrCode::encode_text(content, accessible_description)?`, store the result
+in the model, and render `ui.qr_code(&code, Style::default().size(240.0, 240.0))`.
+The encoder uses QR Model 2 with medium error correction; the widget supplies a
+four-module white quiet zone and black modules. Re-encode when content changes,
+handle capacity errors, and provide at least `code.modules().size() + 8` logical
+pixels in each dimension. Keep the description useful without repeating secrets
+encoded in the payload. `examples/qr_code.rs` writes a complete CPU frame.
+The optional qrcodegen dependency is MIT licensed; core QrBuffer stays dependency free.

@@ -49,6 +49,8 @@ path = "src/bin/irui.rs"
 required-features = ["mcp"]
 
 [features]
+# QR content encoder and widget.
+qr = ["irui-frontends/qr"]
 # A real window (`irui::run`) with crisp shaped typography, OS clipboard,
 # grapheme editing, and live platform accessibility out of the box.
 # Headless, terminal, web, and embedded users opt out with
@@ -201,3 +203,7 @@ cosmic-text = { git = "https://github.com/pop-os/cosmic-text.git", rev = "8195b1
 wayland-scanner = { path = "vendor/wayland-scanner" }
 # winit 0.30 enables the legacy title feature; the backport uses Skrifa for it.
 sctk-adwaita = { path = "vendor/sctk-adwaita" }
+
+[[example]]
+name = "qr_code"
+required-features = ["qr"]

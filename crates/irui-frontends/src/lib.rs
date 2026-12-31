@@ -26,6 +26,8 @@ pub mod kit;
 pub mod paint_flash;
 pub mod panels;
 mod perfetto;
+#[cfg(feature = "qr")]
+pub mod qr;
 pub mod recorder;
 mod rich_label;
 pub mod snapshot;

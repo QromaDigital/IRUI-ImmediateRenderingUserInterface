@@ -4,6 +4,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Optional `qr` feature encodes real content and renders reusable QR symbols
+  with quiet zones, accessible descriptions and content-based damage tracking.
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

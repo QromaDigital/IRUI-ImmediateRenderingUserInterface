@@ -1,0 +1,151 @@
+//! Encoded QR Model 2 widgets using the MIT-licensed qrcodegen encoder.
+use crate::ui::Ui;
+use irui_core::core::{fnv1a, Color, Rect, Size, Style};
+use irui_core::render::DisplayItem;
+use irui_core::schedule_models::QrBuffer;
+use irui_core::tree::{AccessInfo, AccessRole, CustomWidget};
+use std::rc::Rc;
+
+/// Error encoding content that exceeds the QR Model 2 capacity or input budget.
+#[derive(Debug)]
+pub struct QrEncodeError;
+impl std::fmt::Display for QrEncodeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("content exceeds QR capacity; shorten the text or link")
+    }
+}
+impl std::error::Error for QrEncodeError {}
+
+/// A reusable encoded symbol, including an accessible description. Encode once
+/// when content changes; cloning it into a view does not re-encode its modules.
+#[derive(Clone)]
+pub struct QrCode {
+    grid: Rc<QrBuffer>,
+    label: String,
+    hash: u64,
+}
+impl QrCode {
+    /// Encode UTF-8 content with medium error correction. Rendering includes
+    /// the required four-module quiet zone. No network or image assets are used.
+    pub fn encode_text(content: &str, label: impl Into<String>) -> Result<Self, QrEncodeError> {
+        if content.len() > 8192 {
+            return Err(QrEncodeError);
+        }
+        let symbol = qrcodegen::QrCode::encode_text(content, qrcodegen::QrCodeEcc::Medium)
+            .map_err(|_| QrEncodeError)?;
+        let mut grid = QrBuffer::new(symbol.size() as usize);
+        for y in 0..symbol.size() {
+            for x in 0..symbol.size() {
+                grid.set(x as usize, y as usize, symbol.get_module(x, y));
+            }
+        }
+        let label = label.into();
+        let hash = fnv1a(
+            fnv1a(0x5152_434f_4445, content.as_bytes()),
+            label.as_bytes(),
+        );
+        Ok(Self {
+            grid: Rc::new(grid),
+            label,
+            hash,
+        })
+    }
+    /// Encoded data modules, excluding the quiet zone supplied by the widget.
+    pub fn modules(&self) -> &QrBuffer {
+        &self.grid
+    }
+}
+impl CustomWidget for QrCode {
+    fn measure(&self, available: Size) -> Size {
+        let minimum = (self.grid.size() + 8) as f32;
+        let size = available.w.min(available.h).min(minimum * 4.0).max(minimum);
+        Size::new(size, size)
+    }
+    fn paint(&self, rect: Rect, out: &mut Vec<DisplayItem>) {
+        let count = self.grid.size() + 8;
+        let cell = (rect.w.min(rect.h) / count as f32).floor();
+        if cell < 1.0 {
+            return;
+        }
+        let side = cell * count as f32;
+        let origin_x = (rect.x + (rect.w - side) * 0.5).round();
+        let origin_y = (rect.y + (rect.h - side) * 0.5).round();
+        out.push(DisplayItem::Rect {
+            rect: Rect::new(origin_x, origin_y, side, side),
+            color: Color::WHITE,
+            radius: 0.0,
+            border: None,
+        });
+        for y in 0..self.grid.size() {
+            let mut x = 0;
+            while x < self.grid.size() {
+                if !self.grid.get(x, y) {
+                    x += 1;
+                    continue;
+                }
+                let start = x;
+                while x < self.grid.size() && self.grid.get(x, y) {
+                    x += 1;
+                }
+                out.push(DisplayItem::Rect {
+                    rect: Rect::new(
+                        origin_x + (start + 4) as f32 * cell,
+                        origin_y + (y + 4) as f32 * cell,
+                        (x - start) as f32 * cell,
+                        cell,
+                    ),
+                    color: Color::BLACK,
+                    radius: 0.0,
+                    border: None,
+                });
+            }
+        }
+    }
+    fn damage_key(&self) -> u64 {
+        self.hash
+    }
+    fn accessibility(&self) -> Option<AccessInfo> {
+        Some(AccessInfo {
+            role: AccessRole::Generic,
+            label: self.label.clone(),
+        })
+    }
+}
+impl<M> Ui<'_, M> {
+    /// Draw encoded content with an integer-pixel module grid and quiet zone.
+    /// Give it a square size at least `modules().size() + 8` logical pixels.
+    #[track_caller]
+    pub fn qr_code(&mut self, code: &QrCode, style: Style) {
+        self.custom(Box::new(code.clone()), style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn encoded_content_draws_quiet_zone_and_changes_damage_identity() {
+        let code = QrCode::encode_text("IRUI offline QR", "Scan IRUI link").unwrap();
+        assert!(code.modules().size() >= 21);
+        assert!(code.modules().get(0, 0));
+        assert!(!code.modules().get(1, 1));
+        assert!(code.modules().get(3, 3));
+        let mut items = Vec::new();
+        let side = ((code.modules().size() + 8) * 3) as f32;
+        code.paint(Rect::new(0.0, 0.0, side, side), &mut items);
+        assert!(items.len() > 10);
+        assert_eq!(items[0].bounds(), Rect::new(0.0, 0.0, side, side));
+        for item in &items[1..] {
+            let bounds = item.bounds();
+            assert!(bounds.x >= 12.0 && bounds.y >= 12.0);
+            assert!(bounds.right() <= side - 12.0 && bounds.bottom() <= side - 12.0);
+        }
+        assert_ne!(
+            code.damage_key(),
+            QrCode::encode_text("changed", "Scan IRUI link")
+                .unwrap()
+                .damage_key()
+        );
+        assert!(QrCode::encode_text(&"x".repeat(8193), "too long").is_err());
+    }
+}

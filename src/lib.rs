@@ -105,6 +105,7 @@ const OPTIONAL_FEATURES: &[(&str, bool)] = &[
     ("uikit", cfg!(feature = "uikit")),
     ("html", cfg!(feature = "html")),
     ("web", cfg!(feature = "web")),
+    ("qr", cfg!(feature = "qr")),
     ("baremetal", cfg!(feature = "baremetal")),
     ("persist", cfg!(feature = "persist")),
     ("autoupdate", cfg!(feature = "autoupdate")),
@@ -296,3 +297,7 @@ pub use irui_frontends::widget::{
 pub use irui_layout::rope_editor::RopeEditor;
 #[cfg(feature = "shaped-text")]
 pub use irui_layout::shaping::CosmicTextSystem;
+
+/// QR content encoding and scan-ready rendering (optional feature `qr`).
+#[cfg(feature = "qr")]
+pub use irui_frontends::qr;

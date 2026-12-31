@@ -283,6 +283,44 @@ impl Image {
         })
     }
 
+    /// Detailed pixel difference statistics between `self` and `other`, or
+    /// `None` when the sizes differ.
+    pub fn pixel_diff(&self, other: &Image, channel: u8) -> Option<PixelDiff> {
+        if (self.width, self.height) != (other.width, other.height) {
+            return None;
+        }
+        let total_pixels = (self.width as usize).saturating_mul(self.height as usize);
+        let mut changed_pixels = 0usize;
+        let mut max_delta = 0u8;
+        let mut sum_delta = 0u64;
+        for (a, b) in self.pixel_pairs(other) {
+            let dr = a[0].abs_diff(b[0]);
+            let dg = a[1].abs_diff(b[1]);
+            let db = a[2].abs_diff(b[2]);
+            let da = a[3].abs_diff(b[3]);
+            let px_max = dr.max(dg).max(db).max(da);
+            if px_max > max_delta {
+                max_delta = px_max;
+            }
+            sum_delta += dr as u64 + dg as u64 + db as u64 + da as u64;
+            if px_max > channel {
+                changed_pixels += 1;
+            }
+        }
+        let denom = (total_pixels as f64) * 4.0;
+        let mean_delta = if denom > 0.0 {
+            sum_delta as f64 / denom
+        } else {
+            0.0
+        };
+        Some(PixelDiff {
+            total_pixels,
+            changed_pixels,
+            max_delta,
+            mean_delta,
+        })
+    }
+
     /// A diff image: changed pixels red, unchanged ones dimmed.
     pub fn diff_image(&self, other: &Image, channel: u8) -> Image {
         let mut rgba = Vec::with_capacity(self.rgba.len());
@@ -299,6 +337,73 @@ impl Image {
             rgba,
         }
     }
+}
+
+/// Summary of differences between two same-sized [`Image`]s.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PixelDiff {
+    /// Total number of pixels compared (`width * height`).
+    pub total_pixels: usize,
+    /// Number of pixels exceeding the per-channel threshold.
+    pub changed_pixels: usize,
+    /// Largest single-channel absolute difference across the image (`0..=255`).
+    pub max_delta: u8,
+    /// Mean absolute difference per RGBA channel (`0.0..=255.0`).
+    pub mean_delta: f64,
+}
+
+impl PixelDiff {
+    /// Fraction of pixels that exceeded the threshold (`0.0..=1.0`).
+    pub fn changed_ratio(&self) -> f64 {
+        if self.total_pixels == 0 {
+            0.0
+        } else {
+            self.changed_pixels as f64 / self.total_pixels as f64
+        }
+    }
+
+    /// True when no more than `allowed_pixels` exceeded the channel threshold
+    /// passed to [`Image::pixel_diff`].
+    pub fn within_pixels(&self, allowed_pixels: usize) -> bool {
+        self.changed_pixels <= allowed_pixels
+    }
+}
+
+/// Return snapshot files (`.snap` / `.png`, ignoring `.new` / `.diff.png`) in
+/// `dir` whose stem is not in `expected_names`.
+pub fn list_obsolete_snapshots(
+    dir: &Path,
+    expected_names: &[&str],
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut obsolete = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.ends_with(".diff.png")
+            || fname.ends_with(".new.png")
+            || fname.ends_with(".snap.new")
+        {
+            continue;
+        }
+        let stem = if let Some(s) = fname.strip_suffix(".snap") {
+            s
+        } else if let Some(s) = fname.strip_suffix(".png") {
+            s
+        } else {
+            continue;
+        };
+        if !expected_names.contains(&stem) {
+            obsolete.push(path);
+        }
+    }
+    obsolete.sort();
+    Ok(obsolete)
 }
 
 /// Compare `actual` with the pixel snapshot `name` (`<name>.png`).
@@ -877,5 +982,33 @@ mod tests {
     #[should_panic(expected = "snapshot name")]
     fn bad_names_rejected() {
         assert_snapshot("../escape", "x");
+    }
+
+    #[test]
+    fn pixel_diff_and_obsolete_detection() {
+        let a = Image::from_argb(2, 1, &[0xff00_0000, 0xffff_ffff]);
+        let b = Image::from_argb(2, 1, &[0xff00_0010, 0xffff_ffff]);
+        let d = a.pixel_diff(&b, 4).unwrap();
+        assert_eq!(d.total_pixels, 2);
+        assert_eq!(d.changed_pixels, 1);
+        assert_eq!(d.max_delta, 16);
+        assert!((d.changed_ratio() - 0.5).abs() < 1e-9);
+        assert_eq!(a.diff_count(&b, 4), Some(d.changed_pixels));
+        assert!(d.within_pixels(1));
+        assert!(!d.within_pixels(0));
+
+        let dir = std::env::temp_dir().join(format!("irui-snap-obsolete-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("keep.snap"), "ok").unwrap();
+        std::fs::write(dir.join("old.png"), "x").unwrap();
+        std::fs::write(dir.join("old.diff.png"), "x").unwrap();
+        let obs = list_obsolete_snapshots(&dir, &["keep"]).unwrap();
+        assert_eq!(obs, vec![dir.join("old.png")]);
+        let error = list_obsolete_snapshots(&dir.join("missing"), &[]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        for name in ["keep.snap", "old.png", "old.diff.png"] {
+            std::fs::remove_file(dir.join(name)).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
     }
 }

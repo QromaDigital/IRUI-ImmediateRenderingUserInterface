@@ -154,7 +154,7 @@ pub fn decode_frame(value: &serde_json::Value) -> Result<FrameInput, String> {
         } else {
             let text = object[key]
                 .as_str()
-                .filter(|text| text.len() <= 1024 * 1024)
+                .filter(|text| text.len() <= MAX_FRAME_STRING_BYTES)
                 .ok_or_else(|| format!("invalid or oversized {key}"))?;
             Ok(Some(text.into()))
         }
@@ -275,7 +275,7 @@ pub fn decode_frame(value: &serde_json::Value) -> Result<FrameInput, String> {
         let value = if let Some(text) = access.get("text") {
             AccessValue::Text(
                 text.as_str()
-                    .filter(|text| text.len() <= 1024 * 1024)
+                    .filter(|text| text.len() <= MAX_FRAME_STRING_BYTES)
                     .ok_or("invalid accessible text")?
                     .into(),
             )

@@ -48,6 +48,20 @@ fn inspector_consumes_selection_clicks_and_recording_is_opt_in() {
     assert_eq!(app.model, 0);
     assert_eq!(app.devtools().unwrap().inspector.selected, Some(button.id));
     assert!(app.devtools().unwrap().recorder.is_empty());
+    app.frame(&FrameInput {
+        mouse: Some(Point::new(button.rect.x + 4.0, button.rect.y + 4.0)),
+        click_edge: true,
+        mouse_down: true,
+        click_count: 2,
+        text: "typed while inspecting".into(),
+        ..Default::default()
+    });
+    let steps = app.devtools().unwrap().recorder.steps();
+    assert_eq!(steps.len(), 1);
+    let frame = steps[0].native_input().unwrap();
+    assert_eq!(frame.text, "typed while inspecting");
+    assert!(!frame.click_edge && !frame.mouse_down);
+    assert_eq!(frame.click_count, 0);
     assert!(app.devtools().unwrap().overlay.history.len() >= 2);
     app.disable_devtools();
     app.frame(&FrameInput::default());
@@ -357,6 +371,87 @@ fn recording_preserves_function_keys_released_clicks_and_combined_frames() {
     assert!(frames[1].click_edge && !frames[1].mouse_down);
     assert_eq!(frames[2].access_click, Some(id));
     assert_eq!(frames[2].text, "mixed");
+}
+
+#[cfg(feature = "automation")]
+fn decoded_recording(app: &App<Demo>) -> Vec<FrameInput> {
+    let trace = app.devtools().unwrap().recorder.to_trace_json();
+    let events: Vec<serde_json::Value> = serde_json::from_str(&trace).unwrap();
+    events
+        .iter()
+        .map(|event| irui_frontends::recorder::decode_frame(&event["frame"]).unwrap())
+        .collect()
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn recording_round_trips_single_actions_without_a_pointer() {
+    let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
+    app.enable_devtools().is_recording = true;
+    let frames = [
+        FrameInput {
+            text: "typed".into(),
+            ..Default::default()
+        },
+        FrameInput {
+            key: Some(KeyAction::Left),
+            ..Default::default()
+        },
+        FrameInput {
+            ime_commit: Some("確定".into()),
+            ..Default::default()
+        },
+    ];
+    for frame in &frames {
+        app.frame(frame);
+    }
+    assert_eq!(decoded_recording(&app), frames);
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn recording_round_trips_pointer_and_ime_clearing_frames() {
+    let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
+    app.enable_devtools().is_recording = true;
+    let frames = [
+        FrameInput {
+            mouse: Some(Point::new(5.0, 6.0)),
+            ..Default::default()
+        },
+        FrameInput::default(),
+        FrameInput {
+            ime_composition: Some("編".into()),
+            ime_cursor: Some(3),
+            ..Default::default()
+        },
+        FrameInput::default(),
+    ];
+    for frame in &frames {
+        app.frame(frame);
+    }
+    app.frame(&FrameInput::default());
+    assert_eq!(decoded_recording(&app), frames);
+}
+
+#[cfg(feature = "automation")]
+#[test]
+fn recording_rejects_strings_above_the_decoder_limit() {
+    let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
+    app.enable_devtools().is_recording = true;
+    let boundary = "é".repeat(512 * 1024);
+    let frame = FrameInput {
+        paste: Some(boundary.clone()),
+        ..Default::default()
+    };
+    app.frame(&frame);
+    app.frame(&FrameInput {
+        paste: Some(boundary + "a"),
+        ..Default::default()
+    });
+    assert_eq!(decoded_recording(&app), [frame]);
+    let errors = &app.devtools().unwrap().errors;
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("oversized"));
 }
 
 #[test]

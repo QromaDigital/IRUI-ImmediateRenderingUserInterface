@@ -4686,7 +4686,13 @@ impl<P: Program> App<P> {
             }
             tools.record_input(
                 inspected_input.as_ref().unwrap_or(input),
-                inspected_input.is_some(),
+                inspected_input.is_some()
+                    && (input.click_edge
+                        || input.mouse_down
+                        || input.right_click
+                        || input.middle_click
+                        || input.access_click.is_some()
+                        || input.access_value.is_some()),
             );
             self.inner.devtools = Some(tools);
         }

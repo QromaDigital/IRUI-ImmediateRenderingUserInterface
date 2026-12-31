@@ -14,6 +14,8 @@ mod frame;
 pub use frame::decode_frame;
 use frame::{rust_frame, write_frame_json};
 
+pub(crate) const MAX_FRAME_STRING_BYTES: usize = 1024 * 1024;
+
 /// One recorded user or automation step.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordedStep {
@@ -245,6 +247,9 @@ impl SessionRecorder {
         for step in &self.steps {
             match step {
                 RecordedStep::Frame { input } => {
+                    if let Some(mouse) = input.mouse {
+                        pointer = (fin(mouse.x), fin(mouse.y));
+                    }
                     let _ = writeln!(out, "    harness.frame(&{});", rust_frame(input));
                 }
                 RecordedStep::AccessClick { id } => {
@@ -375,7 +380,13 @@ fn write_json_escaped(out: &mut String, s: &str) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{85}' => {
+            // Keep JSON safe inside YAML scalars as well, including line separators.
+            c @ ('\u{0}'..='\u{1f}'
+            | '\u{7f}'..='\u{9f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{fffe}'
+            | '\u{ffff}') => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -403,6 +414,38 @@ mod tests {
         let rust = rec.to_rust_test("flow");
         assert!(rust.contains("harness.scroll(irui::Point::new(100.0, 100.0), 0.0, 20.0);"));
         assert!(rust.contains("harness.backspace();"));
+    }
+
+    #[test]
+    fn rust_scroll_uses_the_latest_exact_frame_position() {
+        let mut rec = SessionRecorder::new();
+        rec.record(RecordedStep::Frame {
+            input: Box::new(FrameInput {
+                mouse: Some(irui_core::core::Point::new(40.0, 50.0)),
+                ..Default::default()
+            }),
+        });
+        rec.record(RecordedStep::Frame {
+            input: Box::default(),
+        });
+        rec.record(RecordedStep::Scroll { dx: 0.0, dy: 12.0 });
+        assert!(rec
+            .to_rust_test("flow")
+            .contains("harness.scroll(irui::Point::new(40.0, 50.0), 0.0, 12.0);"));
+    }
+
+    #[test]
+    fn yaml_exact_frame_escapes_controls_and_quotes() {
+        let mut rec = SessionRecorder::new();
+        rec.record(RecordedStep::Frame {
+            input: Box::new(FrameInput {
+                paste: Some("a'b\u{7f}\u{9f}\u{2028}\u{ffff}".into()),
+                ..Default::default()
+            }),
+        });
+        assert!(rec
+            .to_yaml_flow()
+            .contains(r#""paste":"a''b\u007f\u009f\u2028\uffff""#));
     }
 
     #[test]

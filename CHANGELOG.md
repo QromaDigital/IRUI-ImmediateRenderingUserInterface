@@ -35,6 +35,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   using the automation port. `AccessNode` has two new fields, `checked` and
   `value`, so code that builds one by hand needs them.
 
+### Changed
+
+- `irui-core`: `TextCache` and `LayoutCache` now use two-generation bounded
+  eviction instead of clearing every cached entry on overflow, keeping hot
+  strings and subtrees warm when a ticking label or clock fills the cache.
+
 ### Added
 
 - `date_picker` with a `Date` type, and `color_picker`.

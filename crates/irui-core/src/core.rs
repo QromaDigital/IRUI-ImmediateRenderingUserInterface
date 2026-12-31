@@ -965,6 +965,70 @@ impl TextSystem for DefaultTextSystem {
 /// Soft cap on dynamic `TextCache` maps so long-running apps with ticking
 /// clocks or live logs never grow memory without bound.
 const MAX_TEXT_CACHE_ENTRIES: usize = 65_536;
+const MAX_WRAPPED_CACHE_ENTRIES: usize = 4096;
+
+/// Two-generation bounded cache: hits in `cur` are a single lookup with zero
+/// bookkeeping; when `cur` fills, it rotates into `prev` so hot entries survive
+/// and promote back without wiping the whole cache.
+pub(crate) struct BoundedCache<K, V> {
+    cur: FastMap<K, V>,
+    prev: FastMap<K, V>,
+    gen_cap: usize,
+}
+
+impl<K: Eq + Ord + core::hash::Hash + Copy, V> BoundedCache<K, V> {
+    pub(crate) fn new(max_entries: usize) -> Self {
+        Self {
+            cur: FastMap::default(),
+            prev: FastMap::default(),
+            gen_cap: (max_entries / 2).max(1),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        if self.cur.contains_key(key) {
+            return self.cur.get(key);
+        }
+        if let Some(val) = self.prev.remove(key) {
+            self.rotate_if_full();
+            self.cur.insert(*key, val);
+            return self.cur.get(key);
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        if !self.cur.contains_key(&key) {
+            self.rotate_if_full();
+        }
+        self.cur.insert(key, value);
+    }
+
+    #[inline]
+    fn rotate_if_full(&mut self) {
+        if self.cur.len() >= self.gen_cap {
+            self.prev = core::mem::take(&mut self.cur);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.cur.len() + self.prev.len()
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.cur.is_empty() && self.prev.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.cur.clear();
+        self.prev.clear();
+    }
+}
 
 #[derive(Default)]
 struct EditorMetrics {
@@ -977,9 +1041,9 @@ struct EditorMetrics {
 /// repeated frames measure text in O(1) regardless of string length growth.
 pub struct TextCache {
     editor: RefCell<EditorMetrics>,
-    map: FastMap<(InternId, u32, u32), Rc<ShapedText>>,
-    sizes: FastMap<(InternId, u32, u32), Size>,
-    wrapped: FastMap<(InternId, u32, u32), Vec<InternId>>,
+    map: BoundedCache<(InternId, u32, u32), Rc<ShapedText>>,
+    sizes: BoundedCache<(InternId, u32, u32), Size>,
+    wrapped: BoundedCache<(InternId, u32, u32), Vec<InternId>>,
     ellipsized: FastMap<(InternId, u32, u32), InternId>,
     /// Direct-indexed fast table for the primary font size (unwrapped).
     fast_fs: u32,
@@ -995,9 +1059,9 @@ impl Default for TextCache {
     fn default() -> Self {
         Self {
             editor: RefCell::default(),
-            map: FastMap::default(),
-            sizes: FastMap::default(),
-            wrapped: FastMap::default(),
+            map: BoundedCache::new(MAX_TEXT_CACHE_ENTRIES),
+            sizes: BoundedCache::new(MAX_TEXT_CACHE_ENTRIES),
+            wrapped: BoundedCache::new(MAX_WRAPPED_CACHE_ENTRIES),
             ellipsized: FastMap::default(),
             fast_fs: 14.0f32.to_bits(),
             fast_sizes: Vec::new(),
@@ -1089,19 +1153,19 @@ impl TextCache {
         max_w: f32,
     ) -> &[InternId] {
         let key = (text, fs.to_bits(), max_w.to_bits());
-        if !self.wrapped.contains_key(&key) {
+        if self.wrapped.get(&key).is_none() {
             let lines = wrap_lines(inr.resolve(text), max_w, |s| self.measure_any(s, fs));
             let ids: Vec<InternId> = if lines.len() <= 1 {
                 vec![text]
             } else {
                 lines.iter().map(|line| inr.get_or_intern(line)).collect()
             };
-            if self.wrapped.len() >= 4096 {
-                self.wrapped.clear();
-            }
             self.wrapped.insert(key, ids);
         }
-        &self.wrapped[&key]
+        self.wrapped
+            .get(&key)
+            .expect("wrapped entry was just ensured")
+            .as_slice()
     }
     /// The first line of `text` cut to fit `max_w`, ending in up to three dots;
     /// `text` itself when it already fits.
@@ -1156,9 +1220,6 @@ impl TextCache {
         }
         self.misses += 1;
         let sz = f(self.active_system());
-        if self.sizes.len() >= MAX_TEXT_CACHE_ENTRIES {
-            self.sizes.clear();
-        }
         self.sizes.insert(key, sz);
         sz
     }
@@ -1211,13 +1272,7 @@ impl TextCache {
             }
             self.fast_sizes[idx] = sh.size;
         } else {
-            if self.sizes.len() >= MAX_TEXT_CACHE_ENTRIES {
-                self.sizes.clear();
-            }
             self.sizes.insert(key, sh.size);
-        }
-        if self.map.len() >= MAX_TEXT_CACHE_ENTRIES {
-            self.map.clear();
         }
         self.map.insert(key, Rc::clone(&sh));
         sh
@@ -1994,6 +2049,22 @@ mod tests {
         let id = table.intern(bad());
         assert_eq!(table.intern(bad()), id);
         assert_eq!(table.len(), 2);
+    }
+
+    #[test]
+    fn bounded_cache_rotates_and_promotes_hot_entries() {
+        let mut cache = BoundedCache::new(4);
+        cache.insert(1u32, "one");
+        cache.insert(2u32, "two");
+        // Inserting a third key rotates {1, 2} into `prev` instead of clearing all.
+        cache.insert(3u32, "three");
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.get(&1), Some(&"one"));
+        // Filling `cur` again discards only the untouched entry (2); hot entry 1 survives.
+        cache.insert(4u32, "four");
+        assert_eq!(cache.get(&2), None);
+        assert_eq!(cache.get(&1), Some(&"one"));
+        assert_eq!(cache.get(&4), Some(&"four"));
     }
 
     #[test]

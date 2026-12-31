@@ -285,6 +285,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Interactive `irui` CLI parity subcommands (`D9`): `click`, `focus`, `hover`,
   `scroll`, `type`, `paste`, and `key` with `--attach <addr>`.
 
+- `irui-core::schedule_models` (`no_std`): `GanttTask`, `CalendarWeek` /
+  `CalendarEvent`, and `QrBuffer`.
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

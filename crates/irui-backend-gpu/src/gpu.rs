@@ -150,6 +150,16 @@ enum DrawCmd {
 struct GpuImage {
     source: ImageData,
     bind_group: Option<BindGroup>,
+    origin: ImageOrigin,
+}
+
+enum ImageOrigin {
+    Registered,
+    /// The store supplies the active texture and may temporarily hide a
+    /// manually registered image at the same key.
+    Store {
+        registered: Option<ImageData>,
+    },
 }
 
 /// One instanced quad (Glacex-style): a shared unit-quad vertex buffer plus
@@ -1151,23 +1161,51 @@ impl WgpuRenderer {
     /// Upload an RGBA8 image under `path` so `DisplayItem::Image` renders its
     /// pixels on the GPU.
     pub fn register_image(&mut self, path: &str, image: &ImageData) {
-        self.upload_image_key(image_key(path), image);
+        self.upload_image_key(image_key(path), image, ImageOrigin::Registered);
     }
 
-    /// Upload new or replaced images from an [`ImageStore`] to GPU textures.
+    /// Upload new or replaced images from an [`ImageStore`] to GPU textures,
+    /// and free the textures of images it no longer holds. Images given to
+    /// [`register_image`](Self::register_image) stay.
     pub fn sync_images(&mut self, images: &ImageStore) {
-        for (&key, img) in images {
-            let up_to_date = self
-                .image_textures
-                .get(&key)
-                .is_some_and(|g| g.source.shares_pixels(img));
-            if !up_to_date {
-                self.upload_image_key(key, img);
+        let mut restore = Vec::new();
+        self.image_textures.retain(|&key, image| {
+            if let ImageOrigin::Store { registered } = &mut image.origin {
+                if !images.contains_key(&key) {
+                    if let Some(source) = registered.take() {
+                        restore.push((key, source));
+                    }
+                    return false;
+                }
             }
+            true
+        });
+        for (key, img) in restore {
+            self.upload_image_key(key, &img, ImageOrigin::Registered);
+        }
+        for (&key, img) in images {
+            if let Some(texture) = self.image_textures.get_mut(&key) {
+                if texture.source.shares_pixels(img) {
+                    if matches!(texture.origin, ImageOrigin::Registered) {
+                        texture.origin = ImageOrigin::Store {
+                            registered: Some(texture.source.clone()),
+                        };
+                    }
+                    continue;
+                }
+            }
+            let registered =
+                self.image_textures
+                    .remove(&key)
+                    .and_then(|texture| match texture.origin {
+                        ImageOrigin::Registered => Some(texture.source),
+                        ImageOrigin::Store { registered } => registered,
+                    });
+            self.upload_image_key(key, img, ImageOrigin::Store { registered });
         }
     }
 
-    fn upload_image_key(&mut self, key: u64, img: &ImageData) {
+    fn upload_image_key(&mut self, key: u64, img: &ImageData, origin: ImageOrigin) {
         let (width, height) = (img.width(), img.height());
         let limit = self.device.limits().max_texture_dimension_2d;
         if width > limit || height > limit {
@@ -1177,6 +1215,7 @@ impl WgpuRenderer {
                 GpuImage {
                     source: img.clone(),
                     bind_group: None,
+                    origin,
                 },
             );
             return;
@@ -1224,6 +1263,7 @@ impl WgpuRenderer {
             GpuImage {
                 source: img.clone(),
                 bind_group: Some(bind_group),
+                origin,
             },
         );
     }
@@ -1757,6 +1797,43 @@ mod tests {
         };
         assert_eq!(span(-50.0), (40..60).collect::<Vec<_>>());
         assert_eq!(span(50.0), (140..160).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn textures_of_removed_images_are_freed() {
+        let Some(mut gpu) = test_offscreen(8, 8) else {
+            return;
+        };
+        let img = ImageData::new(1, 1, vec![255; 4]).unwrap();
+        gpu.register_image("mine.png", &img);
+        let mut store = ImageStore::default();
+        store.insert(image_key("app.png"), img);
+        gpu.sync_images(&store);
+        assert_eq!(gpu.image_textures.len(), 2);
+        store.clear();
+        gpu.sync_images(&store);
+        assert_eq!(gpu.image_textures.len(), 1);
+        assert!(gpu.image_textures.contains_key(&image_key("mine.png")));
+    }
+
+    #[test]
+    fn removing_store_images_restores_manual_registrations_at_the_same_key() {
+        let Some(mut gpu) = test_offscreen(8, 8) else {
+            return;
+        };
+        let original = ImageData::new(1, 1, vec![255, 0, 0, 255]).unwrap();
+        let replacement = ImageData::new(1, 1, vec![0, 255, 0, 255]).unwrap();
+        let key = image_key("shared.png");
+        let mut store = ImageStore::default();
+        gpu.register_image("shared.png", &original);
+        store.insert(key, original.clone());
+        gpu.sync_images(&store);
+        store.insert(key, replacement.clone());
+        gpu.sync_images(&store);
+        assert!(gpu.image_textures[&key].source.shares_pixels(&replacement));
+        store.clear();
+        gpu.sync_images(&store);
+        assert!(gpu.image_textures[&key].source.shares_pixels(&original));
     }
 
     #[test]

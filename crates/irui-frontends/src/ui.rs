@@ -3472,6 +3472,16 @@ impl<P: Program> App<P> {
         self.inner.invalidate_layout();
     }
 
+    /// Forget the image registered under `path`, freeing its pixels here and
+    /// its texture on a GPU backend. Returns whether there was one.
+    pub fn remove_image(&mut self, path: &str) -> bool {
+        let removed = self.inner.images.remove(&image_key(path)).is_some();
+        if removed {
+            self.inner.invalidate_layout();
+        }
+        removed
+    }
+
     /// Registered RGBA8 images keyed by [`image_key`].
     pub fn images(&self) -> &ImageStore {
         &self.inner.images

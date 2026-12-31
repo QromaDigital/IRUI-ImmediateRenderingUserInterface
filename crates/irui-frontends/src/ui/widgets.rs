@@ -29,6 +29,17 @@ pub struct ScrollAreaState {
     pub viewport_size: Size,
 }
 
+/// Edge from which [`Ui::drawer`] slides into the viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SheetEdge {
+    /// Side sheet anchored to the left edge.
+    Left,
+    /// Side sheet anchored to the right edge.
+    Right,
+    /// Bottom sheet anchored to the bottom edge.
+    Bottom,
+}
+
 /// An entry in [`Ui::navigation_rail`] or [`Ui::bottom_nav`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NavItem<'a> {
@@ -1887,6 +1898,114 @@ impl<M> Ui<'_, M> {
             AccessRole::ProgressBar,
             "Working",
         );
+    }
+
+    /// A drawer / side sheet / bottom sheet anchored to `edge` over a dimmed
+    /// scrim. Renders while `*open` is true; pressing Escape or clicking its
+    /// close button sets `*open = false` and returns `true`.
+    #[track_caller]
+    pub fn drawer(
+        &mut self,
+        open: &mut bool,
+        edge: SheetEdge,
+        title: &str,
+        size: f32,
+        f: impl FnOnce(&mut Self),
+    ) -> bool {
+        if !*open {
+            return false;
+        }
+        let t = self.ext.theme;
+        let vp = self.viewport.unwrap_or(Size::new(800.0, 600.0));
+        let mut closed = self.input.key == Some(KeyAction::Escape);
+        let (justify, align, sheet_style) = match edge {
+            SheetEdge::Left => (
+                Justify::Start,
+                Align::Stretch,
+                Style::default()
+                    .width(size.max(0.0).min(vp.w))
+                    .height(vp.h)
+                    .bg(t.surface)
+                    .border(t.border)
+                    .shadow(Shadow::elevated()),
+            ),
+            SheetEdge::Right => (
+                Justify::End,
+                Align::Stretch,
+                Style::default()
+                    .width(size.max(0.0).min(vp.w))
+                    .height(vp.h)
+                    .bg(t.surface)
+                    .border(t.border)
+                    .shadow(Shadow::elevated()),
+            ),
+            SheetEdge::Bottom => (
+                Justify::End,
+                Align::Stretch,
+                Style::default()
+                    .width(vp.w)
+                    .height(size.max(0.0).min(vp.h))
+                    .bg(t.surface)
+                    .border(t.border)
+                    .shadow(Shadow::elevated()),
+            ),
+        };
+        let backdrop = Style::default()
+            .direction(if edge == SheetEdge::Bottom {
+                Direction::Column
+            } else {
+                Direction::Row
+            })
+            .size(vp.w, vp.h)
+            .bg(t.scrim)
+            .justify(justify)
+            .align(align);
+        let key = fnv1a(0x6472_6177_6572, title.as_bytes());
+        self.floating_keyed(key, Point::ZERO, backdrop, |ui| {
+            let modal = ui.stack.last().map(|fr| fr.parent_id);
+            ui.ext.modal = modal;
+            let start = ui.focusables.len();
+            ui.column(
+                sheet_style
+                    .direction(Direction::Column)
+                    .gap(t.space_sm)
+                    .padding(Edges::all(t.space_md)),
+                |ui| {
+                    ui.row(
+                        Style::default()
+                            .direction(Direction::Row)
+                            .align(Align::Center)
+                            .justify(Justify::SpaceBetween),
+                        |ui| {
+                            ui.label_styled(title, Style::default().fg(t.text));
+                            if ui
+                                .add(
+                                    Button::new("Close").style(
+                                        Style::default()
+                                            .bg(t.surface_raised)
+                                            .fg(t.text_muted)
+                                            .border(t.border)
+                                            .radius(t.radius_sm)
+                                            .padding(Edges::symmetric(t.space_sm, t.space_sm)),
+                                    ),
+                                )
+                                .clicked()
+                            {
+                                closed = true;
+                            }
+                        },
+                    );
+                    f(ui);
+                },
+            );
+            if ui.ext.modal == modal {
+                ui.ext.modal_focus = Some(start..ui.focusables.len());
+            }
+        });
+        if closed {
+            *open = false;
+        }
+        closed
     }
 
     /// A vertical navigation rail for top-level app destinations. Returns
@@ -4152,6 +4271,51 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn drawer_opens_and_dismisses_with_esc_or_close() {
+        struct State {
+            open: bool,
+            edge: SheetEdge,
+            dismissed: usize,
+        }
+        struct DrawerApp;
+        impl Program for DrawerApp {
+            type Model = State;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(m: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if ui.drawer(&mut m.open, m.edge, "Filters", 220.0, |ui| {
+                    ui.label("Drawer body");
+                }) {
+                    m.dismissed += 1;
+                }
+            }
+        }
+        let mut h = TestHarness::<DrawerApp>::new(
+            State {
+                open: true,
+                edge: SheetEdge::Right,
+                dismissed: 0,
+            },
+            VP,
+        );
+        assert!(h.find_access(AccessRole::Button, "Close").is_some());
+        h.press(KeyAction::Escape);
+        assert!(!h.app.model.open);
+        assert_eq!(h.app.model.dismissed, 1);
+
+        // Reopen as bottom sheet and close via button.
+        h.app.model.open = true;
+        h.app.model.edge = SheetEdge::Bottom;
+        h.frame(&FrameInput::default());
+        let close = h.find_access(AccessRole::Button, "Close").unwrap().rect;
+        h.click_at(center(close));
+        assert!(!h.app.model.open);
+        assert_eq!(h.app.model.dismissed, 2);
     }
 
     #[test]

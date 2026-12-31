@@ -2,10 +2,12 @@
 //!
 //! Records user or agent interactions as [`RecordedStep`]s and exports them
 //! to:
-//! - replay JSON (`[{"key":"Tab"},...]`) compatible with `irui inspect --trace`,
+//! - JSON steps (the built-in CLI replay supports a subset),
 //! - Rust `TestHarness` test source code, or
 //! - a concise YAML interaction flow.
 
+use crate::ui::{AccessValue, FrameInput};
+use irui_core::core::NodeId;
 use std::fmt::Write as _;
 
 /// One recorded user or automation step.
@@ -19,6 +21,18 @@ pub enum RecordedStep {
         y: f32,
         /// Optional accessible label for readability in generated code.
         label: Option<String>,
+    },
+    /// Click a native or accessible widget by its stable node ID.
+    AccessClick {
+        /// Target node.
+        id: NodeId,
+    },
+    /// Change a native or accessible widget by its stable node ID.
+    AccessValue {
+        /// Target node.
+        id: NodeId,
+        /// Requested value.
+        value: AccessValue,
     },
     /// Typed text input.
     Type {
@@ -61,6 +75,49 @@ pub enum RecordedStep {
     },
 }
 
+impl RecordedStep {
+    /// Rebuild a native action for replay against the same application and node IDs.
+    pub fn native_input(&self) -> Option<FrameInput> {
+        let mut input = FrameInput::default();
+        match self {
+            Self::AccessClick { id } => input.access_click = Some(*id),
+            Self::AccessValue { id, value } => input.access_value = Some((*id, value.clone())),
+            _ => return None,
+        }
+        Some(input)
+    }
+
+    fn write_native_json(&self, out: &mut String) {
+        match self {
+            Self::AccessClick { id } => {
+                let _ = write!(out, r#"{{"access_click":"{id}"}}"#);
+            }
+            Self::AccessValue { id, value } => {
+                let _ = write!(out, r#"{{"access_value":{{"id":"{id}","#);
+                match value {
+                    AccessValue::Text(text) => {
+                        out.push_str(r#""text":""#);
+                        write_json_escaped(out, text);
+                        out.push('"');
+                    }
+                    AccessValue::Number(v) if v.is_finite() => {
+                        let _ = write!(out, r#""number":{v}"#);
+                    }
+                    AccessValue::Number(_) => out.push_str(r#""number":null"#),
+                    AccessValue::Expanded(v) => {
+                        let _ = write!(out, r#""expanded":{v}"#);
+                    }
+                    AccessValue::Scroll { forward, page } => {
+                        let _ = write!(out, r#""scroll":{{"forward":{forward},"page":{page}}}"#);
+                    }
+                }
+                out.push_str("}}");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Accumulates [`RecordedStep`]s and exports replay traces and tests.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SessionRecorder {
@@ -98,7 +155,7 @@ impl SessionRecorder {
         self.steps.clear();
     }
 
-    /// Export as a JSON array compatible with `irui inspect --trace`.
+    /// Export as a JSON array. The built-in CLI replay accepts only a subset of steps.
     pub fn to_trace_json(&self) -> String {
         let mut out = String::from("[");
         for (i, step) in self.steps.iter().enumerate() {
@@ -106,6 +163,9 @@ impl SessionRecorder {
                 out.push(',');
             }
             match step {
+                RecordedStep::AccessClick { .. } | RecordedStep::AccessValue { .. } => {
+                    step.write_native_json(&mut out);
+                }
                 RecordedStep::Click { x, y, .. } => {
                     let (x, y) = (fin(*x), fin(*y));
                     let _ = write!(out, r#"{{"click":[{x},{y}]}}"#);
@@ -170,8 +230,20 @@ impl SessionRecorder {
         let _ = writeln!(out, "#[test]");
         let _ = writeln!(out, "fn {name}() {{");
         let _ = writeln!(out, "    // Replace with your app's TestHarness setup.");
+        let mut pointer = (0.0, 0.0);
         for step in &self.steps {
             match step {
+                RecordedStep::AccessClick { id } => {
+                    let _ = writeln!(out, "    harness.frame(&irui::FrameInput {{ access_click: Some({id}), ..Default::default() }});");
+                }
+                RecordedStep::AccessValue { id, value } => {
+                    let value = match value {
+                        AccessValue::Text(text) => format!("Text({text:?}.into())"),
+                        AccessValue::Number(v) if !v.is_finite() => continue,
+                        _ => format!("{value:?}"),
+                    };
+                    let _ = writeln!(out, "    harness.frame(&irui::FrameInput {{ access_value: Some(({id}, irui::ui::AccessValue::{value})), ..Default::default() }});");
+                }
                 RecordedStep::Click { x, y, label } => {
                     let (x, y) = (fin(*x), fin(*y));
                     if let Some(l) = label {
@@ -187,14 +259,19 @@ impl SessionRecorder {
                 }
                 RecordedStep::Scroll { dx, dy } => {
                     let (dx, dy) = (fin(*dx), fin(*dy));
-                    let _ = writeln!(out, "    harness.scroll({dx:?}, {dy:?});");
+                    let (x, y) = pointer;
+                    let _ = writeln!(
+                        out,
+                        "    harness.scroll(irui::Point::new({x:?}, {y:?}), {dx:?}, {dy:?});"
+                    );
                 }
                 RecordedStep::Focus { label } => {
                     let _ = writeln!(out, "    harness.focus_label({label:?});");
                 }
                 RecordedStep::Hover { x, y } => {
                     let (x, y) = (fin(*x), fin(*y));
-                    let _ = writeln!(out, "    harness.hover({x:?}, {y:?});");
+                    pointer = (x, y);
+                    let _ = writeln!(out, "    harness.hover(irui::Point::new({x:?}, {y:?}));");
                 }
                 RecordedStep::Paste { text } => {
                     let _ = writeln!(out, "    harness.paste({text:?});");
@@ -213,6 +290,11 @@ impl SessionRecorder {
         let mut out = String::from("steps:\n");
         for step in &self.steps {
             match step {
+                RecordedStep::AccessClick { .. } | RecordedStep::AccessValue { .. } => {
+                    out.push_str("  - ");
+                    step.write_native_json(&mut out);
+                    out.push('\n');
+                }
                 RecordedStep::Click { x, y, label } => {
                     if let Some(l) = label {
                         let _ = writeln!(out, "  - click: {l:?} # ({x}, {y})");

@@ -318,22 +318,54 @@ impl DevTools {
             self.overlay.toggle_paint_flash();
             changed = true;
         }
+        changed
+    }
+
+    pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput) {
         if self.is_recording {
             use crate::recorder::RecordedStep;
             let mut steps = Vec::new();
-            if let Some(mouse) = input.mouse.filter(|_| input.click_edge) {
+            let modified =
+                input.mods != Default::default() || input.shortcut_mods != Default::default();
+            if (modified && (input.key.is_some() || input.backspace || input.click_edge))
+                || input.command.is_some()
+                || input.shortcut_key.is_some()
+            {
+                self.error("session recording omitted modifiers, an edit command, or an application shortcut".into());
+            }
+            if let Some(id) = input.access_click {
+                steps.push(RecordedStep::AccessClick { id });
+            }
+            if let Some((id, value)) = &input.access_value {
+                if matches!(value, crate::ui::AccessValue::Number(v) if !v.is_finite()) {
+                    self.error("session recording omitted a non-finite native value".into());
+                } else {
+                    steps.push(RecordedStep::AccessValue {
+                        id: *id,
+                        value: value.clone(),
+                    });
+                }
+            }
+            if let Some(mouse) = input.mouse.filter(|_| input.click_edge && !modified) {
                 steps.push(RecordedStep::Click {
                     x: mouse.x,
                     y: mouse.y,
                     label: None,
                 });
             }
-            if let Some(key) = input.key {
+            if let Some(key) = input
+                .key
+                .filter(|_| !modified && input.shortcut_key.is_none() && input.command.is_none())
+            {
                 steps.push(RecordedStep::Key {
                     key: format!("{key:?}"),
                 });
             }
-            if input.backspace {
+            if input.backspace
+                && !modified
+                && input.command.is_none()
+                && input.shortcut_key.is_none()
+            {
                 steps.push(RecordedStep::Key {
                     key: "Backspace".into(),
                 });
@@ -350,21 +382,30 @@ impl DevTools {
                 steps.push(RecordedStep::Paste { text: text.clone() });
             }
             if input.scroll_x != 0.0 || input.scroll_y != 0.0 {
-                steps.push(RecordedStep::Scroll {
-                    dx: input.scroll_x,
-                    dy: input.scroll_y,
-                });
+                if let Some(mouse) = input.mouse {
+                    steps.push(RecordedStep::Hover {
+                        x: mouse.x,
+                        y: mouse.y,
+                    });
+                    steps.push(RecordedStep::Scroll {
+                        dx: input.scroll_x,
+                        dy: input.scroll_y,
+                    });
+                } else {
+                    self.error(
+                        "session recording omitted scroll without a pointer position".into(),
+                    );
+                }
+            }
+            if self.recorder.len().saturating_add(steps.len()) > 4096 {
+                self.is_recording = false;
+                self.error("session recording reached its 4096 step limit; export or clear it before resuming".into());
+                return;
             }
             for step in steps {
-                if self.recorder.len() >= 4096 {
-                    self.is_recording = false;
-                    self.error("session recording reached its 4096 step limit; export or clear it before resuming".into());
-                    break;
-                }
                 self.recorder.record(step);
             }
         }
-        changed
     }
 }
 

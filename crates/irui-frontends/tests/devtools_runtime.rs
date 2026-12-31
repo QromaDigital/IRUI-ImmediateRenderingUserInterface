@@ -1,5 +1,7 @@
 use irui_core::core::*;
+use irui_core::text_edit::EditCommand;
 use irui_core::tree::AccessRole;
+use irui_frontends::recorder::RecordedStep;
 use irui_frontends::ui::*;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -45,7 +47,7 @@ fn inspector_consumes_selection_clicks_and_recording_is_opt_in() {
     });
     assert_eq!(app.model, 0);
     assert_eq!(app.devtools().unwrap().inspector.selected, Some(button.id));
-    assert_eq!(app.devtools().unwrap().recorder.len(), 1);
+    assert!(app.devtools().unwrap().recorder.is_empty());
     assert!(app.devtools().unwrap().overlay.history.len() >= 2);
     app.disable_devtools();
     app.frame(&FrameInput::default());
@@ -142,6 +144,120 @@ fn inspector_press_does_not_move_slider() {
     });
     assert_eq!(app.devtools().unwrap().inspector.selected, Some(slider.id));
     assert_eq!(app.model, 0.0);
+    let native = FrameInput {
+        access_value: Some((slider.id, AccessValue::Number(0.6))),
+        ..Default::default()
+    };
+    app.enable_devtools().is_recording = true;
+    app.frame(&native);
+    assert_eq!(app.devtools().unwrap().inspector.selected, Some(slider.id));
+    assert_eq!(app.model, 0.0);
+    assert!(app.devtools().unwrap().recorder.is_empty());
+    app.frame(&FrameInput {
+        function_key: Some(12),
+        ..Default::default()
+    });
+    app.frame(&native);
+    assert_eq!(app.model, 0.6);
+    let recording = &app.devtools().unwrap().recorder;
+    assert_eq!(
+        recording.steps()[0].native_input().unwrap().access_value,
+        native.access_value
+    );
+    assert!(recording
+        .to_trace_json()
+        .contains(&format!(r#""id":"{}","number":0.6"#, slider.id)));
+}
+
+#[test]
+fn inspector_ignores_a_clipped_label_over_a_visible_label() {
+    struct Layers;
+    impl Program for Layers {
+        type Model = ();
+        type Msg = ();
+        fn update(_: &mut (), _: ()) -> irui_frontends::effect::Task<()> {
+            irui_frontends::effect::Task::none()
+        }
+        fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+            ui.label_styled("Visible", Style::default().size(80.0, 24.0));
+            ui.floating(
+                Point::new(0.0, 0.0),
+                Style::default().size(5.0, 24.0).clip(),
+                |ui| {
+                    ui.label_styled("Hidden", Style::default().size(80.0, 24.0).min_width(80.0));
+                },
+            );
+        }
+    }
+    let mut app = App::<Layers>::new((), Size::new(100.0, 100.0));
+    app.enable_devtools();
+    app.frame(&FrameInput {
+        function_key: Some(12),
+        ..Default::default()
+    });
+    let nodes = app.accessibility_tree();
+    let visible = nodes.iter().find(|n| n.label == "Visible").unwrap();
+    let hidden = nodes.iter().find(|n| n.label == "Hidden").unwrap();
+    let point = Point::new(20.0, 8.0);
+    assert!(visible.rect.contains(point) && hidden.rect.contains(point));
+    app.frame(&FrameInput {
+        mouse: Some(point),
+        click_edge: true,
+        ..Default::default()
+    });
+    assert_eq!(app.devtools().unwrap().inspector.selected, Some(visible.id));
+}
+
+#[test]
+fn recording_preserves_native_clicks_and_scroll_position_and_reports_omissions() {
+    let mut app = App::<Demo>::new(0, Size::new(320.0, 200.0));
+    app.enable_devtools().is_recording = true;
+    app.frame(&FrameInput::default());
+    let id = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|n| n.label == "Increment")
+        .unwrap()
+        .id;
+    app.frame(&FrameInput {
+        access_click: Some(id),
+        ..Default::default()
+    });
+    assert_eq!(app.model, 1);
+    app.frame(&FrameInput {
+        command: Some(EditCommand::SelectAll),
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        key: Some(KeyAction::Left),
+        mods: irui_core::text_edit::KeyMods {
+            shift: true,
+            word: false,
+        },
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        mouse: Some(Point::new(10.0, 12.0)),
+        scroll_y: 20.0,
+        ..Default::default()
+    });
+    let tools = app.devtools().unwrap();
+    assert_eq!(
+        tools.recorder.steps(),
+        &[
+            RecordedStep::AccessClick { id },
+            RecordedStep::Hover { x: 10.0, y: 12.0 },
+            RecordedStep::Scroll { dx: 0.0, dy: 20.0 },
+        ]
+    );
+    assert_eq!(
+        tools.recorder.steps()[0]
+            .native_input()
+            .unwrap()
+            .access_click,
+        Some(id)
+    );
+    assert_eq!(tools.errors.len(), 2);
 }
 
 #[test]

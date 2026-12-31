@@ -158,8 +158,8 @@ and text rendering.
 
 ## In-app developer tools
 
-Debug applications can set `IRUI_DEVTOOLS=1` before startup. All standard runners
-use the app frame hooks: F12 toggles inspector selection (selection clicks do
+Debug applications can set `IRUI_DEVTOOLS=1` before startup. The winit, TUI,
+and Win32 app runners use the app frame hooks: F12 toggles inspector selection (selection clicks do
 not activate controls), and F11 toggles fading damage highlights. Release apps
 can opt in explicitly with `App::enable_devtools()`; release builds ignore this
 environment variable. `disable_devtools()` removes overlays and deadlines.
@@ -168,7 +168,12 @@ environment variable. `disable_devtools()` removes overlays and deadlines.
 Recording is explicitly enabled through `enable_devtools().is_recording = true`
 because it captures typed input. The recorder exports JSON traces and test
 source; it stops at 4096 steps and reports the limit instead of growing forever.
-Nothing is written or uploaded automatically.
+Inspector selection actions are excluded. Native actions retain node IDs for
+replay in the same application; the built-in counter CLI only accepts its
+documented click and key subset. Wheel steps include the pointer position.
+Modified editing keys and clicks, editing commands, application shortcuts, and
+wheel input without a pointer position are omitted and reported in
+`devtools().errors`. Nothing is written or uploaded automatically.
 
 Register asset loaders with `enable_devtools().watch_reload(path, loader)`.
 Watched files are checked every 250 ms and loaders run before the next view;

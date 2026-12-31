@@ -114,19 +114,21 @@ pub(super) enum ControlInput {
     Click(NodeId),
     Edit(NodeId, String),
     Slider(NodeId, f64),
+    FunctionKey(u8),
 }
 
 impl ControlInput {
-    pub(super) fn id(&self) -> NodeId {
+    pub(super) fn id(&self) -> Option<NodeId> {
         match self {
-            Self::Click(id) | Self::Edit(id, _) | Self::Slider(id, _) => *id,
+            Self::Click(id) | Self::Edit(id, _) | Self::Slider(id, _) => Some(*id),
+            Self::FunctionKey(_) => None,
         }
     }
 
     fn queue(self, input: &mut ControlEvents) {
         let queue = &mut input.win32_input;
         // Coalesce consecutive values only. A click in between can observe either value.
-        if !matches!(self, Self::Click(_))
+        if matches!(self, Self::Edit(..) | Self::Slider(..))
             && queue.back().is_some_and(|event| {
                 event.id() == self.id()
                     && core::mem::discriminant(event) == core::mem::discriminant(&self)
@@ -448,6 +450,27 @@ impl Win32Host {
             (message.hwnd == self.root || IsChild(self.root, message.hwnd).as_bool())
                 && IsDialogMessageW(self.root, message).as_bool()
         }
+    }
+
+    fn handle_devtools_key(&self, message: &MSG) -> bool {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F11, VK_F12};
+        if message.message != WM_KEYDOWN {
+            return false;
+        }
+        let key = match message.wParam.0 {
+            k if k == usize::from(VK_F11.0) => 11,
+            k if k == usize::from(VK_F12.0) => 12,
+            _ => return false,
+        };
+        // SAFETY: the host owns root; IsChild checks message ownership.
+        if message.hwnd != self.root && !unsafe { IsChild(self.root, message.hwnd) }.as_bool() {
+            return false;
+        }
+        // Bit 30 is set for repeats; a held key should toggle only once.
+        if message.lParam.0 & (1 << 30) == 0 {
+            self.with_input_mut(|input| ControlInput::FunctionKey(key).queue(input));
+        }
+        true
     }
 
     /// Install one native menu group. The labels must be nonempty and NUL-free,
@@ -823,7 +846,9 @@ impl<P: Program> Win32App<P> {
             if msg.message == WM_QUIT {
                 return false;
             }
-            if !self.projector.host().handle_tab(&msg) {
+            let host = self.projector.host();
+            let devtools_key = self.app.devtools().is_some() && host.handle_devtools_key(&msg);
+            if !devtools_key && !host.handle_tab(&msg) {
                 // SAFETY: `msg` was filled in by PeekMessageW.
                 unsafe {
                     let _ = TranslateMessage(&msg);
@@ -861,6 +886,7 @@ impl<P: Program> Win32App<P> {
         for event in inputs {
             let mut input = FrameInput::default();
             match event {
+                ControlInput::FunctionKey(key) => input.function_key = Some(key),
                 ControlInput::Click(id) => input.access_click = Some(id),
                 ControlInput::Edit(id, text) => {
                     input.access_value = Some((id, AccessValue::Text(text)))
@@ -905,6 +931,16 @@ impl<P: Program> Win32App<P> {
         self.projector.apply_snapshot(&snap);
         // The native value may have changed and then been restored by a later
         // action in the same pump. Compare against the control itself.
+        for n in snap.iter().filter(|n| n.kind == Kind::Slider) {
+            let host = self.projector.host();
+            if let Some(hwnd) = host.hwnd_of(n.id) {
+                let expected = (n.value.clamp(0.0, 1.0) * 100.0) as isize;
+                // SAFETY: hwnd is a live projected trackbar.
+                if unsafe { send(hwnd, TBM_GETPOS, 0, 0) } != expected {
+                    host.apply_value(hwnd, n);
+                }
+            }
+        }
         for n in snap.iter().filter(|n| n.kind == Kind::TextInput) {
             if let Err(error) = self
                 .projector
@@ -1174,6 +1210,27 @@ mod tests {
         }
         assert!(w.pump(false));
         assert_eq!(w.app.model.volume, 0.8);
+
+        // A shortcut targeted at the native child enters inspection, including with a
+        // repeated key message pending. A moved trackbar then snaps back to the model.
+        w.app.enable_devtools();
+        let f12 = WPARAM(usize::from(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_F12.0,
+        ));
+        unsafe {
+            PostMessageW(Some(sh), WM_KEYDOWN, f12, LPARAM(0)).unwrap();
+            PostMessageW(Some(sh), WM_KEYDOWN, f12, LPARAM(1 << 30)).unwrap();
+        }
+        assert!(w.pump(false));
+        assert!(w.app.devtools().unwrap().inspector.enabled);
+        unsafe {
+            send(sh, TBM_SETPOS, 1, 30);
+            send(w.host().root, WM_HSCROLL, 5, sh.0 as isize);
+        }
+        assert!(w.pump(false));
+        assert_eq!(w.app.model.volume, 0.8);
+        assert_eq!(w.app.devtools().unwrap().inspector.selected, Some(slider));
+        assert_eq!(unsafe { send(sh, TBM_GETPOS, 0, 0) }, 80);
 
         // Resizing the window resizes the app's logical viewport.
         w.host().set_client_size(Size::new(400.0, 300.0));

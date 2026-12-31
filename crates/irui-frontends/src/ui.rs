@@ -4519,20 +4519,23 @@ impl<P: Program> App<P> {
         let mut inspected_input = None;
         if let Some(mut tools) = self.inner.devtools.take() {
             let changed = tools.begin_frame(input);
-            if tools.inspector.enabled && (input.click_edge || input.access_click.is_some()) {
-                let nodes = self.accessibility_tree();
-                let hit = if let Some(id) = input.access_click {
-                    nodes.into_iter().find(|node| node.id == id)
+            if tools.inspector.enabled {
+                let target = input
+                    .access_click
+                    .or_else(|| input.access_value.as_ref().map(|(id, _)| *id));
+                let hit = if let Some(id) = target {
+                    self.accessibility_tree()
+                        .into_iter()
+                        .find(|node| node.id == id)
+                        .map(|node| node.id)
                 } else {
-                    input.mouse.and_then(|point| {
-                        nodes
-                            .into_iter()
-                            .rev()
-                            .find(|node| node.rect.contains(point))
-                    })
+                    input
+                        .mouse
+                        .filter(|_| input.click_edge)
+                        .and_then(|p| self.inner.inspector_hit(p))
                 };
-                if let Some(node) = hit {
-                    tools.inspector.selected = Some(node.id);
+                if let Some(id) = hit {
+                    tools.inspector.selected = Some(id);
                 }
             }
             let overlays = tools.inspector.enabled
@@ -4554,8 +4557,10 @@ impl<P: Program> App<P> {
                 selected.right_click = false;
                 selected.middle_click = false;
                 selected.access_click = None;
+                selected.access_value = None;
                 inspected_input = Some(selected);
             }
+            tools.record_input(inspected_input.as_ref().unwrap_or(input));
             self.inner.devtools = Some(tools);
         }
         let input = inspected_input.as_ref().unwrap_or(input);

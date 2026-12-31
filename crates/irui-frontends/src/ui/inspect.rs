@@ -68,6 +68,18 @@ impl AppInner {
         }
     }
 
+    pub(super) fn inspector_hit(&self, point: Point) -> Option<NodeId> {
+        let mut hit = None;
+        self.visit_tree(true, |node, rect, visible, _| {
+            let inside = rect.is_some_and(|r| !r.is_empty() && r.contains(point));
+            if visible && inside && self.accessible_label(node).is_some() {
+                hit = Some(node.id);
+            }
+            visible && (!self.styles.get(node.style).clip || inside)
+        });
+        hit
+    }
+
     pub(super) fn inspector_box(&self, id: NodeId) -> Option<(Rect, Edges)> {
         let mut selected = None;
         TreeSource::CurrentFrame(self).walk(self.last_root, (), 0, &mut |node, rect, (), _| {

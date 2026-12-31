@@ -231,6 +231,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   (`D1`), `SignalGraph` dependency DOT exporter (`D3`), and zero-dep
   `ReloadTracker` mtime watcher (`D4`, `D5`).
 
+- MCP stdio server (`src/bin/irui/mcp.rs`) now supports `resources/list`,
+  `resources/read` (`irui://version`, `irui://features`, `irui://stats`),
+  `prompts/list`, and `prompts/get` (`audit_ui`, `smoke_counter`) (`D22`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

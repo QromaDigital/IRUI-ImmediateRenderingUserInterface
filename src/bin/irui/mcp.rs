@@ -591,10 +591,17 @@ impl Server {
                     .find(|&v| v == req_v)
                     .unwrap_or(PROTOCOLS[0]);
                 self.phase = Phase::Initializing;
-                json!({"protocolVersion": self.protocol, "capabilities": {"tools": {}}, "serverInfo": {"name": "irui", "version": irui::VERSION}})
+                json!({
+                    "protocolVersion": self.protocol,
+                    "capabilities": { "tools": {}, "resources": {}, "prompts": {} },
+                    "serverInfo": { "name": "irui", "version": irui::VERSION }
+                })
             }
             "ping" => json!({}),
-            "tools/list" | "tools/call" if self.phase != Phase::Ready => {
+            "tools/list" | "tools/call" | "resources/list" | "resources/read" | "prompts/list"
+            | "prompts/get"
+                if self.phase != Phase::Ready =>
+            {
                 return Some(rpc_error(id, -32002, "Awaiting MCP initialization"))
             }
             "tools/list" => tools(),
@@ -602,9 +609,41 @@ impl Server {
                 Ok(v) => v,
                 Err(m) => return Some(rpc_error(id, -32602, m)),
             },
+            "resources/list" => resources_list(),
+            "resources/read" => match self.resource_read(params) {
+                Ok(v) => v,
+                Err(m) => return Some(rpc_error(id, -32602, m)),
+            },
+            "prompts/list" => prompts_list(),
+            "prompts/get" => match prompts_get(params) {
+                Ok(v) => v,
+                Err(m) => return Some(rpc_error(id, -32602, m)),
+            },
             _ => return Some(rpc_error(id, -32601, "Method not found")),
         };
         Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    }
+
+    fn resource_read(
+        &mut self,
+        params: Option<&Map<String, Value>>,
+    ) -> Result<Value, &'static str> {
+        let uri = params
+            .and_then(|p| p.get("uri"))
+            .and_then(Value::as_str)
+            .ok_or("Expected resource uri string")?;
+        let text = match uri {
+            "irui://version" => version_json().to_string(),
+            "irui://features" => features_json().to_string(),
+            "irui://stats" => self
+                .automation(json!({"cmd": "stats"}))
+                .map_err(|_| "Failed to read stats")?
+                .to_string(),
+            _ => return Err("Unknown resource uri"),
+        };
+        Ok(json!({
+            "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }]
+        }))
     }
 
     fn call(&mut self, params: Option<&Map<String, Value>>) -> Result<Value, &'static str> {
@@ -914,6 +953,50 @@ fn screenshot_png(reply: &Value, crop: Option<[f64; 4]>) -> Result<(Vec<u8>, u32
     Ok((out, w, h))
 }
 
+fn resources_list() -> Value {
+    json!({
+        "resources": [
+            { "uri": "irui://version", "name": "IRUI Version", "mimeType": "application/json" },
+            { "uri": "irui://features", "name": "Enabled Features", "mimeType": "application/json" },
+            { "uri": "irui://stats", "name": "Frame Counters", "mimeType": "application/json" }
+        ]
+    })
+}
+
+fn prompts_list() -> Value {
+    json!({
+        "prompts": [
+            {
+                "name": "audit_ui",
+                "description": "Inspect the attached IRUI app tree and summarize focus, disabled states, and potential accessibility gaps."
+            },
+            {
+                "name": "smoke_counter",
+                "description": "Exercise the built-in counter demo with Tab + Enter and verify frame skipping."
+            }
+        ]
+    })
+}
+
+fn prompts_get(params: Option<&Map<String, Value>>) -> Result<Value, &'static str> {
+    let name = params
+        .and_then(|p| p.get("name"))
+        .and_then(Value::as_str)
+        .ok_or("Expected prompt name")?;
+    let text = match name {
+        "audit_ui" => {
+            "Call irui_tree, check every interactive node for a non-empty label and focus order, and report any issues."
+        }
+        "smoke_counter" => {
+            "Call irui_inspect, then irui_replay with Tab and Enter, and verify the counter incremented while idle frames stay skipped."
+        }
+        _ => return Err("Unknown prompt name"),
+    };
+    Ok(json!({
+        "messages": [{ "role": "user", "content": { "type": "text", "text": text } }]
+    }))
+}
+
 fn tools() -> Value {
     let empty = json!({"type": "object", "additionalProperties": false});
     let obj = |props: Value, required: &[&str]| json!({"type": "object", "additionalProperties": false, "required": required, "properties": props});
@@ -1128,6 +1211,46 @@ mod tests {
         let args = json!({"state": "idle", "timeout_ms": 1000});
         let reply = server.wait_for(args.as_object().unwrap(), true);
         assert_ne!(reply["isError"], true, "{reply}");
+    }
+
+    #[test]
+    fn resources_and_prompts_respond_after_init() {
+        let mut srv = Server::new(None);
+        let init = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+        let init_res = srv.handle(init).unwrap();
+        assert!(init_res["result"]["capabilities"]["resources"].is_object());
+        assert!(init_res["result"]["capabilities"]["prompts"].is_object());
+
+        let ready = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+        assert!(srv.handle(ready).is_none());
+
+        let rlist = srv
+            .handle(br#"{"jsonrpc":"2.0","id":2,"method":"resources/list"}"#)
+            .unwrap();
+        assert_eq!(rlist["result"]["resources"].as_array().unwrap().len(), 3);
+
+        let rread = srv
+            .handle(br#"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"irui://version"}}"#)
+            .unwrap();
+        assert!(rread["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(irui::VERSION));
+
+        let plist = srv
+            .handle(br#"{"jsonrpc":"2.0","id":4,"method":"prompts/list"}"#)
+            .unwrap();
+        assert_eq!(plist["result"]["prompts"].as_array().unwrap().len(), 2);
+
+        let pget = srv
+            .handle(
+                br#"{"jsonrpc":"2.0","id":5,"method":"prompts/get","params":{"name":"audit_ui"}}"#,
+            )
+            .unwrap();
+        assert!(pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("irui_tree"));
     }
 
     #[test]

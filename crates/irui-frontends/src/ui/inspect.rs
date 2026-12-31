@@ -71,7 +71,8 @@ impl AppInner {
         }
         let text = || self.interner.resolve(node.text).to_owned();
         Some(match node.kind {
-            Kind::Button | Kind::Checkbox => (AccessRole::Button, text()),
+            Kind::Button => (AccessRole::Button, text()),
+            Kind::Checkbox => (AccessRole::CheckBox, text()),
             Kind::Slider => (AccessRole::Slider, text()),
             Kind::Progress => (
                 AccessRole::ProgressBar,
@@ -117,6 +118,7 @@ impl AppInner {
                     .customs
                     .get(&id)
                     .is_some_and(|widget| widget.focusable());
+            let st = self.access_state.get(&id).copied().unwrap_or_default();
             emit(
                 AccessNode {
                     id,
@@ -135,6 +137,11 @@ impl AppInner {
                             0.0
                         }
                     }),
+                    expanded: st.expanded,
+                    selected: st.selected,
+                    invalid: st.invalid,
+                    required: st.required,
+                    live: st.live,
                 },
                 depth,
             );
@@ -230,5 +237,53 @@ impl<P: Program> TestHarness<P> {
             output.push('\n');
         });
         output
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_finite_access_values_keep_their_accessibility_states() {
+        struct Controls;
+        impl Program for Controls {
+            type Model = ();
+            type Msg = ();
+
+            fn update(_: &mut (), _: ()) -> Task<()> {
+                Task::none()
+            }
+
+            fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+                ui.slider(f64::NAN, Style::default());
+                let slider = ui.last_node_id().expect("slider node");
+                ui.set_access_expanded(slider, true);
+                ui.set_access_selected(slider, true);
+                ui.set_invalid_last(true);
+                ui.set_required_last(true);
+                ui.announce_last(AccessLive::Polite);
+                ui.progress(f64::NAN, Style::default());
+            }
+        }
+
+        let mut harness = TestHarness::<Controls>::new((), Size::new(300.0, 200.0));
+        harness.frame(&FrameInput::default());
+        let nodes = harness.app.accessibility_tree();
+        let slider = nodes
+            .iter()
+            .find(|node| node.role == AccessRole::Slider)
+            .unwrap();
+        assert_eq!(slider.value, Some(0.0));
+        assert_eq!(slider.expanded, Some(true));
+        assert_eq!(slider.selected, Some(true));
+        assert!(slider.invalid && slider.required);
+        assert_eq!(slider.live, AccessLive::Polite);
+        let progress = nodes
+            .iter()
+            .find(|node| node.role == AccessRole::ProgressBar)
+            .unwrap();
+        assert_eq!(progress.value, Some(0.0));
+        assert_eq!(progress.label, "0%");
     }
 }

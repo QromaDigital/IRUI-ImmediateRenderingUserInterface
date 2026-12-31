@@ -34,6 +34,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   how far a slider or progress bar is filled, for screen readers and for agents
   using the automation port. `AccessNode` has two new fields, `checked` and
   `value`, so code that builds one by hand needs them.
+- Expanded accessibility roles (`CheckBox`, `RadioButton`, `Switch`,
+  `ComboBox`, `Tab`, `Menu`, `MenuItem`, `Dialog`, `Heading`, `Link`, `List`,
+  `Tree`, `Table`) and state export (`expanded`, `selected`, `invalid`,
+  `required`, `live`) to AccessKit and automation JSON.
 
 ### Changed
 
@@ -138,6 +142,7 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   or contains path separators/control characters are now rejected with
   `ManifestError::InvalidFileName`. Resumed HTTP 206 downloads verify that
   `Content-Range` starts at the existing partial length before appending.
+
 
 - Updated `zbus` (`5.19.0 -> 5.19.2`), `zbus_macros` (`5.19.2`), `zvariant`
   (`5.15.1 -> 5.15.2`), and `zvariant_utils` (`4.2.1`) in `Cargo.lock` to clear

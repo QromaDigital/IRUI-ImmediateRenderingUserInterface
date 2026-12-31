@@ -22,36 +22,47 @@ use crate::effect::Task;
 use crate::ui::{Program, Ui};
 
 /// Convert a custom widget's accessibility description to an AccessKit node
-/// (feature `accesskit`). The winit runner can build its platform tree from
-/// `App::accessibility()` + this mapping.
 #[cfg(feature = "accesskit")]
-pub fn to_accesskit_node(info: &irui_core::tree::AccessInfo) -> accesskit::Node {
+fn accesskit_role(role: irui_core::tree::AccessRole) -> accesskit::Role {
     use irui_core::tree::AccessRole as R;
-    let mut node = accesskit::Node::default();
-    node.set_role(match info.role {
+    match role {
         R::Button => accesskit::Role::Button,
+        R::CheckBox => accesskit::Role::CheckBox,
+        R::RadioButton => accesskit::Role::RadioButton,
+        R::Switch => accesskit::Role::Switch,
+        R::ComboBox => accesskit::Role::ComboBox,
+        R::Tab => accesskit::Role::Tab,
+        R::Menu => accesskit::Role::Menu,
+        R::MenuItem => accesskit::Role::MenuItem,
+        R::Dialog => accesskit::Role::Dialog,
+        R::Heading => accesskit::Role::Heading,
+        R::Link => accesskit::Role::Link,
+        R::List => accesskit::Role::List,
+        R::Tree => accesskit::Role::Tree,
+        R::Table => accesskit::Role::Table,
         R::Slider => accesskit::Role::Slider,
         R::ProgressBar => accesskit::Role::ProgressIndicator,
         R::TextInput => accesskit::Role::TextInput,
         R::Text => accesskit::Role::Label,
         R::Generic => accesskit::Role::GenericContainer,
-    });
+    }
+}
+
+/// (feature `accesskit`). The winit runner can build its platform tree from
+/// `App::accessibility()` + this mapping.
+#[cfg(feature = "accesskit")]
+pub fn to_accesskit_node(info: &irui_core::tree::AccessInfo) -> accesskit::Node {
+    let mut node = accesskit::Node::default();
+    node.set_role(accesskit_role(info.role));
     node.set_label(info.label.clone());
     node
 }
 
 #[cfg(feature = "accesskit")]
 fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
-    use irui_core::tree::AccessRole as R;
+    use irui_core::tree::AccessLive as L;
     let mut node = accesskit::Node::default();
-    node.set_role(match n.role {
-        R::Button => accesskit::Role::Button,
-        R::Slider => accesskit::Role::Slider,
-        R::ProgressBar => accesskit::Role::ProgressIndicator,
-        R::TextInput => accesskit::Role::TextInput,
-        R::Text => accesskit::Role::Label,
-        R::Generic => accesskit::Role::GenericContainer,
-    });
+    node.set_role(accesskit_role(n.role));
     node.set_label(n.label.clone());
     if let Some(checked) = n.checked {
         node.set_toggled(if checked {
@@ -65,6 +76,23 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
         node.set_min_numeric_value(0.0);
         node.set_max_numeric_value(1.0);
     }
+    if let Some(expanded) = n.expanded {
+        node.set_expanded(expanded);
+    }
+    if let Some(selected) = n.selected {
+        node.set_selected(selected);
+    }
+    if n.invalid {
+        node.set_invalid(accesskit::Invalid::True);
+    }
+    if n.required {
+        node.set_required();
+    }
+    match n.live {
+        L::Off => {}
+        L::Polite => node.set_live(accesskit::Live::Polite),
+        L::Assertive => node.set_live(accesskit::Live::Assertive),
+    }
     node.set_bounds(accesskit::Rect {
         x0: n.rect.x as f64,
         y0: n.rect.y as f64,
@@ -74,7 +102,7 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode) -> accesskit::Node {
     if n.disabled {
         node.set_disabled();
     } else {
-        if n.role == irui_core::tree::AccessRole::Button {
+        if n.role.is_clickable() {
             node.add_action(accesskit::Action::Click);
         }
         if n.focusable {

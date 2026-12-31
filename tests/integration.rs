@@ -235,13 +235,13 @@ fn widgets_harness_snapshot_and_button_accessibility() {
     let mut h = TestHarness::<WidgetApp>::new(new_w(), Size::new(300.0, 240.0));
     assert_eq!(
         (
-            h.find_all_access(AccessRole::Button).len(),
+            h.find_all_access(AccessRole::CheckBox).len(),
             h.find_all_access(AccessRole::Slider).len()
         ),
         (1, 1)
     );
     assert!(
-        h.find_access(AccessRole::Button, "agree").is_some()
+        h.find_access(AccessRole::CheckBox, "agree").is_some()
             && h.layout_snapshot().contains("agree")
     );
     let sr = kind_rect(&h.app, Kind::Slider);

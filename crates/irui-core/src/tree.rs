@@ -104,8 +104,34 @@ pub struct AccessInfo {
 /// Accessibility role of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccessRole {
-    /// A pressable button (also used for checkboxes).
+    /// A pressable button.
     Button,
+    /// A checkable box.
+    CheckBox,
+    /// One option in a mutually exclusive group.
+    RadioButton,
+    /// An on/off toggle switch.
+    Switch,
+    /// A drop-down selector.
+    ComboBox,
+    /// A tab in a tab strip.
+    Tab,
+    /// A menu button or menu container.
+    Menu,
+    /// An actionable item inside a menu.
+    MenuItem,
+    /// A modal or non-modal dialog.
+    Dialog,
+    /// A section heading.
+    Heading,
+    /// A hyperlink.
+    Link,
+    /// A list container.
+    List,
+    /// A hierarchical tree container.
+    Tree,
+    /// A data table container.
+    Table,
     /// A slider.
     Slider,
     /// An editable text field.
@@ -116,6 +142,36 @@ pub enum AccessRole {
     Text,
     /// A container or custom control with no more specific role.
     Generic,
+}
+
+impl AccessRole {
+    /// Whether this role can be activated like a button by assistive tech.
+    pub const fn is_clickable(self) -> bool {
+        matches!(
+            self,
+            Self::Button
+                | Self::CheckBox
+                | Self::RadioButton
+                | Self::Switch
+                | Self::ComboBox
+                | Self::Tab
+                | Self::Menu
+                | Self::MenuItem
+                | Self::Link
+        )
+    }
+}
+
+/// Politeness level for live-region screen-reader announcements.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccessLive {
+    /// Not a live region.
+    #[default]
+    Off,
+    /// Announce updates when the user is idle.
+    Polite,
+    /// Interrupt the user to announce urgent updates.
+    Assertive,
 }
 
 /// Pointer state passed to [`CustomWidget::on_event`].
@@ -361,6 +417,16 @@ pub struct AccessNode {
     pub checked: Option<bool>,
     /// How far a slider or progress bar is filled, from 0 to 1.
     pub value: Option<f64>,
+    /// Whether a collapsible section, combo box, menu or tree item is open.
+    pub expanded: Option<bool>,
+    /// Whether a tab, radio button or selectable row is currently selected.
+    pub selected: Option<bool>,
+    /// Whether a form field currently fails validation.
+    pub invalid: bool,
+    /// Whether a form field requires a value.
+    pub required: bool,
+    /// Live-region politeness for screen-reader announcements.
+    pub live: AccessLive,
 }
 
 /// Appends `child` to `parent`'s intrusive child list in `arena`.

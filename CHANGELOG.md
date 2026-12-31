@@ -17,6 +17,14 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ### Fixed
 
+- Rich labels apply all span emphasis/decorations, wrap across styled runs and
+  explicit newlines, and expose inline links as keyboard-operable Link nodes.
+  `rich_label_wrapped` accepts an explicit width for nested layouts.
+- CPU and GPU scene text now renders synthetic bold and oblique emphasis with
+  unchanged text advances. `TextItem` literals must add `bold` and `italic`
+  (both false for normal text). Styling participates in ink-damage invalidation.
+
+
 - Tri-state checkboxes export the CheckBox role and mixed state to AccessKit
   and automation. Numeric drag controls export their actual range and step;
   native accessibility increment, decrement and set-value actions update them.

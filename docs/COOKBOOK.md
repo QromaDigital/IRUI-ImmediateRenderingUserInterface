@@ -2,6 +2,14 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
+width or the viewport. In a computed-width pane, pass its available content
+width to `ui.rich_label_wrapped(&rich, width)`. Span colours, sizes, emphasis,
+underlines and strikethroughs are preserved across line breaks. Links return
+`Some(url)` when clicked or activated by keyboard; the app decides how to open
+it. Bold and italic are portable synthetic emphasis, with unchanged advances,
+rather than automatic selection of another font face.
+
 To preserve a text field's undo history across tab switches, give it a stable
 `ui.key(...)` before rendering it and configure the built app with
 `app.set_edit_history_retention(irui::EditHistoryRetention::KeepFrames(60))`.

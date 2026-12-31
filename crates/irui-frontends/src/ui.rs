@@ -1192,6 +1192,57 @@ impl<'a, M> Ui<'a, M> {
     pub fn motion(&mut self, key: u64, spring: Spring) {
         self.next_motion = Some((key, spring));
     }
+    pub(crate) fn inline_width(&self) -> f32 {
+        let parent = self
+            .arena
+            .get(self.stack.last().expect("UI root").arena_idx);
+        let style = self.styles.get(parent.style);
+        let viewport = self.viewport.map_or(640.0, |size| size.w);
+        let width = style.width.unwrap_or(viewport);
+        let width = style.max_width.map_or(width, |max| width.min(max));
+        (width - style.padding.horizontal()).max(1.0)
+    }
+
+    pub(crate) fn inline_measure(&self, text: &str, size: f32) -> f32 {
+        self.text_cache.map_or_else(
+            || measure_text_size(text, size).w,
+            |cache| cache.measure_any(text, size),
+        )
+    }
+
+    pub(crate) fn inline_link_id(&self, span: usize) -> NodeId {
+        let root = self.stack.last().expect("rich label root").parent_id;
+        mix_u64(mix_u64(root, 0x7269_6368_6c69_6e6b), span as u64)
+    }
+
+    pub(crate) fn inline_link_fragment(
+        &mut self,
+        link: NodeId,
+        name: Option<&str>,
+        text: &str,
+        mut style: Style,
+    ) -> bool {
+        if self.focus_state_for(link).0 {
+            style.fg = self.theme().focus;
+            style.text.underline = true;
+        }
+        let idx = self.push_node(Kind::Label, text, style, 0.0, false);
+        let node = self.arena.get_mut(idx);
+        node.mark_inline_link();
+        if name.is_some() {
+            node.id = link;
+        }
+        let id = node.id;
+        if let Some(name) = name {
+            self.set_access(id, AccessRole::Link, name);
+        }
+        self.activated(id)
+    }
+
+    pub(crate) fn inline_link_key(&mut self, id: NodeId) -> bool {
+        self.key_activated(id)
+    }
+
     /// Current viewport when the view is driven by an `App`.
     pub fn viewport(&self) -> Option<Size> {
         self.viewport
@@ -4876,12 +4927,14 @@ impl<P: Program> App<P> {
         let refresh_effects_scene = !identical
             && damage.is_empty()
             && (!d.previous_shadows.is_empty()
-                || d.scene
-                    .iter()
-                    .any(|item| matches!(item, DisplayItem::PushClip { .. }))
+                || d.scene.iter().any(|item| match item {
+                    DisplayItem::PushClip { .. } => true,
+                    DisplayItem::Text(t) => t.bold || t.italic,
+                    _ => false,
+                })
                 || d.arena.as_slice().iter().any(|node| {
                     let style = d.styles.get(node.style);
-                    style.clip || style.shadow.is_some()
+                    style.clip || style.shadow.is_some() || style.text.bold || style.text.italic
                 }));
         if damage.is_empty()
             && !refresh_shaped_scene
@@ -5046,6 +5099,9 @@ impl<P: Program> App<P> {
         if let Some(sys) = d.text_cache.system().filter(|_| track_ink) {
             d.ink_damage.update(&d.scene, &d.interner, sys, &mut damage);
             snap(&mut damage.rects, 1.0, vp_rect);
+        } else if d.cpu_render && !has_shaped_text {
+            d.ink_damage
+                .update_bitmap(&d.scene, &d.interner, &mut damage);
         }
         (stats.damage_rects, stats.damage_area) = (damage.rects.len(), damage.bounds().area());
 
@@ -5817,7 +5873,8 @@ fn topmost_click_target(d: &AppInner, pt: Point) -> Option<NodeId> {
                 && (matches!(
                     node.kind,
                     Kind::Button | Kind::TextInput | Kind::Checkbox | Kind::Slider
-                ) || d.focusables.contains(&node.id))
+                ) || node.is_inline_link()
+                    || d.focusables.contains(&node.id))
             {
                 return Some(node.id);
             }

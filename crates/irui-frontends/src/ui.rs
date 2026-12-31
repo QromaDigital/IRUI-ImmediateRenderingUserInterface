@@ -4795,6 +4795,7 @@ impl<P: Program> App<P> {
             .pending_native_focus
             .take()
             .map(|target| target.filter(|id| d.focusables.contains(id)));
+        let native_focus_changed = native_focus.is_some_and(|target| target != d.focus);
         let (pending, forced, lazy_node_delta, focus_requested_rebuild) = {
             let mut ui = Ui::new_inner(
                 &mut d.arena,
@@ -4969,7 +4970,8 @@ impl<P: Program> App<P> {
         let flow_children = attach_floating(d, root);
 
         let had_msgs = !pending.is_empty();
-        self.inner.settle = input.has_edge_events() || focus_requested_rebuild;
+        self.inner.settle =
+            input.has_edge_events() || focus_requested_rebuild || native_focus_changed;
         self.inner.settle_after_messages = had_msgs;
         for m in pending {
             self.update(m);
@@ -7468,6 +7470,7 @@ mod tests {
             }
 
             fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+                ui.label(format!("Second field gains: {}", model.gained[1]));
                 for (i, label) in ["First", "Second"].into_iter().enumerate() {
                     let response =
                         ui.add(TextEdit::singleline(&mut model.text[i]).hint_text(label));
@@ -7490,6 +7493,19 @@ mod tests {
         assert_eq!(h.focused_access().unwrap().id, id("Second"));
         assert_eq!(h.app.model.gained, [0, 1]);
         assert_eq!(h.app.model.lost, [1, 0]);
+        assert!(h
+            .app
+            .scene_texts()
+            .iter()
+            .any(|t| t == "Second field gains: 0"));
+        assert!(h.app.wake_deadline().is_some_and(|t| t <= Instant::now()));
+        h.frame(&FrameInput::default());
+        assert!(h
+            .app
+            .scene_texts()
+            .iter()
+            .any(|t| t == "Second field gains: 1"));
+        assert_eq!(h.app.wake_deadline(), None);
 
         // A native button outside the app focus ring clears the editor's focus.
         h.app.queue_native_focus(Some(id("Done")));
@@ -7502,7 +7518,9 @@ mod tests {
         assert_eq!(h.app.model.gained, [1, 1]);
         h.app.queue_native_focus(None);
         h.frame(&FrameInput::default());
+        assert!(h.app.wake_deadline().is_some_and(|t| t <= Instant::now()));
         h.frame(&FrameInput::default());
+        assert_eq!(h.app.wake_deadline(), None);
         assert!(h.focused_access().is_none());
         assert_eq!(h.app.model.gained, [1, 1]);
         assert_eq!(h.app.model.lost, [2, 1]);

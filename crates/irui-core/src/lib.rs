@@ -31,6 +31,7 @@ pub mod fuzzy;
 pub mod geom;
 pub mod history;
 pub mod i18n;
+pub mod panel;
 pub mod input_filter;
 pub mod key;
 pub mod keymap;
@@ -63,6 +64,7 @@ pub use geom::{zeroize_bytes, zeroize_string, Lens};
 pub use form::FieldState;
 pub use key::WidgetKey;
 pub use input_filter::{Debouncer, RotaryAccel};
+pub use panel::{ColorOrder, PanelConfig, PanelRotation};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

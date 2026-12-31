@@ -193,6 +193,7 @@ impl SharedProgress {
 pub struct UpdateController<F: Fetch + Send + Sync + 'static> {
     updater: Arc<Updater<F>>,
     status: UpdateStatus,
+    restart_error: Option<String>,
     progress: Arc<SharedProgress>,
     exit_requested: bool,
     // Tracked apart from `status`, which Dismiss can change mid-job.
@@ -220,6 +221,7 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
         let controller = Self {
             updater: Arc::new(updater),
             status,
+            restart_error: None,
             progress: Arc::default(),
             exit_requested: matches!(startup, Ok(Startup::RollbackStarted { .. })),
             checking: false,
@@ -251,7 +253,7 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
 
     /// Banner status ready to pass straight into [`crate::kit::update_banner()`].
     pub fn banner_status(&self) -> UpdateBannerStatus {
-        let status = self.status().to_banner_status();
+        let status = banner_with_restart_error(&self.status(), self.restart_error.as_deref());
         if self.update_required() {
             UpdateBannerStatus::Required(Box::new(status))
         } else {
@@ -332,7 +334,9 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
                 self.next_scheduled_check()
             }
             UpdateMsg::Install(release) => {
-                if std::mem::replace(&mut self.installing, true) {
+                if matches!(self.status, UpdateStatus::ReadyToRestart(_))
+                    || std::mem::replace(&mut self.installing, true)
+                {
                     return Task::none();
                 }
                 self.status = UpdateStatus::Installing(release.clone());
@@ -357,7 +361,9 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
                 release,
                 artifact_path,
             } => {
-                if std::mem::replace(&mut self.installing, true) {
+                if matches!(self.status, UpdateStatus::ReadyToRestart(_))
+                    || std::mem::replace(&mut self.installing, true)
+                {
                     return Task::none();
                 }
                 self.status = UpdateStatus::Installing(release.clone());
@@ -392,11 +398,11 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
             }
             UpdateMsg::Restart => {
                 match relaunch(&self.updater.config.executable) {
-                    Ok(()) => self.exit_requested = true,
-                    Err(e) => {
-                        self.status = UpdateStatus::Failed(format!("relaunch failed: {e}"));
-                        return self.next_scheduled_check();
+                    Ok(()) => {
+                        self.exit_requested = true;
+                        self.restart_error = None;
                     }
+                    Err(e) => record_restart_failure(&mut self.status, &mut self.restart_error, e),
                 }
                 Task::none()
             }
@@ -517,6 +523,30 @@ fn check_status(result: Result<CheckOutcome, String>) -> UpdateStatus {
     }
 }
 
+fn record_restart_failure(
+    status: &mut UpdateStatus,
+    restart_error: &mut Option<String>,
+    error: std::io::Error,
+) {
+    let message = format!("Relaunch failed: {error}");
+    if matches!(status, UpdateStatus::ReadyToRestart(_)) {
+        *restart_error = Some(message);
+    } else {
+        *status = UpdateStatus::Failed(message);
+    }
+}
+
+fn banner_with_restart_error(status: &UpdateStatus, error: Option<&str>) -> UpdateBannerStatus {
+    if let (UpdateStatus::ReadyToRestart(release), Some(message)) = (status, error) {
+        UpdateBannerStatus::RestartFailed {
+            version: release.version.to_string(),
+            message: message.to_owned(),
+        }
+    } else {
+        status.to_banner_status()
+    }
+}
+
 type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 struct ScheduledState {
@@ -529,6 +559,7 @@ type ScheduledChecks = Arc<(Mutex<ScheduledState>, std::sync::Condvar)>;
 
 struct ImmediateState {
     status: UpdateStatus,
+    restart_error: Option<String>,
     checking: bool,
     check_dismissed: bool,
 }
@@ -570,6 +601,7 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
         let startup = updater.on_startup();
         let status = Arc::new(Mutex::new(ImmediateState {
             status: startup_to_status(&startup),
+            restart_error: None,
             checking: false,
             check_dismissed: false,
         }));
@@ -693,7 +725,13 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
 
     /// Banner status ready for [`crate::kit::update_banner()`].
     pub fn banner_status(&self) -> UpdateBannerStatus {
-        let status = self.status().to_banner_status();
+        let status = {
+            let current = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            banner_with_restart_error(&current.status, current.restart_error.as_deref())
+        };
         if self.update_required() {
             UpdateBannerStatus::Required(Box::new(status))
         } else {
@@ -781,15 +819,10 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
     /// Downloads, verifies, and installs `release` on a background thread.
     /// Ignored while another install is running.
     pub fn install(&self, release: Release) {
-        if self.installing.swap(true, Ordering::AcqRel) {
+        if !self.begin_install(&release) {
             return;
         }
         let installing = Arc::clone(&self.installing);
-        Self::publish(
-            &self.status,
-            &self.waker,
-            UpdateStatus::Installing(release.clone()),
-        );
         let updater = Arc::clone(&self.updater);
         let status = Arc::clone(&self.status);
         let waker = Arc::clone(&self.waker);
@@ -815,6 +848,23 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
             });
             Self::finish_install(release, res, &status, &waker, &exit_flag, &installing);
         });
+    }
+
+    fn begin_install(&self, release: &Release) -> bool {
+        {
+            let mut current = self
+                .status
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(current.status, UpdateStatus::ReadyToRestart(_))
+                || self.installing.swap(true, Ordering::AcqRel)
+            {
+                return false;
+            }
+            current.status = UpdateStatus::Installing(release.clone());
+        }
+        Self::wake(&self.waker);
+        true
     }
 
     fn finish_install(
@@ -849,16 +899,11 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
 
     /// Installs an offline signed update from `artifact_path` on a background thread.
     pub fn install_offline(&self, release: Release, artifact_path: impl AsRef<Path>) {
-        if self.installing.swap(true, Ordering::AcqRel) {
+        if !self.begin_install(&release) {
             return;
         }
         let installing = Arc::clone(&self.installing);
         let artifact_path = artifact_path.as_ref().to_path_buf();
-        Self::publish(
-            &self.status,
-            &self.waker,
-            UpdateStatus::Installing(release.clone()),
-        );
         let updater = Arc::clone(&self.updater);
         let status = Arc::clone(&self.status);
         let waker = Arc::clone(&self.waker);
@@ -914,14 +959,28 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
                     self.install(r);
                 }
             }
-            UpdateBannerAction::Restart => match relaunch(&self.updater.config.executable) {
-                Ok(()) => self.exit_requested.store(true, Ordering::Release),
-                Err(e) => Self::publish(
-                    &self.status,
-                    &self.waker,
-                    UpdateStatus::Failed(format!("relaunch failed: {e}")),
-                ),
-            },
+            UpdateBannerAction::Restart => {
+                let result = relaunch(&self.updater.config.executable);
+                {
+                    let mut current = self
+                        .status
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let ImmediateState {
+                        status,
+                        restart_error,
+                        ..
+                    } = &mut *current;
+                    match result {
+                        Ok(()) => {
+                            self.exit_requested.store(true, Ordering::Release);
+                            *restart_error = None;
+                        }
+                        Err(e) => record_restart_failure(status, restart_error, e),
+                    }
+                }
+                Self::wake(&self.waker);
+            }
         }
     }
 }
@@ -1113,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_install_survives_a_late_elm_check() {
+    fn completed_install_survives_late_checks_and_relaunch_failure() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = UpdaterConfig::new(
             vec![],
@@ -1124,7 +1183,7 @@ mod tests {
         );
         cfg.check_interval_secs = Some(60);
         let (mut controller, _) =
-            UpdateController::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+            UpdateController::new(Updater::new(cfg.clone(), StaticFetch(HashMap::new())));
         let release = irui_autoupdate::parse_release(
             r#"{
             "version": "2.0.0", "channel": "stable", "format": "exe",
@@ -1144,9 +1203,38 @@ mod tests {
             Ok(Installed::Swapped),
         ));
         let _ = controller.update(UpdateMsg::Checked(Ok(CheckOutcome::UpToDate)));
-        assert_eq!(controller.status(), UpdateStatus::ReadyToRestart(release));
+        let _ = controller.update(UpdateMsg::Restart); // The executable does not exist.
+        let _ = controller.update(UpdateMsg::Checked(Ok(CheckOutcome::UpToDate)));
+        assert_eq!(
+            controller.status(),
+            UpdateStatus::ReadyToRestart(release.clone())
+        );
+        assert!(matches!(
+            controller.banner_status(),
+            UpdateBannerStatus::RestartFailed { .. }
+        ));
+        assert!(!controller.should_exit());
         assert!(controller.schedule_timer.is_none());
         assert!(controller.update(UpdateMsg::CheckNow).is_none());
+
+        cfg.check_interval_secs = None;
+        let (immediate, _) = ImmediateUpdater::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+        ImmediateUpdater::<StaticFetch>::finish_install(
+            release.clone(),
+            Ok(Installed::Swapped),
+            &immediate.status,
+            &immediate.waker,
+            &immediate.exit_requested,
+            &immediate.installing,
+        );
+        immediate.handle_action(UpdateBannerAction::Restart);
+        immediate.check(true);
+        assert_eq!(immediate.status(), UpdateStatus::ReadyToRestart(release));
+        assert!(matches!(
+            immediate.banner_status(),
+            UpdateBannerStatus::RestartFailed { .. }
+        ));
+        assert!(!immediate.should_exit());
     }
 
     #[test]

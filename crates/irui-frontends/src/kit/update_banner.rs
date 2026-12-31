@@ -59,6 +59,13 @@ pub enum UpdateBannerStatus {
         /// Installed version ready to launch.
         version: String,
     },
+    /// The update is installed and a restart attempt failed.
+    RestartFailed {
+        /// Installed version ready to launch.
+        version: String,
+        /// Human-readable relaunch error.
+        message: String,
+    },
     /// The previous update failed health confirmation and was rolled back.
     RolledBack {
         /// Human-readable rollback summary.
@@ -187,7 +194,16 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
             theme.success,
             false,
             true,
+            false,
+            None,
+        ),
+        UpdateBannerStatus::RestartFailed { version, message } => (
+            format!("Version {version} is ready. Restart to finish updating."),
+            Some(message.as_str()),
+            theme.danger,
+            false,
             true,
+            false,
             None,
         ),
         UpdateBannerStatus::RolledBack { message } => (
@@ -343,6 +359,18 @@ mod tests {
             version: "1.4.0".into(),
         };
         h.frame(&crate::ui::FrameInput::default());
+        assert!(!h.click_text("Dismiss"));
+        assert!(h.click_text("Restart now"));
+        assert_eq!(h.app.model.last_action, UpdateBannerAction::Restart);
+
+        h.app.model.status = UpdateBannerStatus::RestartFailed {
+            version: "1.4.0".into(),
+            message: "Relaunch failed".into(),
+        };
+        h.frame(&crate::ui::FrameInput::default());
+        assert!(h.texts().iter().any(|t| t.contains("Relaunch failed")));
+        assert!(!h.click_text("Install update"));
+        assert!(!h.click_text("Dismiss"));
         assert!(h.click_text("Restart now"));
         assert_eq!(h.app.model.last_action, UpdateBannerAction::Restart);
     }

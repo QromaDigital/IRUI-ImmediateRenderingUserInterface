@@ -816,7 +816,8 @@ fn make_executable(path: &Path) -> Result<(), UpdateError> {
 pub struct HttpFetchConfig {
     /// Global request timeout before adding bandwidth pacing time. Defaults to
     /// 300 seconds. Capped downloads add enough time to pace the maximum
-    /// allowed bytes at the configured rate.
+    /// allowed bytes at the configured rate. Connection, response headers and
+    /// individual transport reads still use this timeout as their limit.
     pub timeout: std::time::Duration,
     /// Extra HTTP headers sent only to `header_origin`.
     pub headers: Vec<(String, String)>,
@@ -1007,6 +1008,9 @@ impl Fetch for HttpFetch {
                     let pacing = std::time::Duration::from_secs(max_bytes.div_ceil(rate));
                     req.config()
                         .timeout_global(Some(self.timeout.saturating_add(pacing)))
+                        .timeout_connect(Some(self.timeout))
+                        .timeout_recv_response(Some(self.timeout))
+                        .timeout_per_read(Some(self.timeout))
                         .build()
                 }
                 None => req,
@@ -1162,6 +1166,63 @@ mod http_tests {
         assert!(error.to_string().contains("<proxy>"));
         assert!(!error.to_string().contains("fixture-secret"));
     }
+    #[test]
+    fn capped_downloads_time_out_on_stalled_headers_and_body() {
+        use std::io::{Read, Write};
+        use std::time::Duration;
+
+        for stall_body in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (release, wait_for_release) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let (mut connection, _) = listener.accept().unwrap();
+                connection
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                assert!(connection.read(&mut [0; 4096]).unwrap() > 0);
+                if stall_body {
+                    connection
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\na")
+                        .unwrap();
+                }
+                if wait_for_release
+                    .recv_timeout(Duration::from_secs(3))
+                    .is_err()
+                {
+                    // Without the phase timeout, allow the paced download to succeed.
+                    let tail: &[u8] = if stall_body {
+                        b"b"
+                    } else {
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab"
+                    };
+                    let _ = connection.write_all(tail);
+                }
+            });
+            let fetch = HttpFetch {
+                timeout: Duration::from_millis(500),
+                // Loopback fixture only; the production transport remains HTTPS-only.
+                agent: ureq::Agent::config_builder()
+                    .https_only(false)
+                    .build()
+                    .new_agent(),
+                ..HttpFetch::default()
+            };
+            let directory = tempfile::tempdir().unwrap();
+            let result = fetch.fetch_resumable_limited(
+                &format!("http://{address}/artifact"),
+                &directory.path().join("part"),
+                8192,
+                Some(1024),
+                &|_| {},
+            );
+            let _ = release.send(());
+            server.join().unwrap();
+            assert!(matches!(result, Err(UpdateError::Network { message, .. })
+                if message.to_lowercase().contains("timeout")));
+        }
+    }
+
     #[cfg(feature = "http")]
     #[test]
     fn http_download_obeys_rate_cap_and_reports_streaming_progress() {

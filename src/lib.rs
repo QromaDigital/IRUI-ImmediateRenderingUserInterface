@@ -105,6 +105,7 @@ const OPTIONAL_FEATURES: &[(&str, bool)] = &[
     ("uikit", cfg!(feature = "uikit")),
     ("html", cfg!(feature = "html")),
     ("web", cfg!(feature = "web")),
+    ("qr", cfg!(feature = "qr")),
     ("baremetal", cfg!(feature = "baremetal")),
     ("persist", cfg!(feature = "persist")),
     ("autoupdate", cfg!(feature = "autoupdate")),
@@ -302,6 +303,33 @@ pub use irui_frontends::widget::{
 pub use irui_layout::rope_editor::RopeEditor;
 #[cfg(feature = "shaped-text")]
 pub use irui_layout::shaping::CosmicTextSystem;
+
+/// Run a Program with GTK native controls on Linux's owning UI thread.
+#[cfg(all(feature = "gtk", target_os = "linux"))]
+pub use irui_backend_os::gtk_host::run as run_native;
+#[cfg(all(feature = "gtk", target_os = "linux"))]
+pub use irui_backend_os::HostError;
+
+/// Run a Program with AppKit native controls on the process main thread.
+#[cfg(all(feature = "appkit", target_os = "macos"))]
+pub use irui_backend_os::apple_host::run as run_native;
+#[cfg(all(feature = "appkit", target_os = "macos"))]
+pub use irui_backend_os::HostError;
+
+/// Start a Program in UIKit's application lifecycle from the process main thread.
+#[cfg(all(feature = "uikit", any(target_os = "ios", target_os = "tvos")))]
+pub use irui_backend_os::uikit_host::run as run_native;
+#[cfg(all(feature = "uikit", any(target_os = "ios", target_os = "tvos")))]
+pub use irui_backend_os::HostError;
+
+/// Domain models used by the integrated docking, scheduling and creative widgets.
+pub use irui_core::{
+    creative_models, data_view, dnd_schema, kit_models, schedule_models, table_tree, tile_layout,
+};
+
+/// QR content encoding and scan-ready rendering (optional feature `qr`).
+#[cfg(feature = "qr")]
+pub use irui_frontends::qr;
 
 /// Coordinated software-rendered native windows and their UI-thread commands.
 #[cfg(feature = "softbuffer")]

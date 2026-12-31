@@ -112,6 +112,52 @@ h.click_at(Point::new(rect.x + rect.w * 0.5, rect.y + rect.h * 0.5));
 h.assert_a11y_snapshot("after_submit");
 ```
 
+## Model-backed widgets
+
+The frontend now consumes the existing core models directly:
+
+- `Ui::variable_scroll` uses `VariableHeightIndex` and `VariableScrollState`,
+  building only intersecting rows with stable row keys. Update index heights when
+  your measurements/data change; wheel, Home/End, Page Up/Down and native scroll
+  actions use pixel offsets. Zero-height rows do not force a linear scan.
+- `Ui::dock_tree` renders `TileTree` panes, selectable tabs and live proportional
+  split handles. Pane closures receive stable `TileId`s. Recursive input is
+  bounded to 64 levels. Edit the tree to move panes between containers.
+- `Ui::column_table` renders `ColumnLayout` with aligned headers, hidden/reordered
+  columns, pinned leading columns and virtualized rows. The Columns controls
+  expose visibility, freeze and ordering to keyboard users. Cell callbacks receive
+  stable column IDs, never a display index. State owns horizontal scroll and selection.
+- `typed_drag_source` / `typed_drop_target` connect `DragSession` to the existing
+  pointer drag/ghost path and labelled pickup/drop buttons for keyboard use.
+  Accepted type tags are checked before delivery. A returned `TypedDrop` asks the
+  caller to apply the domain mutation; rejected payloads never mutate app data.
+- `knob` consumes `KnobState` with rotary pointer, arrow/Home/End and native
+  numeric actions. `xy_pad` consumes `XyPadState` with a pointer surface plus
+  labelled X/Y numeric controls for keyboard and accessibility.
+- `calendar_week` renders `CalendarWeek`, selects events, moves typed events
+  between days and edits start times while preserving duration. `gantt` renders
+  task bars and edits start, duration and progress in the supplied `GanttTask`s.
+- `node_graph` renders `NodeGraph` positions/connections, drags nodes, and exposes
+  selection, position and output/input connection controls. Default connection
+  controls use port zero; the graph's normal validation prevents duplicate edges
+  and self-loops. `NodeGraphState` holds pending selection/connection state.
+
+Keep widget state in the app model and scope repeated widget instances with
+stable `Ui::key`/`scope` identities. These APIs update only the model passed into
+that widget in response to input; they do not persist or migrate application data.
+
+## QR content
+
+Enable the optional `qr` feature. Encode content once with
+`irui::qr::QrCode::encode_text(content, accessible_description)?`, store the result
+in the model, and render `ui.qr_code(&code, Style::default().size(240.0, 240.0))`.
+The encoder uses QR Model 2 with medium error correction; the widget supplies a
+four-module white quiet zone and black modules. Re-encode when content changes,
+handle capacity errors, and provide at least `code.modules().size() + 8` logical
+pixels in each dimension. Keep the description useful without repeating secrets
+encoded in the payload. `examples/qr_code.rs` writes a complete CPU frame.
+The optional qrcodegen dependency is MIT licensed; core QrBuffer stays dependency free.
+
 ## Coordinated native windows
 
 With `softbuffer`, construct `MultiWindowApp::<Program>::new()` and clone its

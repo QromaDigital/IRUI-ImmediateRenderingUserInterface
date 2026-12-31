@@ -301,6 +301,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 - Bare-metal `screen::Ui::scroll_list` and `screen::Ui::dialog` widgets
   (`P41`).
 
+- `docs/MERGE_ORDER.md` (safe merge sequence for `#139`–`#281`) and
+  `docs/NATIVE_OS_BACKENDS.md` (`irui-backend-os` platform/CI matrix).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

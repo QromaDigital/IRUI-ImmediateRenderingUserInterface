@@ -166,7 +166,10 @@ impl<P: Program> WebApp<P> {
                         node.role == AccessRole::Slider && node.value.is_some()
                     }) =>
             {
-                input.access_value = Some((*id, AccessValue::Number(value.clamp(0.0, 1.0))))
+                let (minimum, maximum, _) = target
+                    .and_then(|node| node.value_range)
+                    .unwrap_or((0.0, 1.0, 0.01));
+                input.access_value = Some((*id, AccessValue::Number(value.clamp(minimum, maximum))))
             }
             ClientEvent::Key { key, .. } if target.is_none_or(|node| node.focusable) => {
                 input.key = Some(match key {

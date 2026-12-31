@@ -44,6 +44,22 @@ impl<T> Default for HiddenEditCache<T> {
 }
 
 impl<T> HiddenEditCache<T> {
+    /// Take a field's state while its widget processes this frame's input.
+    pub fn remove(&mut self, id: &NodeId) -> Option<T> {
+        self.entries.remove(id).map(|entry| entry.state)
+    }
+
+    /// Return processed state to the cache and mark the field visible.
+    pub fn insert(&mut self, id: NodeId, state: T) {
+        self.entries.insert(
+            id,
+            CachedEntry {
+                state,
+                hidden_frames: 0,
+            },
+        );
+    }
+
     /// Create a cache governed by `policy`.
     pub const fn new(policy: EditHistoryRetention) -> Self {
         Self {

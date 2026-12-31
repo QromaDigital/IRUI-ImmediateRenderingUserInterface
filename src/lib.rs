@@ -195,6 +195,7 @@ pub use irui_layout::shaping;
 
 pub mod prelude;
 
+pub use irui_core::EditHistoryRetention;
 pub use irui_core::{anim, core, executor, fuzzy, geom, history, i18n, text_doc, text_edit, theme};
 #[cfg(feature = "automation")]
 pub use irui_frontends::automation;

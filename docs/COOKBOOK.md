@@ -2,6 +2,13 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+To preserve a text field's undo history across tab switches, give it a stable
+`ui.key(...)` before rendering it and configure the built app with
+`app.set_edit_history_retention(irui::EditHistoryRetention::KeepFrames(60))`.
+`KeepAlways` retains hidden state until the app is dropped; `DropImmediately`
+is the default. The frame budget counts built frames, not elapsed time.
+App code remains responsible for preserving the field's text value.
+
 ## 1. Validated Form
 
 Combine `FieldState<T>` (or `Ui::validated_text_input`) with an inline error label:

@@ -559,17 +559,27 @@ fn number_step(step: f64) -> f64 {
     }
 }
 
-/// `value` snapped to the `step` grid anchored at `lo`, clamped to `lo..=hi`.
+/// Snap `value` to the `step` grid anchored at `lo` (or zero if unbounded),
+/// clamped to `lo..=hi`.
 fn snap_number(value: f64, lo: f64, hi: f64, step: f64) -> f64 {
     if !value.is_finite() {
-        return if lo.is_finite() { lo } else { 0.0 };
+        return if lo.is_finite() {
+            lo
+        } else {
+            0.0f64.max(lo).min(hi)
+        };
     }
     if value <= lo || value >= hi {
         return value.max(lo).min(hi);
     }
-    let snapped = lo + ((value - lo) / number_step(step)).round() * number_step(step);
+    let origin = if lo.is_finite() { lo } else { 0.0 };
+    let step = number_step(step);
+    let snapped = origin + ((value - origin) / step).round() * step;
+    // Overflow in the grid calculation must not turn finite input infinite.
     // Not `clamp`, which panics on a reversed or NaN range.
-    snapped.max(lo).min(hi)
+    (if snapped.is_finite() { snapped } else { value })
+        .max(lo)
+        .min(hi)
 }
 
 /// Decimal places needed to write a grid component (capped at 10), so values
@@ -586,7 +596,13 @@ fn number_decimals(value: f64) -> u32 {
 
 fn format_number(value: f64, lo: f64, hi: f64, step: f64, suffix: &str) -> String {
     let value = snap_number(value, lo, hi, step);
-    let anchor = if value == hi { hi } else { lo };
+    let anchor = if value == hi && hi.is_finite() {
+        hi
+    } else if lo.is_finite() {
+        lo
+    } else {
+        0.0
+    };
     let decimals = number_decimals(step).max(number_decimals(anchor)) as usize;
     format!("{value:.decimals$}{suffix}")
 }
@@ -1951,6 +1967,15 @@ impl<M> Ui<'_, M> {
         let focused = enabled && self.focus_register_passive(id);
         let mut changed = false;
         if enabled {
+            if let Some((target, AccessValue::Number(requested))) = self.input.access_value {
+                if target == id && requested.is_finite() && !self.blocked_by_modal() {
+                    let next = snap_number(requested, lo, hi, step);
+                    if next != *value {
+                        *value = next;
+                        changed = true;
+                    }
+                }
+            }
             if self.focus_target == Some(id) && focused {
                 let target = match self.input.key {
                     Some(KeyAction::Right | KeyAction::Up) => Some(*value + step),
@@ -2024,6 +2049,8 @@ impl<M> Ui<'_, M> {
             );
         });
         self.set_access(id, AccessRole::Slider, text);
+        self.access_state.entry(id).or_default().numeric =
+            Some((snap_number(*value, lo, hi, step), lo, hi, step));
         changed
     }
 
@@ -3563,12 +3590,10 @@ impl<M> Ui<'_, M> {
             });
             ui.label(label);
         });
-        let desc = match *state {
-            CheckState::Unchecked => "unchecked",
-            CheckState::Checked => "checked",
-            CheckState::Indeterminate => "mixed",
-        };
-        self.set_access(id, AccessRole::Button, format!("{label} ({desc})"));
+        self.set_access(id, AccessRole::CheckBox, label);
+        let access = self.access_state.entry(id).or_default();
+        access.checked = Some(*state == CheckState::Checked);
+        access.checked_mixed = *state == CheckState::Indeterminate;
         hit
     }
 
@@ -6037,9 +6062,7 @@ mod tests {
         assert!(h.app.model.query.is_empty());
 
         // Tri-state checkbox: Indeterminate -> Checked -> Unchecked -> Checked.
-        assert!(h
-            .find_access(AccessRole::Button, "Select all (mixed)")
-            .is_some());
+        assert!(h.find_access(AccessRole::CheckBox, "Select all").is_some());
         assert!(h.click_text("Select all"));
         assert_eq!(h.app.model.state, CheckState::Checked);
         assert!(h.click_text("Select all"));
@@ -6053,5 +6076,20 @@ mod tests {
             .expect("icon button");
         assert!(h.click_access(add.id));
         assert_eq!(h.app.model.icon_clicks, 1);
+    }
+    #[test]
+    fn number_snapping_keeps_unbounded_and_extreme_finite_input_finite() {
+        for (value, lo, hi, step) in [
+            (43.0, f64::NEG_INFINITY, f64::INFINITY, 1.0),
+            (1e308, f64::NEG_INFINITY, f64::INFINITY, 1e-300),
+            (1e308, -1e308, f64::INFINITY, 1.0),
+        ] {
+            assert_eq!(snap_number(value, lo, hi, step), value);
+        }
+        assert_eq!(snap_number(f64::NAN, f64::NEG_INFINITY, -10.0, 1.0), -10.0);
+        assert_eq!(
+            format_number(43.0, f64::NEG_INFINITY, f64::INFINITY, 1.0, ""),
+            "43"
+        );
     }
 }

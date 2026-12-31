@@ -18,6 +18,7 @@ pub mod delta;
 pub mod install;
 pub mod kept;
 pub mod manifest;
+pub mod recovery;
 pub mod slots;
 pub mod updater;
 pub mod verify;

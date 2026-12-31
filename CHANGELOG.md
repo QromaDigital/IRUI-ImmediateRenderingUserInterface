@@ -173,6 +173,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   exporting interaction sessions to `irui inspect --trace` JSON, Rust
   `TestHarness` tests, and Maestro-style YAML flows.
 
+- `irui-bundle` support for `resources` and `external-binaries` sidecar
+  configuration (`D37`).
+- `irui-autoupdate::recovery` with interrupted-swap recovery
+  (`inspect_swap_target`, `execute_recovery`) and lowest-byte multi-version
+  delta chain planning (`plan_delta_chain`) (`D45`, `D48`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

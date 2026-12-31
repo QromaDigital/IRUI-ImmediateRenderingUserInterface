@@ -30,6 +30,9 @@ Overview of IRUI's native control projection hosts:
   survive projection and wake the next pump. Raw text and password masking are
   synchronized separately from display snapshots. Resize and focus changes reach
   the app. No periodic idle timer is installed.
+  Nested Apple run-loop callbacks defer until the active pump finishes, so modal
+  dialogs cannot re-enter a mutable application update. Signal wake callbacks
+  unregister when the native application is dropped.
 - **Validation boundary:** the shared native app lifecycle and Win32 tests run
   on Windows. GTK's live app/pump and deadline-loop regression runs in the Linux
   host CI job. AppKit and UIKit type-check and pass cross-target Clippy here;

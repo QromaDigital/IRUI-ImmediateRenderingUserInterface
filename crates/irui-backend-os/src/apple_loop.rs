@@ -1,5 +1,6 @@
 //! Core Foundation integration shared by AppKit and UIKit. No periodic idle tick.
 use crate::HostError;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::time::Instant;
 
@@ -62,10 +63,18 @@ struct State {
     running: bool,
 }
 
+struct CallbackState {
+    state: RefCell<State>,
+    deferred: Cell<bool>,
+}
+
 unsafe extern "C" fn observe(_: *mut c_void, _: usize, info: *mut c_void) {
-    // SAFETY: AppleLoop keeps the boxed State stable until observer removal.
-    // Core Foundation skips observers already firing when a nested loop runs.
-    let state = unsafe { &mut *info.cast::<State>() };
+    // SAFETY: the main-thread owner keeps this box stable until callback removal.
+    let callback = unsafe { &*info.cast::<CallbackState>() };
+    let Ok(mut state) = callback.state.try_borrow_mut() else {
+        callback.deferred.set(true);
+        return;
+    };
     if !state.running {
         return;
     }
@@ -101,6 +110,10 @@ unsafe extern "C" fn observe(_: *mut c_void, _: usize, info: *mut c_void) {
             (state.stop)(StopReason::Failed);
         }
     }
+    drop(state);
+    if callback.deferred.replace(false) {
+        wake();
+    }
 }
 
 unsafe extern "C" fn timer(_: *mut c_void, _: *mut c_void) {
@@ -111,7 +124,7 @@ unsafe extern "C" fn timer(_: *mut c_void, _: *mut c_void) {
 /// Main-loop integration. The owner must live on the main thread until the
 /// platform event loop returns or its application delegate is destroyed.
 pub(crate) struct AppleLoop {
-    state: Box<State>,
+    state: Box<CallbackState>,
     observer: *mut c_void,
     timer: *mut c_void,
 }
@@ -126,16 +139,19 @@ impl AppleLoop {
                 "native Apple loop requires the process main thread".into(),
             ));
         }
-        let mut state = Box::new(State {
-            pump: Box::new(pump),
-            stop: Box::new(stop),
-            error: None,
-            timer: std::ptr::null_mut(),
-            running: true,
+        let mut state = Box::new(CallbackState {
+            deferred: Cell::new(false),
+            state: RefCell::new(State {
+                pump: Box::new(pump),
+                stop: Box::new(stop),
+                error: None,
+                timer: std::ptr::null_mut(),
+                running: true,
+            }),
         });
         let context = Context {
             version: 0,
-            info: (&mut *state as *mut State).cast(),
+            info: (&mut *state as *mut CallbackState).cast(),
             retain: None,
             release: None,
             description: None,
@@ -162,7 +178,7 @@ impl AppleLoop {
                 "could not register native run-loop callbacks".into(),
             ));
         }
-        state.timer = timer;
+        state.state.get_mut().timer = timer;
         // SAFETY: all registrations occur on the main loop and own valid objects.
         unsafe {
             CFRunLoopAddObserver(CFRunLoopGetMain(), observer, kCFRunLoopCommonModes);
@@ -176,7 +192,7 @@ impl AppleLoop {
     }
 
     pub fn take_error(&mut self) -> Option<HostError> {
-        self.state.error.take()
+        self.state.state.get_mut().error.take()
     }
 }
 
@@ -197,5 +213,35 @@ pub(crate) fn wake() {
     // SAFETY: the process main run loop has process lifetime and WakeUp is thread-safe.
     unsafe {
         CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_observer_defers_without_borrowing_the_running_pump() {
+        let callback = CallbackState {
+            state: RefCell::new(State {
+                pump: Box::new(|| panic!("a nested observer must not pump the app")),
+                stop: Box::new(|_| panic!("a nested observer must not stop the app")),
+                error: None,
+                timer: std::ptr::null_mut(),
+                running: true,
+            }),
+            deferred: Cell::new(false),
+        };
+        let active_pump = callback.state.borrow_mut();
+        // SAFETY: the main-thread callback context stays live for this call.
+        unsafe {
+            observe(
+                std::ptr::null_mut(),
+                0,
+                (&callback as *const CallbackState).cast_mut().cast(),
+            );
+        }
+        assert!(callback.deferred.get());
+        assert!(active_pump.running);
     }
 }

@@ -244,6 +244,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `docs/PERFETTO_RECIPES.md` (List 4 #103), `docs/RENDERDOC_WGPU.md` (List 4
   #104), and `docs/APG_CHECKLIST.md` (List 4 #93).
 
+- `irui-core::editor_layout` (`no_std`): `find_all_matches`, `replace_all`,
+  `matching_bracket` (`W45`), `TrackSize`/`resolve_tracks` (`W48`),
+  `wrap_flex_items` (`W47`), and `ThrottleGate` (`D65`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

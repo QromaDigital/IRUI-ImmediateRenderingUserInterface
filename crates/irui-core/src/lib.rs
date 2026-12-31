@@ -26,6 +26,7 @@ pub mod anim;
 pub mod audit;
 pub mod backend;
 pub mod core;
+pub mod editor_layout;
 pub mod error;
 pub mod debug_overlay;
 pub mod data_view;
@@ -86,6 +87,10 @@ pub use data_view::{
 };
 pub use dnd_schema::{
     validate_field, DragPayload, DragSession, DropEffect, DropPosition, FieldRule, ValidationError,
+};
+pub use editor_layout::{
+    find_all_matches, matching_bracket, replace_all, resolve_tracks, wrap_flex_items, ThrottleGate,
+    TrackSize,
 };
 pub use executor::{Executor, TaskId};
 pub use render::{

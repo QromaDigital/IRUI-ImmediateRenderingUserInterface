@@ -65,4 +65,40 @@ fn radios_tabs_and_drop_downs_work_without_a_pointer() {
     h.press(KeyAction::Up);
     assert_eq!(h.app.model.combo, 1);
     assert_eq!(h.app.model.tab, 2);
+
+    // Typeahead jumps to the matching option (wrapping around).
+    h.type_text("b");
+    assert_eq!(h.app.model.combo, 2);
+    h.type_text("r");
+    assert_eq!(h.app.model.combo, 0);
+}
+
+#[test]
+fn menu_button_supports_arrow_navigation_and_enter() {
+    #[derive(Default)]
+    struct MenuState {
+        picked: &'static str,
+    }
+    view_app!(MenuApp, MenuState, |m, ui| {
+        ui.menu_button("File", |ui| {
+            if ui.menu_item("New") {
+                m.picked = "New";
+            }
+            if ui.menu_item("Open") {
+                m.picked = "Open";
+            }
+            if ui.menu_item("Save") {
+                m.picked = "Save";
+            }
+        });
+    });
+
+    let mut h = TestHarness::<MenuApp>::new(MenuState::default(), Size::new(320.0, 240.0));
+    h.frame(&FrameInput::default());
+    assert!(h.click_text("File"));
+    h.frame(&FrameInput::default());
+    h.press(KeyAction::Down); // Open (first item gets focus on open, or Down moves to first/next)
+    h.press(KeyAction::End);
+    h.press(KeyAction::Enter);
+    assert_eq!(h.app.model.picked, "Save");
 }

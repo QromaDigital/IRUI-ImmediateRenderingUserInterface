@@ -261,6 +261,28 @@ pub fn required_error(value: &str) -> Option<&'static str> {
     }
 }
 
+/// The next entry after `at` (wrapping around) whose label starts with
+/// `typed`, case-insensitively.
+fn typeahead_target(typed: &str, labels: &[impl AsRef<str>], at: usize) -> Option<usize> {
+    let needle = typed.trim();
+    if needle.is_empty() || labels.is_empty() {
+        return None;
+    }
+    let needle = needle.to_lowercase();
+    let n = labels.len();
+    (1..=n).find_map(|offset| {
+        let i = (at + offset) % n;
+        labels[i]
+            .as_ref()
+            .to_lowercase()
+            .starts_with(&needle)
+            .then_some(i)
+    })
+}
+
+const MENU_COUNT_KEY: u64 = 0x6d65_6e75_636e_7431;
+const MENU_ITEM_KEY: u64 = 0x6d65_6e75_6974_6d31;
+
 /// The entry an arrow, Home or End key moves to from `at` among `count`.
 /// `across` uses Left and Right and wraps round; otherwise Up and Down stop
 /// at the ends.
@@ -1027,7 +1049,9 @@ impl<M> Ui<'_, M> {
             .then(|| (0..count).find(|&i| self.focus_target == Some(self.mem(tab_id(i)))))
             .flatten();
         if let Some(at) = focused_tab {
-            if let Some(to) = arrow_target(self.input.key, at, count, true) {
+            if let Some(to) = arrow_target(self.input.key, at, count, true)
+                .or_else(|| typeahead_target(&self.input.text, labels, at))
+            {
                 changed = *selected != to;
                 *selected = to;
                 let id = self.mem(tab_id(to));
@@ -1222,7 +1246,9 @@ impl<M> Ui<'_, M> {
         // As in a native drop-down, the arrows change the choice while the
         // field has focus, open or closed.
         if enabled && self.focus_target == Some(id) && !self.blocked_by_modal() {
-            if let Some(to) = arrow_target(self.input.key, *selected, options.len(), false) {
+            if let Some(to) = arrow_target(self.input.key, *selected, options.len(), false)
+                .or_else(|| typeahead_target(&self.input.text, options, *selected))
+            {
                 changed = *selected != to;
                 *selected = to;
             }
@@ -1305,10 +1331,47 @@ impl<M> Ui<'_, M> {
         self.container(trigger, |ui| ui.label(text));
         self.set_access(id, AccessRole::Menu, text);
         self.set_access_expanded(id, open);
+        // Arrow/Home/End move focus across the enabled items recorded last frame.
+        if open && !self.blocked_by_modal() {
+            let count = self.mem(mix_u64(id, MENU_COUNT_KEY)) as usize;
+            if count > 0 {
+                let cur = (0..count).find(|&i| {
+                    self.focus_target == Some(self.mem(mix_u64(id, MENU_ITEM_KEY ^ i as u64)))
+                });
+                let target_idx = match (cur, self.input.key) {
+                    (Some(at), k) => arrow_target(k, at, count, false),
+                    (None, Some(KeyAction::Down | KeyAction::Home))
+                        if self.focus_target.is_none() || self.focus_target == Some(id) =>
+                    {
+                        Some(0)
+                    }
+                    (None, Some(KeyAction::Up | KeyAction::End))
+                        if self.focus_target.is_none() || self.focus_target == Some(id) =>
+                    {
+                        Some(count - 1)
+                    }
+                    _ => None,
+                };
+                if let Some(to) = target_idx {
+                    let item_id = self.mem(mix_u64(id, MENU_ITEM_KEY ^ to as u64));
+                    if item_id != 0 {
+                        self.focus_target = Some(item_id);
+                        *self.focus = Some(item_id);
+                    }
+                }
+            }
+        }
         self.popup_below(id, &mut open, 160.0, |ui, open| {
             let outer = ui.ext.close_popup;
             ui.ext.close_popup = false;
+            let focus_start = ui.focusables.len();
             f(ui);
+            let count = ui.focusables.len().saturating_sub(focus_start);
+            ui.set_mem(mix_u64(id, MENU_COUNT_KEY), count as u64);
+            for i in 0..count {
+                let item_id = ui.focusables[focus_start + i];
+                ui.set_mem(mix_u64(id, MENU_ITEM_KEY ^ i as u64), item_id);
+            }
             *open &= !ui.ext.close_popup;
             ui.ext.close_popup = outer;
         });

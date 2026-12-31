@@ -11,6 +11,7 @@ struct Model {
     checked: bool,
     value: f64,
     revision: u64,
+    number: f64,
 }
 impl Program for Demo {
     type Model = Model;
@@ -28,6 +29,7 @@ impl Program for Demo {
         ui.checkbox(&mut model.checked, "Enabled");
         let (_, value) = ui.slider(model.value, Style::default());
         model.value = value;
+        ui.drag_value(&mut model.number, 10.0, 100.0, 5.0, "", Style::default());
         ui.key(model.revision);
         ui.label(format!("Revision: {}", model.revision));
     }
@@ -151,4 +153,27 @@ fn slow_clients_resynchronize_instead_of_losing_removals_and_resize_is_published
         .unwrap()
         .unwrap()
         .starts_with(b"IRUS"));
+}
+
+#[test]
+fn numeric_browser_events_use_the_controls_actual_range() {
+    let mut app = WebApp::<Demo>::new(Model::default(), Size::new(400.0, 300.0), 1);
+    connect(&mut app, "one");
+    let number = app
+        .app()
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.value_range == Some((10.0, 100.0, 5.0)))
+        .unwrap()
+        .id;
+    app.handle(
+        "one",
+        "fixture",
+        &encode_events(&[ClientEvent::Slider {
+            id: number,
+            value: 43.0,
+        }]),
+    )
+    .unwrap();
+    assert_eq!(app.app().model.number, 45.0);
 }

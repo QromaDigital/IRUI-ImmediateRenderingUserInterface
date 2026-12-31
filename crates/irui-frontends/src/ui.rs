@@ -823,6 +823,7 @@ pub struct Ui<'a, M> {
     input: &'a FrameInput,
     needs_region_hit_test: bool,
     viewport: Option<Size>,
+    pub(crate) scale_factor: f32,
     customs: &'a mut WidgetRegistry,
     access: &'a mut FastMap<NodeId, AccessInfo>,
     access_state: FastMap<NodeId, AccessState>,
@@ -1113,6 +1114,7 @@ impl<'a, M> Ui<'a, M> {
             input,
             needs_region_hit_test: input.needs_region_hit_test(),
             viewport: None,
+            scale_factor: 1.0,
             customs,
             access,
             access_state: FastMap::default(),
@@ -1525,6 +1527,7 @@ impl<'a, M> Ui<'a, M> {
             input: self.input,
             needs_region_hit_test: self.needs_region_hit_test,
             viewport: self.viewport,
+            scale_factor: self.scale_factor,
             customs: self.customs,
             access: self.access,
             access_state: std::mem::take(&mut self.access_state),
@@ -4597,6 +4600,7 @@ impl<P: Program> App<P> {
             ui.loc_counts.clear();
             ui.fmt_buf = std::mem::take(&mut d.fmt_buf);
             ui.viewport = Some(self.viewport);
+            ui.scale_factor = d.scale;
             ui.ext = std::mem::take(&mut d.ext);
             ui.ext.floating.clear();
             ui.ext.passive_focusables.clear();

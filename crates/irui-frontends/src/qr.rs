@@ -23,6 +23,7 @@ pub struct QrCode {
     grid: Rc<QrBuffer>,
     label: String,
     hash: u64,
+    scale: f32,
 }
 impl QrCode {
     /// Encode UTF-8 content with medium error correction. Rendering includes
@@ -47,6 +48,7 @@ impl QrCode {
             grid: Rc::new(grid),
             label,
             hash,
+            scale: 1.0,
         })
     }
     /// Encoded data modules, excluding the quiet zone supplied by the widget.
@@ -62,19 +64,28 @@ impl CustomWidget for QrCode {
     }
     fn paint(&self, rect: Rect, out: &mut Vec<DisplayItem>) {
         let count = self.grid.size() + 8;
-        let cell = (rect.w.min(rect.h) / count as f32).floor();
+        let scale = self.scale;
+        let cell = (rect.w.min(rect.h) * scale / count as f32).floor();
         if cell < 1.0 {
             return;
         }
         let side = cell * count as f32;
-        let origin_x = (rect.x + (rect.w - side) * 0.5).round();
-        let origin_y = (rect.y + (rect.h - side) * 0.5).round();
+        let origin_x = (rect.x * scale + (rect.w * scale - side) * 0.5).round();
+        let origin_y = (rect.y * scale + (rect.h * scale - side) * 0.5).round();
         out.push(DisplayItem::Rect {
-            rect: Rect::new(origin_x, origin_y, side, side),
+            rect: Rect::new(
+                origin_x / scale,
+                origin_y / scale,
+                side / scale,
+                side / scale,
+            ),
             color: Color::WHITE,
             radius: 0.0,
             border: None,
         });
+        // Keep dark edges inside their snapped pixels after the logical/physical
+        // round trip. CPU fills round outwards; GPU samples at pixel centers.
+        let inset = if scale == 1.0 { 0.0 } else { 0.25 };
         for y in 0..self.grid.size() {
             let mut x = 0;
             while x < self.grid.size() {
@@ -88,10 +99,10 @@ impl CustomWidget for QrCode {
                 }
                 out.push(DisplayItem::Rect {
                     rect: Rect::new(
-                        origin_x + (start + 4) as f32 * cell,
-                        origin_y + (y + 4) as f32 * cell,
-                        (x - start) as f32 * cell,
-                        cell,
+                        (origin_x + (start + 4) as f32 * cell + inset) / scale,
+                        (origin_y + (y + 4) as f32 * cell + inset) / scale,
+                        ((x - start) as f32 * cell - 2.0 * inset) / scale,
+                        (cell - 2.0 * inset) / scale,
                     ),
                     color: Color::BLACK,
                     radius: 0.0,
@@ -111,17 +122,62 @@ impl CustomWidget for QrCode {
     }
 }
 impl<M> Ui<'_, M> {
-    /// Draw encoded content with an integer-pixel module grid and quiet zone.
+    /// Draw encoded content with a module grid snapped to physical pixels and a quiet zone.
     /// Give it a square size at least `modules().size() + 8` logical pixels.
     #[track_caller]
     pub fn qr_code(&mut self, code: &QrCode, style: Style) {
-        self.custom(Box::new(code.clone()), style);
+        let mut widget = code.clone();
+        widget.scale = self.scale_factor;
+        self.custom(Box::new(widget), style);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::extend::{Immediate, ImmediateApp, NoMsg};
+    use crate::ui::{App, FrameInput};
+
+    #[test]
+    fn fractional_scale_preserves_qr_modules_in_the_cpu_framebuffer() {
+        struct Symbol(QrCode);
+        impl ImmediateApp for Symbol {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.qr_code(&self.0, Style::default().size(29.0, 29.0));
+            }
+        }
+
+        let code = QrCode::encode_text("a", "Scan").unwrap();
+        assert_eq!(code.modules().size(), 21);
+        let mut app = App::<Immediate<Symbol>>::new(Symbol(code.clone()), Size::new(40.0, 40.0));
+        for scale in [1.0, 1.25, 1.3, 2.0, 1.0] {
+            app.set_scale_factor(scale);
+            app.frame(&FrameInput::default());
+            let background = app
+                .scene()
+                .iter()
+                .find_map(|item| match item {
+                    DisplayItem::Rect { rect, color, .. } if *color == Color::WHITE => Some(*rect),
+                    _ => None,
+                })
+                .unwrap();
+            let pitch = (background.w * scale).round() / 29.0;
+            for y in 0..29 {
+                for x in 0..29 {
+                    let dark = (4..25).contains(&x)
+                        && (4..25).contains(&y)
+                        && code.modules().get(x - 4, y - 4);
+                    let px = ((background.x * scale).floor() + (x as f32 + 0.5) * pitch) as u32;
+                    let py = ((background.y * scale).floor() + (y as f32 + 0.5) * pitch) as u32;
+                    assert_eq!(
+                        app.renderer.pixel(px, py),
+                        if dark { Color::BLACK } else { Color::WHITE },
+                        "module ({x}, {y}) at scale {scale}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn damage_identity_distinguishes_content_from_label() {

@@ -51,6 +51,7 @@ pub use core::{
     TextSystem,
 };
 pub use executor::{Executor, TaskId};
+pub use geom::{zeroize_bytes, zeroize_string, Lens};
 pub use render::{
     batch, translate_items, Batch, BatchKind, CpuRenderer, DisplayItem, GpuDevice, NullGpu,
     TextItem,

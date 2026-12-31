@@ -258,6 +258,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   and `docs/BEST_PRACTICES.md` (accessibility, theming, i18n/RTL, performance,
   and automation security guides).
 
+- `irui-core` (`no_std`, zero `unsafe`): added `Rect::checked_pixel_area`,
+  `Rect::sanitized`, `Style::fill_portion`, `zeroize_bytes`, `zeroize_string`,
+  and `Lens<S, T>`.
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

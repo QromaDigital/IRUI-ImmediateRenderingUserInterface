@@ -346,3 +346,69 @@ impl Drop for AppKitHost {
         self.window.close();
     }
 }
+
+impl crate::native_app::ControlHost for AppKitHost {
+    fn client_size(&mut self) -> irui_core::core::Size {
+        let content = self.window.contentView();
+        let size = content
+            .map(|view| view.bounds().size)
+            .unwrap_or(NSSize::new(0.0, 0.0));
+        self.height = size.height;
+        irui_core::core::Size::new(size.width as f32, size.height as f32)
+    }
+    fn is_open(&self) -> bool {
+        self.window.isVisible()
+    }
+    fn focused_node(&self) -> Option<NodeId> {
+        AppKitHost::focused_node(self)
+    }
+    fn next_click(&mut self) -> Option<NodeId> {
+        self.next_button_click()
+    }
+    fn next_edit(&mut self) -> Option<(NodeId, String)> {
+        self.next_text_edit()
+    }
+    fn next_value(&mut self) -> Option<(NodeId, f64)> {
+        self.next_slider_value()
+    }
+    fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
+        self.set_text_input_value(id, value)
+    }
+}
+
+/// Run a Program with AppKit native controls on the process main thread.
+/// Core Foundation observes native event turns and app deadlines; idle apps sleep.
+pub fn run<P: irui_frontends::ui::Program + 'static>(
+    model: P::Model,
+    title: &str,
+    size: irui_core::core::Size,
+) -> Result<(), HostError> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| HostError::Runtime("AppKit requires the process main thread".into()))?;
+    let application = NSApplication::sharedApplication(mtm);
+    application.finishLaunching();
+    let host = AppKitHost::new(title, size.w.max(1.0) as u32, size.h.max(1.0) as u32);
+    let mut native = crate::native_app::NativeApp::<P, _>::new(
+        model,
+        title,
+        size,
+        host,
+        crate::apple_loop::wake,
+    )?;
+    let stop = application.clone();
+    let mut observer = crate::apple_loop::AppleLoop::install(
+        move || {
+            let running = native.pump()?;
+            Ok(crate::apple_loop::LoopStep {
+                running,
+                deadline: native.app.wake_deadline(),
+            })
+        },
+        move || {
+            stop.stop(None);
+            crate::apple_loop::stop();
+        },
+    )?;
+    application.run();
+    observer.take_error().map_or(Ok(()), Err)
+}

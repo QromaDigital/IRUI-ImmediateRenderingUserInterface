@@ -296,3 +296,21 @@ pub use irui_frontends::widget::{
 pub use irui_layout::rope_editor::RopeEditor;
 #[cfg(feature = "shaped-text")]
 pub use irui_layout::shaping::CosmicTextSystem;
+
+/// Run a Program with GTK native controls on Linux's owning UI thread.
+#[cfg(all(feature = "gtk", target_os = "linux"))]
+pub use irui_backend_os::gtk_host::run as run_native;
+#[cfg(all(feature = "gtk", target_os = "linux"))]
+pub use irui_backend_os::HostError;
+
+/// Run a Program with AppKit native controls on the process main thread.
+#[cfg(all(feature = "appkit", target_os = "macos"))]
+pub use irui_backend_os::apple_host::run as run_native;
+#[cfg(all(feature = "appkit", target_os = "macos"))]
+pub use irui_backend_os::HostError;
+
+/// Start a Program in UIKit's application lifecycle from the process main thread.
+#[cfg(all(feature = "uikit", any(target_os = "ios", target_os = "tvos")))]
+pub use irui_backend_os::uikit_host::run as run_native;
+#[cfg(all(feature = "uikit", any(target_os = "ios", target_os = "tvos")))]
+pub use irui_backend_os::HostError;

@@ -19,7 +19,8 @@ use irui_core::tree::{Kind, NodeSnapshot};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
+use objc2_ui_kit::UIApplicationDelegate;
 use objc2_ui_kit::{
     UIButton, UIButtonType, UIControlEvents, UIControlState, UILabel, UIProgressView, UISlider,
     UISwitch, UITextField, UIView, UIViewController, UIWindow,
@@ -203,4 +204,175 @@ impl NativeHost for UIKitHost {
             view.removeFromSuperview();
         }
     }
+}
+
+impl crate::native_app::ControlHost for UIKitHost {
+    fn client_size(&mut self) -> irui_core::core::Size {
+        let size = self.root.bounds().size;
+        irui_core::core::Size::new(size.width as f32, size.height as f32)
+    }
+    fn is_open(&self) -> bool {
+        !self._window.isHidden()
+    }
+    fn focused_node(&self) -> Option<NodeId> {
+        UIKitHost::focused_node(self)
+    }
+    fn next_click(&mut self) -> Option<NodeId> {
+        self.next_button_click()
+    }
+    fn next_edit(&mut self) -> Option<(NodeId, String)> {
+        self.next_text_edit()
+    }
+    fn next_value(&mut self) -> Option<(NodeId, f64)> {
+        self.next_slider_value()
+    }
+    fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
+        self.set_text_input_value(id, value)
+    }
+}
+
+type LaunchFactory = Box<dyn FnOnce() -> Result<crate::apple_loop::AppleLoop, HostError>>;
+thread_local! {
+    static LAUNCH: std::cell::RefCell<Option<LaunchFactory>> = const { std::cell::RefCell::new(None) };
+    static APPLICATION_LOOP: std::cell::RefCell<Option<crate::apple_loop::AppleLoop>> = const { std::cell::RefCell::new(None) };
+    static LAUNCH_ERROR: std::cell::RefCell<Option<HostError>> = const { std::cell::RefCell::new(None) };
+}
+
+objc2::define_class!(
+    // SAFETY: NSObject has no subclassing requirements; the delegate stores its
+    // main-thread Rust lifecycle state in thread-local owners, with no ivars.
+    #[unsafe(super(objc2::runtime::NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[derive(Debug)]
+    struct IruiApplicationDelegate;
+
+    // SAFETY: the delegate inherits NSObject's implementation.
+    unsafe impl NSObjectProtocol for IruiApplicationDelegate {}
+    // SAFETY: all UIKit callbacks run on the main thread; selector signatures
+    // match UIApplicationDelegate and never allow Rust panics across Objective-C.
+    unsafe impl UIApplicationDelegate for IruiApplicationDelegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn launched(&self, _: &objc2_ui_kit::UIApplication) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let factory = LAUNCH
+                    .with(|slot| slot.borrow_mut().take())
+                    .ok_or_else(|| {
+                        HostError::Runtime("UIKit launch callback has no application".into())
+                    })?;
+                factory()
+            }))
+            .unwrap_or_else(|_| {
+                Err(HostError::Runtime(
+                    "UIKit application initialization panicked".into(),
+                ))
+            });
+            match result {
+                Ok(observer) => APPLICATION_LOOP.with(|slot| *slot.borrow_mut() = Some(observer)),
+                Err(error) => {
+                    eprintln!("irui UIKit launch: {error}");
+                    LAUNCH_ERROR.with(|slot| *slot.borrow_mut() = Some(error));
+                }
+            }
+        }
+        #[unsafe(method(applicationWillTerminate:))]
+        fn terminate(&self, _: &objc2_ui_kit::UIApplication) {
+            APPLICATION_LOOP.with(|slot| {
+                slot.borrow_mut().take();
+            });
+        }
+    }
+);
+
+/// Start a native UIKit application from its process main function. UIKit owns
+/// lifecycle and suspension; call once on the process main thread, in an app
+/// bundle without a separate UIScene delegate. Existing scene-based apps can
+/// embed UIKitHost through native_app::NativeApp instead.
+pub fn run<P: irui_frontends::ui::Program + 'static>(
+    model: P::Model,
+    title: &str,
+    size: irui_core::core::Size,
+) -> Result<(), HostError> {
+    use objc2::ClassType;
+    if MainThreadMarker::new().is_none() {
+        return Err(HostError::Runtime(
+            "UIKit requires the process main thread".into(),
+        ));
+    }
+    let title = title.to_owned();
+    let occupied = LAUNCH.with(|slot| slot.borrow().is_some())
+        || APPLICATION_LOOP.with(|slot| slot.borrow().is_some());
+    if occupied {
+        return Err(HostError::Runtime(
+            "UIKit application already started".into(),
+        ));
+    }
+    LAUNCH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(move || {
+            let host = UIKitHost::new(&title, size.w.max(1.0) as u32, size.h.max(1.0) as u32);
+            let window = host._window.clone();
+            let mut native = crate::native_app::NativeApp::<P, _>::new(
+                model,
+                &title,
+                size,
+                host,
+                crate::apple_loop::wake,
+            )?;
+            crate::apple_loop::AppleLoop::install(
+                move || {
+                    let running = native.pump()?;
+                    Ok(crate::apple_loop::LoopStep {
+                        running,
+                        deadline: native.app.wake_deadline(),
+                    })
+                },
+                move || window.setHidden(true),
+            )
+        }))
+    });
+    let delegate = ns(&IruiApplicationDelegate::class().name().to_string_lossy());
+    let arguments: Result<Vec<_>, _> = std::env::args().map(std::ffi::CString::new).collect();
+    let arguments =
+        arguments.map_err(|_| HostError::Runtime("process arguments contain NUL".into()))?;
+    let mut pointers: Vec<_> = arguments
+        .iter()
+        .map(|argument| argument.as_ptr().cast_mut())
+        .collect();
+    pointers.push(std::ptr::null_mut());
+    unsafe extern "C-unwind" {
+        fn UIApplicationMain(
+            argc: i32,
+            argv: *mut *mut std::ffi::c_char,
+            principal: *const objc2_foundation::NSString,
+            delegate: *const objc2_foundation::NSString,
+        ) -> i32;
+    }
+    // SAFETY: process main thread, valid NUL-terminated argv for the duration of
+    // UIKit's loop, and a registered main-thread Objective-C delegate class.
+    let result = unsafe {
+        UIApplicationMain(
+            arguments.len() as i32,
+            pointers.as_mut_ptr(),
+            std::ptr::null(),
+            &*delegate,
+        )
+    };
+    LAUNCH.with(|slot| {
+        slot.borrow_mut().take();
+    });
+    let error = APPLICATION_LOOP
+        .with(|slot| {
+            slot.borrow_mut()
+                .take()
+                .and_then(|mut observer| observer.take_error())
+        })
+        .or_else(|| LAUNCH_ERROR.with(|slot| slot.borrow_mut().take()));
+    if let Some(error) = error {
+        return Err(error);
+    }
+    if result != 0 {
+        return Err(HostError::Runtime(format!(
+            "UIApplicationMain returned {result}"
+        )));
+    }
+    Ok(())
 }

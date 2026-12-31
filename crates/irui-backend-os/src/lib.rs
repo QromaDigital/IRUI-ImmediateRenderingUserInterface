@@ -2,12 +2,26 @@
 //!
 //! Platform-neutral [`Projector`] diffs arena snapshots onto a [`NativeHost`]
 //! (Win32, AppKit, GTK4, or UIKit). Only the Win32 host currently ships a
-//! complete message loop (`windows_host::run`); the AppKit (`appkit`), GTK4
-//! (`gtk`), and UIKit (`uikit`) hosts are experimental projection prototypes
-//! without platform event loops yet.
+//! complete message loop (`windows_host::run`). GTK, AppKit and UIKit now
+//! provide event-loop runners over the same Program/App lifecycle; native
+//! projection remains experimental and Apple runtime verification is manual.
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![warn(missing_docs)]
 #![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
+
+#[cfg(any(
+    feature = "windows",
+    feature = "appkit",
+    feature = "gtk",
+    feature = "uikit"
+))]
+pub mod native_app;
+
+#[cfg(any(
+    all(feature = "appkit", target_os = "macos"),
+    all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
+))]
+mod apple_loop;
 
 use irui_core::core::{FastMap, NodeId, Rect};
 use irui_core::tree::{Kind, NodeSnapshot};
@@ -205,6 +219,8 @@ impl ControlEvents {
 pub enum HostError {
     /// The menu title is empty or contains NUL, or there are not 1–64 commands.
     InvalidMenu,
+    /// A platform event loop or native input synchronization failed.
+    Runtime(String),
     /// A menu command ID is zero or repeated, or its label is empty or contains NUL.
     InvalidMenuCommand,
     /// This host already has a menu (or, on Win32, the host window is gone).
@@ -223,6 +239,7 @@ pub enum HostError {
 impl core::fmt::Display for HostError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
+            Self::Runtime(error) => write!(f, "native host failed: {error}"),
             Self::InvalidMenu => f.write_str("expected a menu title and 1–64 commands"),
             Self::InvalidMenuCommand => {
                 f.write_str("menu commands require distinct nonzero IDs and valid labels")

@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- GTK, AppKit and UIKit native-control runners now connect Program/App input,
+  focus, resize, effects and deadlines to the platform event loop. Native
+  application builders dispatch by platform; idle apps block on OS wakeups.
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

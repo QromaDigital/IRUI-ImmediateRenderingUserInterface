@@ -76,6 +76,9 @@ mod ffi {
         pub fn gtk_progress_bar_set_show_text(b: Widget, s: c_int);
         pub fn gtk_widget_set_size_request(w: Widget, wd: c_int, ht: c_int);
         pub fn gtk_widget_set_vexpand(w: Widget, e: c_int);
+        pub fn gtk_widget_get_visible(w: Widget) -> c_int;
+        pub fn gtk_widget_get_width(w: Widget) -> c_int;
+        pub fn gtk_widget_get_height(w: Widget) -> c_int;
         pub fn gtk_box_new(o: c_int, s: c_int) -> Widget;
         pub fn gtk_box_append(b: Widget, c: Widget);
         pub fn gtk_box_prepend(b: Widget, c: Widget);
@@ -516,6 +519,7 @@ mod tests {
 
     #[test]
     fn gtk_native_runtime() {
+        test_app_pump_and_loop();
         let mut h = GtkHost::new("irui projector test", 320, 200);
         h.upsert(&s(1, None, Kind::Container, "", [0.0, 0.0, 300.0, 150.0]));
         h.upsert(&s(2, Some(1), Kind::TextInput, "", [8.0, 8.0, 100.0, 20.0]));
@@ -614,4 +618,186 @@ mod tests {
             [Some((2, 0.8)), None]
         );
     }
+}
+
+impl crate::native_app::ControlHost for GtkHost {
+    fn client_size(&mut self) -> irui_core::core::Size {
+        // SAFETY: root_fixed remains a live widget owned by this GTK-thread host.
+        unsafe {
+            irui_core::core::Size::new(
+                ffi::gtk_widget_get_width(self.root_fixed).max(0) as f32,
+                ffi::gtk_widget_get_height(self.root_fixed).max(0) as f32,
+            )
+        }
+    }
+    fn is_open(&self) -> bool {
+        // SAFETY: hide-on-close preserves this host-owned window until Drop.
+        unsafe { ffi::gtk_widget_get_visible(self.window) != 0 }
+    }
+    fn focused_node(&self) -> Option<NodeId> {
+        GtkHost::focused_node(self)
+    }
+    fn next_click(&mut self) -> Option<NodeId> {
+        self.next_button_click()
+    }
+    fn next_edit(&mut self) -> Option<(NodeId, String)> {
+        self.next_text_edit()
+    }
+    fn next_value(&mut self) -> Option<(NodeId, f64)> {
+        self.next_slider_value()
+    }
+    fn bind_text(&mut self, id: NodeId, value: &str) -> Result<(), HostError> {
+        self.set_text_input_value(id, value)
+    }
+}
+
+mod main_loop {
+    use super::c_void;
+    #[link(name = "glib-2.0")]
+    unsafe extern "C" {
+        pub fn g_main_context_default() -> *mut c_void;
+        pub fn g_main_context_iteration(context: *mut c_void, may_block: i32) -> i32;
+        pub fn g_main_context_wakeup(context: *mut c_void);
+        pub fn g_timeout_add_full(
+            priority: i32,
+            interval: u32,
+            function: unsafe extern "C" fn(*mut c_void) -> i32,
+            data: *mut c_void,
+            notify: unsafe extern "C" fn(*mut c_void),
+        ) -> u32;
+        pub fn g_source_remove(id: u32) -> i32;
+    }
+}
+
+/// Run a Program on GTK's owning thread with native controls, input, effects,
+/// resize and signal wakeups. The GLib context blocks while the app is idle.
+pub fn run<P: irui_frontends::ui::Program>(
+    model: P::Model,
+    title: &str,
+    size: irui_core::core::Size,
+) -> Result<(), HostError> {
+    use crate::native_app::NativeApp;
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    let host = GtkHost::new(title, size.w.max(1.0) as u32, size.h.max(1.0) as u32);
+    // SAFETY: GLib's default context exists for process lifetime. Its wakeup API
+    // is thread-safe; all iterations and GTK calls stay on this owning thread.
+    let context = unsafe { main_loop::g_main_context_default() } as usize;
+    let mut native = NativeApp::<P, _>::new(model, title, size, host, move || {
+        // SAFETY: default context has process lifetime and wakeup is thread-safe.
+        unsafe { main_loop::g_main_context_wakeup(context as *mut c_void) };
+    })?;
+    unsafe extern "C" fn timeout(data: *mut c_void) -> i32 {
+        // SAFETY: data is the Box<Arc<AtomicBool>> installed below, live until notify.
+        unsafe { &*data.cast::<Arc<AtomicBool>>() }.store(true, Ordering::Release);
+        0
+    }
+    unsafe extern "C" fn release(data: *mut c_void) {
+        // SAFETY: GLib calls notify exactly once after removing our source.
+        drop(unsafe { Box::from_raw(data.cast::<Arc<AtomicBool>>()) });
+    }
+    loop {
+        if !native.pump()? {
+            break;
+        }
+        let timer = native.app.wake_deadline().map(|deadline| {
+            let elapsed = deadline.saturating_duration_since(std::time::Instant::now());
+            let millis = elapsed.as_millis().max(1).min(u128::from(u32::MAX)) as u32;
+            let fired = Arc::new(AtomicBool::new(false));
+            let data = Box::into_raw(Box::new(fired.clone())).cast();
+            // SAFETY: callbacks own data until GLib runs release; context is on
+            // the owning thread. Timeout removal is checked with the fired flag.
+            let id = unsafe { main_loop::g_timeout_add_full(0, millis, timeout, data, release) };
+            (id, fired)
+        });
+        // SAFETY: iterate only the owning context; it blocks for native events,
+        // explicit wakeups or the next app deadline, never a periodic idle tick.
+        unsafe { main_loop::g_main_context_iteration(context as *mut c_void, 1) };
+        if let Some((id, fired)) = timer {
+            if !fired.load(Ordering::Acquire) {
+                // SAFETY: an unfired source from this iteration still owns data.
+                unsafe { main_loop::g_source_remove(id) };
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn test_app_pump_and_loop() {
+    use irui_core::core::Size;
+    use irui_frontends::{
+        effect::Task,
+        ui::{Program, Ui},
+    };
+    struct Demo;
+    #[derive(Default)]
+    struct Model {
+        count: u32,
+        started: bool,
+        finished: bool,
+    }
+    #[derive(Clone)]
+    enum Message {
+        Increment,
+        Start,
+        Finished,
+    }
+    impl Program for Demo {
+        type Model = Model;
+        type Msg = Message;
+        fn update(model: &mut Model, message: Message) -> Task<Message> {
+            match message {
+                Message::Increment => model.count += 1,
+                Message::Finished => model.finished = true,
+                Message::Start => {
+                    return Task::after(std::time::Duration::from_millis(30), Message::Finished)
+                }
+            }
+            Task::none()
+        }
+        fn view(model: &mut Model, ui: &mut Ui<'_, Message>) {
+            if !model.started {
+                model.started = true;
+                ui.pending.push(Message::Start);
+            }
+            if ui.button("Increment") {
+                ui.pending.push(Message::Increment);
+            }
+            if model.finished {
+                ui.request_exit();
+            }
+        }
+    }
+    let size = Size::new(320.0, 200.0);
+    let host = GtkHost::new("native app pump fixture", 320, 200);
+    let mut native = crate::native_app::NativeApp::<Demo, _>::new(
+        Model::default(),
+        "Fixture",
+        size,
+        host,
+        || {},
+    )
+    .unwrap();
+    let button = native
+        .app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.label == "Increment")
+        .unwrap()
+        .id;
+    let widget = native.host().widget_of(button).unwrap();
+    // SAFETY: widget is a live GTK button on its owning thread; signal has no arguments.
+    unsafe {
+        ffi::g_signal_emit_by_name(widget.cast(), c"clicked".as_ptr());
+    }
+    native.pump().unwrap();
+    assert_eq!(native.app.model.count, 1);
+    drop(native);
+    let started = std::time::Instant::now();
+    run::<Demo>(Model::default(), "deadline loop fixture", size).unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(25));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

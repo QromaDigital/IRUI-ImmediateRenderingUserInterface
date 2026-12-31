@@ -4,6 +4,12 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Added
+
+- Updater controllers apply scheduled checks, optional snooze and mandatory
+  update dismissal policy. Downloads consume bandwidth limits and can execute
+  verified multi-hop delta plans from configured historical releases.
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

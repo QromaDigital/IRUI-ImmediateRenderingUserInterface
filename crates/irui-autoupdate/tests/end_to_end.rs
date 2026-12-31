@@ -511,3 +511,147 @@ fn delta_update_succeeds_and_falls_back_to_full_on_corruption() {
         "must fall back to full download when delta fails"
     );
 }
+
+#[test]
+fn policy_filters_feed_candidates_and_rejects_manual_prereleases() {
+    use irui_autoupdate::policy::UpdatePolicy;
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("policy.exe");
+    fs::write(&exe, b"original").unwrap();
+    let keys = KeySet::generate();
+    let release = make_release(
+        &keys,
+        "2.0.0-beta.1",
+        Channel::Beta,
+        Format::Exe,
+        "policy.exe",
+        b"new",
+        None,
+    );
+    let mut config = UpdaterConfig::new(
+        vec![keys.public_line],
+        "https://updates.example.com/{channel}/{target}.json",
+        Channel::Beta,
+        v("1.0.0"),
+        &exe,
+    );
+    config.policy = Some(UpdatePolicy {
+        mandatory_below: Some(v("2.0.0")),
+        ..UpdatePolicy::default()
+    });
+    let mut fetch = MockFetch::default();
+    fetch.insert(
+        irui_autoupdate::feed_url(
+            &config.endpoint,
+            Channel::Beta,
+            &irui_autoupdate::current_target(),
+        ),
+        serde_json::to_vec(&release).unwrap(),
+    );
+    let updater = Updater::new(config, fetch);
+    assert!(updater.update_required());
+    assert_eq!(updater.check().unwrap(), CheckOutcome::UpToDate);
+    assert!(matches!(
+        updater.install(&release),
+        Err(UpdateError::Rejected(_))
+    ));
+    assert_eq!(fs::read(exe).unwrap(), b"original");
+}
+
+#[test]
+fn unsupported_download_limits_fail_before_fetching_an_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = KeySet::generate();
+    let release = make_release(
+        &keys,
+        "2.0.0",
+        Channel::Stable,
+        Format::Exe,
+        "limited.exe",
+        b"new",
+        None,
+    );
+    let mut config = UpdaterConfig::new(
+        vec![keys.public_line],
+        "https://updates.example.com/feed",
+        Channel::Stable,
+        v("1.0.0"),
+        dir.path().join("limited.exe"),
+    );
+    config.policy = Some(irui_autoupdate::policy::UpdatePolicy {
+        bandwidth_limit_bps: Some(1024),
+        ..Default::default()
+    });
+    let fetch = MockFetch::default();
+    let hits = fetch.hits.clone();
+    assert!(matches!(
+        Updater::new(config, fetch).install(&release),
+        Err(UpdateError::Rejected(_))
+    ));
+    assert!(hits.lock().unwrap().is_empty());
+}
+
+#[cfg(feature = "delta")]
+#[test]
+fn verified_multi_hop_download_uses_intermediate_release_and_falls_back_on_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = KeySet::generate();
+    let old = vec![0x11; 32768];
+    let mut middle = old.clone();
+    middle[100] = 0x22;
+    let mut latest = middle.clone();
+    latest[200] = 0x33;
+    let make_hop = |from: &str, to: &str, source: &[u8], target: &[u8]| {
+        let patch = irui_autoupdate::delta::create_patch(source, target).unwrap();
+        let name = format!("{from}-{to}.patch");
+        let mut release = make_release(
+            &keys,
+            to,
+            Channel::Stable,
+            Format::Exe,
+            &format!("{to}.exe"),
+            target,
+            None,
+        );
+        release.deltas.push(DeltaPatch {
+            from_version: v(from),
+            from_sha256: sha256_hex(source),
+            url: format!("https://updates.example.com/{name}"),
+            signature: keys.sign_bytes(
+                &patch,
+                &delta_trusted_comment(&v(from), &v(to), Channel::Stable, &name),
+            ),
+            target_sha256: sha256_hex(target),
+            size: Some(patch.len() as u64),
+        });
+        (release, patch)
+    };
+    let (intermediate, first_patch) = make_hop("1.0.0", "2.0.0", &old, &middle);
+    let (release, last_patch) = make_hop("2.0.0", "3.0.0", &middle, &latest);
+    for corrupt in [false, true] {
+        let exe = dir.path().join(format!("{corrupt}.exe"));
+        fs::write(&exe, &old).unwrap();
+        let mut config = UpdaterConfig::new(
+            vec![keys.public_line.clone()],
+            "https://updates.example.com/feed",
+            Channel::Stable,
+            v("1.0.0"),
+            &exe,
+        );
+        config.delta_history.push(intermediate.clone());
+        let mut fetch = MockFetch::default();
+        fetch.insert(intermediate.deltas[0].url.clone(), first_patch.clone());
+        fetch.insert(
+            release.deltas[0].url.clone(),
+            if corrupt { vec![0] } else { last_patch.clone() },
+        );
+        fetch.insert(release.url.clone(), latest.clone());
+        let hits = fetch.hits.clone();
+        assert_eq!(
+            Updater::new(config, fetch).install(&release).unwrap(),
+            Installed::Swapped
+        );
+        assert_eq!(fs::read(exe).unwrap(), latest);
+        assert_eq!(hits.lock().unwrap().contains(&release.url), corrupt);
+    }
+}

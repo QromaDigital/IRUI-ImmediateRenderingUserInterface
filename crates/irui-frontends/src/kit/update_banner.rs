@@ -17,6 +17,8 @@ pub enum UpdateBannerStatus {
     /// Banner is not shown (draws zero nodes).
     #[default]
     Hidden,
+    /// Mandatory update state: shows its inner status without a Dismiss action.
+    Required(Box<UpdateBannerStatus>),
     /// Checking an update feed in the background.
     Checking,
     /// Already running the latest version.
@@ -88,6 +90,12 @@ pub enum UpdateBannerAction {
 /// Draws nothing (zero nodes, zero layout cost) when `status` is
 /// [`UpdateBannerStatus::Hidden`].
 pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> UpdateBannerAction {
+    let mut status = status;
+    let mut is_required = false;
+    while let UpdateBannerStatus::Required(inner) = status {
+        status = inner;
+        is_required = true;
+    }
     if matches!(status, UpdateBannerStatus::Hidden) {
         return UpdateBannerAction::None;
     }
@@ -95,7 +103,7 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
     let theme = *ui.theme();
     let (message, notes, accent, show_install, show_restart, show_dismiss, progress) = match status
     {
-        UpdateBannerStatus::Hidden => unreachable!(),
+        UpdateBannerStatus::Hidden | UpdateBannerStatus::Required(_) => unreachable!(),
         UpdateBannerStatus::Checking => (
             "Checking for updates...".to_owned(),
             None,
@@ -202,6 +210,7 @@ pub fn update_banner<M>(ui: &mut Ui<'_, M>, status: &UpdateBannerStatus) -> Upda
         ),
     };
 
+    let show_dismiss = show_dismiss && !is_required;
     let mut action = UpdateBannerAction::None;
     let container_style = Style::default()
         .bg(theme.surface_raised)

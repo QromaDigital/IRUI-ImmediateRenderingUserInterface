@@ -40,3 +40,7 @@ Overview of IRUI's native control projection hosts:
 - **Projection scope:** native widgets use platform appearances. Custom drawn
   widgets, paint-flash/inspector overlays and pixel-exact styling need the regular
   GPU/CPU window runner; native-control canvas fallback remains outside this API.
+- **Win32 editing:** editable controls bind raw model values, including passwords.
+  Passwords use the EDIT control's password character; masked snapshot text is
+  never installed as the editable value. Native focus changes run a frame and
+  synchronize App/accessibility focus. Signal callbacks unregister on app drop.

@@ -89,6 +89,78 @@ fn prepare_cpu_present(
     }
 }
 
+/// Reusable software presentation for an existing window and App. GPU hosts
+/// can switch to this surface without recreating the window, model or effects.
+pub struct CpuPresenter {
+    surface: softbuffer::Surface<Arc<Window>, Arc<Window>>,
+    surface_size: (u32, u32),
+    force_full: bool,
+    damage_rects: Vec<softbuffer::Rect>,
+}
+impl CpuPresenter {
+    /// Open software presentation on the supplied window.
+    pub fn new(window: Arc<Window>) -> Result<Self, Box<dyn std::error::Error>> {
+        let context = softbuffer::Context::new(window.clone())?;
+        let surface = softbuffer::Surface::new(&context, window)?;
+        Ok(Self {
+            surface,
+            surface_size: (0, 0),
+            force_full: true,
+            damage_rects: Vec::new(),
+        })
+    }
+    /// Force a full copy after resize or a failed presentation.
+    pub fn invalidate(&mut self) {
+        self.force_full = true;
+    }
+    /// Whether presentation must run even when the app scene was skipped.
+    pub fn needs_present(&self) -> bool {
+        self.force_full
+    }
+    /// Present the App's CPU framebuffer, preserving damage optimizations.
+    pub fn present<P: Program>(
+        &mut self,
+        app: &App<P>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let was_forced = self.force_full;
+        self.force_full = true;
+        let surface = &mut self.surface;
+        let (Some(w), Some(h)) = (
+            NonZeroU32::new(app.renderer.w),
+            NonZeroU32::new(app.renderer.h),
+        ) else {
+            return Ok(false);
+        };
+        let dims = (w.get(), h.get());
+        if self.surface_size != dims {
+            surface.resize(w, h)?;
+            self.surface_size = dims;
+        }
+        let mut buf = surface.buffer_mut()?;
+        let sz = (buf.width().get(), buf.height().get());
+        if sz != (app.renderer.w, app.renderer.h) {
+            return Ok(false);
+        }
+        let age = buf.age();
+        prepare_cpu_present(
+            &mut buf,
+            &app.renderer.fb,
+            sz,
+            age,
+            was_forced,
+            app.last_damage_rects(),
+            &mut self.damage_rects,
+        );
+        if self.damage_rects.is_empty() {
+            buf.present()
+        } else {
+            buf.present_with_damage(&self.damage_rects)
+        }?;
+        self.force_full = false;
+        Ok(true)
+    }
+}
+
 /// Zero-GPU windowed path (feature `softbuffer`): winit events in, the
 /// software CPU framebuffer blitted straight to the window. Same
 /// `FrameInput` pipeline as the wgpu runner — no GPU required. Under
@@ -101,56 +173,9 @@ pub fn run_windowed_cpu<P: Program>(
     size: Size,
 ) -> Result<(), Box<dyn std::error::Error>> {
     struct CpuBackend {
-        surface: Option<softbuffer::Surface<Arc<Window>, Arc<Window>>>,
-        surface_size: (u32, u32),
-        force_full: bool,
+        presenter: Option<CpuPresenter>,
         retry: PresentRetry,
-        damage_rects: Vec<softbuffer::Rect>,
         extras: RunnerExtras,
-    }
-
-    impl CpuBackend {
-        fn present<P: Program>(&mut self, app: &App<P>) -> bool {
-            let Some(surface) = &mut self.surface else {
-                return false;
-            };
-            let (Some(w), Some(h)) = (
-                NonZeroU32::new(app.renderer.w),
-                NonZeroU32::new(app.renderer.h),
-            ) else {
-                return false;
-            };
-            let dims = (w.get(), h.get());
-            if self.surface_size != dims {
-                if surface.resize(w, h).is_err() {
-                    return false;
-                }
-                self.surface_size = dims;
-            }
-            let Ok(mut buf) = surface.buffer_mut() else {
-                return false;
-            };
-            let sz = (buf.width().get(), buf.height().get());
-            if sz != (app.renderer.w, app.renderer.h) {
-                return false;
-            }
-            let age = buf.age();
-            prepare_cpu_present(
-                &mut buf,
-                &app.renderer.fb,
-                sz,
-                age,
-                self.force_full,
-                app.last_damage_rects(),
-                &mut self.damage_rects,
-            );
-            (if self.damage_rects.is_empty() {
-                buf.present()
-            } else {
-                buf.present_with_damage(&self.damage_rects)
-            })
-            .is_ok()
-        }
     }
 
     impl<P: Program> WinitBackend<P, RunnerEvent> for CpuBackend {
@@ -168,22 +193,8 @@ pub fn run_windowed_cpu<P: Program>(
             _app: &mut App<P>,
             _: bool,
         ) -> Result<(), Box<dyn std::error::Error>> {
-            let phys = window.inner_size();
-            let ctx = softbuffer::Context::new(window.clone())?;
-            let mut surface = softbuffer::Surface::new(&ctx, window.clone())?;
-            let init_w = phys.width.max(1);
-            let init_h = phys.height.max(1);
-            if surface
-                .resize(
-                    NonZeroU32::new(init_w).unwrap(),
-                    NonZeroU32::new(init_h).unwrap(),
-                )
-                .is_ok()
-            {
-                self.surface_size = (init_w, init_h);
-            }
-            drop(ctx);
-            self.surface = Some(surface);
+            self.presenter = Some(CpuPresenter::new(window.clone())?);
+            _app.set_cpu_render(true);
             #[cfg(feature = "shaped-text")]
             _app.set_text_system(std::rc::Rc::new(
                 irui_layout::shaping::CosmicTextSystem::new(),
@@ -208,23 +219,38 @@ pub fn run_windowed_cpu<P: Program>(
             self.extras.on_window_event(w, ev);
         }
         fn on_resize(&mut self, _: Size) {
-            self.force_full = true;
+            if let Some(presenter) = &mut self.presenter {
+                presenter.invalidate();
+            }
         }
         fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
-            let input = self.extras.take_frame(input);
+            let input = self.extras.take_frame(input, app);
             app.frame_and_present(&input, |app, stats| {
-                if stats.skipped && !self.force_full {
+                if stats.skipped
+                    && !self
+                        .presenter
+                        .as_ref()
+                        .is_some_and(CpuPresenter::needs_present)
+                {
                     return false;
                 }
-                let succeeded = self.present(app);
-                self.force_full = !succeeded;
+                let succeeded =
+                    self.presenter
+                        .as_mut()
+                        .is_some_and(|presenter| match presenter.present(app) {
+                            Ok(presented) => presented,
+                            Err(error) => {
+                                eprintln!("irui: software presentation failed: {error}");
+                                false
+                            }
+                        });
                 self.retry.after_present(succeeded);
                 succeeded
             });
             self.extras.after_frame(app);
         }
         fn wake_deadline(&self, app: Option<std::time::Instant>) -> Option<std::time::Instant> {
-            self.retry.wake_deadline(app)
+            self.extras.wake_deadline(self.retry.wake_deadline(app))
         }
         fn paste(&self) -> Option<String> {
             self.extras.paste()
@@ -240,11 +266,8 @@ pub fn run_windowed_cpu<P: Program>(
         size,
         false,
         CpuBackend {
-            surface: None,
-            surface_size: (0, 0),
-            force_full: true,
+            presenter: None,
             retry: PresentRetry::default(),
-            damage_rects: Vec::new(),
             extras: RunnerExtras::default(),
         },
     )
@@ -253,6 +276,115 @@ pub fn run_windowed_cpu<P: Program>(
 #[cfg(test)]
 mod cpu_present_tests {
     use super::*;
+
+    #[cfg(feature = "accesskit-winit")]
+    #[test]
+    fn queued_accesskit_actions_apply_in_order() {
+        use accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+        use irui_frontends::effect::Task;
+        use irui_frontends::ui::{FrameInput, Ui};
+
+        #[derive(Clone)]
+        enum Msg {
+            Reset,
+        }
+        struct Controls;
+        impl Program for Controls {
+            type Model = (f64, Option<f64>);
+            type Msg = Msg;
+
+            fn update(model: &mut Self::Model, msg: Msg) -> Task<Msg> {
+                match msg {
+                    Msg::Reset => model.0 = 50.0,
+                }
+                Task::none()
+            }
+
+            fn view((value, submitted): &mut Self::Model, ui: &mut Ui<'_, Msg>) {
+                if ui.button("Submit") {
+                    *submitted = Some(*value);
+                }
+                ui.add(irui_frontends::widget::Button::new("Reset").on_press(Msg::Reset));
+                ui.drag_value(value, 10.0, 100.0, 5.0, "", Style::default());
+            }
+        }
+
+        let mut app = App::<Controls>::new((25.0, None), Size::new(200.0, 120.0));
+        app.frame(&FrameInput::default());
+        let nodes = app.accessibility_tree();
+        let slider = nodes
+            .iter()
+            .find(|node| node.role == irui_core::tree::AccessRole::Slider)
+            .unwrap()
+            .id;
+        let id_for = |label| nodes.iter().find(|node| node.label == label).unwrap().id;
+        let submit = id_for("Submit");
+        let reset = id_for("Reset");
+        let event = |id, action, data| {
+            RunnerEvent::A11y(accesskit_winit::Event {
+                window_id: winit::window::WindowId::dummy(),
+                window_event: accesskit_winit::WindowEvent::ActionRequested(ActionRequest {
+                    action,
+                    data,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(id),
+                }),
+            })
+        };
+        let mut extras = RunnerExtras::default();
+        let mut input = WinitInput::default();
+        for (requests, expected_values) in [
+            (
+                [(Action::Increment, None), (Action::Increment, None)],
+                [30.0, 35.0],
+            ),
+            (
+                [
+                    (Action::SetValue, Some(ActionData::NumericValue(43.0))),
+                    (Action::Increment, None),
+                ],
+                [45.0, 50.0],
+            ),
+        ] {
+            for (action, data) in requests {
+                assert!(extras.on_user_event(event(slider, action, data), Some(&mut app)));
+            }
+            for expected in expected_values {
+                assert!(extras.wake_deadline(None).is_some());
+                app.frame(&extras.take_frame(&mut input, &app));
+                assert_eq!(app.model, (expected, None));
+            }
+            assert!(extras.wake_deadline(None).is_none());
+        }
+
+        let edit = event(
+            slider,
+            Action::SetValue,
+            Some(ActionData::NumericValue(63.0)),
+        );
+        assert!(extras.on_user_event(edit, Some(&mut app)));
+        assert!(extras.on_user_event(event(submit, Action::Click, None), Some(&mut app)));
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (65.0, None));
+        assert!(extras.wake_deadline(None).is_some());
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (65.0, Some(65.0)));
+        assert!(extras.wake_deadline(None).is_none());
+
+        app.model = (25.0, None);
+        app.frame(&FrameInput::default());
+        assert!(extras.on_user_event(event(reset, Action::Click, None), Some(&mut app)));
+        assert!(extras.on_user_event(event(slider, Action::Increment, None), Some(&mut app)));
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (50.0, None));
+        assert!(app.wake_deadline().is_some());
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (50.0, None), "settle before applying Increment");
+        assert!(extras.wake_deadline(app.wake_deadline()).is_some());
+        app.frame(&extras.take_frame(&mut input, &app));
+        assert_eq!(app.model, (55.0, None));
+        assert!(extras.wake_deadline(None).is_none());
+    }
 
     #[test]
     fn present_retry_and_damage_copy() {

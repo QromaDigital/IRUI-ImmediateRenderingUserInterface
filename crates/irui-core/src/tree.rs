@@ -234,6 +234,7 @@ const FLAG_DISABLED: u8 = 1 << 0;
 const FLAG_KEYBOARD_BUTTON: u8 = 1 << 1;
 const FLAG_HAS_GROW_CHILD: u8 = 1 << 2;
 const FLAG_ORDERED_LABELS: u8 = 1 << 3;
+const FLAG_INLINE_LINK: u8 = 1 << 4;
 
 #[inline(always)]
 fn opt_idx(raw: u32) -> Option<usize> {
@@ -288,6 +289,16 @@ impl Node {
     #[doc(hidden)]
     pub fn mark_ordered_labels(&mut self) {
         self.flags |= FLAG_ORDERED_LABELS;
+    }
+
+    #[doc(hidden)]
+    pub fn mark_inline_link(&mut self) {
+        self.flags |= FLAG_INLINE_LINK;
+    }
+
+    #[doc(hidden)]
+    pub fn is_inline_link(&self) -> bool {
+        self.flags & FLAG_INLINE_LINK != 0
     }
 
     #[doc(hidden)]
@@ -415,8 +426,12 @@ pub struct AccessNode {
     pub focusable: bool,
     /// Whether a checkbox or radio button is ticked; `None` for anything else.
     pub checked: Option<bool>,
-    /// How far a slider or progress bar is filled, from 0 to 1.
+    /// Whether the checkbox represents a mixture of checked and unchecked items.
+    pub checked_mixed: bool,
+    /// Current numeric value. Built-in sliders and progress bars use 0 to 1.
     pub value: Option<f64>,
+    /// Numeric minimum, maximum, and increment. Absent for non-numeric controls.
+    pub value_range: Option<(f64, f64, f64)>,
     /// Whether a collapsible section, combo box, menu or tree item is open.
     pub expanded: Option<bool>,
     /// Whether a tab, radio button or selectable row is currently selected.
@@ -2112,6 +2127,8 @@ pub fn build_scene_flat<F>(
                                     text: cn.text,
                                     size: st.font_size,
                                     color: st.fg,
+                                    bold: false,
+                                    italic: false,
                                 }));
                                 continue;
                             }
@@ -2694,6 +2711,8 @@ impl SceneCtx<'_> {
             text,
             size: st.font_size,
             color: self.tint(st.fg),
+            bold: st.text.bold,
+            italic: st.text.italic,
         }));
     }
 
@@ -3252,7 +3271,9 @@ mod tests {
             disabled: false,
             focusable: true,
             checked: None,
+            checked_mixed: false,
             value: None,
+            value_range: None,
             expanded: None,
             selected: None,
             invalid: false,
@@ -3289,7 +3310,9 @@ mod tests {
             disabled: false,
             focusable: false,
             checked: None,
+            checked_mixed: false,
             value: None,
+            value_range: None,
             expanded: None,
             selected: None,
             invalid: false,
@@ -3306,7 +3329,9 @@ mod tests {
             disabled: false,
             focusable: true,
             checked: None,
+            checked_mixed: false,
             value: None,
+            value_range: None,
             expanded: None,
             selected: None,
             invalid: false,

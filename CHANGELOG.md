@@ -275,6 +275,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   malformed/wrong-channel feeds, invalid RFC-3339 timestamps, SHA-256
   tampering, and unknown channels.
 
+- `book.toml` and `docs/SUMMARY.md` mdBook site configuration with search
+  enabled (`D52`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

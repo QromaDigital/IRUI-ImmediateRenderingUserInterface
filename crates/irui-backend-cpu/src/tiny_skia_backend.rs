@@ -1,12 +1,13 @@
 //! tiny-skia CPU device with damage-scoped presentation and complete scene fallback.
-//! Simple scenes use tiny-skia directly. Clips, images, rounded shapes, shadows,
-//! lines and text use the reference rasterizer, with optional shaped text.
+//! Simple scenes with pixel-aligned rectangles use tiny-skia directly.
+//! Fractional rectangles, clips, images, rounded shapes, shadows, lines and text
+//! use the reference rasterizer, with optional shaped text.
 
 use irui_core::core::*;
 use irui_core::render::*;
 use tiny_skia::{Color as SkColor, Paint, Pixmap, Rect as SkRect, Shader, Transform};
 
-/// CPU device that paints the scene with tiny-skia (anti-aliased shapes).
+/// CPU device that paints simple scenes with tiny-skia and falls back to the reference rasterizer.
 pub struct TinySkiaDevice {
     fallback: crate::scene_fallback::SceneFallback,
     /// Width in pixels.
@@ -57,6 +58,20 @@ impl TinySkiaDevice {
     /// Install a shaping/rasterization text system; None retains bitmap text.
     pub fn set_text_system(&mut self, system: Option<std::rc::Rc<dyn TextSystem>>) {
         self.fallback.text_system = system;
+    }
+
+    fn needs_fallback(&self, items: &[DisplayItem]) -> bool {
+        // Keep fractional edges identical when other items require the reference rasterizer.
+        self.fallback.needed(items)
+            || items.iter().any(|item| {
+                if let DisplayItem::Rect { rect, .. } = item {
+                    [rect.x, rect.y, rect.right(), rect.bottom()]
+                        .iter()
+                        .any(|edge| edge.fract() != 0.0)
+                } else {
+                    false
+                }
+            })
     }
 
     fn fallback_damage(&mut self, items: &[DisplayItem], inr: &Interner, damage: &[Rect]) {
@@ -170,7 +185,7 @@ impl TinySkiaDevice {
             self.frames += 1;
             return;
         }
-        if self.fallback.needed(items) {
+        if self.needs_fallback(items) {
             self.fallback_damage(items, inr, damage);
             self.frames += 1;
             return;
@@ -198,7 +213,7 @@ impl TinySkiaDevice {
 
 impl GpuDevice for TinySkiaDevice {
     fn draw(&mut self, _: &[Batch], items: &[DisplayItem], inr: &Interner) {
-        if self.fallback.needed(items) {
+        if self.needs_fallback(items) {
             self.fallback_damage(
                 items,
                 inr,
@@ -227,6 +242,42 @@ irui_core::impl_gpu_backend!(
 mod tests {
     use super::*;
     use irui_core::backend::{Frame, IRUIBackend};
+
+    #[test]
+    fn fractional_edges_match_when_scene_adds_a_clip() {
+        let inr = Interner::new();
+        let mut dev = TinySkiaDevice::new(8, 4);
+        let rect = |rect, color| DisplayItem::Rect {
+            rect,
+            color,
+            radius: 0.0,
+            border: None,
+        };
+        let fractional = rect(Rect::new(0.75, 0.75, 3.0, 2.0), Color::WHITE);
+        let outside = Rect::new(6.0, 0.0, 2.0, 4.0);
+        dev.draw(
+            &[],
+            &[fractional.clone(), rect(outside, Color::WHITE)],
+            &inr,
+        );
+        let before = dev.framebuffer_argb();
+
+        let clipped = [
+            DisplayItem::PushClip {
+                rect: Rect::new(0.0, 0.0, 8.0, 4.0),
+            },
+            fractional,
+            rect(outside, Color::rgb(200, 30, 30)),
+            DisplayItem::PopClip,
+        ];
+        dev.render_damage(&clipped, &inr, &[Rect::new(0.0, 0.0, 2.0, 4.0)]);
+        assert_eq!(dev.framebuffer_argb(), before);
+
+        let mut full = TinySkiaDevice::new(8, 4);
+        full.draw(&[], &clipped, &inr);
+        assert_eq!(full.framebuffer_argb()[0], before[0]);
+        assert_ne!(full.framebuffer_argb()[7], before[7]);
+    }
 
     #[test]
     fn tiny_skia_draw_damage_and_backend() {

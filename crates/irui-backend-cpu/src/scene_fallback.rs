@@ -47,6 +47,11 @@ impl SceneFallback {
             renderer.resize(width, height);
         }
         renderer.clear = self.clear;
+        if self.clear.a != 255 {
+            // Replace the previous frame and skip the renderer's blended clear.
+            renderer.fb.fill(self.clear.to_argb());
+            renderer.clear = Color::TRANSPARENT;
+        }
         let mut damage = Damage::default();
         damage.add(Rect::new(0.0, 0.0, width as f32, height as f32));
         renderer.render_with_assets(
@@ -69,5 +74,32 @@ pub(crate) fn straight(value: u8, alpha: u8) -> u8 {
         0
     } else {
         ((u32::from(value) * 255 + u32::from(alpha) / 2) / u32::from(alpha)).min(255) as u8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_opaque_clear_replaces_previous_frame() {
+        let inr = Interner::new();
+        let items = [DisplayItem::Rect {
+            rect: Rect::new(0.0, 0.0, 1.0, 1.0),
+            color: Color::WHITE,
+            radius: 0.0,
+            border: None,
+        }];
+        for clear in [Color::TRANSPARENT, Color::rgba(32, 64, 96, 128)] {
+            let mut fallback = SceneFallback {
+                clear,
+                ..Default::default()
+            };
+            assert_eq!(
+                fallback.rasterize(2, 2, &items, &inr)[0],
+                Color::WHITE.to_argb()
+            );
+            assert_eq!(fallback.rasterize(2, 2, &[], &inr), &[clear.to_argb(); 4]);
+        }
     }
 }

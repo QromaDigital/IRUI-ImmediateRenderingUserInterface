@@ -2355,31 +2355,48 @@ impl Default for SpatialIndex {
     }
 }
 impl SpatialIndex {
+    fn cells(
+        &self,
+        rect: Rect,
+    ) -> (
+        core::ops::RangeInclusive<i32>,
+        core::ops::RangeInclusive<i32>,
+    ) {
+        let cell = |coordinate| floorf(coordinate / self.cell) as i32;
+        (
+            cell(rect.x)..=cell(rect.right()),
+            cell(rect.y)..=cell(rect.bottom()),
+        )
+    }
+
+    fn cell_count(x: &core::ops::RangeInclusive<i32>, y: &core::ops::RangeInclusive<i32>) -> u64 {
+        let span = |range: &core::ops::RangeInclusive<i32>| {
+            (i64::from(*range.end()) - i64::from(*range.start()) + 1).max(0) as u64
+        };
+        span(x).saturating_mul(span(y))
+    }
+
+    fn index_rect(&mut self, rect: Rect, pos: usize, id: NodeId) {
+        let (x, y) = self.cells(rect);
+        if Self::cell_count(&x, &y) > 64 {
+            self.large.push((pos, id));
+            return;
+        }
+        for cx in x {
+            for cy in y.clone() {
+                self.map.entry((cx, cy)).or_default().push((pos, id));
+            }
+        }
+    }
+
     /// Indexes `rects` for hit testing; `order` is paint order, so later entries are on top.
     pub fn build(rects: &FastMap<NodeId, Rect>, order: &[NodeId]) -> Self {
         let mut ix = Self::default();
-        let cell = ix.cell;
         for (pos, &id) in order.iter().enumerate() {
             let Some(r) = rects.get(&id).filter(|r| !r.is_empty()) else {
                 continue;
             };
-            let (x0, x1) = (
-                floorf(r.x / cell) as i32,
-                floorf((r.right() - 0.01) / cell) as i32,
-            );
-            let (y0, y1) = (
-                floorf(r.y / cell) as i32,
-                floorf((r.bottom() - 0.01) / cell) as i32,
-            );
-            if ((x1 - x0 + 1) * (y1 - y0 + 1)).max(0) > 64 {
-                ix.large.push((pos, id));
-            } else {
-                for cx in x0..=x1 {
-                    for cy in y0..=y1 {
-                        ix.map.entry((cx, cy)).or_default().push((pos, id));
-                    }
-                }
-            }
+            ix.index_rect(*r, pos, id);
         }
         ix
     }
@@ -2387,31 +2404,13 @@ impl SpatialIndex {
     #[doc(hidden)]
     pub fn build_flat(nodes: &[Node], rects: &[Rect], order: &[u32]) -> Self {
         let mut ix = Self::default();
-        let cell = ix.cell;
         for (pos, &idx) in order.iter().enumerate() {
             let idx = idx as usize;
             let r = rects[idx];
             if r.is_empty() {
                 continue;
             }
-            let id = nodes[idx].id;
-            let (x0, x1) = (
-                floorf(r.x / cell) as i32,
-                floorf((r.right() - 0.01) / cell) as i32,
-            );
-            let (y0, y1) = (
-                floorf(r.y / cell) as i32,
-                floorf((r.bottom() - 0.01) / cell) as i32,
-            );
-            if ((x1 - x0 + 1) * (y1 - y0 + 1)).max(0) > 64 {
-                ix.large.push((pos, id));
-            } else {
-                for cx in x0..=x1 {
-                    for cy in y0..=y1 {
-                        ix.map.entry((cx, cy)).or_default().push((pos, id));
-                    }
-                }
-            }
+            ix.index_rect(r, pos, nodes[idx].id);
         }
         ix
     }
@@ -2433,6 +2432,38 @@ impl SpatialIndex {
         cand.into_iter()
             .map(|(_, id)| id)
             .filter(|id| rects.get(id).is_some_and(|r| r.contains(p)))
+            .collect()
+    }
+
+    /// Deduplicated node ids whose rects intersect `area`, topmost (latest
+    /// paint order) first. Useful for damage intersection and viewport culling.
+    pub fn query_rect(&self, area: Rect, rects: &FastMap<NodeId, Rect>) -> Vec<NodeId> {
+        if area.is_empty() {
+            return Vec::new();
+        }
+        let (x, y) = self.cells(area);
+        let mut cand = self.large.clone();
+        if Self::cell_count(&x, &y) > self.map.len() as u64 {
+            for (&(cx, cy), bucket) in &self.map {
+                if x.contains(&cx) && y.contains(&cy) {
+                    cand.extend_from_slice(bucket);
+                }
+            }
+        } else {
+            for cx in x {
+                for cy in y.clone() {
+                    if let Some(bucket) = self.map.get(&(cx, cy)) {
+                        cand.extend_from_slice(bucket);
+                    }
+                }
+            }
+        }
+        cand.sort_unstable_by_key(|e| core::cmp::Reverse(e.0));
+        let mut seen = FastMap::default();
+        cand.into_iter()
+            .map(|(_, id)| id)
+            .filter(|id| seen.insert(*id, ()).is_none())
+            .filter(|id| rects.get(id).is_some_and(|r| !r.intersect(area).is_empty()))
             .collect()
     }
 }
@@ -3270,6 +3301,34 @@ mod tests {
         let nodes = [outer, inner];
         let hits = inspect_access_at(&nodes, Point::new(40.0, 30.0));
         assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn spatial_index_query_rect_intersects_and_dedups() {
+        let mut rects = FastMap::default();
+        rects.insert(1, Rect::new(0.0, 0.0, 200.0, 200.0)); // spans multiple cells
+        rects.insert(2, Rect::new(100.0, 100.0, 80.0, 80.0));
+        rects.insert(3, Rect::new(500.0, 500.0, 40.0, 40.0));
+        let ix = SpatialIndex::build(&rects, &[1, 2, 3]);
+        let hits = ix.query_rect(Rect::new(50.0, 50.0, 100.0, 100.0), &rects);
+        assert_eq!(hits, [2, 1]);
+        assert!(ix
+            .query_rect(Rect::new(0.0, 0.0, 0.0, 10.0), &rects)
+            .is_empty());
+    }
+
+    #[test]
+    fn spatial_index_handles_thin_and_large_rectangles() {
+        let mut rects = FastMap::default();
+        let boundary = SpatialIndex::default().cell;
+        let thin = Rect::new(boundary, boundary, 0.005, 0.005);
+        let area = Rect::new(-1.0e12, -1.0e12, 2.0e12, 2.0e12);
+        rects.insert(1, thin);
+        rects.insert(2, area);
+
+        let index = SpatialIndex::build(&rects, &[2, 1, 1]);
+        assert_eq!(index.query_rect(thin, &rects), [1, 2]);
+        assert_eq!(index.query_rect(area, &rects), [1, 2]);
     }
 
     #[test]

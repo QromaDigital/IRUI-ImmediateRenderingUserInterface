@@ -4597,6 +4597,7 @@ impl<P: Program> App<P> {
     }
 
     fn render_frame(&mut self, input: &FrameInput, device: &mut dyn GpuDevice) -> FrameStats {
+        let started = Instant::now();
         let mut inspected_input = None;
         if let Some(mut tools) = self.inner.devtools.take() {
             let changed = tools.begin_frame(input);
@@ -4648,8 +4649,7 @@ impl<P: Program> App<P> {
             self.inner.devtools = Some(tools);
         }
         let input = inspected_input.as_ref().unwrap_or(input);
-        let (started, mut marks, traced) = (
-            Instant::now(),
+        let (mut marks, traced) = (
             [None; 4],
             self.inner.perfetto.is_some() || self.inner.devtools.is_some(),
         );
@@ -5042,12 +5042,9 @@ impl<P: Program> App<P> {
                     .needs_redraw(tools.started.elapsed().as_millis() as u64)
                 || tools.overlay_was_visible
         });
-        let content_damage = d.devtools.as_ref().map(|_| damage.rects.clone());
-        if debug_paint {
-            damage.add(vp_rect);
-        }
         let refresh_shaped_scene = !identical && (track_ink || (!d.cpu_render && has_shaped_text));
         let refresh_effects_scene = !identical
+            && !debug_paint
             && damage.is_empty()
             && (!d.previous_shadows.is_empty()
                 || d.scene.iter().any(|item| match item {
@@ -5060,6 +5057,7 @@ impl<P: Program> App<P> {
                     style.clip || style.shadow.is_some() || style.text.bold || style.text.italic
                 }));
         if damage.is_empty()
+            && !debug_paint
             && !refresh_shaped_scene
             && !refresh_effects_scene
             && !has_unused_regions
@@ -5077,12 +5075,17 @@ impl<P: Program> App<P> {
         }
 
         marks[1] = ts();
+        let scene_damage = if debug_paint {
+            damage.bounds().union(vp_rect)
+        } else {
+            damage.bounds()
+        };
         let dmg_bounds = if track_ink {
             // Ink damage is clipped to the CPU surface below. Limit scene
             // construction first so offscreen changes do not trigger shaping.
-            damage.bounds().intersect(vp_rect)
+            scene_damage.intersect(vp_rect)
         } else {
-            damage.bounds()
+            scene_damage
         };
         if d.cpu_render && !identical && d.scene_has_clips {
             std::mem::swap(&mut d.scene, &mut d.previous_scene);
@@ -5226,8 +5229,6 @@ impl<P: Program> App<P> {
             d.ink_damage
                 .update_bitmap(&d.scene, &d.interner, &mut damage);
         }
-        (stats.damage_rects, stats.damage_area) = (damage.rects.len(), damage.bounds().area());
-
         let selection = d.devtools.as_ref().and_then(|tools| {
             let id = tools
                 .inspector
@@ -5238,10 +5239,7 @@ impl<P: Program> App<P> {
         });
         if let Some(tools) = &mut d.devtools {
             let now = tools.started.elapsed().as_millis() as u64;
-            tools
-                .overlay
-                .paint_flash
-                .push_damage(content_damage.as_deref().unwrap_or(&[]), now);
+            tools.overlay.paint_flash.push_damage(&damage.rects, now);
             let before = d.scene.len();
             if let Some((id, rect, padding)) = selection {
                 tools.inspector.select(id, rect, padding);
@@ -5256,6 +5254,11 @@ impl<P: Program> App<P> {
                 (d.scene.len() != before_flash).then(|| Instant::now() + Duration::from_millis(16));
             tools.overlay_was_visible = d.scene.len() != before;
         }
+        // Repainting diagnostic overlays must not create its own paint flashes.
+        if debug_paint {
+            damage.add(vp_rect);
+        }
+        (stats.damage_rects, stats.damage_area) = (damage.rects.len(), damage.bounds().area());
         let sys = d.text_cache.system();
         let (batches, items) = if d.scale == 1.0 {
             batch_into(&d.scene, &mut d.batches);

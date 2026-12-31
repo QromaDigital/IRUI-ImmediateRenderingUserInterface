@@ -139,6 +139,9 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `Ui::pagination`, `Ui::rating`, `Ui::card`, `Ui::labeled_frame`, and
   `Ui::status_bar`.
 
+- Added `Ui::range_slider`, `Ui::accordion`, `Ui::list_tile`, `Ui::callout`,
+  `Ui::description_list`, `Ui::wizard_steps`, and `Ui::text_counter`.
+
 ### Fixed
 
 - `irui-core`: dropping the last clone of a `Signal` recycles its version-table

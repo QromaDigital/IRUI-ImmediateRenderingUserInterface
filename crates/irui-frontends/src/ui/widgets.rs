@@ -2362,6 +2362,187 @@ impl<M> Ui<'_, M> {
         self.container(s, f);
     }
 
+    /// A dual-value range slider keeping `*low <= *high` within `min..=max`.
+    /// Returns `true` when either bound changed.
+    #[track_caller]
+    pub fn range_slider(&mut self, low: &mut f64, high: &mut f64, min: f64, max: f64) -> bool {
+        let t = self.ext.theme;
+        let (min, max) = (
+            if min.is_finite() { min } else { 0.0 },
+            if max.is_finite() { max } else { 1.0 },
+        );
+        let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
+        let span = (hi - lo).max(f64::EPSILON);
+        let mut changed = false;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            let nl = ((*low).clamp(lo, hi) - lo) / span;
+            let (ml, next_l) = ui.slider(nl, Style::default().size(100.0, 20.0));
+            if ml {
+                let v = (lo + next_l * span).clamp(lo, (*high).clamp(lo, hi));
+                if (v - *low).abs() > 1e-12 {
+                    *low = v;
+                    changed = true;
+                }
+            }
+            ui.label_styled("–", Style::default().fg(t.text_muted));
+            let nh = ((*high).clamp(lo, hi) - lo) / span;
+            let (mh, next_h) = ui.slider(nh, Style::default().size(100.0, 20.0));
+            if mh {
+                let v = (lo + next_h * span).clamp((*low).clamp(lo, hi), hi);
+                if (v - *high).abs() > 1e-12 {
+                    *high = v;
+                    changed = true;
+                }
+            }
+        });
+        changed
+    }
+
+    /// An exclusive accordion group: opening one section closes any other.
+    /// `open` holds the currently expanded index, if any.
+    #[track_caller]
+    pub fn accordion(
+        &mut self,
+        open: &mut Option<usize>,
+        titles: &[impl AsRef<str>],
+        mut body: impl FnMut(&mut Self, usize),
+    ) {
+        let t = self.ext.theme;
+        self.container(Style::default().gap(t.space_sm), |ui| {
+            for (i, title) in titles.iter().enumerate() {
+                ui.key(i as u64);
+                let is_open = *open == Some(i);
+                let header = Style::default()
+                    .row()
+                    .gap(t.space_sm)
+                    .padding(Edges::symmetric(10.0, 6.0))
+                    .radius(t.radius_md)
+                    .bg(if is_open { t.surface_raised } else { t.surface })
+                    .border(t.border);
+                let clicked = ui.add(Button::new(title.as_ref()).style(header)).clicked();
+                if clicked {
+                    *open = if is_open { None } else { Some(i) };
+                }
+                if *open == Some(i) {
+                    let inner = Style::default()
+                        .padding(Edges {
+                            left: t.space_lg,
+                            top: t.space_sm,
+                            bottom: t.space_sm,
+                            right: t.space_sm,
+                        })
+                        .gap(t.space_sm);
+                    ui.container(inner, |ui| body(ui, i));
+                }
+            }
+        });
+    }
+
+    /// A selectable list tile with a title and muted subtitle. Returns `true` when clicked.
+    #[track_caller]
+    pub fn list_tile(
+        &mut self,
+        title: impl AsRef<str>,
+        subtitle: impl AsRef<str>,
+        selected: bool,
+    ) -> bool {
+        let t = self.ext.theme;
+        let id = self.node_id_peek(Kind::Container);
+        let hit = self.activated(id) | self.key_activated(id);
+        let s = Style::default()
+            .padding(Edges::symmetric(t.space_md, t.space_sm))
+            .radius(t.radius_md)
+            .gap(2.0)
+            .bg(if selected {
+                t.accent
+            } else {
+                Color::TRANSPARENT
+            });
+        let fg = if selected { t.on_accent } else { t.text };
+        let sub_fg = if selected { t.on_accent } else { t.text_muted };
+        self.container(s, |ui| {
+            ui.label_styled(title.as_ref(), Style::default().fg(fg));
+            if !subtitle.as_ref().is_empty() {
+                ui.label_styled(
+                    subtitle.as_ref(),
+                    Style::default().fg(sub_fg).font_size(12.0),
+                );
+            }
+        });
+        self.set_access(id, AccessRole::Button, title.as_ref());
+        hit
+    }
+
+    /// An inline banner/callout box with a title and body message.
+    #[track_caller]
+    pub fn callout(&mut self, title: impl AsRef<str>, body: impl AsRef<str>, is_error: bool) {
+        let t = self.ext.theme;
+        let accent = if is_error { t.danger } else { t.accent };
+        let s = Style::default()
+            .padding_all(t.space_md)
+            .radius(t.radius_md)
+            .gap(4.0)
+            .bg(t.surface_raised)
+            .border(accent);
+        self.container(s, |ui| {
+            ui.label_styled(title.as_ref(), Style::default().fg(accent));
+            ui.label_styled(body.as_ref(), Style::default().fg(t.text));
+        });
+    }
+
+    /// A two-column key/value description list.
+    #[track_caller]
+    pub fn description_list(&mut self, items: &[(&str, &str)]) {
+        let t = self.ext.theme;
+        self.container(Style::default().gap(4.0), |ui| {
+            for (k, v) in items {
+                let row = Style::default().row().gap(t.space_md).align(Align::Center);
+                ui.container(row, |ui| {
+                    ui.label_styled(*k, Style::default().fg(t.text_muted).width(120.0));
+                    ui.label(*v);
+                });
+            }
+        });
+    }
+
+    /// A horizontal wizard/stepper progress indicator over `steps`.
+    #[track_caller]
+    pub fn wizard_steps(&mut self, current: usize, steps: &[impl AsRef<str>]) {
+        let t = self.ext.theme;
+        let row = Style::default().row().gap(t.space_sm).align(Align::Center);
+        self.container(row, |ui| {
+            for (i, label) in steps.iter().enumerate() {
+                if i > 0 {
+                    ui.label_styled("→", Style::default().fg(t.text_muted));
+                }
+                let (prefix, fg) = if i < current {
+                    ("✓ ", t.accent)
+                } else if i == current {
+                    ("● ", t.text)
+                } else {
+                    ("○ ", t.text_muted)
+                };
+                ui.label_styled(
+                    format!("{prefix}{}", label.as_ref()),
+                    Style::default().fg(fg),
+                );
+            }
+        });
+    }
+
+    /// A compact muted label showing the word and character count of `text`.
+    #[track_caller]
+    pub fn text_counter(&mut self, text: &str) {
+        let t = self.ext.theme;
+        let words = text.split_whitespace().count();
+        let chars = text.chars().count();
+        self.label_styled(
+            format!("{words} words · {chars} chars"),
+            Style::default().fg(t.text_muted).font_size(12.0),
+        );
+    }
+
     /// True when the widget made just before this call has keyboard focus.
     /// Use it to submit a text field on Enter:
     ///
@@ -3131,6 +3312,65 @@ mod tests {
         assert_eq!(h.focused_access().map(|n| n.id), Some(check_id));
         h.press(KeyAction::Space);
         assert!(h.app.model.show_password);
+    }
+
+    #[test]
+    fn widgets_pack_4_range_accordion_tile_callout_description_wizard_counter() {
+        #[derive(Default)]
+        struct M {
+            low: f64,
+            high: f64,
+            open: Option<usize>,
+            selected: bool,
+        }
+        struct AppM;
+        impl Program for AppM {
+            type Model = M;
+            type Msg = ();
+            fn update(_: &mut M, (): ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(m: &mut M, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default().gap(6.0), |ui| {
+                    ui.range_slider(&mut m.low, &mut m.high, 0.0, 100.0);
+                    ui.accordion(&mut m.open, &["First", "Second"], |ui, i| {
+                        ui.label_fmt(format_args!("Body {i}"));
+                    });
+                    if ui.list_tile("Profile", "Edit details", m.selected) {
+                        m.selected = !m.selected;
+                    }
+                    ui.callout("Warning", "Check settings", true);
+                    ui.description_list(&[("Version", "0.2.3")]);
+                    ui.wizard_steps(1, &["Account", "Plan", "Done"]);
+                    ui.text_counter("hello world");
+                });
+            }
+        }
+        let mut h = TestHarness::<AppM>::new(
+            M {
+                low: 20.0,
+                high: 80.0,
+                open: Some(0),
+                selected: false,
+            },
+            Size::new(400.0, 480.0),
+        );
+        h.frame(&FrameInput::default());
+        assert!(h.texts().iter().any(|t| t == "Body 0"));
+        assert!(!h.texts().iter().any(|t| t == "Body 1"));
+        assert!(h.texts().iter().any(|t| t == "2 words · 11 chars"));
+        assert!(h.texts().iter().any(|t| t == "Check settings"));
+        assert!(h.texts().iter().any(|t| t == "0.2.3"));
+
+        // Opening second accordion section closes the first.
+        assert!(h.click_text("Second"));
+        assert_eq!(h.app.model.open, Some(1));
+        assert!(!h.texts().iter().any(|t| t == "Body 0"));
+        assert!(h.texts().iter().any(|t| t == "Body 1"));
+
+        // Clicking list tile toggles selection.
+        assert!(h.click_text("Profile"));
+        assert!(h.app.model.selected);
     }
 
     #[test]

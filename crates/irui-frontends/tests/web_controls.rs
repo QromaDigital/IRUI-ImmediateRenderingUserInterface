@@ -136,7 +136,22 @@ fn range_only_changes_are_published_even_when_arena_nodes_do_not_change() {
     let bytes = app.take_pending("one", "token").unwrap().unwrap();
     let frame = BrowserFrame::decode(&bytes).unwrap();
     assert!(frame.patch.upserts.is_empty());
-    assert_eq!(view.apply_wire(&bytes).unwrap(), 1);
+    let gap = BrowserFrame {
+        patch: frame.patch.clone().with_seq(3),
+        controls: frame.controls.clone(),
+    };
+    assert_eq!(
+        view.apply_wire_resync(&gap.encode()).unwrap(),
+        ApplyOutcome::NeedsResync {
+            expected: 2,
+            got: 3
+        }
+    );
+    assert!(view.html().contains("max=\"100\""));
+    assert_eq!(
+        view.apply_wire_resync(&bytes).unwrap(),
+        ApplyOutcome::Applied(1)
+    );
     assert!(view.html().contains("max=\"200\""));
     assert!(frame
         .controls

@@ -1,9 +1,17 @@
 //! Dock tab movement and tear-off into actual OS windows.
 use irui::{core::*, tile_layout::*, ui::*, window::*, MultiWindowApp, WindowCommands};
+use std::{cell::Cell, rc::Rc};
+
+struct PendingDetach {
+    pane: TileId,
+    result: Rc<Cell<Option<Result<(), String>>>>,
+}
+
 struct Model {
     tree: TileTree,
     state: DockState,
     commands: WindowCommands<Model>,
+    pending: Option<PendingDetach>,
 }
 struct Workspace;
 impl Program for Workspace {
@@ -13,23 +21,44 @@ impl Program for Workspace {
         irui::Task::none()
     }
     fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
-        let commands = model.commands.clone();
-        ui.dock_workspace(
+        if let Some(pending) = &model.pending {
+            if let Some(result) = pending.result.take() {
+                model.state.error = match result {
+                    Ok(()) => {
+                        model.tree.detach_pane(pending.pane);
+                        None
+                    }
+                    Err(error) => Some(format!("Could not open detached window: {error}")),
+                };
+                model.pending = None;
+            }
+        }
+        let commands = &model.commands;
+        ui.dock_workspace_deferred(
             &mut model.tree,
             &mut model.state,
             Style::default().size(600.0, 300.0),
             |tree| {
+                if model.pending.is_some() {
+                    return Err("A detach request is already pending".into());
+                }
+                let pane = tree.root().expect("detached pane has a root");
+                let result = Rc::new(Cell::new(None));
+                let complete = Rc::clone(&result);
                 commands
-                    .open(
+                    .open_with_result(
                         WindowConfig::new("Detached dock", Size::new(700.0, 700.0)),
                         Model {
                             tree,
                             state: Default::default(),
                             commands: commands.clone(),
+                            pending: None,
                         },
+                        move |result| complete.set(Some(result)),
                     )
-                    .map(|_| ())
-                    .map_err(str::to_owned)
+                    .map_err(str::to_owned)?;
+                model.pending = Some(PendingDetach { pane, result });
+                Ok(())
             },
             |ui, _, title| {
                 ui.heading(title);
@@ -74,6 +103,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tree,
             state: Default::default(),
             commands: commands.clone(),
+            pending: None,
         },
     )?;
     app.run(|_, _| CloseDecision::Allow)

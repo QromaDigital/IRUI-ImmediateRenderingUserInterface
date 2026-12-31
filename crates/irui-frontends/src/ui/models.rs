@@ -981,6 +981,46 @@ impl<M> Ui<'_, M> {
         mut detach: impl FnMut(TileTree) -> Result<(), String>,
         pane: impl for<'ui> FnMut(&mut Ui<'ui, M>, TileId, &str),
     ) {
+        self.dock_workspace_impl(
+            tree,
+            state,
+            style,
+            |window| detach(window).map(|()| true),
+            pane,
+        );
+    }
+
+    /// Like [Self::dock_workspace], but a successful callback only queues the
+    /// detach. Once the host confirms creation, remove the pane from the source
+    /// with [TileTree::detach_pane] using the returned window tree's root ID.
+    /// On failure, leave the source tree intact and set [DockState::error].
+    #[track_caller]
+    pub fn dock_workspace_deferred(
+        &mut self,
+        tree: &mut TileTree,
+        state: &mut DockState,
+        style: Style,
+        mut detach: impl FnMut(TileTree) -> Result<(), String>,
+        pane: impl for<'ui> FnMut(&mut Ui<'ui, M>, TileId, &str),
+    ) {
+        self.dock_workspace_impl(
+            tree,
+            state,
+            style,
+            |window| detach(window).map(|()| false),
+            pane,
+        );
+    }
+
+    #[track_caller]
+    fn dock_workspace_impl(
+        &mut self,
+        tree: &mut TileTree,
+        state: &mut DockState,
+        style: Style,
+        mut detach: impl FnMut(TileTree) -> Result<bool, String>,
+        pane: impl for<'ui> FnMut(&mut Ui<'ui, M>, TileId, &str),
+    ) {
         let panes: Vec<_> = tree
             .nodes()
             .filter_map(|(id, node)| match node {
@@ -1032,8 +1072,10 @@ impl<M> Ui<'_, M> {
                     let mut detached = tree.clone();
                     if let Some(window) = detached.detach_pane(id) {
                         match detach(window) {
-                            Ok(()) => {
-                                *tree = detached;
+                            Ok(remove_now) => {
+                                if remove_now {
+                                    *tree = detached;
+                                }
                                 state.error = None;
                             }
                             Err(error) => state.error = Some(error),
@@ -1288,19 +1330,19 @@ impl<M> Ui<'_, M> {
             .payload
             .as_ref()
             .is_some_and(|payload| payload.matches_any(accepted));
-        let over = eligible && self.pointer_in(id);
         let dropped = self.drop_target(style, content).is_some();
-        let keyboard = self
-            .add(
-                crate::widget::Button::new(format!("Drop on {label}"))
-                    .enabled(eligible)
-                    .focusable(true),
-            )
-            .clicked();
-        if over || keyboard {
+        let control = self.add(
+            crate::widget::Button::new(format!("Drop on {label}"))
+                .enabled(eligible)
+                .focusable(true),
+        );
+        let over_control = control.id().is_some_and(|id| self.pointer_in(id));
+        let over = eligible && (over_control || self.pointer_in(id));
+        let dropped_on_control = over_control && self.dragging().is_some() && self.released();
+        if over || control.clicked() {
             session.set_hover(id, DropPosition::Inside, DropEffect::Move);
         }
-        if eligible && (dropped || keyboard) {
+        if eligible && (dropped || dropped_on_control || control.clicked()) {
             return session
                 .complete()
                 .map(|(source, target, position, payload)| TypedDrop {

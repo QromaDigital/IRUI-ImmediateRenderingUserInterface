@@ -670,7 +670,7 @@ impl<M> Ui<'_, M> {
             .is_some_and(|m| r.contains(m) && self.inside_clip(m) && !self.occluded(m))
     }
 
-    fn released(&self) -> bool {
+    pub(super) fn released(&self) -> bool {
         self.ext.prev_mouse_down && !self.input.mouse_down
     }
 

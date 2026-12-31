@@ -1,4 +1,4 @@
-use irui_core::{core::*, tile_layout::*};
+use irui_core::{core::*, tile_layout::*, tree::AccessRole};
 use irui_frontends::{effect::Task, ui::*};
 struct Model {
     tree: TileTree,
@@ -104,4 +104,49 @@ fn invalid_model_moves_do_not_mutate_and_detach_cleans_empty_groups() {
     assert!(
         matches!(state.tree.get(TileId(5)),Some(TileNode::Linear{children,shares,..}) if children.len()==1 && shares.len()==1)
     );
+}
+
+#[test]
+fn pointer_drop_moves_a_pane_onto_visible_tab_and_group_controls() {
+    for target in ["Drop on After C", "Drop on Tab group 4"] {
+        let mut app = App::<Workspace>::new(model(), Size::new(900.0, 1400.0));
+        app.frame(&Default::default());
+        let center = |app: &App<Workspace>, label: &str, role| {
+            let rect = app
+                .accessibility_tree()
+                .into_iter()
+                .find(|node| node.label == label && node.role == role)
+                .unwrap()
+                .rect;
+            Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+        };
+        app.frame(&FrameInput {
+            mouse: Some(center(&app, "A", AccessRole::Text)),
+            mouse_down: true,
+            click_edge: true,
+            ..Default::default()
+        });
+        let point = center(&app, target, AccessRole::Button);
+        app.frame(&FrameInput {
+            mouse: Some(point),
+            mouse_down: true,
+            ..Default::default()
+        });
+        assert!(matches!(
+            app.model.tree.get(TileId(4)),
+            Some(TileNode::Tabs { children, .. }) if children.as_slice() == [TileId(2)]
+        ));
+        app.frame(&FrameInput {
+            mouse: Some(point),
+            ..Default::default()
+        });
+        assert!(
+            matches!(
+                app.model.tree.get(TileId(4)),
+                Some(TileNode::Tabs { children, active: 1 })
+                    if children.as_slice() == [TileId(2), TileId(0)]
+            ),
+            "pointer release over {target} should move A"
+        );
+    }
 }

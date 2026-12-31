@@ -70,6 +70,15 @@ pub struct StyleTable {
     flags: Vec<u8>,
     recent: [(u64, u32); 8],
     by_hash: FastMap<u64, u32>,
+    /// Styles whose hash another style already holds in `by_hash`.
+    collided: Vec<u32>,
+}
+
+/// Equality for two styles whose hashes already match. NaN never equals
+/// itself, and would otherwise add a new entry every frame.
+#[allow(clippy::eq_op)]
+fn same_style(a: &Style, b: &Style) -> bool {
+    a == b || (b != b && a.without_nan() == b.without_nan())
 }
 
 impl Default for StyleTable {
@@ -94,24 +103,39 @@ impl StyleTable {
             flags: alloc::vec![f],
             recent,
             by_hash,
+            collided: Vec::new(),
         }
     }
 
     /// Interns `style`, returning a compact [`StyleId`]. Equal styles reuse the
-    /// same handle.
+    /// same handle, including ones that hold NaN.
     #[inline]
+    #[allow(clippy::eq_op)]
     pub fn intern(&mut self, style: Style) -> StyleId {
-        let h = style.hash();
+        let h = if style != style {
+            style.without_nan().hash() ^ 0x9e37_79b9_7f4a_7c15
+        } else {
+            style.hash()
+        };
         let slot = (h as usize) & 7;
         let (rh, ridx) = self.recent[slot];
-        if rh == h && ridx != u32::MAX && self.styles[ridx as usize] == style {
+        if rh == h && ridx != u32::MAX && same_style(&self.styles[ridx as usize], &style) {
             return StyleId(ridx);
         }
         if let Some(&idx) = self.by_hash.get(&h) {
-            if self.styles[idx as usize] == style {
+            let found = if same_style(&self.styles[idx as usize], &style) {
+                Some(idx)
+            } else {
+                self.collided
+                    .iter()
+                    .copied()
+                    .find(|&i| same_style(&self.styles[i as usize], &style))
+            };
+            if let Some(idx) = found {
                 self.recent[slot] = (h, idx);
                 return StyleId(idx);
             }
+            self.collided.push(self.styles.len() as u32);
         }
         let idx = self.styles.len() as u32;
         let f = compute_style_flags(&style);
@@ -165,6 +189,7 @@ impl StyleTable {
         self.styles.truncate(1);
         self.hashes.truncate(1);
         self.flags.truncate(1);
+        self.collided.clear();
         self.by_hash.clear();
         self.by_hash.insert(self.hashes[0], 0);
         self.recent = [(0u64, u32::MAX); 8];
@@ -1802,6 +1827,15 @@ mod tests {
         });
         assert_eq!(recorded.len(), 1);
         assert_eq!(TRACK_DEPTH.with(Cell::get), 0);
+    }
+
+    #[test]
+    fn nan_styles_are_interned_once_with_defaults() {
+        let mut table = StyleTable::new();
+        let bad = || Style::default().padding_all(f32::NAN).font_size(f32::NAN);
+        let id = table.intern(bad());
+        assert_eq!(table.intern(bad()), id);
+        assert_eq!(table.len(), 2);
     }
 
     #[test]

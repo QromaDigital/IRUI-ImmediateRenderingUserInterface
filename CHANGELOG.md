@@ -4,6 +4,23 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Security
+
+- The automation port closes a connection whose first line is not JSON, so a
+  web page can no longer send commands to an app with automation turned on.
+- HTML nested deeper than 256 elements is an error instead of a stack
+  overflow, and a failing CSS descendant selector no longer takes exponential
+  time.
+- `Image::from_png` checks chunk checksums and refuses images over 256 MB
+  before allocating.
+- A NaN style value no longer grows the style table every frame, and two
+  styles with colliding hashes stay separate. A spring fed NaN or infinity
+  comes to rest.
+- LiveView refuses a patch that would form a cycle or a tree deeper than 256.
+- The automation endpoint serves 16 connections, closes one that stalls
+  mid-request or mid-reply, and cannot hold the event loop with a stream of
+  requests.
+
 ### Added
 
 - Form widgets: password fields, number inputs, a form-field wrapper with help

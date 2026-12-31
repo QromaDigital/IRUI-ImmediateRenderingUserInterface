@@ -45,7 +45,19 @@ impl Spring {
         let a = (self.target - self.x) * self.stiffness - self.v * self.damping;
         self.v += a * dt;
         self.x += self.v * dt;
+        self.recover();
         !self.is_settled()
+    }
+    /// A NaN or infinite input can never settle, which would keep the host
+    /// waking forever: rest at the target (or zero) instead.
+    fn recover(&mut self) {
+        if !(self.x.is_finite() && self.v.is_finite() && self.target.is_finite()) {
+            if !self.target.is_finite() {
+                self.target = if self.x.is_finite() { self.x } else { 0.0 };
+            }
+            self.x = self.target;
+            self.v = 0.0;
+        }
     }
     /// Exact closed-form step over `dt` (damped-oscillator solution):
     /// frame-rate independent and unconditionally stable, unlike
@@ -57,6 +69,7 @@ impl Spring {
     pub fn step_exact(&mut self, dt: f64) -> bool {
         (self.x, self.v) =
             SpringStep::new(self.stiffness, self.damping, dt).advance(self.x, self.v, self.target);
+        self.recover();
         !self.is_settled()
     }
     /// Whether the spring is close enough to its target, and slow enough, to stop animating.
@@ -273,6 +286,14 @@ mod tests {
             stiffness,
             damping,
         }
+    }
+
+    #[test]
+    fn spring_recovers_from_non_finite_values() {
+        let mut s = mk(f64::NAN, 120.0, 4.0);
+        assert!(!s.step(1.0 / 60.0) && s.x.is_finite() && s.target.is_finite());
+        s.target = 1.0;
+        assert!((0..1000).any(|_| !s.step(1.0 / 60.0)));
     }
 
     #[test]

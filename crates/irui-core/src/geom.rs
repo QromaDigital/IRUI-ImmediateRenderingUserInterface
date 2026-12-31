@@ -613,6 +613,41 @@ impl Style {
     /// set" and replaces it with its own text color; any other color is kept.
     pub const DEFAULT_FG: Color = Color::rgb(0xe6, 0xe6, 0xeb);
 
+    /// A copy with every NaN number replaced by that field's default, so it
+    /// can be compared: NaN never equals itself.
+    pub(crate) fn without_nan(&self) -> Self {
+        let mut s = self.clone();
+        let or = |v: f32, default: f32| if v.is_nan() { default } else { v };
+        let edges = |e: Edges| Edges {
+            top: or(e.top, 0.0),
+            right: or(e.right, 0.0),
+            bottom: or(e.bottom, 0.0),
+            left: or(e.left, 0.0),
+        };
+        let keep = |v: Option<f32>| v.filter(|v| !v.is_nan());
+        s.border_width = or(s.border_width, 1.0);
+        s.opacity = or(s.opacity, 1.0);
+        s.padding = edges(s.padding);
+        s.margin = edges(s.margin);
+        s.gap = or(s.gap, 0.0);
+        s.grow = or(s.grow, 0.0);
+        s.width = keep(s.width);
+        s.height = keep(s.height);
+        s.min_width = keep(s.min_width);
+        s.max_width = keep(s.max_width);
+        s.min_height = keep(s.min_height);
+        s.max_height = keep(s.max_height);
+        s.font_size = or(s.font_size, 14.0);
+        s.radius = or(s.radius, 0.0);
+        if let Some(shadow) = &mut s.shadow {
+            shadow.offset.x = or(shadow.offset.x, 0.0);
+            shadow.offset.y = or(shadow.offset.y, 0.0);
+            shadow.blur = or(shadow.blur, 0.0);
+            shadow.spread = or(shadow.spread, 0.0);
+        }
+        s
+    }
+
     /// Sets the background fill.
     pub fn bg(mut self, v: Color) -> Self {
         self.bg = Some(v);

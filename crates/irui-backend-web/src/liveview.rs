@@ -72,17 +72,41 @@ impl LiveView {
     }
     /// Apply a decoded patch. Sequenced patches must arrive in order
     /// (first one sets the baseline); unsequenced (v1) patches always
-    /// apply and do not affect sequencing.
+    /// apply and do not affect sequencing. A patch whose nodes would form
+    /// a parent cycle, or a tree deeper than 256, is refused.
     pub fn apply_patch(&mut self, patch: &Patch) -> Result<usize, LiveViewError> {
-        if let Some(seq) = patch.seq {
-            if let Some(expected) = self.expected_seq {
-                if seq != expected {
-                    return Err(LiveViewError::SequenceMismatch { expected, got: seq });
-                }
+        if let (Some(seq), Some(expected)) = (patch.seq, self.expected_seq) {
+            if seq != expected {
+                return Err(LiveViewError::SequenceMismatch { expected, got: seq });
             }
+        }
+        let touched = patch
+            .removes
+            .iter()
+            .copied()
+            .chain(patch.upserts.iter().map(|n| n.id));
+        let undo: Vec<_> = touched
+            .map(|id| (id, self.state.get(&id).cloned()))
+            .collect();
+        let parent_changed = patch
+            .upserts
+            .iter()
+            .any(|node| self.state.get(&node.id).map(|old| old.parent) != Some(node.parent));
+        apply(&mut self.state, patch);
+        if parent_changed && !valid_depths(&self.state) {
+            for (id, node) in undo.into_iter().rev() {
+                match node {
+                    Some(node) => self.state.insert(id, node),
+                    None => self.state.remove(&id),
+                };
+            }
+            return Err(
+                DecodeError::InvalidData("patch makes a cycle or a tree deeper than 256").into(),
+            );
+        }
+        if let Some(seq) = patch.seq {
             self.expected_seq = Some(seq.wrapping_add(1));
         }
-        apply(&mut self.state, patch);
         Ok(patch.removes.len() + patch.upserts.len())
     }
     /// Current nodes, by ID.
@@ -93,6 +117,40 @@ impl LiveView {
     pub fn html(&self) -> String {
         project(&self.state)
     }
+}
+
+/// Deepest tree [`project`] renders.
+const MAX_DEPTH: usize = 256;
+
+/// Check every resulting depth because changing a parent also moves its
+/// unchanged descendants. Cache visited depths to avoid rewalking ancestors.
+fn valid_depths(state: &BTreeMap<u64, NodeSnapshot>) -> bool {
+    let mut depths = BTreeMap::new();
+    let mut path = Vec::new();
+    for &id in state.keys() {
+        let mut node_id = id;
+        let mut depth = loop {
+            if let Some(&known) = depths.get(&node_id) {
+                break known + 1;
+            }
+            path.push(node_id);
+            if path.len() > MAX_DEPTH + 1 {
+                return false;
+            }
+            match state[&node_id].parent {
+                Some(parent) if state.contains_key(&parent) => node_id = parent,
+                _ => break 0,
+            }
+        };
+        for node_id in path.drain(..).rev() {
+            if depth > MAX_DEPTH {
+                return false;
+            }
+            depths.insert(node_id, depth);
+            depth += 1;
+        }
+    }
+    true
 }
 
 fn tag_for(kind: Kind) -> &'static str {
@@ -207,7 +265,7 @@ fn render_node(
     depth: usize,
     html: &mut String,
 ) {
-    if depth > 256 {
+    if depth > MAX_DEPTH {
         return;
     }
     let tag = tag_for(node.kind);
@@ -576,6 +634,51 @@ mod tests {
         assert_eq!(view.apply_wire(&wire).unwrap(), 1);
         assert_eq!(view.state(), &to_state(&next));
         assert_eq!(view.expected_sequence(), Some(7));
+    }
+
+    #[test]
+    fn a_patch_that_forms_a_cycle_is_refused_and_undone() {
+        let node = |id, parent| snap(id, parent, Kind::Container, "", (0.0, 0.0, 1.0, 1.0));
+        let patch = |upserts| Patch {
+            seq: Some(1),
+            viewport: None,
+            damage: vec![],
+            removes: vec![],
+            upserts,
+        };
+        let mut view = LiveView::new();
+        view.apply_patch(&patch(vec![node(1, None), node(2, Some(1))]))
+            .unwrap();
+        let mut cycle = patch(vec![node(1, Some(2))]);
+        cycle.seq = Some(2);
+        assert!(view.apply_patch(&cycle).is_err());
+        assert_eq!(view.state()[&1].parent, None);
+        assert_eq!(view.expected_sequence(), Some(2));
+    }
+
+    #[test]
+    fn adding_a_parent_checks_the_depth_of_unchanged_descendants() {
+        let node = |id, parent| snap(id, parent, Kind::Container, "", (0.0, 0.0, 1.0, 1.0));
+        let patch = |seq, upserts| Patch {
+            seq: Some(seq),
+            viewport: None,
+            damage: vec![],
+            removes: vec![],
+            upserts,
+        };
+        let mut view = LiveView::new();
+        let nodes = (1..=MAX_DEPTH as u64 + 1)
+            .map(|id| node(id, (id > 1).then_some(id - 1)))
+            .collect();
+        view.apply_patch(&patch(1, nodes)).unwrap();
+
+        let parent = MAX_DEPTH as u64 + 2;
+        assert!(view
+            .apply_patch(&patch(2, vec![node(parent, None), node(1, Some(parent))]))
+            .is_err());
+        assert_eq!(view.state()[&1].parent, None);
+        assert!(!view.state().contains_key(&parent));
+        assert_eq!(view.expected_sequence(), Some(2));
     }
 
     #[test]

@@ -174,8 +174,10 @@ Inspector selection actions are excluded. Native actions retain node IDs for
 replay in the same application; the built-in counter CLI only accepts its
 documented click and key subset. Wheel steps include the pointer position.
 Modified editing keys and clicks, repeated key actions, editing commands,
-application shortcuts, and wheel input without a pointer position are omitted
-and reported in `devtools().errors`. Primary drags are recorded only as the
+application shortcuts and function keys other than the F11/F12 tool toggles,
+clicks already released when the frame runs, and wheel input without a pointer
+position are omitted and reported in `devtools().errors`. Frames with multiple
+actions are omitted as a unit so replay does not split them across frames. Primary drags are recorded only as the
 initial click and reported once per gesture; secondary, middle, and multi-click
 input is also reported when it cannot be reproduced. Nothing is written or uploaded automatically.
 

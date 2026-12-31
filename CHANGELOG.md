@@ -244,6 +244,10 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `decorations`, `maximized`, `always_on_top`, `fullscreen`, `apply_to`) in
   `irui_frontends::winit_input`.
 
+- Added `docs/TROUBLESHOOTING.md` (feature decision tree and common errors)
+  and `docs/BEST_PRACTICES.md` (accessibility, theming, i18n/RTL, performance,
+  and automation security guides).
+
 - Built-in frame profiler snapshot `FrameProfile` (`skip_rate`,
   `layout_hit_rate`) and `App::frame_profile()`.
 

@@ -38,6 +38,19 @@ pub enum ThemeMode {
     Light,
 }
 
+/// Interaction colors for a widget derived from a base color and a [`Theme`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StateColors {
+    /// Resting color.
+    pub normal: Color,
+    /// Hovered color.
+    pub hover: Color,
+    /// Pressed or active color.
+    pub pressed: Color,
+    /// Disabled color.
+    pub disabled: Color,
+}
+
 /// Design tokens for colors, corner radii, spacing and type sizes.
 ///
 /// Every field is public so an app can start from [`Theme::dark`] or
@@ -191,6 +204,40 @@ impl Theme {
         }
     }
 
+    /// Build a theme seeded from a brand `accent` color and `mode`.
+    ///
+    /// Surfaces receive a subtle tint from `accent`, `on_accent` is chosen to
+    /// maximize contrast against `accent`, and `focus` is derived from `accent`
+    /// while falling back to the base mode's focus color if contrast against
+    /// `background` would drop below 3:1.
+    pub fn from_seed(accent: Color, mode: ThemeMode) -> Self {
+        let mut t = Self::for_mode(mode);
+        let tint = match mode {
+            ThemeMode::Dark => 0.04,
+            ThemeMode::Light => 0.02,
+        };
+        t.background = t.background.lerp(accent, tint);
+        t.surface = t.surface.lerp(accent, tint * 0.75);
+        t.surface_raised = t.surface_raised.lerp(accent, tint);
+        t.accent = accent;
+        let dark_ink = Color::from_hex(0x111318);
+        t.on_accent = if contrast_ratio(Color::WHITE, accent) >= contrast_ratio(dark_ink, accent) {
+            Color::WHITE
+        } else {
+            dark_ink
+        };
+        let seeded_focus = match mode {
+            ThemeMode::Dark => accent.lerp(Color::WHITE, 0.35),
+            ThemeMode::Light => accent.lerp(Color::BLACK, 0.25),
+        };
+        t.focus = if contrast_ratio(seeded_focus, t.background) >= 3.0 {
+            seeded_focus
+        } else {
+            Self::for_mode(mode).focus
+        };
+        t
+    }
+
     /// True for [`ThemeMode::Dark`].
     pub fn is_dark(&self) -> bool {
         self.mode == ThemeMode::Dark
@@ -231,6 +278,24 @@ impl Theme {
         match self.mode {
             ThemeMode::Dark => c.lerp(Color::WHITE, 0.18),
             ThemeMode::Light => c.lerp(Color::BLACK, 0.12),
+        }
+    }
+
+    /// Pressed shade of `c`, visibly distinct from [`Self::hover`] and `c`.
+    pub fn pressed(&self, c: Color) -> Color {
+        match self.mode {
+            ThemeMode::Dark => c.lerp(Color::BLACK, 0.16),
+            ThemeMode::Light => c.lerp(Color::BLACK, 0.24),
+        }
+    }
+
+    /// Complete resting/hover/pressed/disabled color set for `base`.
+    pub fn state_colors(&self, base: Color) -> StateColors {
+        StateColors {
+            normal: base,
+            hover: self.hover(base),
+            pressed: self.pressed(base),
+            disabled: self.disabled_fill(base),
         }
     }
 
@@ -276,18 +341,34 @@ impl Theme {
     }
 }
 
+fn relative_luminance(c: Color) -> f32 {
+    #[cfg(feature = "std")]
+    use crate::geom::srgb_to_linear as ch;
+    #[cfg(not(feature = "std"))]
+    fn ch(v: u8) -> f32 {
+        let x = v as f32 / 255.0;
+        if x <= 0.04045 {
+            x / 12.92
+        } else {
+            // Smooth no_std approximation of ((x + 0.055) / 1.055)^2.4.
+            let t = (x + 0.055) / 1.055;
+            t * t * (0.6 + 0.4 * t)
+        }
+    }
+    0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
+}
+
+fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
 
-    fn luminance(c: Color) -> f32 {
-        use crate::geom::srgb_to_linear as ch;
-        0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b)
-    }
-
     fn contrast(a: Color, b: Color) -> f32 {
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        contrast_ratio(a, b)
     }
 
     #[test]
@@ -364,5 +445,51 @@ mod tests {
         assert_eq!((custom.radius_md, custom.font_size), (0.0, 18.0));
         assert_eq!(custom.background, Theme::light().background);
         assert_eq!(Theme::light().toggled(), Theme::dark());
+    }
+
+    #[test]
+    fn from_seed_picks_readable_on_accent_and_focus() {
+        let seeds = [
+            Color::from_hex(0x1f6feb),
+            Color::from_hex(0xf5c518),
+            Color::from_hex(0x7c3aed),
+            Color::from_hex(0x10b981),
+            Color::from_hex(0x111111),
+            Color::from_hex(0xf8f9fa),
+        ];
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            for seed in seeds {
+                let t = Theme::from_seed(seed, mode);
+                assert_eq!(t.mode, mode);
+                assert_eq!(t.accent, seed);
+                assert!(
+                    contrast(t.on_accent, t.accent) >= 4.5,
+                    "{mode:?} seed {seed:?}: on_accent contrast too low"
+                );
+                assert!(
+                    contrast(t.focus, t.background) >= 3.0,
+                    "{mode:?} seed {seed:?}: focus contrast too low"
+                );
+                assert!(
+                    contrast(t.text, t.surface) >= 4.5,
+                    "{mode:?} seed {seed:?}: text on surface contrast too low"
+                );
+            }
+        }
+        // Bright yellow seed should select dark ink.
+        let yellow = Theme::from_seed(Color::from_hex(0xf5c518), ThemeMode::Dark);
+        assert_eq!(yellow.on_accent, Color::from_hex(0x111318));
+    }
+
+    #[test]
+    fn state_colors_are_distinct() {
+        for t in [Theme::dark(), Theme::light()] {
+            let sc = t.state_colors(t.accent);
+            assert_eq!(sc.normal, t.accent);
+            assert_ne!(sc.hover, sc.normal);
+            assert_ne!(sc.pressed, sc.normal);
+            assert_ne!(sc.pressed, sc.hover);
+            assert_ne!(sc.disabled, sc.normal);
+        }
     }
 }

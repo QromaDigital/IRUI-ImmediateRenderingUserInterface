@@ -356,6 +356,8 @@ mod tests {
                 text: inr.get_or_intern(s),
                 size: sz,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             })
         };
         let items = [

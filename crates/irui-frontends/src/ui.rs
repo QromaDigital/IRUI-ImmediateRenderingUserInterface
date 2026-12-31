@@ -1189,6 +1189,36 @@ impl<'a, M> Ui<'a, M> {
     pub fn motion(&mut self, key: u64, spring: Spring) {
         self.next_motion = Some((key, spring));
     }
+    pub(crate) fn inline_width(&self) -> f32 {
+        let parent = self
+            .arena
+            .get(self.stack.last().expect("UI root").arena_idx);
+        let style = self.styles.get(parent.style);
+        let viewport = self.viewport.map_or(640.0, |size| size.w);
+        (style
+            .width
+            .unwrap_or(viewport)
+            .min(style.max_width.unwrap_or(viewport))
+            - style.padding.horizontal())
+        .max(1.0)
+    }
+
+    pub(crate) fn inline_measure(&self, text: &str, size: f32) -> f32 {
+        self.text_cache.map_or_else(
+            || measure_text_size(text, size).w,
+            |cache| cache.measure_any(text, size),
+        )
+    }
+
+    #[track_caller]
+    pub(crate) fn inline_link(&mut self, text: &str, style: Style) -> bool {
+        let id = self.node_id_peek(Kind::Label);
+        let clicked = self.activated(id) | self.key_activated(id);
+        self.label_styled(text, style);
+        self.set_access(id, AccessRole::Link, text);
+        clicked
+    }
+
     /// Current viewport when the view is driven by an `App`.
     pub fn viewport(&self) -> Option<Size> {
         self.viewport

@@ -4,6 +4,16 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Fixed
+
+- Rich labels apply all span emphasis/decorations, wrap across styled runs and
+  explicit newlines, and expose inline links as keyboard-operable Link nodes.
+  `rich_label_wrapped` accepts an explicit width for nested layouts.
+- CPU and GPU scene text now renders synthetic bold and oblique emphasis with
+  unchanged text advances. `TextItem` literals must add `bold` and `italic`
+  (both false for normal text). Styling participates in ink-damage invalidation.
+
+
 ### Security
 
 - The automation port closes a connection whose first line is not JSON, so a

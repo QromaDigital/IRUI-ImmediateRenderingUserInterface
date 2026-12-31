@@ -1,42 +1,118 @@
 //! Wires `irui_core::rich_text::RichText` spans directly into
 //! [`Ui::rich_label`] (Top pick 2: `W42`).
 
-use irui_core::core::{Color, Style};
+#[cfg(test)]
+use irui_core::core::Color;
+use irui_core::core::Style;
 use irui_core::rich_text::RichText;
 
 use crate::ui::Ui;
 
 impl<M> Ui<'_, M> {
-    /// Render a [`RichText`] sequence of styled spans and inline links on a
-    /// horizontal row. Returns `Some(url)` on the frame a hyperlink span is clicked.
+    /// Render styled spans and keyboard-operable links, wrapping at the parent's
+    /// declared width (or the viewport). Use `rich_label_wrapped` for an explicit
+    /// width in layouts whose available width is computed externally.
     #[track_caller]
     pub fn rich_label(&mut self, rich: &RichText) -> Option<String> {
-        let mut clicked_url: Option<String> = None;
-        let link_color = Color::rgb(0x4a, 0xa3, 0xff);
-        self.row(Style::default().gap(0.0), |ui| {
-            for span in rich.spans() {
-                let mut style = Style::default();
-                if let Some(c) = span.style.color {
-                    style = style.fg(c);
-                } else if span.style.link.is_some() {
-                    style = style.fg(link_color);
-                }
-                if let Some(sz) = span.style.font_size {
-                    style.font_size = sz;
-                }
-                if let Some(url) = &span.style.link {
-                    if ui
-                        .add(crate::widget::Button::new(span.text.clone()).style(style))
-                        .clicked()
-                    {
-                        clicked_url = Some(url.clone());
-                    }
+        self.rich_label_wrapped(rich, self.inline_width())
+    }
+
+    /// Render one rich paragraph with word wrapping and explicit newline support.
+    /// A clicked link returns its URL; opening it remains the application's choice.
+    #[track_caller]
+    pub fn rich_label_wrapped(&mut self, rich: &RichText, width: f32) -> Option<String> {
+        struct Run<'a> {
+            text: String,
+            style: Style,
+            link: Option<&'a str>,
+            width: f32,
+        }
+        let width = if width.is_finite() {
+            width.max(1.0)
+        } else {
+            self.inline_width()
+        };
+        let mut lines: Vec<Vec<Run<'_>>> = vec![Vec::new()];
+        let mut used = 0.0;
+        for span in rich.spans() {
+            let mut style = Style::default().fg(span.style.color.unwrap_or_else(|| {
+                if span.style.link.is_some() {
+                    self.theme().accent
                 } else {
-                    ui.label_styled(&span.text, style);
+                    self.theme().text
+                }
+            }));
+            if let Some(size) = span
+                .style
+                .font_size
+                .filter(|size| size.is_finite() && *size > 0.0)
+            {
+                style.font_size = size;
+            }
+            style.text.bold = span.style.bold;
+            style.text.italic = span.style.italic;
+            style.text.underline = span.style.underline;
+            style.text.strikethrough = span.style.strikethrough;
+            for paragraph in span.text.split_inclusive('\n') {
+                for word in paragraph
+                    .trim_end_matches('\n')
+                    .split_inclusive(char::is_whitespace)
+                {
+                    let measured = self.inline_measure(word, style.font_size);
+                    let fragments = if measured > width {
+                        irui_core::core::wrap_lines(word, width, |s| {
+                            self.inline_measure(s, style.font_size)
+                        })
+                    } else {
+                        vec![word.to_owned()]
+                    };
+                    for fragment in fragments {
+                        let measured = self.inline_measure(&fragment, style.font_size);
+                        if used > 0.0 && used + measured > width {
+                            lines.push(Vec::new());
+                            used = 0.0;
+                        }
+                        if used == 0.0 && fragment.trim().is_empty() {
+                            continue;
+                        }
+                        used += measured;
+                        lines.last_mut().expect("initial line").push(Run {
+                            text: fragment,
+                            style: style.clone(),
+                            link: span.style.link.as_deref(),
+                            width: measured,
+                        });
+                    }
+                }
+                if paragraph.ends_with('\n') {
+                    lines.push(Vec::new());
+                    used = 0.0;
                 }
             }
+        }
+        let mut clicked = None;
+        self.column(Style::default().width(width).gap(0.0), |ui| {
+            for line in lines {
+                let height = line
+                    .iter()
+                    .map(|run| run.style.font_size * run.style.text.line_height())
+                    .fold(0.0, f32::max)
+                    .max(Style::default().font_size * 1.25);
+                ui.row(Style::default().height(height).gap(0.0), |ui| {
+                    for run in line {
+                        let style = run.style.width(run.width).no_wrap();
+                        if let Some(link) = run.link {
+                            if ui.inline_link(&run.text, style) {
+                                clicked = Some(link.to_owned());
+                            }
+                        } else {
+                            ui.label_styled(&run.text, style);
+                        }
+                    }
+                });
+            }
         });
-        clicked_url
+        clicked
     }
 }
 
@@ -79,5 +155,63 @@ mod tests {
         assert!(texts.iter().any(|t| t.contains("Read")));
         assert!(texts.iter().any(|t| t.contains("docs")));
         assert!(texts.iter().any(|t| t.contains("here")));
+    }
+    #[test]
+    fn rich_spans_wrap_decorate_and_keep_links_keyboard_operable() {
+        use crate::ui::TestHarness;
+        use irui_core::{core::KeyAction, render::DisplayItem, tree::AccessRole};
+        struct Paragraph;
+        impl Program for Paragraph {
+            type Model = Option<String>;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> crate::effect::Task<()> {
+                crate::effect::Task::none()
+            }
+            fn view(clicked: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                let rich = RichText::new()
+                    .styled(
+                        "Bold italic words wrap across lines",
+                        SpanStyle {
+                            bold: true,
+                            italic: true,
+                            underline: true,
+                            strikethrough: true,
+                            ..Default::default()
+                        },
+                    )
+                    .plain("\n")
+                    .link("Open", "https://example.test");
+                if let Some(url) = ui.rich_label_wrapped(&rich, 100.0) {
+                    *clicked = Some(url);
+                }
+            }
+        }
+        let mut h = TestHarness::<Paragraph>::new(None, Size::new(240.0, 200.0));
+        h.frame(&FrameInput::default());
+        let emphasized: Vec<_> = h
+            .app
+            .scene()
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::Text(t) if t.bold && t.italic => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(!emphasized.is_empty());
+        assert!(emphasized
+            .iter()
+            .any(|t| t.origin.y > emphasized[0].origin.y));
+        assert!(
+            h.app
+                .scene()
+                .iter()
+                .filter(|item| matches!(item, DisplayItem::Line { .. }))
+                .count()
+                >= 2
+        );
+        let link = h.get_by_role(AccessRole::Link, "Open");
+        h.app.set_focus_by_id(Some(link.id));
+        h.press(KeyAction::Enter);
+        assert_eq!(h.app.model.as_deref(), Some("https://example.test"));
     }
 }

@@ -2,6 +2,14 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
+width or the viewport. In a computed-width pane, pass its available content
+width to `ui.rich_label_wrapped(&rich, width)`. Span colours, sizes, emphasis,
+underlines and strikethroughs are preserved across line breaks. Links return
+`Some(url)` when clicked or activated by keyboard; the app decides how to open
+it. Bold and italic are portable synthetic emphasis, with unchanged advances,
+rather than automatic selection of another font face.
+
 ## 1. Validated Form
 
 Combine `FieldState<T>` (or `Ui::validated_text_input`) with an inline error label:

@@ -65,7 +65,10 @@ fn rounded_box_sdf(p: vec2<f32>, rect: vec4<f32>, radius: f32) -> f32 {
 }
 
 @vertex fn vs(v: Vi) -> Vo {
-    let p = v.r.xy + v.c * v.r.zw;
+    var p = v.r.xy + v.c * v.r.zw;
+    if v.rk.y > 0.5 && v.rk.y < 1.5 {
+        p.x += (1.0 - v.c.y) * v.r.w * v.rk.x;
+    }
     let ndc = vec4<f32>(p.x / u.vp.x * 2.0 - 1.0, 1.0 - p.y / u.vp.y * 2.0, 0.0, 1.0);
     return Vo(ndc, mix(v.uv.xy, v.uv.zw, v.c), v.col, v.r, v.rk, p, v.uv);
 }
@@ -672,7 +675,19 @@ fn build_instances_with_text(
                 push_line(insts, *a, *b, *width, *color, lin);
             }
             DisplayItem::Text(t) => {
+                let first = insts.len();
                 emit_text(t, inr.resolve(t.text), insts);
+                let end = insts.len();
+                for index in first..end {
+                    if t.italic {
+                        insts[index].radius_kind[0] = 0.2;
+                    }
+                    if t.bold {
+                        let mut extra = insts[index];
+                        extra.rect[0] += (t.size * 0.04).max(1.0);
+                        insts.push(extra);
+                    }
+                }
             }
             DisplayItem::Image {
                 rect,
@@ -2145,6 +2160,8 @@ mod tests {
                 text: inr.get_or_intern("hi"),
                 size: 14.0,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             }),
         ];
         let mut insts = Vec::new();
@@ -2211,6 +2228,8 @@ mod tests {
                 text: s,
                 size: 12.0,
                 color: Color::WHITE,
+                bold: false,
+                italic: false,
             })
         };
         let (small, large) = (
@@ -2394,5 +2413,32 @@ mod tests {
         gpu.draw(&[], &faded, &inr);
         let (_, _, pixels) = gpu.read_offscreen().unwrap();
         assert!(pixels[i + 1] > 20 && pixels[i + 1] < bg.g);
+    }
+    #[test]
+    fn emphasis_reaches_the_gpu_shader_and_changes_readback() {
+        let Some(mut gpu) = test_offscreen(160, 50) else {
+            return;
+        };
+        let mut interner = Interner::new();
+        let text = interner.get_or_intern("Emphasis");
+        let render = |gpu: &mut WgpuRenderer, bold, italic| {
+            gpu.draw(
+                &[],
+                &[DisplayItem::Text(TextItem {
+                    origin: Point::new(4.0, 4.0),
+                    text,
+                    size: 20.0,
+                    color: Color::WHITE,
+                    bold,
+                    italic,
+                })],
+                &interner,
+            );
+            gpu.read_offscreen().unwrap().2
+        };
+        let plain = render(&mut gpu, false, false);
+        assert_ne!(plain, render(&mut gpu, true, false));
+        assert_ne!(plain, render(&mut gpu, false, true));
+        assert_ne!(plain, render(&mut gpu, true, true));
     }
 }

@@ -2112,6 +2112,8 @@ pub fn build_scene_flat<F>(
                                     text: cn.text,
                                     size: st.font_size,
                                     color: st.fg,
+                                    bold: false,
+                                    italic: false,
                                 }));
                                 continue;
                             }
@@ -2694,6 +2696,8 @@ impl SceneCtx<'_> {
             text,
             size: st.font_size,
             color: self.tint(st.fg),
+            bold: st.text.bold,
+            italic: st.text.italic,
         }));
     }
 

@@ -79,6 +79,10 @@ pub struct TextItem {
     pub size: f32,
     /// Text colour.
     pub color: Color,
+    /// Synthetic emboldening, preserving the font's original advance.
+    pub bold: bool,
+    /// Synthetic oblique slant, preserving the font's original advance.
+    pub italic: bool,
 }
 
 /// One paint operation in the backend-neutral scene, in paint order.
@@ -231,7 +235,19 @@ pub fn for_each_glyph_cell(t: &TextItem, inr: &Interner, mut f: impl FnMut(f32, 
     for ch in visual_order(inr.resolve(t.text)).chars() {
         let adv = char_advance(ch, t.size);
         if let Some(rows) = glyph_rows(ch) {
-            for_each_char_cell(rows, x, t.origin.y, adv, rh, &mut f);
+            for_each_char_cell(rows, x, t.origin.y, adv, rh, |cx, cy, cw, ch| {
+                let slant = if t.italic {
+                    (t.origin.y + t.size * 1.25 - cy) * 0.2
+                } else {
+                    0.0
+                };
+                let weight = if t.bold {
+                    (t.size * 0.04).max(1.0)
+                } else {
+                    0.0
+                };
+                f(cx + slant, cy, cw + weight, ch);
+            });
         }
         x += adv;
     }
@@ -311,7 +327,13 @@ impl InkDamage {
                         ink.rect.w,
                         ink.rect.h,
                     )
-                    .inflate(1.0)
+                    .inflate(
+                        1.0 + if text.bold || text.italic {
+                            text.size * 0.35
+                        } else {
+                            0.0
+                        },
+                    )
                 };
                 dmg.add(rect);
                 (rect, y)
@@ -351,6 +373,51 @@ fn shaped_ink(text: &str, size: f32, sys: &dyn TextSystem, stable: bool) -> InkM
         }
     });
     InkMetrics { rect: bounds, rows }
+}
+
+/// Synthetic emphasis for a borrowed raster glyph, shared by CPU hosts.
+/// Advances remain unchanged so styling never changes cursor byte-to-position mapping.
+fn emphasized_glyph(g: GlyphRef<'_>, size: f32, bold: bool, italic: bool) -> Option<GlyphImage> {
+    let weight = if bold {
+        ceilf((size * 0.04).max(1.0)) as u32
+    } else {
+        0
+    };
+    let shear = if italic {
+        ceilf(g.height as f32 * 0.2) as u32
+    } else {
+        0
+    };
+    let width = g.width.checked_add(weight)?.checked_add(shear)?;
+    let count = (width as usize).checked_mul(g.height as usize)?;
+    if count > 16 * 1024 * 1024
+        || (g.width as usize).checked_mul(g.height as usize)? != g.alpha.len()
+    {
+        return None;
+    }
+    let mut alpha = alloc::vec![0; count];
+    for row in 0..g.height {
+        let dx = if italic {
+            ((g.height - row) as f32 * 0.2) as u32
+        } else {
+            0
+        };
+        for col in 0..g.width {
+            let coverage = g.alpha[(row * g.width + col) as usize];
+            for offset in 0..=weight {
+                let target = (row * width + dx + col + offset) as usize;
+                alpha[target] = alpha[target].max(coverage);
+            }
+        }
+    }
+    Some(GlyphImage {
+        width,
+        height: g.height,
+        left: g.left,
+        top: g.top,
+        advance: g.advance,
+        alpha,
+    })
 }
 
 /// The material a [`Batch`] draws with.
@@ -1696,6 +1763,20 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
             let color_a = t.color.a;
             let opaque_color = color_a == 255;
             sys.for_each_shaped_glyph(text, t.size, &mut |pen_x, pen_y, _key, g, ch| {
+                let styled = g
+                    .filter(|_| t.bold || t.italic)
+                    .and_then(|g| emphasized_glyph(g, t.size, t.bold, t.italic));
+                let g = styled
+                    .as_ref()
+                    .map(|g| GlyphRef {
+                        width: g.width,
+                        height: g.height,
+                        left: g.left,
+                        top: g.top,
+                        advance: g.advance,
+                        alpha: &g.alpha,
+                    })
+                    .or(g);
                 let x = origin_x + pen_x;
                 if let Some(g) = g {
                     let (gx, gy) = (x + g.left as f32, base + pen_y - g.top as f32);
@@ -1834,7 +1915,20 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                 if let Some(rows) = glyph_rows(ch) {
                     for_each_char_cell(rows, x, t.origin.y + pen_y, adv, rh, |cx, cy, cw, ch| {
                         self.fill_at::<STRIP>(
-                            Rect::new(cx, cy, cw, ch),
+                            Rect::new(
+                                cx + if t.italic {
+                                    (t.origin.y + pen_y + lh - cy) * 0.2
+                                } else {
+                                    0.0
+                                },
+                                cy,
+                                cw + if t.bold {
+                                    (t.size * 0.04).max(1.0)
+                                } else {
+                                    0.0
+                                },
+                                ch,
+                            ),
                             t.color,
                             0.0,
                             None,
@@ -1846,6 +1940,13 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                     let r = Rect::new(x, t.origin.y + pen_y + rh, adv * 0.8, lh - 2.0 * rh);
                     self.fill_at::<STRIP>(r, t.color, 0.0, Some(t.color), clip, first);
                 }
+            });
+            return;
+        }
+
+        if t.bold || t.italic {
+            for_each_glyph_cell(t, inr, |x, y, w, h| {
+                self.fill_at::<STRIP>(Rect::new(x, y, w, h), t.color, 0.0, None, clip, first);
             });
             return;
         }
@@ -2377,6 +2478,8 @@ mod tests {
             text,
             size,
             color,
+            bold: false,
+            italic: false,
         })
     }
     fn dmg(r: Rect) -> Damage {
@@ -2844,6 +2947,8 @@ mod tests {
             text: inr.get_or_intern(&format!("{}g", " ".repeat(70))),
             size: 14.0,
             color: Color::WHITE,
+            bold: false,
+            italic: false,
         };
         let (mut full, mut cr) = (
             CpuRenderer::new(650, 35, Color::BLACK),
@@ -3113,5 +3218,60 @@ mod tests {
                 "shadow mismatch for rect={rect:?} radius={radius} blur={blur}"
             );
         }
+    }
+    #[test]
+    fn emphasis_changes_bitmap_and_shaped_pixels_without_moving_advances() {
+        let mut interner = Interner::new();
+        let text = interner.get_or_intern("Emphasis");
+        let render = |bold, italic, shaped| {
+            let mut renderer = CpuRenderer::new(140, 40, Color::BLACK);
+            let item = TextItem {
+                origin: Point::new(2.0, 2.0),
+                text,
+                size: 18.0,
+                color: Color::WHITE,
+                bold,
+                italic,
+            };
+            renderer.draw_text::<false>(
+                &item,
+                &interner,
+                Rect::new(0.0, 0.0, 140.0, 40.0),
+                if shaped {
+                    Some(&DefaultTextSystem)
+                } else {
+                    None
+                },
+                0,
+            );
+            renderer.fb
+        };
+        for shaped in [false, true] {
+            let plain = render(false, false, shaped);
+            let bold = render(true, false, shaped);
+            let italic = render(false, true, shaped);
+            assert_ne!(plain, bold);
+            assert_ne!(plain, italic);
+            assert!(
+                bold.iter()
+                    .filter(|&&p| p != Color::BLACK.to_argb())
+                    .count()
+                    > plain
+                        .iter()
+                        .filter(|&&p| p != Color::BLACK.to_argb())
+                        .count()
+            );
+        }
+        let mask = GlyphRef {
+            width: 2,
+            height: 5,
+            left: -1,
+            top: 5,
+            advance: 7.0,
+            alpha: &[255; 10],
+        };
+        let emphasized = emphasized_glyph(mask, 18.0, true, true).unwrap();
+        assert!(emphasized.width > mask.width);
+        assert_eq!(emphasized.advance, mask.advance);
     }
 }

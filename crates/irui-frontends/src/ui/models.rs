@@ -123,6 +123,18 @@ struct GraphVisual {
     foreground: Color,
     background: Color,
 }
+impl GraphVisual {
+    fn port_counts(&self, id: u64) -> (usize, usize) {
+        self.ports
+            .iter()
+            .find(|(key, _, _)| *key == id)
+            .map_or((1, 1), |&(_, inputs, outputs)| (inputs, outputs))
+    }
+
+    fn node_height(inputs: usize, outputs: usize) -> f32 {
+        (22.0 + inputs.max(outputs) as f32 * 14.0).max(44.0)
+    }
+}
 impl CustomWidget for GraphVisual {
     fn measure(&self, _: Size) -> Size {
         Size::new(480.0, 280.0)
@@ -156,13 +168,8 @@ impl CustomWidget for GraphVisual {
             }
         }
         for &(id, position) in nodes.iter() {
-            let (_, inputs, outputs) = self
-                .ports
-                .iter()
-                .find(|(key, _, _)| *key == id)
-                .copied()
-                .unwrap_or((id, 1, 1));
-            let height = (22.0 + inputs.max(outputs) as f32 * 14.0).max(44.0);
+            let (inputs, outputs) = self.port_counts(id);
+            let height = Self::node_height(inputs, outputs);
             out.push(DisplayItem::Rect {
                 rect: Rect::new(rect.x + position.x, rect.y + position.y, 80.0, height),
                 color: self
@@ -199,13 +206,9 @@ impl CustomWidget for GraphVisual {
         };
         let local = Point::new(point.x - rect.x, point.y - rect.y);
         if event.clicked {
+            let mut found = None;
             for &(id, position) in self.nodes.borrow().iter().rev() {
-                let (_, inputs, outputs) = self
-                    .ports
-                    .iter()
-                    .find(|(key, _, _)| *key == id)
-                    .copied()
-                    .unwrap_or((id, 1, 1));
+                let (inputs, outputs) = self.port_counts(id);
                 for (count, x, output) in [
                     (inputs, position.x, false),
                     (outputs, position.x + 80.0, true),
@@ -220,14 +223,12 @@ impl CustomWidget for GraphVisual {
                         }
                     }
                 }
+                let height = Self::node_height(inputs, outputs);
+                if Rect::new(position.x, position.y, 80.0, height).contains(local) {
+                    found = Some((id, position));
+                    break;
+                }
             }
-            let found = self
-                .nodes
-                .borrow()
-                .iter()
-                .rev()
-                .find(|(_, at)| Rect::new(at.x, at.y, 80.0, 44.0).contains(local))
-                .copied();
             self.selected.set(found.map(|(id, _)| id));
             self.drag_origin
                 .set(found.map(|(id, at)| (id, Point::new(local.x - at.x, local.y - at.y))));
@@ -240,9 +241,11 @@ impl CustomWidget for GraphVisual {
                     .iter_mut()
                     .find(|(key, _)| *key == id)
                 {
+                    let (inputs, outputs) = self.port_counts(id);
+                    let height = Self::node_height(inputs, outputs);
                     *at = Point::new(
                         (local.x - grab.x).clamp(0.0, (rect.w - 80.0).max(0.0)),
-                        (local.y - grab.y).clamp(0.0, (rect.h - 44.0).max(0.0)),
+                        (local.y - grab.y).clamp(0.0, (rect.h - height).max(0.0)),
                     );
                 }
             }
@@ -1391,5 +1394,75 @@ impl<M> Ui<'_, M> {
             session.cancel();
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod graph_visual_tests {
+    use super::*;
+
+    const CANVAS: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 240.0,
+        h: 180.0,
+    };
+
+    fn graph_visual(nodes: Vec<(u64, Point)>, ports: Vec<(u64, usize, usize)>) -> GraphVisual {
+        GraphVisual {
+            nodes: Rc::new(std::cell::RefCell::new(nodes)),
+            edges: Vec::new(),
+            ports,
+            port_click: Rc::new(Cell::new(None)),
+            selected: Rc::new(Cell::new(None)),
+            drag_origin: Rc::new(Cell::new(None)),
+            foreground: Color::BLACK,
+            background: Color::WHITE,
+        }
+    }
+
+    fn click(graph: &GraphVisual, x: f32, y: f32) {
+        assert!(graph.on_event(
+            CANVAS,
+            &WidgetEvent {
+                mouse: Some(Point::new(x, y)),
+                clicked: true,
+                dragging: false,
+                released: false,
+            },
+        ));
+    }
+
+    #[test]
+    fn tall_node_can_be_selected_and_dragged_without_clipping_its_ports() {
+        let graph = graph_visual(vec![(1, Point::new(10.0, 10.0))], vec![(1, 1, 6)]);
+        click(&graph, 50.0, 80.0);
+        assert_eq!(graph.selected.get(), Some(1));
+        assert!(graph.on_event(
+            CANVAS,
+            &WidgetEvent {
+                mouse: Some(Point::new(50.0, 179.0)),
+                clicked: false,
+                dragging: true,
+                released: false,
+            },
+        ));
+        assert_eq!(graph.nodes.borrow()[0].1, Point::new(10.0, 74.0));
+        click(&graph, 90.0, 166.0);
+        assert_eq!(graph.port_click.get(), Some((1, 5, true)));
+    }
+
+    #[test]
+    fn front_body_blocks_rear_socket_but_front_socket_still_wins() {
+        let graph = graph_visual(
+            vec![(1, Point::new(10.0, 10.0)), (2, Point::new(70.0, 10.0))],
+            Vec::new(),
+        );
+        click(&graph, 90.0, 32.0);
+        assert_eq!(graph.selected.get(), Some(2));
+        assert_eq!(graph.port_click.get(), None);
+
+        click(&graph, 71.0, 32.0);
+        assert_eq!(graph.port_click.get(), Some((2, 0, false)));
     }
 }

@@ -235,6 +235,11 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `resources/read` (`irui://version`, `irui://features`, `irui://stats`),
   `prompts/list`, and `prompts/get` (`audit_ui`, `smoke_counter`) (`D22`).
 
+- `irui-bundle package` cross-compile flags (`--target`, `--profile`,
+  `--features`, `--bin`), `irui-bundle doctor` command, Unix `0600` signing-key
+  permissions, `docs/bundle-schema.json`, and `docs/RELEASE_PIPELINE.md` (`D40`,
+  `D43`, `D44`).
+
 - MCP tool `irui_wait_for`: wait until a widget is present, absent, focused or
   enabled, or check it without waiting (`timeout_ms: 0`).
 

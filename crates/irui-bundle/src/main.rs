@@ -32,8 +32,12 @@ USAGE:
       Creates <dir>/sparkle.key (Sparkle Ed25519 seed) and prints sparkle-pubkey.
 
   irui-bundle package [--package <name>] [--formats nsis,wix,deb,rpm,appimage,app,dmg,archive]
-      Builds the release binary and runs cargo-packager (`cargo install cargo-packager --locked`).
+                      [--target <triple>] [--profile <name>] [--features <f1,f2>] [--bin <name>]
+      Builds the binary and runs cargo-packager (`cargo install cargo-packager --locked`).
       `rpm` and `archive` are built directly by irui-bundle.
+
+  irui-bundle doctor [--package <name>]
+      Checks cargo, cargo-packager, and [package.metadata.irui-bundle] readiness.
 
   irui-bundle archive --dir <dist-dir> --entrypoint <rel-bin> --out <bundle.tar.gz>
                       --version <x.y.z>
@@ -160,6 +164,27 @@ fn run(cmd: &mut Command) -> Result<(), CliError> {
     }
 }
 
+fn write_secret_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), CliError> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path).map_err(|e| other(e.to_string()))?;
+    file.write_all(contents.as_ref())
+        .map_err(|e| other(e.to_string()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .map_err(|e| other(e.to_string()))?;
+    }
+    Ok(())
+}
+
 fn keygen(args: &Args) -> Result<(), CliError> {
     let dir = PathBuf::from(args.require("out")?);
     let path = dir.join("update.key");
@@ -171,7 +196,7 @@ fn keygen(args: &Args) -> Result<(), CliError> {
     }
     let keys = sign::keygen(env("IRUI_BUNDLE_KEY_PASSWORD")?)?;
     fs::create_dir_all(&dir).map_err(|e| other(e.to_string()))?;
-    fs::write(&path, keys.secret_key_box).map_err(|e| other(e.to_string()))?;
+    write_secret_file(&path, keys.secret_key_box)?;
     println!(
         "Secret key written to {} — keep it out of git and back it up offline.",
         path.display()
@@ -194,7 +219,7 @@ fn sparkle_keygen(args: &Args) -> Result<(), CliError> {
     }
     let (seed, public) = appcast::sparkle_keygen();
     fs::create_dir_all(&dir).map_err(|e| other(e.to_string()))?;
-    fs::write(&path, seed).map_err(|e| other(e.to_string()))?;
+    write_secret_file(&path, seed)?;
     println!(
         "Sparkle key written to {}; keep it out of git and back it up offline.",
         path.display()
@@ -214,11 +239,38 @@ fn package(args: &Args) -> Result<(), CliError> {
         .ok()
         .and_then(|v| v["target_directory"].as_str().map(PathBuf::from))
         .ok_or_else(|| other("cargo metadata did not report target_directory"))?;
-    run(Command::new("cargo").args(["build", "--release", "-p", &pkg.name]))?;
+    let profile = args.get("profile").unwrap_or("release");
+    let target_triple = args.get("target");
+    let mut build_cmd = Command::new("cargo");
+    build_cmd.args(["build", "-p", &pkg.name]);
+    if profile == "release" {
+        build_cmd.arg("--release");
+    } else if profile != "dev" && profile != "debug" {
+        build_cmd.args(["--profile", profile]);
+    }
+    if let Some(t) = target_triple {
+        build_cmd.args(["--target", t]);
+    }
+    if let Some(feats) = args.get("features") {
+        build_cmd.args(["--features", feats]);
+    }
+    if let Some(bin) = args.get("bin") {
+        build_cmd.args(["--bin", bin]);
+    }
+    run(&mut build_cmd)?;
 
+    let profile_dir = match profile {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        other => other,
+    };
+    let bin_dir = match target_triple {
+        Some(t) => target_dir.join(t).join(profile_dir),
+        None => target_dir.join(profile_dir),
+    };
     let out_dir = target_dir.join("irui-bundle");
     let paths = packager::Paths {
-        binaries_dir: target_dir.join("release").to_string_lossy().into_owned(),
+        binaries_dir: bin_dir.to_string_lossy().into_owned(),
         out_dir: out_dir.to_string_lossy().into_owned(),
     };
     let config = packager::packager_config(&pkg, &paths)?;
@@ -241,12 +293,13 @@ fn package(args: &Args) -> Result<(), CliError> {
         .filter(|f| f != "rpm" && f != "archive")
         .collect();
 
-    let binary_name = if cfg!(windows) {
-        format!("{}.exe", pkg.name)
+    let base_name = args.get("bin").unwrap_or(&pkg.name);
+    let binary_name = if cfg!(windows) || target_triple.is_some_and(|t| t.contains("windows")) {
+        format!("{base_name}.exe")
     } else {
-        pkg.name.clone()
+        base_name.to_owned()
     };
-    let bin_path = target_dir.join("release").join(&binary_name);
+    let bin_path = bin_dir.join(&binary_name);
 
     if wants_rpm {
         let rpm_path = rpm::build_rpm(
@@ -591,6 +644,46 @@ fn appcast_command(args: &Args) -> Result<(), CliError> {
     Ok(())
 }
 
+fn doctor_command(args: &Args) -> Result<(), CliError> {
+    let cargo_ok = Command::new("cargo")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let packager_ok = Command::new("cargo")
+        .args(["packager", "--version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    println!(
+        "cargo:          {}",
+        if cargo_ok { "ok" } else { "missing" }
+    );
+    println!(
+        "cargo-packager: {}",
+        if packager_ok {
+            "ok"
+        } else {
+            "missing (optional; install with `cargo install cargo-packager --locked`)"
+        }
+    );
+    let meta = cargo_metadata()?;
+    let pkg = metadata::select_package(&meta, args.get("package"))?;
+    println!("package:        {} {}", pkg.name, pkg.version);
+    println!("identifier:     {}", pkg.config.identifier);
+    println!("formats:        {}", pkg.config.formats.join(", "));
+    println!(
+        "updater:        {}",
+        if pkg.config.update.is_some() {
+            "configured"
+        } else {
+            "not configured"
+        }
+    );
+    if !cargo_ok {
+        return Err(other("cargo not found on PATH"));
+    }
+    Ok(())
+}
+
 fn verify_command(args: &Args) -> Result<(), CliError> {
     let feed_path = PathBuf::from(args.require("feed")?);
     let artifact_path = PathBuf::from(args.require("artifact")?);
@@ -670,6 +763,7 @@ fn main() -> ExitCode {
             "keygen" => keygen(&args),
             "sparkle-keygen" => sparkle_keygen(&args),
             "package" => package(&args),
+            "doctor" => doctor_command(&args),
             "archive" => archive_command(&args),
             "delta" => delta_command(&args),
             "sign" => sign_command(&args),

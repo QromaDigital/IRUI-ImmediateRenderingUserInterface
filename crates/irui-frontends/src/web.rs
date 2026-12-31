@@ -197,23 +197,26 @@ impl<P: Program> WebApp<P> {
             self.resync.insert(id.into());
             return Ok(());
         }
-        let (events, password_edit) = if bytes.starts_with(b"IRUE\x02") {
+        let events = if bytes.starts_with(b"IRUE\x02") {
             let (edit, event) =
                 decode_password_edit(bytes).map_err(|error| WebError::Input(error.to_string()))?;
+            if self.password_acks.get(id).is_some_and(|ack| edit <= *ack) {
+                return Err(WebError::Input("invalid numbered password edit".into()));
+            }
+            // A valid edit number is consumed even if the control no longer
+            // accepts the edit. The transport can drain the ack after the error.
+            self.password_acks.insert(id.into(), edit);
+            self.queue_current(id, token)?;
             if !event
                 .node_id()
                 .and_then(|node| self.app.native_text_binding(node))
                 .is_some_and(|(_, masked)| masked)
-                || self.password_acks.get(id).is_some_and(|ack| edit <= *ack)
             {
                 return Err(WebError::Input("invalid numbered password edit".into()));
             }
-            (vec![event], Some(edit))
+            vec![event]
         } else {
-            (
-                decode_events(bytes).map_err(|error| WebError::Input(error.to_string()))?,
-                None,
-            )
+            decode_events(bytes).map_err(|error| WebError::Input(error.to_string()))?
         };
         if events.len() > 64 {
             return Err(WebError::Input("event batch exceeds 64 steps".into()));
@@ -222,6 +225,9 @@ impl<P: Program> WebApp<P> {
         for event in &events {
             self.frame_input(event)?;
         }
+        let numeric_commit = events
+            .iter()
+            .any(|event| matches!(event, ClientEvent::Slider { .. }));
         for event in events {
             let input = self.frame_input(&event)?;
             if let ClientEvent::Key {
@@ -234,18 +240,24 @@ impl<P: Program> WebApp<P> {
             self.app.frame(&FrameInput::default());
         }
         self.publish();
-        if let Some(edit) = password_edit {
-            self.password_acks.insert(id.into(), edit);
-            // Even a no-op edit must be acknowledged, for example when the app
-            // rejects the value and the password model remains empty.
-            let session = self
-                .sessions
-                .get_authorized(id, token)
-                .ok_or(WebError::Session)?;
-            let empty = diff(&[], &[], self.viewport);
-            if session.enqueue_patch(empty).is_err() {
-                self.resync.insert(id.into());
-            }
+        if numeric_commit {
+            // An edit can snap back to the current value without changing the
+            // scene. Still reply so the originating editor displays that value.
+            self.queue_current(id, token)?;
+        }
+        Ok(())
+    }
+
+    fn queue_current(&mut self, id: &str, token: &str) -> Result<(), WebError> {
+        let session = self
+            .sessions
+            .get_authorized(id, token)
+            .ok_or(WebError::Session)?;
+        if session
+            .enqueue_patch(diff(&[], &[], self.viewport))
+            .is_err()
+        {
+            self.resync.insert(id.into());
         }
         Ok(())
     }
@@ -368,7 +380,7 @@ impl<P: Program> WebApp<P> {
                     label: node.label,
                     flags,
                     checked: node.checked,
-                    value: node.value,
+                    value: node.value.filter(|value| value.is_finite()),
                     range: node.value_range.and_then(|(min, max, step)| {
                         // Browser numbers are finite. Saturate infinite endpoints
                         // without dropping the opposite bound or the increment.

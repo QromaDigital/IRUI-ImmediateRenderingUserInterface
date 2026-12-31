@@ -199,3 +199,39 @@ fn sequence_gap_precedes_control_identity_validation() {
     ));
     assert_eq!(view.expected_sequence(), Some(2));
 }
+
+#[test]
+fn wide_knob_exports_a_finite_midpoint() {
+    let mut app = app();
+    app.update(|app| app.model.knob = KnobState::new(-f32::MAX, f32::MAX, 0.0));
+    let frame = connect(&mut app);
+    let knob = frame
+        .controls
+        .iter()
+        .find(|control| control.label == "Constant")
+        .unwrap();
+    assert_eq!(knob.value, Some(0.0));
+}
+
+#[test]
+fn rejected_numbered_password_edit_still_queues_its_acknowledgement() {
+    let mut app = app();
+    let initial = connect(&mut app);
+    let ordinary_text = initial
+        .controls
+        .iter()
+        .find(|control| control.role == AccessRole::TextInput && control.flags & PASSWORD == 0)
+        .unwrap();
+    let mut bytes = encode_events(&[ClientEvent::Input {
+        id: ordinary_text.id,
+        value: "rejected".into(),
+    }]);
+    bytes[4] = 2;
+    bytes.splice(5..5, 7_u64.to_le_bytes());
+    assert!(app.handle("one", "token", &bytes).is_err());
+    assert!(app.app().model.text.is_empty());
+    let reply = app.take_pending("one", "token").unwrap().unwrap();
+    assert_eq!(&reply[..5], b"IRUF\x02");
+    assert_eq!(&reply[5..13], &7_u64.to_le_bytes());
+    assert!(BrowserFrame::decode(&reply).unwrap().patch.is_empty());
+}

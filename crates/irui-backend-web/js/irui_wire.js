@@ -168,7 +168,7 @@ export function sceneHtml(nodes) {
     const control = node.control;
     const numeric = control?.role === "slider";
     const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
-    const action = ["button", "link", "tab", "menuitem", "combobox"].includes(control?.role);
+    const action = ["button", "link", "tab", "menu", "menuitem", "combobox"].includes(control?.role);
     let tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
     if (numeric) tag = "input";
     else if ((checkable || action) && tag !== "input") tag = "button";

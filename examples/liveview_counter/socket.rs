@@ -127,12 +127,11 @@ impl Program for Counter {
                 "Password length: {}",
                 model.password.chars().count()
             ));
-            ui.add(
-                Button::new("Disabled action")
-                    .enabled(false)
-                    .on_press(Message::Change(1000)),
-            );
+            ui.add(Button::new("Disabled action").enabled(false).on_press(Message::Change(1000)));
             ui.add(Button::new("Increase later").on_press(Message::Later));
+            ui.menu_button("Actions", |ui| {
+                ui.menu_item("Example action");
+            });
         });
     }
 }

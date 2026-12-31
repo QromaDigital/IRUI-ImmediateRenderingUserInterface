@@ -287,7 +287,8 @@ class Handler(BaseHTTPRequestHandler):
                     if response:
                         write_frame(self.wfile, 2, response)
                     for peer, stream in list(self.server.clients.items()):
-                        if peer == session:
+                        # Rejected numbered edits still queue an acknowledgement.
+                        if peer == session and not response.startswith(b"IRUX"):
                             continue
                         pending = self.server.engine.exchange(2, peer)
                         if pending:

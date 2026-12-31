@@ -89,6 +89,92 @@ impl GpuBackend {
         })
     }
 }
+impl GpuBackend {
+    fn render_effective_frame<P: Program>(
+        &mut self,
+        app: &mut App<P>,
+        frame: &irui_frontends::ui::FrameInput,
+    ) {
+        if self.is_minimized() || self.error.is_some() {
+            return;
+        }
+        if let Some(renderer) = &self.renderer {
+            let lost = renderer.is_device_lost();
+            #[cfg(debug_assertions)]
+            let lost = lost
+                || (app.has_presented()
+                    && self
+                        .test_loss_after
+                        .is_some_and(|limit| renderer.frames_presented >= limit));
+            #[cfg(debug_assertions)]
+            if lost && !renderer.is_device_lost() {
+                eprintln!(
+                    "irui: test GPU-loss signal after {} presentations",
+                    renderer.frames_presented
+                );
+            }
+            match decide_gpu_recovery(lost, self.failures, self.policy) {
+                RecoveryDecision::FallbackToCpu => {
+                    if let Err(error) = self.activate_cpu(app) {
+                        self.error = Some(error);
+                        return;
+                    }
+                }
+                RecoveryDecision::Abort => {
+                    self.error = Some(std::io::Error::other("GPU presentation failed; update the graphics driver or enable software fallback").into());
+                    return;
+                }
+                RecoveryDecision::Continue | RecoveryDecision::Reconfigure => {}
+            }
+        }
+        #[cfg(feature = "cpu-fallback")]
+        if let Some(cpu) = &mut self.cpu {
+            let mut error = None;
+            app.frame_and_present(frame, |app, stats| {
+                if stats.skipped && !cpu.needs_present() {
+                    return false;
+                }
+                match cpu.present(app) {
+                    Ok(presented) => presented,
+                    Err(failure) => {
+                        error = Some(failure);
+                        false
+                    }
+                }
+            });
+            self.error = error;
+            return;
+        }
+        let Some(renderer) = &mut self.renderer else {
+            return;
+        };
+        let before = renderer.frames_presented;
+        let stats = app.frame_with_present(frame, renderer, |renderer| {
+            renderer.frames_presented != before
+        });
+        if !stats.skipped {
+            let presented = renderer.frames_presented != before;
+            self.failures = if presented {
+                0
+            } else {
+                self.failures.saturating_add(1)
+            };
+            let redraw = !presented || std::mem::take(&mut renderer.surface_lost);
+            self.retry.after_present(!redraw);
+            if redraw {
+                app.resize(app.viewport);
+            }
+            #[cfg(debug_assertions)]
+            if presented
+                && self
+                    .test_loss_after
+                    .is_some_and(|limit| renderer.frames_presented >= limit)
+            {
+                app.wake_in(std::time::Duration::ZERO);
+            }
+        }
+    }
+}
 impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
     fn wake_event() -> RunnerEvent {
         RunnerEvent::Wake
@@ -169,86 +255,8 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
         }
     }
     fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
-        if self.is_minimized() || self.error.is_some() {
-            return;
-        }
-        if let Some(renderer) = &self.renderer {
-            let lost = renderer.is_device_lost();
-            #[cfg(debug_assertions)]
-            let lost = lost
-                || (app.has_presented()
-                    && self
-                        .test_loss_after
-                        .is_some_and(|limit| renderer.frames_presented >= limit));
-            #[cfg(debug_assertions)]
-            if lost && !renderer.is_device_lost() {
-                eprintln!(
-                    "irui: test GPU-loss signal after {} presentations",
-                    renderer.frames_presented
-                );
-            }
-            match decide_gpu_recovery(lost, self.failures, self.policy) {
-                RecoveryDecision::FallbackToCpu => {
-                    if let Err(error) = self.activate_cpu(app) {
-                        self.error = Some(error);
-                        return;
-                    }
-                }
-                RecoveryDecision::Abort => {
-                    self.error = Some(std::io::Error::other("GPU presentation failed; update the graphics driver or enable software fallback").into());
-                    return;
-                }
-                RecoveryDecision::Continue | RecoveryDecision::Reconfigure => {}
-            }
-        }
         let frame = self.extras.take_frame(input, app);
-        #[cfg(feature = "cpu-fallback")]
-        if let Some(cpu) = &mut self.cpu {
-            let mut error = None;
-            app.frame_and_present(&frame, |app, stats| {
-                if stats.skipped && !cpu.needs_present() {
-                    return false;
-                }
-                match cpu.present(app) {
-                    Ok(presented) => presented,
-                    Err(failure) => {
-                        error = Some(failure);
-                        false
-                    }
-                }
-            });
-            self.error = error;
-            self.extras.after_frame(app);
-            return;
-        }
-        let Some(renderer) = &mut self.renderer else {
-            return;
-        };
-        let before = renderer.frames_presented;
-        let stats = app.frame_with_present(&frame, renderer, |renderer| {
-            renderer.frames_presented != before
-        });
-        if !stats.skipped {
-            let presented = renderer.frames_presented != before;
-            self.failures = if presented {
-                0
-            } else {
-                self.failures.saturating_add(1)
-            };
-            let redraw = !presented || std::mem::take(&mut renderer.surface_lost);
-            self.retry.after_present(!redraw);
-            if redraw {
-                app.resize(app.viewport);
-            }
-            #[cfg(debug_assertions)]
-            if presented
-                && self
-                    .test_loss_after
-                    .is_some_and(|limit| renderer.frames_presented >= limit)
-            {
-                app.wake_in(std::time::Duration::ZERO);
-            }
-        }
+        self.render_effective_frame(app, &frame);
         self.extras.after_frame(app);
     }
     fn take_error(&mut self) -> Option<Box<dyn std::error::Error>> {
@@ -295,4 +303,82 @@ pub fn run_windowed<P: Program>(
     size: Size,
 ) -> Result<(), Box<dyn std::error::Error>> {
     run_windowed_with_policy::<P>(model, title, size, FallbackPolicy::Retry)
+}
+
+/// Run coordinated GPU windows with independent surfaces, input and recovery.
+/// `AutoFallbackToCpu` preserves each failed window's App and model in place.
+#[cfg(feature = "cpu-fallback")]
+pub fn run_multi_window_gpu<P: Program>(
+    application: irui_backend_cpu::multi_window::MultiWindowApp<P>,
+    on_close: impl FnMut(irui_core::window::WindowId, &mut App<P>) -> irui_core::window::CloseDecision,
+    policy: FallbackPolicy,
+) -> Result<(), Box<dyn std::error::Error>> {
+    struct Presenter(GpuBackend);
+    impl<P: Program> irui_backend_cpu::multi_window::WindowPresenter<P> for Presenter {
+        fn frame(
+            &mut self,
+            app: &mut App<P>,
+            input: &irui_frontends::ui::FrameInput,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            self.0.render_effective_frame(app, input);
+            self.0.error.take().map_or(Ok(()), Err)
+        }
+        fn invalidate(&mut self) {
+            if let (Some(renderer), Some(window)) = (&mut self.0.renderer, &self.0.window) {
+                let size = window.inner_size();
+                renderer.resize(Size::new(size.width as f32, size.height as f32));
+            }
+            if let Some(cpu) = &mut self.0.cpu {
+                cpu.invalidate();
+            }
+        }
+        fn wake_deadline(&self) -> Option<std::time::Instant> {
+            if self.0.is_minimized() {
+                None
+            } else {
+                self.0.retry.wake_deadline(None)
+            }
+        }
+    }
+    application.run_with_presenter(on_close, move |el, window, app, wake| {
+        let mut backend = GpuBackend {
+            window: Some(window.clone()),
+            policy,
+            ..Default::default()
+        };
+        #[cfg(debug_assertions)]
+        if let Some(value) = std::env::var_os("IRUI_TEST_GPU_LOSS_AFTER") {
+            backend.test_loss_after = Some(
+                value
+                    .to_str()
+                    .ok_or_else(|| {
+                        std::io::Error::other("IRUI_TEST_GPU_LOSS_AFTER must be an integer")
+                    })?
+                    .parse()?,
+            );
+        }
+        match GpuBackend::open_gpu(el, &window) {
+            Ok(mut renderer) => {
+                renderer.set_device_lost_waker(move || wake());
+                #[cfg(feature = "shaped-text")]
+                {
+                    let system = std::rc::Rc::new(irui_layout::shaping::CosmicTextSystem::new());
+                    app.set_text_system(system.clone());
+                    renderer.set_dynamic_text_system(system);
+                }
+                backend.renderer = Some(renderer);
+                app.set_cpu_render(false);
+                eprintln!("irui: coordinated window uses GPU presentation");
+            }
+            Err(error) if policy == FallbackPolicy::AutoFallbackToCpu => {
+                backend.activate_cpu(app).map_err(|failure| {
+                    std::io::Error::other(format!(
+                        "GPU initialization failed ({error}); CPU recovery failed: {failure}"
+                    ))
+                })?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(Box::new(Presenter(backend)))
+    })
 }

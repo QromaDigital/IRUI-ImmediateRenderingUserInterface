@@ -1,9 +1,9 @@
-//! Coordinated software-rendered OS windows, with one App and input stream per window.
+//! Coordinated OS windows, with one App, input stream and presenter per window.
 
 use crate::softbuffer_runner::CpuPresenter;
 use irui_core::core::{register_wakeup_guard, Size};
 use irui_core::window::{CloseDecision, WindowConfig, WindowId, WindowManager};
-use irui_frontends::ui::{App, Program};
+use irui_frontends::ui::{App, FrameInput, Program};
 use irui_frontends::winit_input::{logical_size, InputResponse, WindowOptions, WinitInput};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -16,6 +16,57 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId as NativeWindowId};
 
 irui_frontends::define_winit_runner_extras!();
+
+/// Rendering contract for one coordinated window. Presenters keep recovery local
+/// to that window and must report fatal errors instead of losing input/model state.
+pub trait WindowPresenter<P: Program> {
+    /// Process exactly one effective input frame and record successful presentation.
+    fn frame(
+        &mut self,
+        app: &mut App<P>,
+        input: &FrameInput,
+    ) -> Result<(), Box<dyn std::error::Error>>;
+    /// Invalidate presentation after a surface resize.
+    fn invalidate(&mut self);
+    /// Earliest retry deadline, combined with application and devtools deadlines.
+    fn wake_deadline(&self) -> Option<Instant> {
+        None
+    }
+}
+impl<P: Program> WindowPresenter<P> for CpuPresenter {
+    fn frame(
+        &mut self,
+        app: &mut App<P>,
+        input: &FrameInput,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut error = None;
+        app.frame_and_present(input, |app, stats| {
+            if stats.skipped && !self.needs_present() {
+                return false;
+            }
+            match self.present(app) {
+                Ok(presented) => presented,
+                Err(failure) => {
+                    error = Some(failure);
+                    false
+                }
+            }
+        });
+        error.map_or(Ok(()), Err)
+    }
+    fn invalidate(&mut self) {
+        CpuPresenter::invalidate(self);
+    }
+}
+
+type PresenterFactory<P> = Box<
+    dyn FnMut(
+        &ActiveEventLoop,
+        Arc<Window>,
+        &mut App<P>,
+        Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Box<dyn WindowPresenter<P>>, Box<dyn std::error::Error>>,
+>;
 
 enum Command<M> {
     Open(WindowId, WindowConfig, M),
@@ -149,6 +200,24 @@ impl<P: Program> MultiWindowApp<P> {
         self,
         on_close: impl FnMut(WindowId, &mut App<P>) -> CloseDecision,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.run_with_presenter(on_close, |_, window, _, _| {
+            Ok(Box::new(CpuPresenter::new(window)?))
+        })
+    }
+
+    /// Run coordinated windows with a renderer factory. The GPU backend supplies
+    /// `run_multi_window_gpu`; custom presenters can use the same input/lifecycle host.
+    pub fn run_with_presenter(
+        self,
+        on_close: impl FnMut(WindowId, &mut App<P>) -> CloseDecision,
+        factory: impl FnMut(
+                &ActiveEventLoop,
+                Arc<Window>,
+                &mut App<P>,
+                Arc<dyn Fn() + Send + Sync>,
+            ) -> Result<Box<dyn WindowPresenter<P>>, Box<dyn std::error::Error>>
+            + 'static,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if self.commands.windows().is_empty() {
             return Err(std::io::Error::other("queue an initial window before run").into());
         }
@@ -163,6 +232,7 @@ impl<P: Program> MultiWindowApp<P> {
             windows: HashMap::new(),
             proxy,
             on_close,
+            factory: Box::new(factory),
             error: None,
         };
         event_loop.run_app(&mut host)?;
@@ -178,7 +248,7 @@ struct Hosted<P: Program> {
     window: Arc<Window>,
     app: App<P>,
     input: WinitInput,
-    presenter: CpuPresenter,
+    presenter: Box<dyn WindowPresenter<P>>,
     extras: RunnerExtras,
     #[cfg(feature = "automation")]
     automation: Option<irui_frontends::automation::Automation>,
@@ -189,22 +259,9 @@ impl<P: Program> Hosted<P> {
         &mut self,
         input: &irui_frontends::ui::FrameInput,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut error = None;
-        let presenter = &mut self.presenter;
-        self.app.frame_and_present(input, |app, stats| {
-            if stats.skipped && !presenter.needs_present() {
-                return false;
-            }
-            match presenter.present(app) {
-                Ok(presented) => presented,
-                Err(failure) => {
-                    error = Some(failure);
-                    false
-                }
-            }
-        });
+        let result = self.presenter.frame(&mut self.app, input);
         self.extras.after_frame(&self.app);
-        error.map_or(Ok(()), Err)
+        result
     }
 }
 
@@ -213,6 +270,7 @@ struct Host<P: Program, F> {
     windows: HashMap<NativeWindowId, Hosted<P>>,
     proxy: EventLoopProxy<RunnerEvent>,
     on_close: F,
+    factory: PresenterFactory<P>,
     error: Option<Box<dyn std::error::Error>>,
 }
 
@@ -315,7 +373,11 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> Host<P, F> {
         } else {
             None
         };
-        let presenter = CpuPresenter::new(window.clone())?;
+        let proxy = self.proxy.clone();
+        let wake = Arc::new(move || {
+            let _ = proxy.send_event(RunnerEvent::Wake);
+        });
+        let presenter = (self.factory)(el, window.clone(), &mut app, wake)?;
         window.set_visible(true);
         window.request_redraw();
         self.windows.insert(
@@ -364,18 +426,9 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> ApplicationHa
                             let mut error = None;
                             let presenter = &mut host.presenter;
                             handled += automation.poll_with(&mut host.app, |app, input| {
-                                app.frame_and_present(input, |app, stats| {
-                                    if stats.skipped && !presenter.needs_present() {
-                                        return false;
-                                    }
-                                    match presenter.present(app) {
-                                        Ok(presented) => presented,
-                                        Err(failure) => {
-                                            error = Some(failure);
-                                            false
-                                        }
-                                    }
-                                });
+                                if let Err(failure) = presenter.frame(app, input) {
+                                    error = Some(failure);
+                                }
                             });
                             host.automation = Some(automation);
                             host.extras.after_frame(&host.app);
@@ -456,7 +509,13 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> ApplicationHa
         }
         let mut deadline = None;
         for host in self.windows.values() {
-            if let Some(next) = host.extras.wake_deadline(host.app.wake_deadline()) {
+            if let Some(next) = host.extras.wake_deadline(
+                host.app
+                    .wake_deadline()
+                    .into_iter()
+                    .chain(host.presenter.wake_deadline())
+                    .min(),
+            ) {
                 deadline = Some(deadline.map_or(next, |old: Instant| old.min(next)));
                 if next <= Instant::now() {
                     host.window.request_redraw();

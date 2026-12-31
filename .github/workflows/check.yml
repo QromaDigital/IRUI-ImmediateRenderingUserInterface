@@ -109,6 +109,13 @@ jobs:
       - run: bash scripts/linux_window_smoke.sh opengl
       - run: xvfb-run -a python3 scripts/runtime_fallback_smoke.py target/debug/examples/happy_path
       - run: xvfb-run -a python3 scripts/multi_window_smoke.py target/debug/examples/multi_window
+      - run: xvfb-run -a python3 scripts/multi_window_smoke.py target/debug/examples/multi_window
+        env:
+          IRUI_MULTI_GPU: '1'
+      - run: xvfb-run -a python3 scripts/multi_window_smoke.py target/debug/examples/multi_window
+        env:
+          IRUI_MULTI_GPU: '1'
+          IRUI_TEST_GPU_LOSS_AFTER: '1'
 
   msrv:
     name: Minimum supported Rust version (1.96)

@@ -141,6 +141,7 @@ export class IruiLiveViewClient {
 
   static sanitizeFragment(fragment) {
     const blocked = new Set(["SCRIPT", "IFRAME", "OBJECT", "EMBED", "STYLE", "LINK", "META", "BASE"]);
+    const urlAttrs = new Set(["href", "src", "action", "formaction", "xlink:href"]);
     const stack = [fragment];
     while (stack.length > 0) {
       const node = stack.pop();
@@ -155,8 +156,10 @@ export class IruiLiveViewClient {
           if (name.startsWith("on")) {
             child.removeAttribute(attr.name);
           } else if (
-            (name === "href" || name === "src" || name === "action" || name === "formaction") &&
-            /^\s*(javascript|vbscript|data):/i.test(attr.value)
+            urlAttrs.has(name) &&
+            /^(javascript|vbscript|data):/i.test(
+              attr.value.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "")
+            )
           ) {
             child.removeAttribute(attr.name);
           }

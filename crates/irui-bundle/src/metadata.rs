@@ -195,6 +195,35 @@ pub fn select_package(
     }
 }
 
+// Only inspect the authority; braces in the path are placeholders replaced later.
+fn valid_https_authority(authority: &str) -> bool {
+    let valid_port = |port: &str| {
+        !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    };
+    if let Some(literal) = authority.strip_prefix('[') {
+        return literal.split_once(']').is_some_and(|(host, suffix)| {
+            host.parse::<std::net::Ipv6Addr>().is_ok()
+                && (suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_port))
+        });
+    }
+    let host = match authority.split_once(':') {
+        Some((host, port)) if valid_port(port) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    host.strip_suffix('.')
+        .unwrap_or(host)
+        .split('.')
+        .all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
 impl BundleConfig {
     /// Validate bundle metadata beyond schema parsing (identifier format,
     /// update endpoint placeholders, and format-specific prerequisites).
@@ -217,9 +246,8 @@ impl BundleConfig {
             let Some(after_scheme) = u.endpoint.strip_prefix("https://") else {
                 return Err("update.endpoint must use https://".into());
             };
-            let host = after_scheme.split('/').next().unwrap_or("");
-            if host.is_empty()
-                || host.starts_with('{')
+            let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+            if !valid_https_authority(authority)
                 || u.endpoint.bytes().any(|b| b <= 0x20 || b == 0x7f)
             {
                 return Err("update.endpoint must have a valid https:// host without whitespace or control characters".into());
@@ -272,6 +300,23 @@ mod tests {
               "metadata": { "irui-bundle": table } }
         ]})
         .to_string()
+    }
+
+    #[test]
+    fn authority_requires_a_host_and_a_valid_port() {
+        for valid in ["localhost", "example.com:443", "[::1]:8443"] {
+            assert!(valid_https_authority(valid), "{valid}");
+        }
+        for invalid in [
+            ":",
+            ":443",
+            "host:",
+            "host:65536",
+            "[::not-an-ip]",
+            "user@host",
+        ] {
+            assert!(!valid_https_authority(invalid), "{invalid}");
+        }
     }
 
     #[test]

@@ -690,6 +690,7 @@ fn doctor_command(args: &Args) -> Result<(), CliError> {
     );
     let meta = cargo_metadata()?;
     let pkg = metadata::select_package(&meta, args.get("package"))?;
+    pkg.config.validate().map_err(CliError::Usage)?;
     println!("package:        {} {}", pkg.name, pkg.version);
     println!("identifier:     {}", pkg.config.identifier);
     println!("formats:        {}", pkg.config.formats.join(", "));
@@ -739,7 +740,7 @@ fn verify_command(args: &Args) -> Result<(), CliError> {
 fn check_command(args: &Args) -> Result<(), CliError> {
     let meta = cargo_metadata()?;
     let pkg = metadata::select_package(&meta, args.get("package"))?;
-    metadata::check_formats(&pkg.config, &pkg.config.formats).map_err(CliError::Usage)?;
+    pkg.config.validate().map_err(CliError::Usage)?;
     let json = matches!(args.get("json"), Some("true") | Some("1"));
     let report = format_check_report(&pkg, json);
     println!("{report}");

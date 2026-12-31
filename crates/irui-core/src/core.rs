@@ -1733,7 +1733,9 @@ fn fire_wakers() {
 }
 
 /// Runs `f` while coalescing signal wakeup notifications: all wakers run at
-/// most once when the outermost `batch` exits, even if multiple signals change.
+/// most once when the outermost batch returns normally, even if multiple
+/// signals change. On panic, delivery waits for the next successful batch
+/// exit or unbatched signal change.
 #[cfg(feature = "std")]
 pub fn batch_signals<T>(f: impl FnOnce() -> T) -> T {
     struct Guard;
@@ -1744,7 +1746,7 @@ pub fn batch_signals<T>(f: impl FnOnce() -> T) -> T {
                 d.set(next);
                 next
             });
-            if depth == 0 && BATCH_DIRTY.with(|b| b.replace(false)) {
+            if depth == 0 && !std::thread::panicking() && BATCH_DIRTY.with(|b| b.replace(false)) {
                 fire_wakers();
             }
         }
@@ -1850,10 +1852,11 @@ impl<T: Clone> Computed<T> {
         };
         if needs_recompute {
             let mut deps = Vec::new();
+            let before = signal_epoch();
             let val = track_into(&mut deps, || (self.compute)());
             let cur = signal_epoch();
             let mut st = self.cache.borrow_mut();
-            st.initialized = true;
+            st.initialized = before == cur || !deps_changed(&deps);
             st.value = Some(val.clone());
             st.deps = deps;
             st.checked_epoch = cur;
@@ -2191,9 +2194,10 @@ impl<T: Clone + PartialEq> Signal<T> {
             SIGNAL_CHANGE.with(|change| {
                 change.set((change.get().0.wrapping_add(1), self.id));
             });
-            if BATCH_DEPTH.with(Cell::get) > 0 {
+            if BATCH_DEPTH.with(Cell::get) > 0 || std::thread::panicking() {
                 BATCH_DIRTY.with(|b| b.set(true));
             } else {
+                BATCH_DIRTY.with(|b| b.set(false));
                 fire_wakers();
             }
         }
@@ -2271,6 +2275,54 @@ mod tests {
         a.set(15);
         assert_eq!(sum.get(), 35);
         assert_eq!(evals.load(SeqCst), 2);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn a_panicking_batch_defers_callbacks_until_safe_dispatch() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        let signal = Signal::new(0);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let _guard = register_wakeup_guard({
+            let wakes = wakes.clone();
+            move || {
+                wakes.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        for via_batch in [true, false] {
+            wakes.store(0, Ordering::Relaxed);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                batch_signals(|| {
+                    signal.update(|value| *value += 1);
+                    panic!("fixture");
+                });
+            }));
+            assert!(result.is_err());
+            assert_eq!(wakes.load(Ordering::Relaxed), 0);
+            if via_batch {
+                batch_signals(|| ());
+            } else {
+                signal.update(|value| *value += 1);
+                batch_signals(|| ());
+            }
+            assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn computed_retries_if_its_dependency_changed_during_compute() {
+        let signal = Signal::new(0);
+        let computed = Computed::new(move || {
+            let seen = signal.get();
+            signal.set(1);
+            seen
+        });
+        assert_eq!(computed.get(), 0);
+        assert_eq!(computed.get(), 1);
     }
 
     #[cfg(feature = "std")]

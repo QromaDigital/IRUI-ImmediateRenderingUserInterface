@@ -751,9 +751,9 @@ impl HttpFetch {
             .timeout_global(Some(config.timeout))
             .http_status_as_error(false);
         if let Some(ref proxy_url) = config.proxy {
-            let proxy = ureq::Proxy::new(proxy_url).map_err(|e| UpdateError::Network {
-                url: proxy_url.clone(),
-                message: format!("invalid proxy URL: {e}"),
+            let proxy = ureq::Proxy::new(proxy_url).map_err(|_| UpdateError::Network {
+                url: "<proxy>".into(),
+                message: "invalid proxy URL".into(),
             })?;
             builder = builder.proxy(Some(proxy));
         }
@@ -986,9 +986,13 @@ mod http_tests {
         .is_err());
 
         let bad_proxy = HttpFetch::with_config(HttpFetchConfig {
-            proxy: Some("not a valid proxy".into()),
+            proxy: Some("https://fixture-user:fixture-secret@bad host:80".into()),
             ..HttpFetchConfig::default()
         });
-        assert!(matches!(bad_proxy, Err(UpdateError::Network { .. })));
+        let Err(error) = bad_proxy else {
+            panic!("malformed proxy accepted")
+        };
+        assert!(error.to_string().contains("<proxy>"));
+        assert!(!error.to_string().contains("fixture-secret"));
     }
 }

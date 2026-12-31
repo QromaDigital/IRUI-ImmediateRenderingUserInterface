@@ -6,6 +6,21 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::Patch;
+use irui_core::geom::Rect;
+
+const MAX_DAMAGE_RECTS: usize = 64;
+
+fn append_damage(damage: &mut Vec<Rect>, incoming: Vec<Rect>) {
+    if damage.len().saturating_add(incoming.len()) <= MAX_DAMAGE_RECTS {
+        damage.extend(incoming);
+    } else {
+        let bounds = damage
+            .drain(..)
+            .chain(incoming)
+            .fold(Rect::EMPTY, |a, b| a.union(b));
+        damage.push(bounds);
+    }
+}
 
 /// Per-session state container with bounded outbound queue and auth token.
 #[derive(Clone, Debug)]
@@ -53,7 +68,7 @@ impl SessionEntry {
 
     /// Enqueue an outbound patch, coalescing with any unsent patch to enforce
     /// backpressure on slow clients.
-    pub fn enqueue_patch(&mut self, patch: Patch) {
+    pub fn enqueue_patch(&mut self, mut patch: Patch) {
         if let Some(prev) = self.pending_patch.take() {
             self.coalesced_count += 1;
             let mut merged = prev;
@@ -61,7 +76,7 @@ impl SessionEntry {
             if patch.viewport.is_some() {
                 merged.viewport = patch.viewport;
             }
-            merged.damage.extend(patch.damage);
+            append_damage(&mut merged.damage, patch.damage);
             for r in patch.removes {
                 if !merged.removes.contains(&r) {
                     merged.removes.push(r);
@@ -78,6 +93,10 @@ impl SessionEntry {
             }
             self.pending_patch = Some(merged);
         } else {
+            if patch.damage.len() > MAX_DAMAGE_RECTS {
+                let incoming = core::mem::take(&mut patch.damage);
+                append_damage(&mut patch.damage, incoming);
+            }
             self.pending_patch = Some(patch);
         }
     }
@@ -221,6 +240,32 @@ mod tests {
         assert_eq!(merged.upserts[0].text, "b");
         assert!(store.remove("s1"));
         assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn coalesced_damage_stays_bounded_and_covers_every_patch() {
+        let mut session = SessionEntry::new("s1", "");
+        let mut expected = Rect::EMPTY;
+        for i in 0..(MAX_DAMAGE_RECTS * 5) {
+            let rect = Rect::new((i % 100) as f32, (i / 100) as f32, 1.0, 1.0);
+            expected = expected.union(rect);
+            session.enqueue_patch(Patch {
+                seq: None,
+                viewport: None,
+                damage: vec![rect],
+                removes: vec![],
+                upserts: vec![],
+            });
+            assert!(session.pending_patch.as_ref().unwrap().damage.len() <= MAX_DAMAGE_RECTS);
+        }
+        let patch = session.take_pending().unwrap();
+        assert_eq!(
+            patch
+                .damage
+                .into_iter()
+                .fold(Rect::EMPTY, |a, b| a.union(b)),
+            expected
+        );
     }
 
     #[test]

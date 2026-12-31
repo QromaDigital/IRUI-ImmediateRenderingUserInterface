@@ -272,10 +272,8 @@ impl<P: Program> App<P> {
         let mut reported_dup: FastMap<(u8, String), bool> = FastMap::default();
 
         for n in &nodes {
-            let interactive = matches!(
-                n.role,
-                AccessRole::Button | AccessRole::Slider | AccessRole::TextInput
-            );
+            let interactive = n.role.is_clickable()
+                || matches!(n.role, AccessRole::Slider | AccessRole::TextInput);
             if interactive && !n.disabled {
                 if n.label.trim().is_empty() {
                     issues.push(AuditIssue {
@@ -376,6 +374,27 @@ impl<P: Program> TestHarness<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audit_flags_an_unlabeled_checkbox() {
+        struct Check;
+        impl Program for Check {
+            type Model = bool;
+            type Msg = ();
+            fn update(_: &mut bool, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(value: &mut bool, ui: &mut Ui<'_, ()>) {
+                ui.checkbox(value, "");
+            }
+        }
+        let mut app = App::<Check>::new(false, Size::new(100.0, 80.0));
+        app.frame(&FrameInput::default());
+        assert!(app
+            .audit_ui()
+            .iter()
+            .any(|issue| issue.kind == AuditKind::MissingLabel));
+    }
 
     #[test]
     fn non_finite_access_values_keep_their_accessibility_states() {

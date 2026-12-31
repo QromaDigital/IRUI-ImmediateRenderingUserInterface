@@ -1307,6 +1307,7 @@ impl<'a, M> Ui<'a, M> {
         }
         self.focus_target = None;
         self.focused_button = None;
+        self.focused_control = None;
         self.ime_area = None;
         self.ext.suppress_autofocus = true;
     }
@@ -4996,9 +4997,7 @@ impl<P: Program> App<P> {
         d.last_damage.extend_from_slice(&damage.rects);
         marks[2] = ts();
         device.set_clear(self.renderer.clear);
-        if !d.images.is_empty() {
-            device.sync_images(&d.images);
-        }
+        device.sync_images(&d.images);
         device.draw(batches, items, &d.interner);
         marks[3] = ts();
         if d.cpu_render {
@@ -6436,6 +6435,31 @@ mod tests {
         assert!(d.arena_holds_prev);
         std::mem::swap(&mut d.prev_arena, &mut d.arena);
         assert_eq!(topmost_click_target(d, center), Some(button.id));
+    }
+
+    #[test]
+    fn removing_the_last_registered_image_syncs_an_empty_store() {
+        struct Images;
+        impl ImmediateApp for Images {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                ui.image("icon", Style::default().size(10.0, 10.0));
+            }
+        }
+        #[derive(Default)]
+        struct Device(Vec<usize>);
+        impl GpuDevice for Device {
+            fn draw(&mut self, _: &[irui_core::render::Batch], _: &[DisplayItem], _: &Interner) {}
+            fn sync_images(&mut self, images: &ImageStore) {
+                self.0.push(images.len());
+            }
+        }
+        let mut app = App::<Immediate<Images>>::new(Images, Size::new(40.0, 40.0));
+        let mut device = Device::default();
+        app.register_image("icon", ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap());
+        app.frame_with(&FrameInput::default(), &mut device);
+        assert!(app.remove_image("icon"));
+        app.frame_with(&FrameInput::default(), &mut device);
+        assert_eq!(device.0, [1, 0]);
     }
 
     #[test]

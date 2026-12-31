@@ -105,7 +105,7 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode, scrollable: bool) -> acc
         if n.role.is_clickable() {
             node.add_action(accesskit::Action::Click);
         }
-        if n.role == irui_core::tree::AccessRole::Slider {
+        if n.role == irui_core::tree::AccessRole::Slider && n.value.is_some() {
             node.add_action(accesskit::Action::Increment);
             node.add_action(accesskit::Action::Decrement);
             node.add_action(accesskit::Action::SetValue);
@@ -163,7 +163,7 @@ pub fn accesskit_widget_action<P: Program>(
         (AccessRole::Slider, Action::Increment, _) => AccessValue::Number(node.value? + 0.05),
         (AccessRole::Slider, Action::Decrement, _) => AccessValue::Number(node.value? - 0.05),
         (AccessRole::Slider, Action::SetValue, Some(ActionData::NumericValue(value)))
-            if value.is_finite() =>
+            if node.value.is_some() && value.is_finite() =>
         {
             AccessValue::Number(value)
         }
@@ -481,7 +481,7 @@ mod tests {
             disabled: false,
             focusable: true,
             checked: None,
-            value: None,
+            value: (role == AccessRole::Slider).then_some(0.5),
             expanded,
             selected: None,
             invalid: false,
@@ -492,6 +492,13 @@ mod tests {
         assert!(s.supports_action(accesskit::Action::Increment));
         assert!(s.supports_action(accesskit::Action::Decrement));
         assert!(s.supports_action(accesskit::Action::SetValue));
+
+        let mut slider_without_value = node(AccessRole::Slider, None);
+        slider_without_value.value = None;
+        let drag_value = live_accesskit_node(&slider_without_value, false);
+        assert!(!drag_value.supports_action(accesskit::Action::SetValue));
+        assert!(!drag_value.supports_action(accesskit::Action::Increment));
+        assert!(!drag_value.supports_action(accesskit::Action::Decrement));
 
         let t = live_accesskit_node(&node(AccessRole::TextInput, None), false);
         assert!(t.supports_action(accesskit::Action::SetValue));

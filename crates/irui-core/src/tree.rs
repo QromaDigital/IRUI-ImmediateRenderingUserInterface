@@ -413,6 +413,19 @@ pub struct AccessNode {
     pub disabled: bool,
     /// Whether the control can take keyboard focus.
     pub focusable: bool,
+}
+
+/// Return every accessibility node whose bounds contain `point`, from smallest
+/// area to largest. Equal-area nodes use reverse input order, so a child listed
+/// after its parent takes precedence when their bounds are identical.
+pub fn inspect_access_at(nodes: &[AccessNode], point: Point) -> Vec<&AccessNode> {
+    let mut hits: Vec<&AccessNode> = nodes
+        .iter()
+        .rev()
+        .filter(|n| n.rect.contains(point))
+        .collect();
+    hits.sort_by(|a, b| (a.rect.w * a.rect.h).total_cmp(&(b.rect.w * b.rect.h)));
+    hits
     /// Whether a checkbox or radio button is ticked; `None` for anything else.
     pub checked: Option<bool>,
     /// How far a slider or progress bar is filled, from 0 to 1.
@@ -3224,6 +3237,39 @@ mod tests {
         assert_eq!(d.removed, [3]);
         assert_eq!(d.updated.iter().map(|n| n.id).collect::<Vec<_>>(), [2]);
         assert!(diff_access_trees(&next, &next).is_empty());
+    }
+
+    #[test]
+    fn inspect_access_at_orders_innermost_first() {
+        let outer = AccessNode {
+            id: 1,
+            parent: None,
+            role: AccessRole::Generic,
+            label: String::from("Outer"),
+            rect: Rect::new(0.0, 0.0, 200.0, 200.0),
+            focused: false,
+            disabled: false,
+            focusable: false,
+        };
+        let inner = AccessNode {
+            id: 2,
+            parent: Some(1),
+            role: AccessRole::Button,
+            label: String::from("Inner"),
+            rect: Rect::new(20.0, 20.0, 60.0, 30.0),
+            focused: false,
+            disabled: false,
+            focusable: true,
+        };
+        let mut equal_bounds = inner.clone();
+        equal_bounds.rect = outer.rect;
+        let equal = [outer.clone(), equal_bounds];
+        let hits = inspect_access_at(&equal, Point::new(40.0, 30.0));
+        assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
+
+        let nodes = [outer, inner];
+        let hits = inspect_access_at(&nodes, Point::new(40.0, 30.0));
+        assert_eq!(hits.iter().map(|n| n.id).collect::<Vec<_>>(), [2, 1]);
     }
 
     #[test]

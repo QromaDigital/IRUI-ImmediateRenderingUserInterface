@@ -69,8 +69,8 @@ export function decodePatch(bytes) {
   }
   if (magic === "IRUF") {
     const version = reader.byte();
-    if (version !== 1 && version !== 2) throw new Error("Unsupported browser frame version");
-    const passwordAck = version === 2 ? reader.u64() : null;
+    if (![1, 2, 3].includes(version)) throw new Error("Unsupported browser frame version");
+    const passwordAck = version === 2 || (version === 3 && reader.tag(1)) ? reader.u64() : null;
     const embedded = reader.take(reader.count(4 * 1024 * 1024));
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUI") throw new Error("Invalid embedded patch");
     const patch = decodePatch(embedded);
@@ -83,7 +83,10 @@ export function decodePatch(bytes) {
       const role = ROLES[reader.tag(18)];
       const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
       const flags = reader.u16();
-      if (flags & ~31) throw new Error("Unknown control flags");
+      const knownFlags = version === 3 ? 8191 : 31;
+      if ((flags & ~knownFlags) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
+        throw new Error("Invalid control flags");
+      }
       const checked = reader.optional(() => reader.tag(1) === 1);
       const value = reader.optional(() => reader.float(8));
       const range = reader.optional(() => [reader.float(8), reader.float(8), reader.float(8)]);
@@ -201,6 +204,14 @@ export function sceneHtml(nodes) {
       if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
       if (control.flags & 1) attrs += ` aria-disabled="true"${tag === "button" || tag === "input" ? " disabled" : ""}`;
       if (control.flags & 2 && !["button", "input"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
+      for (const [positive, negative, attribute] of [
+        [32, 64, "aria-expanded"], [128, 256, "aria-selected"],
+        [512, 0, "aria-invalid"], [1024, 0, "aria-required"]
+      ]) {
+        if (control.flags & (positive | negative)) attrs += ` ${attribute}="${Boolean(control.flags & positive)}"`;
+      }
+      if (control.flags & 2048) attrs += ' aria-live="polite"';
+      if (control.flags & 4096) attrs += ' aria-live="assertive"';
       if (checkable) attrs += ` aria-checked="${control.flags & 4 ? "mixed" : Boolean(control.checked)}"`;
     } else if ([3, 4, 5].includes(node.kind)) attrs += ` aria-label="${escapeHtml(node.text || (node.kind === 5 ? "Slider" : "Text input"))}"`;
     if (tag === "button") attrs += ' type="button"';

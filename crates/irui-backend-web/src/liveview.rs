@@ -428,7 +428,10 @@ fn write_attrs(
     s.push('"');
     let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
     if let Some(control) = control {
-        use crate::controls::{role_name, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY};
+        use crate::controls::{
+            role_name, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE,
+            LIVE_POLITE, MIXED, PASSWORD, PASSWORD_EMPTY, REQUIRED, SELECTED, UNSELECTED,
+        };
         use irui_core::tree::AccessRole;
         let tag = semantic_tag(node, Some(control));
         if let Some(role) = role_name(control.role) {
@@ -449,6 +452,21 @@ fn write_attrs(
                 " tabindex=\"{}\"",
                 if control.flags & DISABLED != 0 { -1 } else { 0 }
             );
+        }
+        for (positive, negative, attribute) in [
+            (EXPANDED, COLLAPSED, "aria-expanded"),
+            (SELECTED, UNSELECTED, "aria-selected"),
+            (INVALID, 0, "aria-invalid"),
+            (REQUIRED, 0, "aria-required"),
+        ] {
+            if control.flags & (positive | negative) != 0 {
+                let _ = write!(s, " {attribute}=\"{}\"", control.flags & positive != 0);
+            }
+        }
+        if control.flags & LIVE_POLITE != 0 {
+            s.push_str(" aria-live=\"polite\"");
+        } else if control.flags & LIVE_ASSERTIVE != 0 {
+            s.push_str(" aria-live=\"assertive\"");
         }
         if tag == "button" {
             s.push_str(" type=\"button\"");

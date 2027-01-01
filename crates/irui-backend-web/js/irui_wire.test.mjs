@@ -25,8 +25,9 @@ function fixture(version = 3, seq = 1n) {
   return new Uint8Array(bytes);
 }
 
-function browserFrame(controls) {
-  const bytes = [...new TextEncoder().encode("IRUF"), 1];
+function browserFrame(controls, version = 1) {
+  const bytes = [...new TextEncoder().encode("IRUF"), version];
+  if (version === 3) bytes.push(0);
   const integer = (value, size) => { value = BigInt(value); for (let i = 0; i < size; i++) { bytes.push(Number(value & 255n)); value >>= 8n; } };
   const variable = value => { do { bytes.push((value & 127) | (value >= 128 ? 128 : 0)); value >>>= 7; } while (value); };
   const text = value => { const encoded = new TextEncoder().encode(value); variable(encoded.length); bytes.push(...encoded); };
@@ -243,4 +244,19 @@ test("registered image pixels render without enabling custom pointer input", () 
   const html = sceneHtml(nodes);
   assert.match(html, /data-irui-image-id=/);
   assert.doesNotMatch(html, /data-irui-canvas-id=/);
+});
+
+test("v3 preserves explicit false states and live form metadata", () => {
+  const patch = decodePatch(browserFrame([
+    { id: "9007199254740992", role: 4, label: "Options", flags: 64 },
+    { id: "9007199254740993", role: 5, label: "Status", flags: 256 | 512 | 1024 | 2048 },
+  ], 3));
+  const html = sceneHtml(applyPatch(new Map(), patch, null, true));
+  for (const attribute of ['aria-expanded="false"', 'aria-selected="false"',
+    'aria-invalid="true"', 'aria-required="true"', 'aria-live="polite"']) {
+    assert.ok(html.includes(attribute), attribute);
+  }
+  assert.throws(() => decodePatch(browserFrame([
+    { id: "9007199254740992", role: 4, label: "Options", flags: 32 | 64 },
+  ], 3)), /Invalid control flags/);
 });

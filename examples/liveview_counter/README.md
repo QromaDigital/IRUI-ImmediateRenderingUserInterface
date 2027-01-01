@@ -28,7 +28,9 @@ sequence baseline. Slow-client queue overflow requests a snapshot instead of
 silently dropping removals.
 Scenes are limited to 4096 nodes, 1 MiB per text/input and 4 MiB per reply.
 Applications supply authentication tokens and transport origin checks outside
-the loopback example. Wire v3 adds text styles and retains v1/v2 decoding.
+the loopback example. IRUI scene frames retain legacy decoding. IRUF semantic v3 adds expanded,
+selected, invalid, required, and live-region metadata, and retains v1/v2 decoding.
+Serve the matching browser client when enabling the new metadata.
 
 <!-- /coderabbit-ai-generated:v1 -->
 

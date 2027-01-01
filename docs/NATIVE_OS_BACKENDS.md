@@ -37,9 +37,24 @@ Overview of IRUI's native control projection hosts:
   on Windows. GTK's live app/pump and deadline-loop regression runs in the Linux
   host CI job. AppKit and UIKit type-check and pass cross-target Clippy here;
   their OS/device behavior is not claimed as runtime verified. macOS CI stays disabled.
-- **Projection scope:** native widgets use platform appearances. Custom drawn
-  widgets, paint-flash/inspector overlays and pixel-exact styling need the regular
-  GPU/CPU window runner; native-control canvas fallback remains outside this API.
+- **Projection scope:** native controls retain platform appearances. Custom
+  widgets now project bounded opaque local RGBA images: Win32 paints DIBs, GTK
+  uses a texture/picture, and AppKit/UIKit decode PNGs into image views. Pointer
+  press/move/release or touch/cancel events return to the original Rust custom
+  widget. Native pumps preserve held pointer state across background frames.
+  Limits are 64 canvases, 1024 pixels per side and 262144 pixels total; excess
+  produces a host error. These images add CPU/raster work and do not make normal
+  native-control styling pixel-exact. Custom graphics do not synthesize an OS
+  control's accessibility implementation; retain the widget's companion keyboard
+  controls and use the regular AccessKit-enabled GPU/CPU runner when custom
+  semantic actions are required. Paint-flash/inspector overlays still belong
+  to the regular window runner.
+- **Custom graphics validation:** the Win32 regression reads a real canvas DC at
+  the window's actual DPI and drives native mouse messages into a knob model.
+  AppKit/UIKit runtime suites assert decoded image installation when executed on
+  their OS; cross-compiling those suites does not execute them. GTK image and
+  gesture bindings are included in Linux CI. Apple runtime testing remains manual
+  and macOS CI stays disabled.
 - **Win32 editing:** editable controls bind raw model values, including passwords.
   Passwords use the EDIT control's password character; masked snapshot text is
   never installed as the editable value. Native focus changes run a frame and

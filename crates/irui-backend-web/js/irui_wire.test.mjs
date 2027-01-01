@@ -24,6 +24,53 @@ function fixture(version = 3, seq = 1n) {
   return new Uint8Array(bytes);
 }
 
+function browserFrame(controls) {
+  const bytes = [...new TextEncoder().encode("IRUF"), 1];
+  const integer = (value, size) => { value = BigInt(value); for (let i = 0; i < size; i++) { bytes.push(Number(value & 255n)); value >>= 8n; } };
+  const variable = value => { do { bytes.push((value & 127) | (value >= 128 ? 128 : 0)); value >>>= 7; } while (value); };
+  const text = value => { const encoded = new TextEncoder().encode(value); variable(encoded.length); bytes.push(...encoded); };
+  const number = value => { const encoded = new Uint8Array(8); new DataView(encoded.buffer).setFloat64(0, value, true); bytes.push(...encoded); };
+  const patch = fixture(); variable(patch.length); bytes.push(...patch); variable(controls.length);
+  for (const control of controls) {
+    integer(control.id, 8); bytes.push(control.role); text(control.label); integer(control.flags, 2);
+    bytes.push(control.checked == null ? 0 : 1); if (control.checked != null) bytes.push(Number(control.checked));
+    bytes.push(control.value == null ? 0 : 1); if (control.value != null) number(control.value);
+    bytes.push(control.range ? 1 : 0); if (control.range) control.range.forEach(number);
+    bytes.push(control.text == null ? 0 : 1); if (control.text != null) text(control.text);
+  }
+  return new Uint8Array(bytes);
+}
+
+test("semantic frames preserve mixed controls and actual numeric domains", () => {
+  const controls = [
+    { id: "9007199254740992", role: 1, label: "Mixed", flags: 6, checked: false },
+    { id: "9007199254740993", role: 14, label: "Amount", flags: 2, value: 45, range: [10, 100, 5] },
+  ];
+  const frame = browserFrame(controls), patch = decodePatch(frame);
+  const html = sceneHtml(applyPatch(new Map(), patch));
+  for (const attribute of ['role="checkbox"', 'aria-checked="mixed"', 'type="number"', 'min="10"', 'max="100"', 'step="5"', 'value="45"']) assert.ok(html.includes(attribute), attribute);
+  for (let end = 4; end < frame.length; end++) assert.throws(() => decodePatch(frame.subarray(0, end)));
+  assert.throws(() => decodePatch(browserFrame([{ ...controls[0], range: [100, 10, 5] }])));
+  assert.throws(() => decodePatch(browserFrame([controls[0], controls[0]])));
+  assert.throws(() => decodePatch(browserFrame([{ ...controls[0], role: 15, flags: 8, text: "must not travel" }])));
+});
+
+test("password projection is empty and disabled metadata updates transactionally", () => {
+  const patch = decodePatch(fixture());
+  const password = { ...patch.upserts[0], kind: 3, text: "•••••••" };
+  const initial = applyPatch(new Map(), { ...patch, upserts: [password, patch.upserts[1]], controls: [
+    { id: password.id, role: "textbox", label: "Password", flags: 8, text: null },
+    { id: patch.upserts[1].id, role: "button", label: "Disabled", flags: 1 },
+  ] });
+  const html = sceneHtml(initial);
+  assert.ok(html.includes('type="password" value=""'));
+  assert.ok(html.includes('aria-disabled="true" disabled'));
+  assert.ok(!html.includes("•••••••"));
+  const next = applyPatch(initial, { ...patch, upserts: [], controls: [] });
+  assert.equal(initial.get(password.id).control.flags, 8);
+  assert.equal(next.get(password.id).control, null);
+});
+
 test("all wire versions preserve adjacent u64 IDs and UTF-8", () => {
   for (const version of [1, 2, 3]) {
     const patch = decodePatch(fixture(version));
@@ -103,4 +150,57 @@ test("sanitization strips obfuscated schemes and SVG links", () => {
     IruiLiveViewClient.sanitizeFragment({ childNodes: [element] });
     assert.deepEqual(removed, [name]);
   }
+});
+
+test("pointer release clears capture even after the canvas disappears", () => {
+  const handlers = new Map();
+  const sent = [];
+  let captured = false;
+  const canvas = id => ({
+    dataset: { iruiCanvasId: id },
+    closest() { return this; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 64, height: 64 }),
+    parentElement: { querySelector: () => null }
+  });
+  const first = canvas("1");
+  const second = canvas("2");
+  let canvases = [first, second];
+  const root = {
+    addEventListener: (type, handler) => handlers.set(type, handler),
+    querySelectorAll: () => canvases,
+    contains: target => canvases.includes(target),
+    setPointerCapture: () => { captured = true; },
+    hasPointerCapture: () => captured,
+    releasePointerCapture: () => { captured = false; }
+  };
+  const client = new IruiLiveViewClient(root, "ws://fixture");
+  client.awaitingSnapshot = false;
+  client.ws = { readyState: WebSocket.OPEN, send: bytes => sent.push(bytes) };
+  for (const id of ["1", "2"]) client.nodes.set(id, { rect: [0, 0, 64, 64] });
+  const pointer = (type, target, button = 0, buttons = 0) => handlers.get(type)({
+    type, target, pointerId: 1, button, buttons, clientX: 16, clientY: 16, preventDefault() {}
+  });
+  pointer("pointerdown", first);
+  assert.equal(captured, true);
+  canvases = [second];
+  pointer("pointerup", root);
+  assert.equal(client.canvasPointer, null);
+  assert.equal(captured, false);
+  pointer("pointerdown", second);
+  assert.equal(client.canvasPointer.id, "2");
+  assert.equal(sent.length, 2);
+
+  // A chord can report its final up with the secondary button.
+  pointer("pointerup", second, 2);
+  assert.equal(client.canvasPointer, null);
+  assert.equal(captured, false);
+  pointer("pointerdown", second, 2, 2); // Secondary-only cannot start a gesture.
+  assert.deepEqual(sent.map(frame => frame.at(-1)), [3, 3, 0]);
+
+  pointer("pointerdown", second, 0, 1);
+  pointer("pointermove", second, 2, 3); // Both buttons held.
+  pointer("pointermove", second, 0, 2); // Primary released while secondary is held.
+  pointer("pointerup", second, 2);
+  assert.equal(client.canvasPointer, null);
+  assert.deepEqual(sent.slice(3).map(frame => frame.at(-1)), [3, 1, 0]);
 });

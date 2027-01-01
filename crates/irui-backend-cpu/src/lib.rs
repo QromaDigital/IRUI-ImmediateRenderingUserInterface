@@ -9,6 +9,8 @@
 
 #[cfg(feature = "softbuffer")]
 pub mod multi_window;
+#[cfg(any(feature = "tiny-skia", feature = "vello-cpu"))]
+mod scene_fallback;
 #[cfg(feature = "softbuffer")]
 pub mod softbuffer_runner;
 #[cfg(feature = "tiny-skia")]

@@ -10,8 +10,36 @@ and wgpu talks to the graphics API.
 | CPU window | `softbuffer` | `run_windowed_cpu` | IRUI's own CPU renderer, shown through softbuffer | Primary |
 | Bare metal | `no_std` core, no feature | [`embedded/`](../embedded/README.md) | Strips of pixels sent to the display | Primary; checked in a simulator and QEMU, not yet on a physical board |
 | Native Win32 controls | `win32` | `irui::run_native` | Windows' own controls | Experimental |
+| Native GTK / AppKit / UIKit | `gtk` / `appkit` / `uikit` | `irui::run_native` on the matching target | Platform controls and bounded custom canvases | Experimental; Apple runtime verification is manual |
+| Browser LiveView | `web` | `WebApp`, `examples/liveview_counter` | Binary scene/control/graphics patches, browser DOM and canvas | Experimental; requires a Rust server |
 | Terminal | `tui` | | ANSI text through crossterm | Experimental |
-| Other CPU renderers | `tiny-skia`, `vello-cpu` | | Those libraries, offscreen | Experimental |
+| Other CPU renderers | `tiny-skia`, `vello-cpu` | `TinySkiaDevice`, `VelloCpuDevice` | Native simple shapes; reference fallback for complete scenes | Offscreen devices |
+
+The alternative CPU devices render clipping, rounded geometry, shadows, lines,
+registered RGBA images and text through the reference rasterizer when the native
+path cannot represent the scene. They no longer silently drop these operations.
+Call `sync_images` for registered images and `set_text_system(Some(system))` to
+use the same shaping system as the app; otherwise text uses the bitmap font.
+Tiny-skia retains damage-scoped output updates. Complex fallback scenes currently
+rasterize a complete reference frame before copying damaged regions; this is a
+correctness path, not a performance claim for those engines.
+
+Terminal scenes retain real Unicode text and ANSI bold/italic attributes, with
+attribute reset when subsequent cells use normal text. Nested scene clips apply
+to text and geometry. Lines, borders, shadows and registered images are rasterized
+to terminal-cell colors. When rendering through the app, register assets with
+`App::register_image`; the app syncs them to the device each frame. For direct
+device use, pass the image store to `GpuDevice::sync_images`. Cell quantization
+cannot match pixel surfaces or font shaping, and physical terminal support for
+italic/true-color attributes depends on the emulator. This is a terminal mapping,
+not a claim of pixel-identical output.
+
+Coordinated windows use `irui::MultiWindowApp::run` (CPU) or
+`irui::run_multi_window_gpu` (GPU with an explicit fallback policy). Each window
+owns its presentation surface and input; one window's GPU recovery does not
+replace the others. The `multi_window` and `docking_windows` examples exercise
+lifecycle and pane tear-off. See [testing](../TESTING.md) for the real-window
+smoke checks.
 
 ## Which graphics API, and which OpenGL version?
 
@@ -38,8 +66,10 @@ What IRUI has tested of the OpenGL column:
 ## When there is no usable GPU
 
 Build with `softbuffer` and `irui::run` tries to create a GPU device before it
-opens the window. If that fails it uses the CPU window. If the device works but
-the window surface then fails, `run` returns an error instead of switching.
+opens the window. If that fails it uses the CPU window. Supported unrecoverable
+surface/device failures can also replace the presenter with CPU in the same
+window. Recovery preserves application state; ordinary transient surface errors
+are retried according to the recovery policy.
 Without `softbuffer` there is no fallback: with no graphics driver at all, the
 window fails to open with `GpuError::NoGraphicsDriver`, which says what to install.
 
@@ -74,3 +104,19 @@ not have that cost. [Method, raw runs and limits](https://github.com/QromaDigita
 
 So the fair claim is "an idle window does no work of its own", not "uses less
 battery than Slint".
+
+### Coordinated GPU windows
+
+With `softbuffer`, `run_multi_window_gpu(application, on_close, policy)` runs the
+same `MultiWindowApp` and `WindowCommands` on independent GPU surfaces. Each
+window retains its App, effects, accessibility, automation and input state.
+`AutoFallbackToCpu` recovers only the affected surface into software presentation;
+other windows keep their own renderer. Retry deadlines join the host's earliest
+application deadline and idle windows sleep. `MultiWindowApp::run` remains the
+explicit CPU path; `run_with_presenter` allows other presentation implementations.
+
+Set `IRUI_MULTI_GPU=1` when running the `multi_window` example. In debug builds,
+`IRUI_TEST_GPU_LOSS_AFTER=1` exercises recovery after successful presentation.
+The smoke script requires two GPU-initialization diagnostics in GPU mode and
+two software-recovery diagnostics when fault injection is requested, so silently
+starting on CPU cannot count as a GPU pass.

@@ -331,6 +331,10 @@ pub use irui_core::{
 #[cfg(feature = "qr")]
 pub use irui_frontends::qr;
 
-/// Coordinated software-rendered native windows and their UI-thread commands.
+/// Coordinated native windows and their UI-thread commands.
 #[cfg(feature = "softbuffer")]
 pub use irui_backend_cpu::multi_window::{MultiWindowApp, WindowCommands};
+
+/// Run coordinated GPU windows with per-window software recovery.
+#[cfg(feature = "softbuffer")]
+pub use irui_backend_gpu::runner::run_multi_window_gpu;

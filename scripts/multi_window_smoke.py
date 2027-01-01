@@ -73,6 +73,12 @@ def main():
             assert main_window.request(cmd="stats")["frames"] == before
             main_window.click("Close window")
             assert process.wait(timeout=10) == 0
+            if "IRUI_MULTI_GPU" in env:
+                log.seek(0)
+                diagnostics = log.read()
+                assert diagnostics.count("coordinated window uses GPU presentation") >= 2, diagnostics
+                if env.get("IRUI_TEST_GPU_LOSS_AFTER"):
+                    assert diagnostics.count("using CPU presentation on the existing window") >= 2, diagnostics
             print("PASS two real windows: independent input, shared signals, resize, intercepted close, survivor and idle")
         except Exception:
             log.seek(0); print(log.read(), file=sys.stderr); raise

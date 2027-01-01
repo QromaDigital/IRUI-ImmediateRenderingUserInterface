@@ -9,7 +9,10 @@ zero dependencies and supports `#![no_std]` + `alloc`.
 | **Headless / tests / CI** | `irui` with `default-features = false` | Fast unit/snapshot tests, CPU offscreen PPM |
 | **Automation / MCP CLI** | `irui` with `--no-default-features --features mcp` | `irui` CLI + MCP stdio server |
 | **Desktop (default)** | `irui` (default: `window`, `accesskit-winit`, `shaped-text`, `clipboard`, `grapheme`) | Native HiDPI wgpu window + accessibility + shaped text |
-| **Desktop + CPU fallback** | default + `softbuffer` | Falls back to CPU window when no GPU driver is available |
+| **Desktop + CPU fallback** | default + `softbuffer` | CPU startup fallback and in-place recovery after supported GPU failures |
+| **Coordinated windows** | `softbuffer` for CPU; `window,softbuffer` for GPU with recovery | Independent windows, shared signals and lifecycle requests |
+| **Browser LiveView (experimental)** | `web` | Rust server + JavaScript WebSocket client; not a standalone Wasm runner |
+| **QR widgets** | `qr` | Encode content into a rendered QR grid |
 | **Full editing** | default + `rope`, `taffy-layout`, `file-dialog`, `persist` | Editors, large docs, JSON state store |
 | **Updater** | `autoupdate` (+ optional `autoupdate-http`, `autoupdate-delta`) | Signed updates, channels, delta patches, rollback |
 | **Terminal (experimental)** | `--no-default-features --features tui` | ANSI/crossterm terminal UI |

@@ -172,10 +172,17 @@ fn dock_tabs_select_real_pane_content() {
 }
 
 struct Typed;
+
+enum DropCover {
+    Floating(Point),
+    Modal,
+}
+
 #[derive(Default)]
 struct DragModel {
     session: DragSession,
     delivered: Option<TypedDrop>,
+    cover: Option<DropCover>,
 }
 impl Program for Typed {
     type Model = DragModel;
@@ -199,6 +206,15 @@ impl Program for Typed {
         ) {
             model.delivered = Some(drop);
         }
+        match model.cover {
+            Some(DropCover::Floating(point)) => {
+                ui.floating(point, Style::default().size(40.0, 40.0), |ui| {
+                    ui.label("Overlay");
+                });
+            }
+            Some(DropCover::Modal) => ui.modal("Dialog", |ui| ui.label("Overlay")),
+            None => {}
+        }
     }
 }
 #[test]
@@ -213,6 +229,120 @@ fn typed_drop_connects_keyboard_activation_to_validated_payload_delivery() {
         "17"
     );
     assert!(!harness.app.model.session.is_active());
+}
+
+#[test]
+fn typed_pointer_drop_rejects_buttons_covered_by_floating_layers() {
+    for modal in [false, true] {
+        let mut app = App::<Typed>::new(DragModel::default(), Size::new(600.0, 400.0));
+        app.frame(&FrameInput::default());
+        let center = |rect: Rect| Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        let source = center(app.find_rect("Item").unwrap());
+        let destination = center(app.find_rect("Drop on Folder").unwrap());
+        app.frame(&FrameInput {
+            mouse: Some(source),
+            mouse_down: true,
+            click_edge: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            mouse_down: true,
+            ..Default::default()
+        });
+        assert!(app.model.session.is_active());
+        app.model.cover = Some(if modal {
+            DropCover::Modal
+        } else {
+            DropCover::Floating(Point::new(destination.x - 20.0, destination.y - 20.0))
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            mouse_down: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            ..Default::default()
+        });
+        assert!(app.model.delivered.is_none(), "modal: {modal}");
+    }
+}
+
+#[test]
+fn typed_pointer_drop_skips_clipped_button_over_visible_target() {
+    #[derive(Default)]
+    struct Model {
+        drag: DragSession,
+        scroll: ScrollAreaState,
+        delivered: Option<&'static str>,
+    }
+    struct OverlappingTargets;
+    impl Program for OverlappingTargets {
+        type Model = Model;
+        type Msg = ();
+
+        fn update(_: &mut Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+
+        fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+            ui.typed_drag_source(
+                &mut model.drag,
+                DragPayload::new("example/item", "17"),
+                Style::default().height(44.0),
+                |ui| ui.label("Drag item"),
+            );
+            let mut target = |ui: &mut Ui<'_, ()>, label: &'static str| {
+                if ui
+                    .typed_drop_target(
+                        &mut model.drag,
+                        &["example/item"],
+                        label,
+                        Style::default(),
+                        |_| {},
+                    )
+                    .is_some()
+                {
+                    model.delivered = Some(label);
+                }
+            };
+            ui.scroll_area(&mut model.scroll, Style::default().height(24.0), |ui| {
+                ui.spacer(Style::default().height(24.0));
+                target(ui, "Clipped");
+            });
+            target(ui, "Visible");
+        }
+    }
+
+    let mut app = App::<OverlappingTargets>::new(Model::default(), Size::new(300.0, 200.0));
+    app.frame(&FrameInput::default());
+    app.frame(&FrameInput::default());
+    let center = |rect: Rect| Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    let source = center(app.find_rect("Drag item").unwrap());
+    let destination = center(app.find_rect("Drop on Visible").unwrap());
+    assert!(app
+        .find_rect("Drop on Clipped")
+        .unwrap()
+        .contains(destination));
+
+    app.frame(&FrameInput {
+        mouse: Some(source),
+        mouse_down: true,
+        click_edge: true,
+        ..Default::default()
+    });
+    app.frame(&FrameInput {
+        mouse: Some(destination),
+        mouse_down: true,
+        ..Default::default()
+    });
+    assert!(app.model.delivered.is_none());
+    app.frame(&FrameInput {
+        mouse: Some(destination),
+        ..Default::default()
+    });
+    assert_eq!(app.model.delivered, Some("Visible"));
 }
 
 struct Columns;
@@ -436,4 +566,94 @@ fn resizing_a_nested_dock_split_preserves_preceding_sibling_proportions() {
     let total: f32 = shares.iter().sum();
     assert!((shares[0] / total - 1.0 / 3.0).abs() < 0.001);
     assert!((shares[1] / (shares[1] + shares[2]) - 0.75).abs() < 0.001);
+}
+
+#[test]
+fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
+    #[derive(Default)]
+    struct Model {
+        drag: DragSession,
+        scroll: ScrollAreaState,
+        floating: bool,
+        memoized: bool,
+        delivered: Option<&'static str>,
+    }
+    struct Targets;
+    impl Program for Targets {
+        type Model = Model;
+        type Msg = ();
+        fn update(_: &mut Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+            ui.typed_drag_source(
+                &mut model.drag,
+                DragPayload::new("item", "1"),
+                Style::default().height(44.0),
+                |ui| ui.label("Source"),
+            );
+            let active = u64::from(model.drag.is_active());
+            let mut target = |ui: &mut Ui<'_, ()>, label: &'static str| {
+                if ui
+                    .typed_drop_target(&mut model.drag, &["item"], label, Style::default(), |_| {})
+                    .is_some()
+                {
+                    model.delivered = Some(label);
+                }
+            };
+            if model.floating {
+                ui.scroll_area(&mut model.scroll, Style::default().height(24.0), |ui| {
+                    ui.floating(
+                        Point::new(160.0, 140.0),
+                        Style::default().size(140.0, 70.0),
+                        |ui| target(ui, "Front"),
+                    );
+                });
+            } else if model.memoized {
+                ui.memo(1, active, |ui| target(ui, "Front"));
+            } else {
+                for label in ["Back", "Front"] {
+                    ui.column(Style::default().height(0.0), |ui| target(ui, label));
+                }
+            }
+        }
+    }
+    for (floating, memoized) in [(false, false), (true, false), (false, true)] {
+        let mut app = App::<Targets>::new(
+            Model {
+                floating,
+                memoized,
+                ..Default::default()
+            },
+            Size::new(400.0, 300.0),
+        );
+        app.frame(&Default::default());
+        app.frame(&Default::default());
+        let center = |r: Rect| Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let source = center(app.find_rect("Source").unwrap());
+        let destination = center(app.find_rect("Drop on Front").unwrap());
+        if !floating && !memoized {
+            assert!(app.find_rect("Drop on Back").unwrap().contains(destination));
+        }
+        app.frame(&FrameInput {
+            mouse: Some(source),
+            mouse_down: true,
+            click_edge: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            mouse_down: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            ..Default::default()
+        });
+        assert_eq!(
+            app.model.delivered,
+            Some("Front"),
+            "floating={floating}, memoized={memoized}"
+        );
+    }
 }

@@ -18,4 +18,4 @@ path = "socket.rs"
 [dependencies]
 irui-backend-web = { path = "../../crates/irui-backend-web" }
 irui-core = { path = "../../crates/irui-core" }
-irui-frontends = { path = "../../crates/irui-frontends", features = ["web"] }
+irui-frontends = { path = "../../crates/irui-frontends", features = ["web", "qr"] }

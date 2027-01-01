@@ -41,7 +41,8 @@ const USAGE: &str = "usage: irui <command>
 Use a .png output path with the png-output Cargo feature.
 
 Replay trace: a JSON array of up to 256 events (64 KiB maximum).
-Events: {\"click\":[x,y]} in viewport pixels, or {\"key\":\"Tab\"} (also BackTab, Enter, Space, Escape).";
+Events: {\"click\":[x,y]} in viewport pixels, {\"key\":\"Tab\"} (also BackTab, Enter, Space, Escape),
+or {\"frame\":{...}} from a session recorder JSON trace.";
 
 pub(super) const VIEWPORT: Size = Size { w: 400.0, h: 300.0 };
 

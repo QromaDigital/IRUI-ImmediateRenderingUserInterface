@@ -35,7 +35,10 @@ mod models;
 mod widgets;
 pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
-pub use models::{CalendarState, ColumnTableState, NodeGraphState, TypedDrop, VariableScrollState};
+pub use models::{
+    CalendarState, ColumnTableState, DockState, NodeGraphState, NodePorts, TypedDrop,
+    VariableScrollState,
+};
 pub use pickers::{Date, Time};
 pub use widgets::{required_error, ButtonVariant, CheckState};
 pub use widgets::{InputFilter, ScrollAreaState};
@@ -151,7 +154,7 @@ fn visible_rows(total: usize, start: f64, end: f64) -> std::ops::Range<usize> {
 }
 
 /// Everything the platform reports for one frame: pointer, keys, text and assistive-technology actions. `Default` is an idle frame.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct FrameInput {
     /// Pointer position, or `None` when the pointer is outside the window.
     pub mouse: Option<Point>,
@@ -2475,7 +2478,7 @@ impl<'a, M> Ui<'a, M> {
                 return (false, cur_epoch);
             }
         }
-        if inp.has_pointer_edge() || inp.mouse_down {
+        if inp.has_pointer_edge() || inp.mouse_down || self.ext.prev_mouse_down {
             if let Some(m) = inp.mouse {
                 if has_prev_capture {
                     if c_idx + c_len > self.prev_arena_rects.len() {
@@ -3992,6 +3995,14 @@ impl<P: Program> App<P> {
         &self.inner.title
     }
 
+    /// Forget capture for a native control that disappeared before release.
+    #[doc(hidden)]
+    pub fn cancel_pointer_capture(&mut self, id: NodeId) {
+        if self.inner.capture == Some(id) {
+            self.inner.capture = None;
+        }
+    }
+
     /// Schedule a wakeup after `dur` (animation/timer): the platform loop
     /// sleeps until then (`WaitUntil`) instead of spinning. The frame at or
     /// after the deadline clears it.
@@ -4291,6 +4302,52 @@ impl<P: Program> App<P> {
     pub fn interner(&self) -> &Interner {
         &self.inner.interner
     }
+    /// Rasterize custom widgets for projection hosts that cannot execute Rust paint.
+    /// Images are opaque RGBA in widget-local logical pixels. Work is bounded to
+    /// 64 widgets, 1024 pixels per side and 262144 pixels per frame.
+    pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        let mut images = Vec::new();
+        let mut pixels = 0usize;
+        for node in self
+            .arena_snapshot()
+            .into_iter()
+            .filter(|node| node.kind == Kind::Custom)
+        {
+            let Some(widget) = self.inner.customs.get(&node.id) else {
+                continue;
+            };
+            if node.rect.w <= 0.0 || node.rect.h <= 0.0 {
+                continue;
+            }
+            if !node.rect.w.is_finite()
+                || !node.rect.h.is_finite()
+                || node.rect.w > 1024.0
+                || node.rect.h > 1024.0
+            {
+                return Err("custom canvas exceeds 1024-pixel extent");
+            }
+            let (width, height) = (node.rect.w.ceil() as u32, node.rect.h.ceil() as u32);
+            pixels += width as usize * height as usize;
+            if images.len() >= 64 || pixels > 262144 {
+                return Err("custom canvases exceed frame pixel budget");
+            }
+            let rect = Rect::new(0.0, 0.0, node.rect.w, node.rect.h);
+            let mut items = vec![DisplayItem::PushClip { rect }];
+            widget.paint(rect, &mut items);
+            items.push(DisplayItem::PopClip);
+            let renderer = self.rasterize_snapshot(width, height, &items);
+            let rgba = renderer
+                .fb
+                .iter()
+                .flat_map(|pixel| [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255])
+                .collect();
+            images.push((
+                node.id,
+                ImageData::new(width, height, rgba).ok_or("invalid custom canvas image")?,
+            ));
+        }
+        Ok(images)
+    }
     /// Text measurement cache.
     pub fn text_cache(&self) -> &TextCache {
         &self.inner.text_cache
@@ -4455,7 +4512,8 @@ impl<P: Program> App<P> {
             self.renderer
                 .fb
                 .resize((pw * ph) as usize, self.renderer.clear.to_argb());
-            self.inner.invalidate_layout();
+            // Repaint the new framebuffer while keeping hit targets for the current input.
+            self.request_repaint(ROOT_ID);
         } else {
             self.renderer.fb = Vec::new();
             self.inner.ink_damage = InkDamage::default();
@@ -4700,7 +4758,13 @@ impl<P: Program> App<P> {
             }
             tools.record_input(
                 inspected_input.as_ref().unwrap_or(input),
-                inspected_input.is_some(),
+                inspected_input.is_some()
+                    && (input.click_edge
+                        || input.mouse_down
+                        || input.right_click
+                        || input.middle_click
+                        || input.access_click.is_some()
+                        || input.access_value.is_some()),
             );
             self.inner.devtools = Some(tools);
         }
@@ -4746,7 +4810,10 @@ impl<P: Program> App<P> {
 
         d.memo.begin_frame();
         d.lazy_prev_rects.clear();
-        if !d.prev_lazy.is_empty() && (input.needs_region_hit_test() || d.capture.is_some()) {
+        let pointer_released = d.ext.prev_mouse_down && !input.mouse_down;
+        if !d.prev_lazy.is_empty()
+            && (input.needs_region_hit_test() || pointer_released || d.capture.is_some())
+        {
             let m = input.mouse;
             let cap = d.capture;
             let ac = input.access_click;
@@ -4788,9 +4855,12 @@ impl<P: Program> App<P> {
                 }
             }
         }
-        let click_winner = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
-            (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
-        });
+        let click_winner = input
+            .mouse
+            .filter(|_| input.click_edge || pointer_released)
+            .and_then(|pt| {
+                (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
+            });
         let native_focus = d
             .pending_native_focus
             .take()
@@ -4842,6 +4912,7 @@ impl<P: Program> App<P> {
             ui.viewport = Some(self.viewport);
             ui.scale_factor = d.scale;
             ui.ext = std::mem::take(&mut d.ext);
+            ui.needs_region_hit_test |= pointer_released;
             if let Some(target) = native_focus {
                 // Ui has already captured the previous focus for widget responses.
                 *ui.focus = target;
@@ -7206,6 +7277,35 @@ mod tests {
         app.set_cpu_render(true);
         assert_eq!(app.renderer.fb.len(), 320 * 9000);
         app.frame(&FrameInput::default());
+        assert!(app.renderer.pixels_written > 0);
+    }
+
+    #[test]
+    fn enabling_cpu_render_preserves_the_next_coordinate_click() {
+        struct Counter(u32);
+        impl ImmediateApp for Counter {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                if ui.button("Increment") {
+                    self.0 += 1;
+                }
+            }
+        }
+        let mut app = App::<Immediate<Counter>>::new(Counter(0), Size::new(200.0, 120.0));
+        app.set_cpu_render(false);
+        app.frame_with(&FrameInput::default(), &mut NullGpu::default());
+        let button = app
+            .accessibility_tree()
+            .into_iter()
+            .find(|node| node.label == "Increment")
+            .unwrap();
+
+        app.set_cpu_render(true);
+        app.frame(&FrameInput {
+            click_edge: true,
+            mouse: Some(rect_center(button.rect)),
+            ..Default::default()
+        });
+        assert_eq!(app.model.0, 1);
         assert!(app.renderer.pixels_written > 0);
     }
 

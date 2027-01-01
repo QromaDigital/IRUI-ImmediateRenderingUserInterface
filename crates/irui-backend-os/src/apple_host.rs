@@ -16,7 +16,7 @@ use irui_core::core::{FastMap, NodeId, Rect};
 use irui_core::tree::{Kind, NodeSnapshot};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObject, ProtocolObject};
-use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSButtonType,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
@@ -24,6 +24,45 @@ use objc2_app_kit::{
     NSSlider, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+objc2::define_class!(
+    // SAFETY: NSImageView's main-thread view contract is preserved; the sink is retained.
+    #[unsafe(super(objc2_app_kit::NSImageView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<EventSink>]
+    #[derive(Debug)]
+    struct CanvasView;
+    impl CanvasView {
+        #[unsafe(method(mouseDown:))]
+        fn pressed(&self, event: &NSEvent) { self.pointer(event,true,true); }
+        #[unsafe(method(mouseDragged:))]
+        fn moved(&self, event: &NSEvent) { self.pointer(event,false,true); }
+        #[unsafe(method(mouseUp:))]
+        fn released(&self, event: &NSEvent) { self.pointer(event,false,false); }
+    }
+);
+impl CanvasView {
+    fn new_canvas(mtm: MainThreadMarker, sink: &Retained<EventSink>) -> Retained<Self> {
+        let allocated = Self::alloc(mtm).set_ivars(sink.clone());
+        // SAFETY: designated superclass initializer receives an initialized retained sink.
+        unsafe {
+            msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0.0,0.0),NSSize::new(0.0,0.0))]
+        }
+    }
+    fn pointer(&self, event: &NSEvent, pressed: bool, down: bool) {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let position = irui_core::core::Point::new(
+            point.x as f32,
+            (self.bounds().size.height - point.y) as f32,
+        );
+        self.ivars().ivars().borrow_mut().pointer(
+            self as *const Self as usize,
+            position,
+            pressed,
+            down,
+        );
+    }
+}
 
 pub(crate) fn field_text(field: &NSTextField) -> String {
     field
@@ -248,7 +287,11 @@ impl AppKitHost {
     fn create_view(&self, node: &NodeSnapshot) -> Retained<NSView> {
         let (mtm, sink): (MainThreadMarker, &NSObject) = (self.mtm, &self.sink);
         match node.kind {
-            Kind::Container | Kind::Custom => NSView::new(mtm),
+            Kind::Container => NSView::new(mtm),
+            Kind::Custom => CanvasView::new_canvas(mtm, &self.sink)
+                .into_super()
+                .into_super()
+                .into_super(),
             Kind::Label | Kind::Image => {
                 let f = NSTextField::new(mtm);
                 f.setEditable(false);
@@ -298,6 +341,29 @@ impl AppKitHost {
 }
 
 impl NativeHost for AppKitHost {
+    fn set_custom_image(
+        &mut self,
+        id: NodeId,
+        image: &irui_core::render::ImageData,
+    ) -> Result<(), HostError> {
+        let view = self
+            .map
+            .get(&id)
+            .ok_or(HostError::Runtime("custom view is absent".into()))?;
+        let bytes = crate::custom_png(image)?;
+        let data = objc2_foundation::NSData::with_bytes(&bytes);
+        {
+            let image =
+                objc2_app_kit::NSImage::initWithData(objc2_app_kit::NSImage::alloc(), &data)
+                    .ok_or_else(|| {
+                        HostError::Runtime("AppKit could not decode custom graphic".into())
+                    })?;
+            let view = as_ctrl::<objc2_app_kit::NSImageView>(view);
+            view.setImage(Some(&image));
+            view.setImageScaling(objc2_app_kit::NSImageScaling::ScaleAxesIndependently);
+        }
+        Ok(())
+    }
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.rects.insert(node.id, node.rect);
         if let Some(view) = self.map.get(&node.id).cloned() {

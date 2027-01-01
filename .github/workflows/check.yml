@@ -101,7 +101,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends libfontconfig1-dev libwayland-dev libxkbcommon-x11-0 xvfb xauth
       # Default features, like an app from `irui new`; softbuffer adds the CPU fallback.
-      - run: cargo +stable build --locked -p irui --features softbuffer,automation --example windowed --example happy_path --example multi_window
+      - run: cargo +stable build --locked -p irui --features softbuffer,automation --example windowed --example happy_path --example multi_window --example docking_windows
       # The runner image has no EGL library and no Vulkan driver. Keep this
       # before the next install, which adds OpenGL and still no Vulkan driver.
       - run: bash scripts/linux_window_smoke.sh no-driver
@@ -109,6 +109,14 @@ jobs:
       - run: bash scripts/linux_window_smoke.sh opengl
       - run: xvfb-run -a python3 scripts/runtime_fallback_smoke.py target/debug/examples/happy_path
       - run: xvfb-run -a python3 scripts/multi_window_smoke.py target/debug/examples/multi_window
+      - run: xvfb-run -a python3 scripts/docking_smoke.py target/debug/examples/docking_windows
+      - run: xvfb-run -a python3 scripts/multi_window_smoke.py target/debug/examples/multi_window
+        env:
+          IRUI_MULTI_GPU: '1'
+      - run: xvfb-run -a python3 scripts/multi_window_smoke.py target/debug/examples/multi_window
+        env:
+          IRUI_MULTI_GPU: '1'
+          IRUI_TEST_GPU_LOSS_AFTER: '1'
 
   msrv:
     name: Minimum supported Rust version (1.96)

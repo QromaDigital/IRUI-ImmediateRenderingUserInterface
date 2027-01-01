@@ -25,9 +25,9 @@ impl KnobState {
     /// Create a knob mapped over `[min, max]`.
     pub fn new(min: f32, max: f32, initial: f32) -> Self {
         let (min, max) = if min <= max { (min, max) } else { (max, min) };
-        let span = (max - min).max(f32::EPSILON);
+        let span = (f64::from(max) - f64::from(min)).max(f64::from(f32::EPSILON));
         let value = if initial.is_finite() {
-            ((initial - min) / span).clamp(0.0, 1.0)
+            ((f64::from(initial) - f64::from(min)) / span).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -48,7 +48,20 @@ impl KnobState {
 
     /// Value mapped back into `[min, max]`.
     pub fn scaled(&self) -> f32 {
-        self.min + (self.max - self.min) * self.value
+        let min = f64::from(self.min);
+        if self.value == 0.0 {
+            return self.min;
+        }
+        if self.value == 1.0 {
+            return self.max;
+        }
+        let value = (min + (f64::from(self.max) - min) * f64::from(self.value)) as f32;
+        // The bounds are public; avoid panicking if a caller supplied invalid ones.
+        if self.min <= self.max {
+            value.clamp(self.min, self.max)
+        } else {
+            value
+        }
     }
 }
 
@@ -209,5 +222,21 @@ mod tests {
             tags: alloc::vec!["a11y".into()],
         };
         assert_eq!(story.component, "Button");
+    }
+}
+
+#[cfg(test)]
+mod range_regressions {
+    use super::*;
+    #[test]
+    fn knob_preserves_exact_asymmetric_endpoints() {
+        let mut knob = KnobState::new(-1_000_000.0, 1e-10, 1e-10);
+        assert_eq!(knob.scaled(), knob.max);
+        for value in [0.0, 0.1, 0.5, 0.99999, 1.0] {
+            knob.value = value;
+            assert!(knob.scaled() >= knob.min && knob.scaled() <= knob.max);
+        }
+        knob.value = 0.0;
+        assert_eq!(knob.scaled(), knob.min);
     }
 }

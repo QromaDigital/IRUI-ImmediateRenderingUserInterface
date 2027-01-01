@@ -50,6 +50,22 @@ mod ffi {
         pub fn gtk_overlay_set_measure_overlay(o: Widget, child: Widget, measure: c_int);
         pub fn gtk_overlay_set_clip_overlay(o: Widget, child: Widget, clip: c_int);
         pub fn gtk_fixed_new() -> Widget;
+        pub fn gtk_picture_new() -> Widget;
+        pub fn gtk_gesture_drag_new() -> *mut c_void;
+        pub fn gtk_gesture_single_set_button(gesture: *mut c_void, button: u32);
+        pub fn gtk_event_controller_get_widget(controller: *mut c_void) -> Widget;
+        pub fn gtk_widget_add_controller(widget: Widget, controller: *mut c_void);
+        pub fn gtk_picture_set_paintable(widget: Widget, texture: *mut c_void);
+        #[cfg(test)]
+        pub fn gtk_picture_get_paintable(widget: Widget) -> *mut c_void;
+        #[cfg(test)]
+        pub fn gdk_texture_get_width(texture: *mut c_void) -> c_int;
+        #[cfg(test)]
+        pub fn gdk_texture_get_height(texture: *mut c_void) -> c_int;
+        pub fn gdk_texture_new_from_bytes(
+            bytes: *mut c_void,
+            error: *mut *mut c_void,
+        ) -> *mut c_void;
         pub fn gtk_fixed_put(f: Widget, w: Widget, x: c_double, y: c_double);
         pub fn gtk_fixed_move(f: Widget, w: Widget, x: c_double, y: c_double);
         pub fn gtk_fixed_remove(f: Widget, w: Widget);
@@ -109,6 +125,12 @@ mod ffi {
             n: *const c_char,
             a: *mut c_void,
         ) -> c_int;
+    }
+    #[link(name = "glib-2.0")]
+    unsafe extern "C" {
+        pub fn g_bytes_new(data: *const c_void, size: usize) -> *mut c_void;
+        pub fn g_bytes_unref(bytes: *mut c_void);
+        pub fn g_error_free(error: *mut c_void);
     }
     #[link(name = "gobject-2.0")]
     unsafe extern "C" {
@@ -222,6 +244,62 @@ fn connect(w: Widget, sig: &str, cb: *mut c_void) {
             std::ptr::null(),
             0,
         );
+    }
+}
+
+unsafe extern "C" fn on_canvas_begin(
+    gesture: *mut c_void,
+    x: c_double,
+    y: c_double,
+    _: *mut c_void,
+) {
+    // SAFETY: drag-begin supplies a live controller and local widget coordinates.
+    let widget = unsafe { ffi::gtk_event_controller_get_widget(gesture) };
+    with_input(widget, |input| {
+        input.drag_origins.insert(widget as usize, (x, y));
+        input.pointer(
+            widget as usize,
+            irui_core::core::Point::new(x as f32, y as f32),
+            true,
+            true,
+        );
+        Some(())
+    });
+}
+unsafe fn canvas_offset(gesture: *mut c_void, x: c_double, y: c_double, down: bool) {
+    // SAFETY: GTK supplies a live gesture controller to its signal callbacks.
+    let widget = unsafe { ffi::gtk_event_controller_get_widget(gesture) };
+    with_input(widget, |input| {
+        let key = widget as usize;
+        let (start_x, start_y) = if down {
+            input.drag_origins.get(&key).copied()
+        } else {
+            input.drag_origins.remove(&key)
+        }?;
+        input.pointer(
+            key,
+            irui_core::core::Point::new((start_x + x) as f32, (start_y + y) as f32),
+            false,
+            down,
+        );
+        Some(())
+    });
+}
+unsafe extern "C" fn on_canvas_update(
+    gesture: *mut c_void,
+    x: c_double,
+    y: c_double,
+    _: *mut c_void,
+) {
+    // SAFETY: GTK signal signature matches GtkGestureDrag::drag-update.
+    unsafe {
+        canvas_offset(gesture, x, y, true);
+    }
+}
+unsafe extern "C" fn on_canvas_end(gesture: *mut c_void, x: c_double, y: c_double, _: *mut c_void) {
+    // SAFETY: GTK signal signature matches GtkGestureDrag::drag-end.
+    unsafe {
+        canvas_offset(gesture, x, y, false);
     }
 }
 
@@ -448,7 +526,21 @@ impl GtkHost {
         // SAFETY: called on GTK owning thread; `t` is NUL-terminated and outlives calls.
         let w = unsafe {
             match node.kind {
-                Kind::Container | Kind::Custom => ffi::gtk_fixed_new(),
+                Kind::Container => ffi::gtk_fixed_new(),
+                Kind::Custom => {
+                    let picture = ffi::gtk_picture_new();
+                    let gesture = ffi::gtk_gesture_drag_new();
+                    ffi::gtk_gesture_single_set_button(gesture, 1);
+                    connect(gesture.cast(), "drag-begin", on_canvas_begin as *mut c_void);
+                    connect(
+                        gesture.cast(),
+                        "drag-update",
+                        on_canvas_update as *mut c_void,
+                    );
+                    connect(gesture.cast(), "drag-end", on_canvas_end as *mut c_void);
+                    ffi::gtk_widget_add_controller(picture, gesture);
+                    picture
+                }
                 Kind::Label | Kind::Image => ffi::gtk_label_new(t.as_ptr()),
                 Kind::Button => {
                     let b = ffi::gtk_button_new_with_label(t.as_ptr());
@@ -487,6 +579,35 @@ impl GtkHost {
 }
 
 impl NativeHost for GtkHost {
+    fn set_custom_image(
+        &mut self,
+        id: NodeId,
+        image: &irui_core::render::ImageData,
+    ) -> Result<(), HostError> {
+        let widget = *self
+            .map
+            .get(&id)
+            .ok_or(HostError::Runtime("custom view is absent".into()))?;
+        let png = crate::custom_png(image)?;
+        // SAFETY: GLib copies PNG bytes; GTK retains the paintable before local references are released.
+        unsafe {
+            let bytes = ffi::g_bytes_new(png.as_ptr().cast(), png.len());
+            let mut error = std::ptr::null_mut();
+            let texture = ffi::gdk_texture_new_from_bytes(bytes, &mut error);
+            ffi::g_bytes_unref(bytes);
+            if texture.is_null() {
+                if !error.is_null() {
+                    ffi::g_error_free(error);
+                }
+                return Err(HostError::Runtime(
+                    "GTK could not decode custom graphic".into(),
+                ));
+            }
+            ffi::gtk_picture_set_paintable(widget, texture);
+            ffi::g_object_unref(texture);
+        }
+        Ok(())
+    }
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
         if let Some(w) = self.map.get(&node.id).copied() {
@@ -584,6 +705,49 @@ mod tests {
         test_viewport_shrinks();
         let mut h = GtkHost::new("irui projector test", 320, 200);
         h.upsert(&s(1, None, Kind::Container, "", [0.0, 0.0, 300.0, 150.0]));
+        h.upsert(&s(
+            99,
+            Some(1),
+            Kind::Custom,
+            "Canvas",
+            [180.0, 8.0, 32.0, 32.0],
+        ));
+        h.set_custom_image(
+            99,
+            &irui_core::render::ImageData::new(1, 1, vec![20, 180, 40, 255]).unwrap(),
+        )
+        .unwrap();
+        // SAFETY: this live GtkPicture retains the decoded GdkTexture installed above.
+        unsafe {
+            let texture = ffi::gtk_picture_get_paintable(h.widget_of(99).unwrap());
+            assert!(!texture.is_null());
+            assert_eq!(
+                (
+                    ffi::gdk_texture_get_width(texture),
+                    ffi::gdk_texture_get_height(texture)
+                ),
+                (1, 1)
+            );
+        }
+        // SAFETY: the host owns the GtkPicture and GTK takes ownership of this
+        // controller. Direct callbacks simulate cancellation without an active sequence.
+        unsafe {
+            let gesture = ffi::gtk_gesture_drag_new();
+            ffi::gtk_widget_add_controller(h.widget_of(99).unwrap(), gesture);
+            on_canvas_begin(gesture, 3.0, 4.0, std::ptr::null_mut());
+            on_canvas_end(gesture, 10.0, 20.0, std::ptr::null_mut());
+        }
+        assert!(matches!(
+            crate::native_app::ControlHost::next_input(&mut h),
+            Some(crate::ControlInput::Pointer {
+                pressed: true,
+                down: true,
+                ..
+            })
+        ));
+        assert!(
+            matches!(crate::native_app::ControlHost::next_input(&mut h), Some(crate::ControlInput::Pointer { position, down: false, .. }) if position == irui_core::core::Point::new(13.0, 24.0))
+        );
         h.upsert(&s(2, Some(1), Kind::TextInput, "", [8.0, 8.0, 100.0, 20.0]));
         let w = h.widget_of(2).unwrap();
         assert!(h.set_text_input_value(1, "nope").is_err());

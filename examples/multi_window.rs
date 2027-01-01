@@ -85,12 +85,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             close_attempts: 0,
         },
     )?;
-    app.run(|_, app| {
+    let on_close = |_: irui::window::WindowId, app: &mut irui::App<Demo>| {
         app.model.close_attempts += 1;
         if app.model.can_close {
             CloseDecision::Allow
         } else {
             CloseDecision::Prevent
         }
-    })
+    };
+    if std::env::var_os("IRUI_MULTI_GPU").is_some() {
+        irui::run_multi_window_gpu(app, on_close, irui::gpu::FallbackPolicy::AutoFallbackToCpu)
+    } else {
+        app.run(on_close)
+    }
 }

@@ -13,7 +13,16 @@ and wgpu talks to the graphics API.
 | Native GTK / AppKit / UIKit | `gtk` / `appkit` / `uikit` | `irui::run_native` on the matching target | Platform controls | Experimental; Apple runtime verification is manual |
 | Browser LiveView | `web` | `WebApp`, `examples/liveview_counter` | Binary scene/control patches and browser DOM | Experimental; requires a Rust server |
 | Terminal | `tui` | | ANSI text through crossterm | Experimental |
-| Other CPU renderers | `tiny-skia`, `vello-cpu` | | Those libraries, offscreen | Experimental |
+| Other CPU renderers | `tiny-skia`, `vello-cpu` | `TinySkiaDevice`, `VelloCpuDevice` | Native simple shapes; reference fallback for complete scenes | Offscreen devices |
+
+The alternative CPU devices render clipping, rounded geometry, shadows, lines,
+registered RGBA images and text through the reference rasterizer when the native
+path cannot represent the scene. They no longer silently drop these operations.
+Call `sync_images` for registered images and `set_text_system(Some(system))` to
+use the same shaping system as the app; otherwise text uses the bitmap font.
+Tiny-skia retains damage-scoped output updates. Complex fallback scenes currently
+rasterize a complete reference frame before copying damaged regions; this is a
+correctness path, not a performance claim for those engines.
 
 Coordinated windows use `irui::MultiWindowApp::run` (CPU) or
 `irui::run_multi_window_gpu` (GPU with an explicit fallback policy). Each window

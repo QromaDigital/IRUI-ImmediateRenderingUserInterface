@@ -59,14 +59,16 @@ impl FallbackDevice {
 #[cfg(all(feature = "window", feature = "tiny-skia"))]
 impl GpuDevice for FallbackDevice {
     fn set_clear(&mut self, color: irui_core::Color) {
-        if let Self::Gpu(device) = self {
-            GpuDevice::set_clear(&mut **device, color);
+        match self {
+            Self::Gpu(d) => GpuDevice::set_clear(&mut **d, color),
+            Self::Cpu(d) => GpuDevice::set_clear(&mut **d, color),
         }
     }
 
     fn sync_images(&mut self, images: &ImageStore) {
-        if let Self::Gpu(device) = self {
-            GpuDevice::sync_images(&mut **device, images);
+        match self {
+            Self::Gpu(d) => GpuDevice::sync_images(&mut **d, images),
+            Self::Cpu(d) => GpuDevice::sync_images(&mut **d, images),
         }
     }
 
@@ -141,6 +143,37 @@ pub fn run_windowed_auto<P: irui_frontends::ui::Program>(
 mod tests {
     use super::*;
     use irui_core::core::{Color, Interner, Rect};
+
+    #[test]
+    fn cpu_fallback_renders_registered_image_and_custom_clear() {
+        use irui_core::render::{image_key, ImageData};
+
+        let mut dev = FallbackDevice::from_gpu_result(Err(GpuError::NoSurfaceFormat), 4, 4);
+        let mut inr = Interner::new();
+        let path = "test-image";
+        let items = [DisplayItem::Image {
+            rect: Rect::new(0.0, 0.0, 2.0, 2.0),
+            path: inr.get_or_intern(path),
+            radius: 0.0,
+            opacity: 255,
+        }];
+        let mut images = ImageStore::default();
+        images.insert(
+            image_key(path),
+            ImageData::new(1, 1, vec![7, 21, 63, 255]).unwrap(),
+        );
+        let clear = Color::rgb(230, 180, 130);
+        GpuDevice::set_clear(&mut dev, clear);
+        GpuDevice::sync_images(&mut dev, &images);
+        GpuDevice::draw(&mut dev, &[], &items, &inr);
+
+        let FallbackDevice::Cpu(cpu) = &dev else {
+            panic!("expected CPU")
+        };
+        let pixels = cpu.framebuffer_argb();
+        assert_eq!(pixels[0], Color::rgb(7, 21, 63).to_argb());
+        assert_eq!(pixels[15], clear.to_argb());
+    }
 
     #[test]
     fn fallback_renders_cpu_and_optional_gpu() {

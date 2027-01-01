@@ -1,10 +1,17 @@
 //! One app shared by bounded browser sessions. A transport feeds binary IRUE
 //! events or IRUR resync requests into `handle`, then drains `take_pending` for
-//! each connection. Updates are IRUF frames containing an IRUI patch.
-//! Full snapshots prefix the frame with `IRUS`. IDs remain u64 end to end.
+//! each connection. Full snapshots have an `IRUS` prefix followed by an IRUF
+//! semantic frame; ordinary updates are IRUF frames. Their embedded arena
+//! patches remain IRUI compatible. Hosts pump on wake notifications and actual
+//! app deadlines, so effects do not depend on further browser input.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Instant;
 
 use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
@@ -34,10 +41,32 @@ impl fmt::Display for WebError {
 }
 impl std::error::Error for WebError {}
 
+#[derive(Default)]
+struct WakeState {
+    pending: AtomicBool,
+    hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+impl WakeState {
+    fn notify(&self) {
+        if !self.pending.swap(true, Ordering::AcqRel) {
+            let hook = self
+                .hook
+                .lock()
+                .expect("browser wake hook poisoned")
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+    }
+}
+
 /// App driver for WebSocket or another binary transport. The transport owns
 /// origin validation, connection limits/timeouts, and its credential storage.
 pub struct WebApp<P: Program> {
+    _wake_guard: WakeupGuard,
     app: App<P>,
+    wake: Arc<WakeState>,
     sessions: SessionStore,
     resync: BTreeSet<String>,
     password_acks: BTreeMap<String, u64>,
@@ -49,12 +78,19 @@ impl<P: Program> WebApp<P> {
     /// Build the initial scene, with no redundant CPU framebuffer.
     pub fn new(model: P::Model, viewport: Size, max_sessions: usize) -> Self {
         let mut app = App::<P>::new(model, viewport);
+        let wake = Arc::new(WakeState::default());
+        let signal_wake = wake.clone();
+        let wake_guard = register_wakeup_guard(move || signal_wake.notify());
+        let effect_wake = wake.clone();
+        app.set_waker(move || effect_wake.notify());
         app.set_cpu_render(false);
         app.collect_native_text_bindings();
         app.frame(&FrameInput::default());
         let previous = app.arena_snapshot();
         let mut driver = Self {
+            _wake_guard: wake_guard,
             app,
+            wake,
             sessions: SessionStore::new(max_sessions),
             resync: BTreeSet::new(),
             password_acks: BTreeMap::new(),
@@ -71,8 +107,48 @@ impl<P: Program> WebApp<P> {
         &self.app
     }
 
+    /// Install the host's thread-safe wake notification. The host should run
+    /// `pump` when notified or when `wake_deadline` is due, then drain clients.
+    pub fn set_waker(&mut self, callback: impl Fn() + Send + Sync + 'static) {
+        let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(callback);
+        *self.wake.hook.lock().expect("browser wake hook poisoned") = Some(callback.clone());
+        if self.wake.pending.load(Ordering::Acquire) {
+            callback();
+        }
+    }
+
+    /// Next actual timer/animation deadline, or now when background work is ready.
+    /// None means the host can sleep until input or its wake callback.
+    pub fn wake_deadline(&self) -> Option<Instant> {
+        if self.wake.pending.load(Ordering::Acquire) {
+            Some(Instant::now())
+        } else {
+            self.app.wake_deadline()
+        }
+    }
+
+    /// Advance ready effects, signals and timers without requiring client input.
+    /// Idle calls do not run views. Work is bounded to a frame and one settle frame.
+    pub fn pump(&mut self) -> bool {
+        let ready = self.wake.pending.swap(false, Ordering::AcqRel);
+        let due = self
+            .app
+            .wake_deadline()
+            .is_some_and(|deadline| deadline <= Instant::now());
+        if !ready && !due {
+            return false;
+        }
+        self.app.frame(&FrameInput::default());
+        if self.app.needs_message_settle() {
+            self.app.frame(&FrameInput::default());
+        }
+        self.publish();
+        true
+    }
+
     /// Run an application mutation, settle its view, and publish the difference.
     pub fn update(&mut self, update: impl FnOnce(&mut App<P>)) {
+        self.wake.pending.store(false, Ordering::Release);
         update(&mut self.app);
         self.app.frame(&FrameInput::default());
         self.app.frame(&FrameInput::default());
@@ -325,6 +401,7 @@ impl<P: Program> WebApp<P> {
     /// becomes a full snapshot rather than dropping required removals.
     pub fn take_pending(&mut self, id: &str, token: &str) -> Result<Option<Vec<u8>>, WebError> {
         self.authorize(id, token)?;
+        self.pump();
         if self.previous.len() > 4096
             || self
                 .previous

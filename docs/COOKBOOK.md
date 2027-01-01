@@ -8,6 +8,10 @@ disabled flags, numeric domains and ordinary editor values independently of
 layout kinds. Password values remain server-side: browser password editors
 start empty and replace the stored value when edited. See the WebSocket counter
 example and its Chromium regression for a complete transport integration.
+For background work, register `WebApp::set_waker` with the transport event loop,
+wait until that callback or `WebApp::wake_deadline`, then call `pump` and drain
+clients. `take_pending` also pumps due work; idle pumps do not run views. The
+WebSocket example includes the full sleeping driver and outbound publisher.
 
 Rich paragraphs use `ui.rich_label(&rich)` to wrap at the parent's declared
 width or the viewport. In a computed-width pane, pass its available content

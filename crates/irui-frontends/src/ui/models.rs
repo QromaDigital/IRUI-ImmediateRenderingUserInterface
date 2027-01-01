@@ -49,16 +49,91 @@ pub struct NodeGraphState {
     pub selected: Option<u64>,
     /// Output node waiting for an input selection.
     pub connecting: Option<u64>,
+    /// Source output index for a pending connection.
+    pub connecting_port: u16,
+    /// Per-node input/output labels. Missing entries retain one input/output.
+    pub ports: std::collections::BTreeMap<u64, NodePorts>,
+    /// Most recent rejected connection, displayed beside the graph.
+    pub error: Option<String>,
+}
+
+/// Named ports rendered and validated by the node-graph editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodePorts {
+    /// Destination sockets, in stable port-index order.
+    pub inputs: Vec<String>,
+    /// Source sockets, in stable port-index order.
+    pub outputs: Vec<String>,
+}
+impl Default for NodePorts {
+    fn default() -> Self {
+        Self {
+            inputs: vec!["Input".into()],
+            outputs: vec!["Output".into()],
+        }
+    }
+}
+
+fn finish_graph_connection(graph: &mut NodeGraph, state: &mut NodeGraphState, to: u64, port: u16) {
+    let Some(from) = state.connecting.take() else {
+        return;
+    };
+    let output = state
+        .ports
+        .get(&from)
+        .cloned()
+        .unwrap_or_default()
+        .outputs
+        .len()
+        .min(256);
+    let input = state
+        .ports
+        .get(&to)
+        .cloned()
+        .unwrap_or_default()
+        .inputs
+        .len()
+        .min(256);
+    if usize::from(state.connecting_port) >= output || usize::from(port) >= input {
+        state.error = Some("Connection rejected: the selected port no longer exists".into());
+        return;
+    }
+    let edge = GraphEdge {
+        from_node: from,
+        from_port: state.connecting_port,
+        to_node: to,
+        to_port: port,
+    };
+    if graph.edges.contains(&edge) {
+        state.error = None;
+        return;
+    }
+    state.error = (!graph.connect(edge))
+        .then(|| "Connection rejected: choose two existing, different nodes".into());
 }
 
 #[derive(Clone)]
 struct GraphVisual {
     nodes: Rc<std::cell::RefCell<Vec<(u64, Point)>>>,
-    edges: Vec<(u64, u64)>,
+    edges: Vec<GraphEdge>,
+    ports: Vec<(u64, usize, usize)>,
+    port_click: Rc<Cell<Option<(u64, u16, bool)>>>,
     selected: Rc<Cell<Option<u64>>>,
     drag_origin: Rc<Cell<Option<(u64, Point)>>>,
     foreground: Color,
     background: Color,
+}
+impl GraphVisual {
+    fn port_counts(&self, id: u64) -> (usize, usize) {
+        self.ports
+            .iter()
+            .find(|(key, _, _)| *key == id)
+            .map_or((1, 1), |&(_, inputs, outputs)| (inputs, outputs))
+    }
+
+    fn node_height(inputs: usize, outputs: usize) -> f32 {
+        (22.0 + inputs.max(outputs) as f32 * 14.0).max(44.0)
+    }
 }
 impl CustomWidget for GraphVisual {
     fn measure(&self, _: Size) -> Size {
@@ -73,22 +148,30 @@ impl CustomWidget for GraphVisual {
         });
         out.push(DisplayItem::PushClip { rect });
         let nodes = self.nodes.borrow();
-        for &(from, to) in &self.edges {
+        for edge in &self.edges {
             if let (Some((_, a)), Some((_, b))) = (
-                nodes.iter().find(|(id, _)| *id == from),
-                nodes.iter().find(|(id, _)| *id == to),
+                nodes.iter().find(|(id, _)| *id == edge.from_node),
+                nodes.iter().find(|(id, _)| *id == edge.to_node),
             ) {
                 out.push(DisplayItem::Line {
-                    a: Point::new(rect.x + a.x + 80.0, rect.y + a.y + 22.0),
-                    b: Point::new(rect.x + b.x, rect.y + b.y + 22.0),
+                    a: Point::new(
+                        rect.x + a.x + 80.0,
+                        rect.y + a.y + 22.0 + f32::from(edge.from_port) * 14.0,
+                    ),
+                    b: Point::new(
+                        rect.x + b.x,
+                        rect.y + b.y + 22.0 + f32::from(edge.to_port) * 14.0,
+                    ),
                     width: 2.0,
                     color: self.foreground,
                 });
             }
         }
         for &(id, position) in nodes.iter() {
+            let (inputs, outputs) = self.port_counts(id);
+            let height = Self::node_height(inputs, outputs);
             out.push(DisplayItem::Rect {
-                rect: Rect::new(rect.x + position.x, rect.y + position.y, 80.0, 44.0),
+                rect: Rect::new(rect.x + position.x, rect.y + position.y, 80.0, height),
                 color: self
                     .foreground
                     .with_alpha(if self.selected.get() == Some(id) {
@@ -99,6 +182,21 @@ impl CustomWidget for GraphVisual {
                 radius: 4.0,
                 border: Some(self.foreground),
             });
+            for (count, x) in [(inputs, position.x), (outputs, position.x + 80.0)] {
+                for port in 0..count {
+                    out.push(DisplayItem::Rect {
+                        rect: Rect::new(
+                            rect.x + x - 4.0,
+                            rect.y + position.y + 18.0 + port as f32 * 14.0,
+                            8.0,
+                            8.0,
+                        ),
+                        color: self.foreground,
+                        radius: 4.0,
+                        border: None,
+                    });
+                }
+            }
         }
         out.push(DisplayItem::PopClip);
     }
@@ -108,13 +206,29 @@ impl CustomWidget for GraphVisual {
         };
         let local = Point::new(point.x - rect.x, point.y - rect.y);
         if event.clicked {
-            let found = self
-                .nodes
-                .borrow()
-                .iter()
-                .rev()
-                .find(|(_, at)| Rect::new(at.x, at.y, 80.0, 44.0).contains(local))
-                .copied();
+            let mut found = None;
+            for &(id, position) in self.nodes.borrow().iter().rev() {
+                let (inputs, outputs) = self.port_counts(id);
+                for (count, x, output) in [
+                    (inputs, position.x, false),
+                    (outputs, position.x + 80.0, true),
+                ] {
+                    for port in 0..count {
+                        if Rect::new(x - 6.0, position.y + 16.0 + port as f32 * 14.0, 12.0, 12.0)
+                            .contains(local)
+                        {
+                            self.port_click.set(Some((id, port as u16, output)));
+                            self.drag_origin.set(None);
+                            return true;
+                        }
+                    }
+                }
+                let height = Self::node_height(inputs, outputs);
+                if Rect::new(position.x, position.y, 80.0, height).contains(local) {
+                    found = Some((id, position));
+                    break;
+                }
+            }
             self.selected.set(found.map(|(id, _)| id));
             self.drag_origin
                 .set(found.map(|(id, at)| (id, Point::new(local.x - at.x, local.y - at.y))));
@@ -127,9 +241,11 @@ impl CustomWidget for GraphVisual {
                     .iter_mut()
                     .find(|(key, _)| *key == id)
                 {
+                    let (inputs, outputs) = self.port_counts(id);
+                    let height = Self::node_height(inputs, outputs);
                     *at = Point::new(
                         (local.x - grab.x).clamp(0.0, (rect.w - 80.0).max(0.0)),
-                        (local.y - grab.y).clamp(0.0, (rect.h - 44.0).max(0.0)),
+                        (local.y - grab.y).clamp(0.0, (rect.h - height).max(0.0)),
                     );
                 }
             }
@@ -147,8 +263,17 @@ impl CustomWidget for GraphVisual {
                 u64::from(at.y.to_bits()),
             );
         }
-        for &(from, to) in &self.edges {
-            hash = mix_u64(mix_u64(hash, from), to);
+        for edge in &self.edges {
+            hash = mix_u64(
+                mix_u64(
+                    mix_u64(mix_u64(hash, edge.from_node), edge.to_node),
+                    u64::from(edge.from_port),
+                ),
+                u64::from(edge.to_port),
+            );
+        }
+        for &(id, inputs, outputs) in &self.ports {
+            hash = mix_u64(mix_u64(mix_u64(hash, id), inputs as u64), outputs as u64);
         }
         hash
     }
@@ -656,7 +781,7 @@ impl<M> Ui<'_, M> {
     }
 
     /// A live node canvas plus keyboard-accessible selection, connection and
-    /// position controls. Connections use port zero and validate through NodeGraph.
+    /// position controls. Named ports support pointer sockets and keyboard connection buttons.
     #[track_caller]
     pub fn node_graph(
         &mut self,
@@ -673,16 +798,26 @@ impl<M> Ui<'_, M> {
         let selected = Rc::new(Cell::new(state.selected));
         let origin = Rc::new(Cell::new(self.ext.graph_drags.get(&id).copied()));
         let theme = *self.theme();
+        let port_click = Rc::new(Cell::new(None));
         self.custom(
             Box::new(GraphVisual {
                 nodes: nodes.clone(),
                 selected: selected.clone(),
                 drag_origin: origin.clone(),
-                edges: graph
-                    .edges
+                edges: graph.edges.clone(),
+                ports: graph
+                    .nodes
                     .iter()
-                    .map(|edge| (edge.from_node, edge.to_node))
+                    .map(|node| {
+                        let ports = state.ports.get(&node.id).cloned().unwrap_or_default();
+                        (
+                            node.id,
+                            ports.inputs.len().min(256),
+                            ports.outputs.len().min(256),
+                        )
+                    })
                     .collect(),
+                port_click: port_click.clone(),
                 foreground: theme.accent,
                 background: theme.surface,
             }),
@@ -697,32 +832,82 @@ impl<M> Ui<'_, M> {
         for (node, (_, at)) in graph.nodes.iter_mut().zip(nodes.borrow().iter()) {
             node.pos = *at;
         }
+        if let Some((node, port, output)) = port_click.get() {
+            if output {
+                state.connecting = Some(node);
+                state.connecting_port = port;
+                state.error = None;
+            } else {
+                finish_graph_connection(graph, state, node, port);
+            }
+        }
         for node in graph.nodes.clone() {
             self.scope(&format!("node-{}", node.id), |ui| {
-                if ui.button(&node.title) {
-                    state.selected = Some(node.id);
-                }
-                if ui.button(format!("Output {}", node.title)) {
-                    state.connecting = Some(node.id);
-                }
                 if ui
-                    .add(
-                        crate::widget::Button::new(format!("Input {}", node.title))
-                            .enabled(state.connecting.is_some())
-                            .focusable(true),
-                    )
+                    .add(crate::widget::Button::new(&node.title).focusable(true))
                     .clicked()
                 {
-                    if let Some(from) = state.connecting.take() {
-                        graph.connect(GraphEdge {
-                            from_node: from,
-                            from_port: 0,
-                            to_node: node.id,
-                            to_port: 0,
-                        });
+                    state.selected = Some(node.id);
+                }
+                let ports = state.ports.get(&node.id).cloned().unwrap_or_default();
+                for (index, label) in ports.outputs.iter().take(256).enumerate() {
+                    let label = if ports.outputs.len() == 1 && label == "Output" {
+                        format!("Output {}", node.title)
+                    } else {
+                        format!("Output {} / {}", node.title, label)
+                    };
+                    if ui
+                        .add(crate::widget::Button::new(label).focusable(true))
+                        .clicked()
+                    {
+                        state.connecting = Some(node.id);
+                        state.connecting_port = index as u16;
+                        state.error = None;
+                    }
+                }
+                for (index, label) in ports.inputs.iter().take(256).enumerate() {
+                    let label = if ports.inputs.len() == 1 && label == "Input" {
+                        format!("Input {}", node.title)
+                    } else {
+                        format!("Input {} / {}", node.title, label)
+                    };
+                    if ui
+                        .add(
+                            crate::widget::Button::new(label)
+                                .enabled(state.connecting.is_some())
+                                .focusable(true),
+                        )
+                        .clicked()
+                    {
+                        finish_graph_connection(graph, state, node.id, index as u16);
                     }
                 }
             });
+        }
+        for edge in graph.edges.clone() {
+            self.scope(
+                &format!(
+                    "edge-{}-{}-{}-{}",
+                    edge.from_node, edge.from_port, edge.to_node, edge.to_port
+                ),
+                |ui| {
+                    if ui
+                        .add(
+                            crate::widget::Button::new(format!(
+                                "Disconnect {}:{} to {}:{}",
+                                edge.from_node, edge.from_port, edge.to_node, edge.to_port
+                            ))
+                            .focusable(true),
+                        )
+                        .clicked()
+                    {
+                        graph.edges.retain(|candidate| *candidate != edge);
+                    }
+                },
+            );
+        }
+        if let Some(error) = &state.error {
+            self.label(error);
         }
         if let Some(node) = graph
             .nodes
@@ -1209,5 +1394,75 @@ impl<M> Ui<'_, M> {
             session.cancel();
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod graph_visual_tests {
+    use super::*;
+
+    const CANVAS: Rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        w: 240.0,
+        h: 180.0,
+    };
+
+    fn graph_visual(nodes: Vec<(u64, Point)>, ports: Vec<(u64, usize, usize)>) -> GraphVisual {
+        GraphVisual {
+            nodes: Rc::new(std::cell::RefCell::new(nodes)),
+            edges: Vec::new(),
+            ports,
+            port_click: Rc::new(Cell::new(None)),
+            selected: Rc::new(Cell::new(None)),
+            drag_origin: Rc::new(Cell::new(None)),
+            foreground: Color::BLACK,
+            background: Color::WHITE,
+        }
+    }
+
+    fn click(graph: &GraphVisual, x: f32, y: f32) {
+        assert!(graph.on_event(
+            CANVAS,
+            &WidgetEvent {
+                mouse: Some(Point::new(x, y)),
+                clicked: true,
+                dragging: false,
+                released: false,
+            },
+        ));
+    }
+
+    #[test]
+    fn tall_node_can_be_selected_and_dragged_without_clipping_its_ports() {
+        let graph = graph_visual(vec![(1, Point::new(10.0, 10.0))], vec![(1, 1, 6)]);
+        click(&graph, 50.0, 80.0);
+        assert_eq!(graph.selected.get(), Some(1));
+        assert!(graph.on_event(
+            CANVAS,
+            &WidgetEvent {
+                mouse: Some(Point::new(50.0, 179.0)),
+                clicked: false,
+                dragging: true,
+                released: false,
+            },
+        ));
+        assert_eq!(graph.nodes.borrow()[0].1, Point::new(10.0, 74.0));
+        click(&graph, 90.0, 166.0);
+        assert_eq!(graph.port_click.get(), Some((1, 5, true)));
+    }
+
+    #[test]
+    fn front_body_blocks_rear_socket_but_front_socket_still_wins() {
+        let graph = graph_visual(
+            vec![(1, Point::new(10.0, 10.0)), (2, Point::new(70.0, 10.0))],
+            Vec::new(),
+        );
+        click(&graph, 90.0, 32.0);
+        assert_eq!(graph.selected.get(), Some(2));
+        assert_eq!(graph.port_click.get(), None);
+
+        click(&graph, 71.0, 32.0);
+        assert_eq!(graph.port_click.get(), Some((2, 0, false)));
     }
 }

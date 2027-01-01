@@ -2,6 +2,14 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+`NodeGraphState::ports` maps node IDs to `NodePorts { inputs, outputs }` labels.
+Missing entries retain one input/output for compatibility; explicit empty lists
+create source-only or sink-only nodes. Up to 256 sockets per direction are drawn
+and interactive. Click an output socket then an input, or use the corresponding
+focusable named buttons. Escape cancels; Disconnect buttons remove edges.
+Connections validate live port indexes and reject missing nodes/self-links with
+a visible error. Edges retain their actual port indexes and socket positions.
+
 LiveView transports use the `IRUF` semantic envelope around the existing `IRUI`
 arena patch. `BrowserFrame` carries real control roles, checked/mixed states,
 disabled flags, numeric domains and ordinary editor values independently of

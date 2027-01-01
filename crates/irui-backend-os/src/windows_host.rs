@@ -1244,7 +1244,7 @@ impl<P: Program> Win32App<P> {
         }
         for (id, image) in self
             .app
-            .custom_images()
+            .projected_images()
             .map_err(|error| HostError::Runtime(error.into()))?
         {
             self.projector.host().set_custom_image(id, &image)?;
@@ -1301,7 +1301,7 @@ mod tests {
             Size::new(180.0, 180.0),
         )
         .unwrap();
-        let (id, image) = native.app.custom_images().unwrap().remove(0);
+        let (id, image) = native.app.projected_images().unwrap().remove(0);
         let hwnd = native.host().hwnd_of(id).unwrap();
         // SAFETY: HWND is owned by the live native app; paint and DC use stay on this test's UI thread.
         unsafe {

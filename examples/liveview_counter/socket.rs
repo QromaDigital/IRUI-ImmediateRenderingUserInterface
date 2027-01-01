@@ -140,6 +140,7 @@ impl Program for Counter {
                     irui_core::creative_models::KnobState::new(0.0, 1.0, 0.5)
                 });
                 ui.knob("Gain", knob, Style::default().size(64.0, 64.0));
+                ui.image_with_alt("registered-badge", "Registered badge", Style::default().size(24.0,24.0));
                 if let Some(code) = &model.code {
                     ui.qr_code(code, Style::default().size(116.0, 116.0));
                 }
@@ -179,6 +180,9 @@ fn main() -> io::Result<()> {
         Size::new(480.0, 850.0),
         16,
     );
+    app.update(|app| {
+        app.register_image("registered-badge", irui_core::render::ImageData::new(1,1,vec![20,180,40,255]).expect("one RGBA pixel"));
+    });
     let (sender, events) = mpsc::sync_channel(64);
     let reader = sender.clone();
     std::thread::spawn(move || {

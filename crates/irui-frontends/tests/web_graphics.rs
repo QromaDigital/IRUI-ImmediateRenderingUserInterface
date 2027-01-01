@@ -221,3 +221,44 @@ fn owner_can_release_at_stale_coordinates_after_canvas_shrinks() {
     app.handle("one", "", &pointer(id, 60.0, 32.0, 0)).unwrap();
     app.handle("two", "", &pointer(id, 20.0, 16.0, 3)).unwrap();
 }
+
+#[test]
+fn registered_image_widgets_transport_pixels_instead_of_local_asset_keys() {
+    struct Picture;
+    impl Program for Picture {
+        type Model = ();
+        type Msg = ();
+        fn update(_: &mut (), _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+            ui.image_with_alt("local-logo", "Logo", Style::default().size(8.0, 8.0));
+        }
+    }
+    let mut app = WebApp::<Picture>::new((), Size::new(32.0, 32.0), 1);
+    app.update(|app| {
+        app.register_image(
+            "local-logo",
+            irui_core::render::ImageData::new(1, 1, vec![20, 180, 40, 255]).unwrap(),
+        );
+    });
+    app.connect("one", "").unwrap();
+    let bytes = app.take_pending("one", "").unwrap().unwrap();
+    let frame = GraphicsFrame::decode(&bytes[4..]).unwrap();
+    assert_eq!(frame.images.len(), 1);
+    assert_eq!(&frame.images[0].rgba[..4], &[20, 180, 40, 255]);
+    assert_eq!(
+        frame
+            .frame
+            .patch
+            .upserts
+            .iter()
+            .find(|node| node.id == frame.images[0].id)
+            .unwrap()
+            .kind,
+        irui_core::tree::Kind::Image
+    );
+    let mut view = LiveView::new();
+    view.apply_wire(&bytes[4..]).unwrap();
+    assert!(view.html().contains("data:image/bmp"));
+}

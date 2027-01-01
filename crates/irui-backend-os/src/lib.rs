@@ -79,6 +79,9 @@ impl<H: NativeHost> Projector<H> {
         let mut projected = snapshot.to_vec();
         let mut leaves = std::collections::BTreeSet::new();
         for node in &mut projected {
+            if node.kind == Kind::Image {
+                node.kind = Kind::Custom;
+            }
             let Some(control) = access.iter().find(|control| control.id == node.id) else {
                 continue;
             };

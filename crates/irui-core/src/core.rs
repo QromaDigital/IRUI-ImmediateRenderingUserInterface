@@ -455,6 +455,13 @@ impl Interner {
         }
         self.table = tbl;
     }
+    /// Find an existing string without changing insertion or prediction state.
+    pub fn lookup(&self, text: &str) -> Option<InternId> {
+        self.probe(text.as_bytes(), hash_str(text))
+            .ok()
+            .map(InternId)
+    }
+
     /// The ID for `s`, storing it first if it is new.
     #[inline]
     pub fn get_or_intern(&mut self, s: &str) -> InternId {

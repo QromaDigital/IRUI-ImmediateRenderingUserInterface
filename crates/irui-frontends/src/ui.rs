@@ -4306,16 +4306,24 @@ impl<P: Program> App<P> {
     /// Images are opaque RGBA in widget-local logical pixels. Work is bounded to
     /// 64 widgets, 1024 pixels per side and 262144 pixels per frame.
     pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(false)
+    }
+
+    /// Rasterized custom widgets and registered image widgets for native/browser hosts.
+    /// Image keys remain local to the application's image store.
+    pub fn projected_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(true)
+    }
+
+    fn projection_images(
+        &self,
+        include_images: bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         let mut images = Vec::new();
         let mut pixels = 0usize;
-        for node in self
-            .arena_snapshot()
-            .into_iter()
-            .filter(|node| node.kind == Kind::Custom)
-        {
-            let Some(widget) = self.inner.customs.get(&node.id) else {
-                continue;
-            };
+        for node in self.arena_snapshot().into_iter().filter(|node| {
+            node.kind == Kind::Custom || (include_images && node.kind == Kind::Image)
+        }) {
             if node.rect.w <= 0.0 || node.rect.h <= 0.0 {
                 continue;
             }
@@ -4333,7 +4341,24 @@ impl<P: Program> App<P> {
             }
             let rect = Rect::new(0.0, 0.0, node.rect.w, node.rect.h);
             let mut items = vec![DisplayItem::PushClip { rect }];
-            widget.paint(rect, &mut items);
+            if node.kind == Kind::Custom {
+                let Some(widget) = self.inner.customs.get(&node.id) else {
+                    continue;
+                };
+                widget.paint(rect, &mut items);
+            } else {
+                let path = self
+                    .inner
+                    .interner
+                    .lookup(&node.text)
+                    .ok_or("image key is absent from the interner")?;
+                items.push(DisplayItem::Image {
+                    rect,
+                    path,
+                    radius: node.style.radius,
+                    opacity: 255,
+                });
+            }
             items.push(DisplayItem::PopClip);
             let renderer = self.rasterize_snapshot(width, height, &items);
             let rgba = renderer

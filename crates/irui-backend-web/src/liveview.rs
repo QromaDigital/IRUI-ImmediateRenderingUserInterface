@@ -135,10 +135,10 @@ impl LiveView {
                 if !next
                     .state
                     .get(&image.id)
-                    .is_some_and(|node| node.kind == Kind::Custom)
+                    .is_some_and(|node| matches!(node.kind, Kind::Custom | Kind::Image))
                 {
                     return Err(crate::DecodeError::InvalidData(
-                        "canvas node is absent or not custom",
+                        "image node is absent or not drawable",
                     )
                     .into());
                 }

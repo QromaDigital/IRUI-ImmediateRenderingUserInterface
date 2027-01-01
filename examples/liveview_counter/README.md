@@ -99,3 +99,6 @@ knob; both browser sessions receive the result. The Chromium regression reads QR
 canvas pixels and exercises keyboard and pointer paths. Custom images are opaque
 local logical-pixel rasters; they add bandwidth, not a new dependency on a server
 image asset service.
+
+The WebSocket fixture also registers a local image-store asset and checks its
+browser pixel data. Ordinary image canvases render without custom pointer input.

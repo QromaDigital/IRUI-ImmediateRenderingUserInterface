@@ -224,3 +224,11 @@ keyboard/accessibility and show a focus outline over the visual. Companion graph
 port/coordinate controls remain available. Pixel rendering does not download or
 execute widget code. The WebSocket counter includes real QR/knob graphics and a
 Chromium regression covering pixels, keyboard, dragging and shared updates.
+
+Registered `ui.image` assets are projected to native and LiveView hosts through
+`App::projected_images`, alongside custom graphics. Hosts receive bounded RGBA
+pixels from the application image store; asset keys are not interpreted as browser
+URLs. Image canvases do not forward custom-widget pointer events. Embedding native
+hosts should use the accessible projector and install these images through
+`NativeHost::set_custom_image`. The existing opaque raster budget applies to both
+image and custom-widget projection.

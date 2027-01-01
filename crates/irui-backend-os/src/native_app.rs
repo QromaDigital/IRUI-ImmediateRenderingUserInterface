@@ -161,12 +161,8 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                     pressed,
                     down,
                 }) => {
-                    let Some(node) = self
-                        .app
-                        .arena_snapshot()
-                        .into_iter()
-                        .find(|node| node.id == id)
-                    else {
+                    // Input was queued against the geometry still installed in the host.
+                    let Some(node) = self.projector.state().get(&id) else {
                         continue;
                     };
                     if !pressed && self.pointer_owner != Some(id) {
@@ -359,15 +355,18 @@ mod tests {
         }
         struct Capture;
         impl Program for Capture {
-            type Model = (Events, bool);
+            type Model = (Events, bool, f32);
             type Msg = ();
             fn update(_: &mut Self::Model, _: ()) -> Task<()> {
                 Task::none()
             }
-            fn view((events, visible): &mut Self::Model, ui: &mut Ui<'_, ()>) {
-                if *visible {
-                    ui.custom(Box::new(Canvas(events.clone())), Default::default());
-                }
+            fn view((events, visible, offset): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.row(Default::default(), |ui| {
+                    ui.spacer(irui_core::core::Style::default().size(*offset, 1.0));
+                    if *visible {
+                        ui.custom(Box::new(Canvas(events.clone())), Default::default());
+                    }
+                });
             }
         }
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -380,7 +379,7 @@ mod tests {
             focus: None,
         };
         let mut native = NativeApp::<Capture, _>::new(
-            (events.clone(), true),
+            (events.clone(), true, 0.0),
             "capture",
             Size::new(100.0, 100.0),
             host,
@@ -450,6 +449,33 @@ mod tests {
         native.pump().unwrap();
         assert!(events.borrow().is_empty());
         assert!(!native.pointer_input.mouse_down);
+
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(10.0, 10.0), true, true);
+        native.pump().unwrap();
+        let origin = native.projector.state()[&id].rect;
+        native.app.model.2 = 20.0;
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(20.0, 20.0), false, true);
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(30.0, 20.0), false, false);
+        native.pump().unwrap();
+        assert!(
+            events
+                .borrow()
+                .iter()
+                .rev()
+                .find(|event| event.released)
+                .is_some_and(
+                    |event| event.mouse == Some(Point::new(origin.x + 30.0, origin.y + 20.0))
+                )
+        );
     }
 
     #[test]

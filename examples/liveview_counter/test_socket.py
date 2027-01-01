@@ -88,10 +88,20 @@ class SocketBrowserTest(unittest.TestCase):
                         gain.press("ArrowRight")
                         expect(second.locator("#app")).to_contain_text("Gain: 0.51")
                         canvas = canvases.first
-                        # Read geometry atomically while LiveView replaces patched nodes.
-                        box = canvas.evaluate("canvas => { const {x, y, width, height} = canvas.getBoundingClientRect(); return {x, y, width, height}; }")
-                        first.mouse.move(box["x"] + box["width"] / 2, box["y"] + 4)
+                        # Auto-scroll and wait for a live canvas before starting a real gesture.
+                        canvas.hover(position={"x": 32, "y": 4})
                         first.mouse.down()
+                        first.wait_for_function("window.iruiClient.canvasPointer !== null")
+                        # Resolve the active canvas in the same browser task as its geometry read.
+                        box = first.evaluate("""() => {
+                            const id = window.iruiClient.canvasPointer.id;
+                            const canvas = Array.from(document.querySelectorAll('canvas[data-irui-canvas-id]'))
+                                .find(canvas => canvas.dataset.iruiCanvasId === id);
+                            const {x, y, width, height} = canvas.getBoundingClientRect();
+                            return {x, y, width, height};
+                        }""")
+                        self.assertGreater(box["width"], 0)
+                        self.assertGreater(box["height"], 0)
                         first.mouse.move(box["x"] + box["width"] - 4, box["y"] + box["height"] / 2, steps=4)
                         first.mouse.up()
                         expect(second.locator("#app")).not_to_contain_text("Gain: 0.51")

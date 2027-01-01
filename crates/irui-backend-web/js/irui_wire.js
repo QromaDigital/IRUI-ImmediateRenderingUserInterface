@@ -51,6 +51,22 @@ class Reader {
 export function decodePatch(bytes) {
   const reader = new Reader(bytes);
   const magic = decoder.decode(reader.take(4));
+  if (magic === "IRUG") {
+    if (reader.byte() !== 1) throw new Error("Unsupported graphics frame version");
+    const embedded = reader.take(reader.count(4 * 1024 * 1024));
+    if (decoder.decode(embedded.subarray(0, 4)) !== "IRUF") throw new Error("Invalid graphics frame");
+    const patch = decodePatch(embedded), ids = new Set();
+    let pixels = 0;
+    patch.images = Array.from({ length: reader.count(64) }, () => {
+      const id = reader.u64().toString(), width = reader.count(1024), height = reader.count(1024);
+      pixels += width * height;
+      if (!width || !height || pixels > 262144 || ids.has(id)) throw new Error("Invalid canvas budget or identity");
+      ids.add(id);
+      return { id, width, height, rgba: reader.take(width * height * 4) };
+    });
+    if (reader.offset !== reader.bytes.length) throw new Error("Trailing graphics bytes");
+    return patch;
+  }
   if (magic === "IRUF") {
     const version = reader.byte();
     if (version !== 1 && version !== 2) throw new Error("Unsupported browser frame version");
@@ -127,6 +143,11 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
     for (const node of next.values()) next.set(node.id, { ...node, control: controls.get(node.id) ?? null });
     for (const id of controls.keys()) if (!next.has(id)) throw new Error("Control node is absent");
   }
+  if (patch.images) {
+    const images = new Map(patch.images.map(image => [image.id, image]));
+    for (const [id] of images) if (next.get(id)?.kind !== 8) throw new Error("Canvas node is absent or not custom");
+    for (const node of next.values()) next.set(node.id, { ...node, image: images.get(node.id) ?? null });
+  }
   if (next.size > LIMIT) throw new Error("Scene exceeds node budget");
   for (const node of next.values()) {
     const seen = new Set([node.id]);
@@ -191,11 +212,16 @@ export function sceneHtml(nodes) {
     if (node.kind === 4) attrs += ` type="checkbox"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
     if (numeric) {
       const value = control.value ?? node.value;
-      attrs += ` type="${node.kind === 5 ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;
+      attrs += ` type="${node.kind === 5 || node.image ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;
       if (control.range) attrs += ` min="${control.range[0]}" max="${control.range[1]}" step="${control.range[2]}" aria-valuemin="${control.range[0]}" aria-valuemax="${control.range[1]}"`;
       else attrs += node.kind === 5 ? ' min="0" max="1" step="any"' : ' step="any"';
     } else if (node.kind === 5) attrs += ` type="range" min="0" max="1" step="any" value="${node.value}" aria-valuenow="${node.value}"`;
     if (node.kind === 6) attrs += ` role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="${node.value}"`;
+    if (node.image) {
+      const image = node.image;
+      const input = numeric ? `<input${attrs.replace(`style="${css.join(";")}"`, 'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"')}>` : "";
+      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas data-irui-canvas-id="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
+    }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);
     return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y])).join("")}</${tag}>`;
@@ -238,5 +264,14 @@ export function encodeEvent(event) {
       const bytes = new Uint8Array(8); new DataView(bytes.buffer).setFloat64(0, event.value, true); writer.bytes.push(...bytes);
     } else if (event.tag !== 0) throw new Error("Unknown event tag");
   }
+  return writer.finish();
+}
+
+export function encodePointer(id, x, y, down, edge) {
+  if (![x, y].every(Number.isFinite) || x < 0 || y < 0) throw new Error("Invalid canvas pointer");
+  const writer = new Writer("IRUP"); writer.u64(id);
+  const coords = new Uint8Array(8), view = new DataView(coords.buffer);
+  view.setFloat32(0, x, true); view.setFloat32(4, y, true);
+  writer.bytes.push(...coords, (down ? 1 : 0) | (edge ? 2 : 0));
   return writer.finish();
 }

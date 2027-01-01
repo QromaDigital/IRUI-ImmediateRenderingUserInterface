@@ -15,6 +15,10 @@ and wgpu talks to the graphics API.
 | Terminal | `tui` | | ANSI text through crossterm | Experimental |
 | Other CPU renderers | `tiny-skia`, `vello-cpu` | `TinySkiaDevice`, `VelloCpuDevice` | Native simple shapes; reference fallback for complete scenes | Offscreen devices |
 
+The terminal app waits for input, effects, and deadlines. Its input reader
+uses a bounded wait so it releases the terminal on programmatic exit,
+before raw mode is restored.
+
 The alternative CPU devices render clipping, rounded geometry, shadows, lines,
 registered RGBA images and text through the reference rasterizer when the native
 path cannot represent the scene. They no longer silently drop these operations.

@@ -39,6 +39,8 @@ use stm32f4xx_hal::spi::{Mode, Phase, Polarity};
 const HEAP_BYTES: usize = 48 * 1024;
 /// Main loop period: buttons are polled at 50 Hz.
 const POLL_MS: u32 = 20;
+/// Above visible flicker, with a period that fits the HAL duty register type.
+const BACKLIGHT_PWM_KHZ: u32 = 4;
 const TICKS_PER_SECOND: u32 = 1000 / POLL_MS;
 
 #[global_allocator]
@@ -88,8 +90,13 @@ fn main() -> ! {
     let gpioc = dp.GPIOC.split(&mut rcc);
 
     let mut led = gpioc.pc13.into_push_pull_output();
-    let mut backlight = gpiob.pb10.into_push_pull_output();
-    backlight.set_high();
+    let mut app = Thermostat::default();
+    let (_, (_, _, backlight_channel, _)) = dp.TIM2.pwm_hz(BACKLIGHT_PWM_KHZ.kHz(), &mut rcc);
+    let mut backlight = backlight_channel.with(gpiob.pb10);
+    let maximum_duty = f32::from(backlight.get_max_duty());
+    let mut brightness = app.backlight;
+    backlight.set_duty((brightness * maximum_duty) as u16);
+    backlight.enable();
 
     let spi = dp.SPI1.spi(
         (
@@ -120,7 +127,6 @@ fn main() -> ! {
     let mut down = Button::new(gpiob.pb13.into_pull_up_input());
     let mut up = Button::new(gpiob.pb14.into_pull_up_input());
 
-    let mut app = Thermostat::default();
     let mut screen = Thermostat::screen();
     let mut surface = StreamSurface::new(WIDTH, HEIGHT, screen.clear_color(), SCRATCH).unwrap();
     screen.update(None, |ui| app.view(ui));
@@ -142,6 +148,10 @@ fn main() -> ! {
         ];
         for input in inputs.into_iter().flatten() {
             screen.update(Some(input), |ui| app.view(ui));
+        }
+        if brightness != app.backlight {
+            brightness = app.backlight;
+            backlight.set_duty((brightness.clamp(0.0, 1.0) * maximum_duty) as u16);
         }
         ticks += 1;
         if ticks == TICKS_PER_SECOND {

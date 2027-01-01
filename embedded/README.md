@@ -153,6 +153,25 @@ dfu-util -a 0 -s 0x08000000:leave -D irui-thermostat.bin
 (On Windows you can use STM32CubeProgrammer in USB mode instead of
 `dfu-util`.)
 
+### Verify the panel and controls
+
+`cargo build --locked --release` from `embedded/stm32f4` builds the firmware
+without flashing. With the wired board running, perform these checks:
+
+1. Reset the board and check that the thermostat appears without clipped
+   rows or garbled colors.
+2. Press KEY to move focus. With the optional buttons connected, activate
+   the target controls and fan checkbox. Each press should act once.
+3. Focus the backlight slider and use PB13 and PB14 to adjust it. The
+   firmware drives a PWM-capable active-high BLK input on PB10. If the
+   backlight goes fully dark, press PB14 to raise it again.
+4. Leave the app untouched after the temperature settles. The LED should
+   stop changing as the panel stops receiving redraws.
+
+Record the board, panel, and pins used with the result. The simulator and
+QEMU check pixels before the SPI transfer. They cannot verify panel wiring
+or the backlight signal.
+
 ### If the screen looks wrong
 
 - **Colours inverted (white background):** your module does not need

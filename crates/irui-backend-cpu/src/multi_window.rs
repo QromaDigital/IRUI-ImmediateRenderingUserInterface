@@ -28,6 +28,11 @@ pub trait WindowPresenter<P: Program> {
     ) -> Result<(), Box<dyn std::error::Error>>;
     /// Invalidate presentation after a surface resize.
     fn invalidate(&mut self);
+    /// Whether the host should wait for window events rather than schedule redraws.
+    /// Explicit input frames can still be processed without presenting.
+    fn redraw_suspended(&self) -> bool {
+        false
+    }
     /// Earliest retry deadline, combined with application and devtools deadlines.
     fn wake_deadline(&self) -> Option<Instant> {
         None
@@ -509,6 +514,9 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> ApplicationHa
         }
         let mut deadline = None;
         for host in self.windows.values() {
+            if host.presenter.redraw_suspended() {
+                continue;
+            }
             if let Some(next) = host.extras.wake_deadline(
                 host.app
                     .wake_deadline()

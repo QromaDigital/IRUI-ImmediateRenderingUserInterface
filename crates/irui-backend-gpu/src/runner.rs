@@ -95,7 +95,7 @@ impl GpuBackend {
         app: &mut App<P>,
         frame: &irui_frontends::ui::FrameInput,
     ) {
-        if self.is_minimized() || self.error.is_some() {
+        if self.error.is_some() {
             return;
         }
         if let Some(renderer) = &self.renderer {
@@ -256,7 +256,9 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
     }
     fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
         let frame = self.extras.take_frame(input, app);
-        self.render_effective_frame(app, &frame);
+        if !self.is_minimized() {
+            self.render_effective_frame(app, &frame);
+        }
         self.extras.after_frame(app);
     }
     fn take_error(&mut self) -> Option<Box<dyn std::error::Error>> {
@@ -313,31 +315,45 @@ pub fn run_multi_window_gpu<P: Program>(
     on_close: impl FnMut(irui_core::window::WindowId, &mut App<P>) -> irui_core::window::CloseDecision,
     policy: FallbackPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    struct Presenter(GpuBackend);
+    struct Presenter {
+        backend: GpuBackend,
+        needs_repaint: bool,
+    }
     impl<P: Program> irui_backend_cpu::multi_window::WindowPresenter<P> for Presenter {
         fn frame(
             &mut self,
             app: &mut App<P>,
             input: &irui_frontends::ui::FrameInput,
         ) -> Result<(), Box<dyn std::error::Error>> {
-            self.0.render_effective_frame(app, input);
-            self.0.error.take().map_or(Ok(()), Err)
+            if self.backend.is_minimized() && self.backend.error.is_none() {
+                // Process automation and other input without acquiring a surface.
+                app.frame_and_present(input, |_, _| false);
+                self.needs_repaint = true;
+                return Ok(());
+            }
+            if std::mem::take(&mut self.needs_repaint) {
+                // Repaint the retained scene without discarding input geometry.
+                app.request_repaint(irui_frontends::ui::ROOT_ID);
+            }
+            self.backend.render_effective_frame(app, input);
+            self.backend.error.take().map_or(Ok(()), Err)
         }
         fn invalidate(&mut self) {
-            if let (Some(renderer), Some(window)) = (&mut self.0.renderer, &self.0.window) {
+            if let (Some(renderer), Some(window)) =
+                (&mut self.backend.renderer, &self.backend.window)
+            {
                 let size = window.inner_size();
                 renderer.resize(Size::new(size.width as f32, size.height as f32));
             }
-            if let Some(cpu) = &mut self.0.cpu {
+            if let Some(cpu) = &mut self.backend.cpu {
                 cpu.invalidate();
             }
         }
+        fn redraw_suspended(&self) -> bool {
+            self.backend.is_minimized()
+        }
         fn wake_deadline(&self) -> Option<std::time::Instant> {
-            if self.0.is_minimized() {
-                None
-            } else {
-                self.0.retry.wake_deadline(None)
-            }
+            self.backend.retry.wake_deadline(None)
         }
     }
     application.run_with_presenter(on_close, move |el, window, app, wake| {
@@ -379,6 +395,9 @@ pub fn run_multi_window_gpu<P: Program>(
             }
             Err(error) => return Err(error),
         }
-        Ok(Box::new(Presenter(backend)))
+        Ok(Box::new(Presenter {
+            backend,
+            needs_repaint: false,
+        }))
     })
 }

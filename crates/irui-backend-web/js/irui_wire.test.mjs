@@ -157,6 +157,31 @@ test("sanitization strips obfuscated schemes and SVG links", () => {
   }
 });
 
+test("wheel uses layout pixels when the root is narrowed and scaled", () => {
+  const handlers = new Map(), sent = [];
+  const root = {
+    addEventListener: (type, callback) => handlers.set(type, callback),
+    offsetWidth: 300, offsetHeight: 400, clientLeft: 0, clientTop: 0, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 150, height: 200 }),
+  };
+  const client = new IruiLiveViewClient(root, "ws://fixture", { captureWheel: true });
+  client.viewport = [480, 400];
+  client.awaitingSnapshot = false;
+  client.ws = { readyState: 1, send: bytes => sent.push(bytes) };
+  let prevented = 0;
+  for (const deltaMode of [0, 1, 2]) {
+    handlers.get("wheel")({
+      clientX: 110, clientY: 45, deltaX: 3, deltaY: 4, deltaMode, target: {},
+      preventDefault: () => prevented++,
+    });
+  }
+  assert.deepEqual(sent.map(bytes => {
+    const view = new DataView(bytes.buffer);
+    return [5, 9, 13, 17].map(offset => view.getFloat32(offset, true));
+  }), [[200, 50, 6, 8], [200, 50, 84, 112], [200, 50, 1440, 1600]]);
+  assert.equal(prevented, 3);
+});
+
 test("pointer release clears capture even after the canvas disappears", () => {
   const handlers = new Map();
   const sent = [];
@@ -208,29 +233,4 @@ test("pointer release clears capture even after the canvas disappears", () => {
   pointer("pointerup", second, 2);
   assert.equal(client.canvasPointer, null);
   assert.deepEqual(sent.slice(3).map(frame => frame.at(-1)), [3, 1, 0]);
-});
-
-test("wheel uses layout pixels when the root is narrowed and scaled", () => {
-  const handlers = new Map(), sent = [];
-  const root = {
-    addEventListener: (type, callback) => handlers.set(type, callback),
-    offsetWidth: 300, offsetHeight: 400, clientLeft: 0, clientTop: 0, scrollLeft: 0, scrollTop: 0,
-    getBoundingClientRect: () => ({ left: 10, top: 20, width: 150, height: 200 }),
-  };
-  const client = new IruiLiveViewClient(root, "ws://fixture", { captureWheel: true });
-  client.viewport = [480, 400];
-  client.awaitingSnapshot = false;
-  client.ws = { readyState: 1, send: bytes => sent.push(bytes) };
-  let prevented = 0;
-  for (const deltaMode of [0, 1, 2]) {
-    handlers.get("wheel")({
-      clientX: 110, clientY: 45, deltaX: 3, deltaY: 4, deltaMode, target: {},
-      preventDefault: () => prevented++,
-    });
-  }
-  assert.deepEqual(sent.map(bytes => {
-    const view = new DataView(bytes.buffer);
-    return [5, 9, 13, 17].map(offset => view.getFloat32(offset, true));
-  }), [[200, 50, 6, 8], [200, 50, 84, 112], [200, 50, 1440, 1600]]);
-  assert.equal(prevented, 3);
 });

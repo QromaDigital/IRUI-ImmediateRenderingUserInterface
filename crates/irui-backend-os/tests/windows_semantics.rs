@@ -11,7 +11,7 @@ use windows::Win32::{
 };
 struct Controls;
 impl Program for Controls {
-    type Model = (CheckState, bool, f64);
+    type Model = (CheckState, bool, f64, f64);
     type Msg = ();
     fn update(_: &mut Self::Model, _: ()) -> Task<()> {
         Task::none()
@@ -19,16 +19,16 @@ impl Program for Controls {
     fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
         ui.tri_checkbox(&mut model.0, "Mixed");
         if ui.add(Button::new("Optional").enabled(model.1)).clicked() {
-            model.2 = 10.0;
+            model.3 = 200.0;
         }
-        ui.drag_value(&mut model.2, 10.0, 100.0, 5.0, " units", Style::default());
+        ui.drag_value(&mut model.2, 10.0, model.3, 5.0, " units", Style::default());
         ui.collapsing("More", true, |_| {});
     }
 }
 #[test]
 fn native_semantic_controls_preserve_mixed_disabled_and_numeric_domains() {
     let mut app = Win32App::<Controls>::new(
-        (CheckState::Indeterminate, false, 55.0),
+        (CheckState::Indeterminate, false, 55.0, 100.0),
         "Semantic controls",
         Size::new(360.0, 240.0),
     )
@@ -101,6 +101,20 @@ fn native_semantic_controls_preserve_mixed_disabled_and_numeric_domains() {
     app.pump(false);
     // SAFETY: this button remains installed with its stable application identity.
     assert!(unsafe { IsWindowEnabled(disabled) }.as_bool());
+    // SAFETY: queue a click and a trackbar event from the still-installed 10..100 track.
+    unsafe {
+        SendMessageW(disabled, 0x00F5, None, None);
+        SendMessageW(numeric, 0x0405, Some(WPARAM(1)), Some(LPARAM(50)));
+        SendMessageW(
+            GetAncestor(numeric, GA_ROOT),
+            0x0114,
+            Some(WPARAM(0)),
+            Some(LPARAM(numeric.0 as isize)),
+        );
+    }
+    app.pump(false);
+    assert_eq!(app.app.model.3, 200.0);
+    assert_eq!(app.app.model.2, 55.0);
 }
 
 #[test]

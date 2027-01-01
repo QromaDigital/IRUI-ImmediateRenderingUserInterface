@@ -8,14 +8,15 @@ use std::sync::{
     Arc,
 };
 
-pub(crate) fn numeric_value<P: Program>(app: &App<P>, id: NodeId, normalized: f64) -> f64 {
-    app.accessibility_tree()
-        .iter()
-        .find(|node| node.id == id)
-        .and_then(|node| node.value_range)
-        .map_or(normalized, |range| {
-            crate::NumericRange::from(range).interpolate(normalized)
-        })
+pub(crate) fn numeric_value<H: NativeHost>(
+    projector: &Projector<H>,
+    id: NodeId,
+    normalized: f64,
+) -> f64 {
+    projector
+        .numeric_ranges
+        .get(&id)
+        .map_or(normalized, |range| range.interpolate(normalized))
 }
 
 /// Operations a native-control event loop needs in addition to projection.
@@ -163,8 +164,10 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                     input.access_value = Some((id, AccessValue::Text(value)))
                 }
                 Some(ControlInput::Slider(id, value)) => {
-                    input.access_value =
-                        Some((id, AccessValue::Number(numeric_value(&self.app, id, value))))
+                    input.access_value = Some((
+                        id,
+                        AccessValue::Number(numeric_value(&self.projector, id, value)),
+                    ))
                 }
                 Some(ControlInput::Pointer {
                     id,

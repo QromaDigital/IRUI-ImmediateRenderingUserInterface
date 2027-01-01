@@ -232,7 +232,18 @@ fn registered_image_widgets_transport_pixels_instead_of_local_asset_keys() {
             Task::none()
         }
         fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
-            ui.image_with_alt("local-logo", "Logo", Style::default().size(8.0, 8.0));
+            ui.image_with_alt(
+                "local-logo",
+                "Logo",
+                Style::default().size(8.0, 8.0).min_width(16.0),
+            );
+            ui.column(Style::default().opacity(0.0), |ui| {
+                ui.image("local-logo", Style::default().size(8.0, 8.0));
+            });
+            ui.image(
+                "https://example.test/logo.png",
+                Style::default().size(8.0, 8.0),
+            );
         }
     }
     let mut app = WebApp::<Picture>::new((), Size::new(32.0, 32.0), 1);
@@ -245,8 +256,17 @@ fn registered_image_widgets_transport_pixels_instead_of_local_asset_keys() {
     app.connect("one", "").unwrap();
     let bytes = app.take_pending("one", "").unwrap().unwrap();
     let frame = GraphicsFrame::decode(&bytes[4..]).unwrap();
-    assert_eq!(frame.images.len(), 1);
-    assert_eq!(&frame.images[0].rgba[..4], &[20, 180, 40, 255]);
+    assert_eq!(frame.images.len(), 2);
+    let logo = &frame.images[0];
+    assert_eq!(logo.width, 16);
+    assert_ne!(&logo.rgba[..4], &[20, 180, 40, 255]);
+    assert_eq!(&logo.rgba[16..20], &[20, 180, 40, 255]);
+    assert!(frame.images[1]
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .all(|pixel| pixel == &logo.rgba[..4]));
     assert_eq!(
         frame
             .frame
@@ -261,6 +281,9 @@ fn registered_image_widgets_transport_pixels_instead_of_local_asset_keys() {
     let mut view = LiveView::new();
     view.apply_wire(&bytes[4..]).unwrap();
     assert!(view.html().contains("data:image/bmp"));
+    assert!(view
+        .html()
+        .contains("src=\"https://example.test/logo.png\""));
 }
 
 #[test]

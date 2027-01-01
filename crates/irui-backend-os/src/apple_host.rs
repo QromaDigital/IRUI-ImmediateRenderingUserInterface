@@ -59,7 +59,7 @@ objc2::define_class!(
         }
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_focus(&self) -> bool {
-            self.ivars().range.get().is_some_and(|range| range.enabled)
+            self.ivars().focusable.get()
         }
         #[unsafe(method(keyDown:))]
         fn handle_key(&self, event: &NSEvent) {
@@ -97,7 +97,7 @@ impl CanvasView {
         }
     }
     fn pointer(&self, event: &NSEvent, pressed: bool, down: bool) {
-        if pressed && self.ivars().range.get().is_some_and(|range| range.enabled) {
+        if pressed && self.ivars().focusable.get() {
             if let Some(window) = self.window() {
                 let _ = window.makeFirstResponder(Some(self));
             }

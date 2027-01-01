@@ -53,6 +53,7 @@ pub trait NativeHost {
 }
 
 // The same finite window is used for projection and native input conversion.
+#[derive(Clone, Copy)]
 struct NumericRange {
     min: f64,
     max: f64,
@@ -143,6 +144,7 @@ impl NumericRange {
 pub struct Projector<H: NativeHost> {
     host: H,
     state: BTreeMap<NodeId, NodeSnapshot>,
+    numeric_ranges: BTreeMap<NodeId, NumericRange>,
 }
 
 impl<H: NativeHost> Projector<H> {
@@ -151,6 +153,7 @@ impl<H: NativeHost> Projector<H> {
         Self {
             host,
             state: BTreeMap::new(),
+            numeric_ranges: BTreeMap::new(),
         }
     }
     /// The native host, for draining events or host-specific calls.
@@ -166,6 +169,7 @@ impl<H: NativeHost> Projector<H> {
     /// Children represented by the native control are omitted to avoid duplicate labels.
     pub fn apply_accessible_snapshot(&mut self, snapshot: &[NodeSnapshot], access: &[AccessNode]) {
         let mut projected = snapshot.to_vec();
+        self.numeric_ranges.clear();
         let mut leaves = BTreeSet::new();
         let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
         let access_by_id: BTreeMap<_, _> = access.iter().map(|node| (node.id, node)).collect();
@@ -218,7 +222,7 @@ impl<H: NativeHost> Projector<H> {
                         if let Some(label) = snapshot.iter().find(|label| {
                             label.parent == Some(node.id)
                                 && label.kind == Kind::Label
-                                && label.text == control.label
+                                && !label.text.is_empty()
                         }) {
                             // Native sliders cannot host children. Keep the readout as
                             // a sibling, using the original field's width for both.
@@ -246,7 +250,9 @@ impl<H: NativeHost> Projector<H> {
                     }
                 }
                 if let (Some(value), Some(range)) = (control.value, control.value_range) {
-                    node.value = NumericRange::from(range).normalize(value);
+                    let range = NumericRange::from(range);
+                    self.numeric_ranges.insert(node.id, range);
+                    node.value = range.normalize(value);
                 }
             }
         }
@@ -376,7 +382,7 @@ pub(crate) struct ControlEvents {
     #[cfg(all(target_os = "linux", feature = "gtk"))]
     drag_origins: FastMap<usize, (f64, f64)>,
     #[cfg(all(windows, feature = "windows"))]
-    win32_input: VecDeque<windows_host::ControlInput>,
+    win32_input: windows_host::NativeInputQueue,
     pub(crate) menu_ids: Vec<u16>,
     pub(crate) menu_actions: FastMap<usize, u16>,
     pub(crate) menu_pending: VecDeque<u16>,
@@ -418,7 +424,10 @@ impl ControlEvents {
         self.drag_origins.remove(&key);
         self.input.retain(|event| event.id() != id);
         #[cfg(all(windows, feature = "windows"))]
-        self.win32_input.retain(|event| event.id() != id);
+        self.win32_input
+            .lock()
+            .expect("native input queue poisoned")
+            .retain(|event| event.id() != id);
     }
 
     pub(crate) fn click(&mut self, key: usize) {
@@ -478,7 +487,7 @@ impl ControlEvents {
             self.input
                 .retain(|event| !matches!(event, ControlInput::Edit(target, _) if *target == id));
             #[cfg(all(windows, feature = "windows"))]
-            self.win32_input.retain(|event| {
+            self.win32_input.lock().expect("native input queue poisoned").retain(|event| {
                 !matches!(event, windows_host::ControlInput::Edit(target, _) if *target == id)
             });
         }
@@ -740,6 +749,8 @@ mod apple_common {
 
     #[derive(Debug)]
     pub(crate) struct CanvasState {
+        #[cfg(target_os = "macos")]
+        pub focusable: Cell<bool>,
         pub sink: Retained<EventSink>,
         pub range: Cell<Option<CanvasRange>>,
     }
@@ -749,6 +760,8 @@ mod apple_common {
             Self {
                 sink: sink.clone(),
                 range: Cell::new(None),
+                #[cfg(target_os = "macos")]
+                focusable: Cell::new(false),
             }
         }
 
@@ -772,6 +785,9 @@ mod apple_common {
                     step,
                     enabled: !node.disabled,
                 });
+            #[cfg(target_os = "macos")]
+            self.focusable
+                .set(node.focusable && range.is_some_and(|range| range.enabled));
             self.range.set(range);
             let mut events = self.sink.ivars().borrow_mut();
             if range.is_some_and(|range| range.enabled) {

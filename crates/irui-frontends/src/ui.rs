@@ -4313,13 +4313,13 @@ impl<P: Program> App<P> {
         &self,
         retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(false, retain)
+        self.projection_images(false, false, retain)
     }
 
     /// Rasterized custom widgets and registered image widgets for native/browser hosts.
-    /// Image keys remain local to the application's image store.
+    /// Unregistered paths are left to the browser's image projection.
     pub fn projected_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projected_images_where(|_| true)
+        self.projection_images(true, true, |_| true)
     }
 
     /// Rasterize retained custom and image nodes after the host projects the tree.
@@ -4327,20 +4327,32 @@ impl<P: Program> App<P> {
         &self,
         retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(true, retain)
+        self.projection_images(true, false, retain)
     }
 
     fn projection_images(
         &self,
         include_images: bool,
+        registered_only: bool,
         mut retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         let mut sources = Vec::new();
-        for node in self.arena_snapshot().into_iter().filter(|node| {
-            (node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id)
-                || include_images && node.kind == Kind::Image)
-                && retain(node.id)
-        }) {
+        let mut opacity_by_id = FastMap::default();
+        for node in self.arena_snapshot() {
+            let parent_opacity = node
+                .parent
+                .and_then(|id| opacity_by_id.get(&id).copied())
+                .unwrap_or(1.0);
+            let opacity = parent_opacity * node.style.opacity.clamp(0.0, 1.0);
+            opacity_by_id.insert(node.id, opacity);
+            let image = include_images
+                && node.kind == Kind::Image
+                && (!registered_only || self.images().contains_key(&image_key(&node.text)));
+            if !(image || node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id))
+                || !retain(node.id)
+            {
+                continue;
+            }
             let (width, height) = (f64::from(node.rect.w), f64::from(node.rect.h));
             if !width.is_finite() || !height.is_finite() {
                 return Err("non-finite projected image extent");
@@ -4352,7 +4364,7 @@ impl<P: Program> App<P> {
                 return Err("too many projected images");
             }
             let scale = (f64::from(MAX_PROJECTED_SIDE) / width.max(height)).min(1.0);
-            sources.push((node, width, height, scale));
+            sources.push((node, width, height, scale, opacity));
         }
         let extent = |width: f64, height: f64, scale: f64| {
             (
@@ -4366,7 +4378,7 @@ impl<P: Program> App<P> {
         };
         let fits = |resolution: f64| {
             let mut remaining = MAX_PROJECTED_PIXELS;
-            sources.iter().all(|(_, width, height, scale)| {
+            sources.iter().all(|(_, width, height, scale, _)| {
                 let (w, h) = extent(*width, *height, scale * resolution);
                 let Some(left) = remaining.checked_sub(w as usize * h as usize) else {
                     return false;
@@ -4392,7 +4404,7 @@ impl<P: Program> App<P> {
         };
         let mut images = Vec::with_capacity(sources.len());
         let mut scaled_items = Vec::new();
-        for (node, logical_width, logical_height, scale) in sources {
+        for (node, logical_width, logical_height, scale, opacity) in sources {
             let scale = scale * resolution;
             let (width, height) = extent(logical_width, logical_height, scale);
             let rect = Rect::new(0.0, 0.0, node.rect.w, node.rect.h);
@@ -4408,12 +4420,24 @@ impl<P: Program> App<P> {
                     .interner
                     .lookup(&node.text)
                     .ok_or("image key is absent from the interner")?;
-                items.push(DisplayItem::Image {
-                    rect,
-                    path,
-                    radius: node.style.radius,
-                    opacity: 255,
-                });
+                let width = node.style.width.map_or(rect.w, |width| width.min(rect.w));
+                let height = node
+                    .style
+                    .height
+                    .map_or(rect.h, |height| height.min(rect.h));
+                if opacity > 0.001 {
+                    items.push(DisplayItem::Image {
+                        rect: Rect::new(
+                            (rect.w - width) * 0.5,
+                            (rect.h - height) * 0.5,
+                            width,
+                            height,
+                        ),
+                        path,
+                        radius: node.style.radius,
+                        opacity: (255.0 * opacity + 0.5) as u8,
+                    });
+                }
             }
             items.push(DisplayItem::PopClip);
             let items = if scale == 1.0 {

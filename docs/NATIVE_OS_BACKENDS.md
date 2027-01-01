@@ -9,6 +9,14 @@ Overview of IRUI's native control projection hosts:
 | **Linux** | `gtk` | GTK4 event-loop runner (`libgtk-4` required) | Ubuntu GTK host tests |
 | **iOS** | `uikit` | UIApplication delegate and run-loop integration | Cross-compilation; device runtime unverified |
 
+### Win32 typography
+
+Native labels, buttons, checkboxes, and edit controls use the system
+message font family at the IRUI style's logical font size. Bold, italic,
+underline, and strikethrough apply to the entire native control. The host
+refreshes the selected fonts after style changes and per-monitor DPI
+changes. Rich text spans use their projected native label controls.
+
 ## Notes
 
 - **Cross-platform dispatch (`A4`):** `irui::run_native` and application-builder
@@ -59,12 +67,3 @@ Overview of IRUI's native control projection hosts:
   Passwords use the EDIT control's password character; masked snapshot text is
   never installed as the editable value. Native focus changes run a frame and
   synchronize App/accessibility focus. Signal callbacks unregister on app drop.
-
-
-### Win32 typography
-
-Native labels, buttons, checkboxes, and edit controls use the system
-message font family at the IRUI style's logical font size. Bold, italic,
-underline, and strikethrough apply to the entire native control. The host
-refreshes the selected fonts after style changes and per-monitor DPI
-changes. Rich text spans use their projected native label controls.

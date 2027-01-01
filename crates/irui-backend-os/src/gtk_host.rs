@@ -87,6 +87,7 @@ mod ffi {
         pub fn gtk_editable_get_text(e: Widget) -> *const c_char;
         pub fn gtk_scale_new(o: c_int, adj: *mut c_void) -> Widget;
         pub fn gtk_scale_set_draw_value(s: Widget, d: c_int);
+        pub fn gtk_scale_set_digits(s: Widget, digits: c_int);
         pub fn gtk_adjustment_new(
             v: c_double,
             lo: c_double,
@@ -402,9 +403,15 @@ impl GtkHost {
         }
     }
 
-    /// The native widget projected for `id`, if any.
+    /// The native widget projected for `id`, if any. Canvases expose their GtkPicture.
     pub fn widget_of(&self, id: NodeId) -> Option<Widget> {
-        self.map.get(&id).copied()
+        let widget = *self.map.get(&id)?;
+        if self.canvas_ranges.contains_key(&id) {
+            // SAFETY: the overlay owns the picture for the lifetime of this canvas.
+            Some(unsafe { ffi::gtk_overlay_get_child(widget) })
+        } else {
+            Some(widget)
+        }
     }
     /// Take the oldest menu command after a main-loop turn. Only this
     /// host's registered menu item IDs are returned.
@@ -590,6 +597,8 @@ impl GtkHost {
                 let scale = ffi::gtk_scale_new(0, std::ptr::null_mut());
                 // The picture continues to own the appearance and pointer surface.
                 // GTK's real range supplies the keyboard and assistive actions.
+                ffi::gtk_scale_set_draw_value(scale, 0);
+                ffi::gtk_scale_set_digits(scale, -1);
                 ffi::gtk_widget_set_opacity(scale, 0.0);
                 ffi::gtk_widget_set_can_target(scale, 0);
                 ffi::gtk_overlay_add_overlay(overlay, scale);
@@ -719,7 +728,7 @@ impl NativeHost for GtkHost {
     }
 
     fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
-        let Some(widget) = self.widget_of(node.id) else {
+        let Some(&widget) = self.map.get(&node.id) else {
             return;
         };
         let has_range = self.sync_canvas_range(widget, node);
@@ -887,9 +896,7 @@ mod tests {
         .unwrap();
         // SAFETY: this live GtkPicture retains the decoded GdkTexture installed above.
         unsafe {
-            let texture = ffi::gtk_picture_get_paintable(ffi::gtk_overlay_get_child(
-                h.widget_of(99).unwrap(),
-            ));
+            let texture = ffi::gtk_picture_get_paintable(h.widget_of(99).unwrap());
             assert!(!texture.is_null());
             assert_eq!(
                 (
@@ -899,11 +906,11 @@ mod tests {
                 (1, 1)
             );
         }
-        // SAFETY: the host owns the GtkPicture and GTK takes ownership of this
+        // SAFETY: the host owns the canvas wrapper and GTK takes ownership of this
         // controller. Direct callbacks simulate cancellation without an active sequence.
         unsafe {
             let gesture = ffi::gtk_gesture_drag_new();
-            ffi::gtk_widget_add_controller(h.widget_of(99).unwrap(), gesture);
+            ffi::gtk_widget_add_controller(h.map[&99], gesture);
             on_canvas_begin(gesture, 3.0, 4.0, std::ptr::null_mut());
             on_canvas_end(gesture, 10.0, 20.0, std::ptr::null_mut());
         }

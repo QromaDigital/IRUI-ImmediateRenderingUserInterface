@@ -71,3 +71,11 @@ into the declared numeric domain before reaching the frontend. Direct embedders
 can use `Projector::apply_accessible_snapshot` and implement
 `NativeHost::set_control_state` for their own hosts. Custom canvas accessibility
 and per-control typography are separate projection responsibilities.
+
+
+### GTK numeric canvases
+
+A numeric canvas uses a GTK range to expose its label and numeric
+domain to keyboard and assistive technology. The canvas retains
+its picture and pointer gestures. The same widget receives focus and
+updates the Rust value through native range signals.

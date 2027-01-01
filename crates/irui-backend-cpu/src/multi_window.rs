@@ -17,8 +17,10 @@ use winit::window::{Window, WindowId as NativeWindowId};
 
 irui_frontends::define_winit_runner_extras!();
 
+type OpenCompletion = Box<dyn FnOnce(Result<(), String>)>;
+
 enum Command<M> {
-    Open(WindowId, WindowConfig, M),
+    Open(WindowId, WindowConfig, M, Option<OpenCompletion>),
     Close(WindowId),
     Focus(WindowId),
     Resize(WindowId, Size),
@@ -42,6 +44,28 @@ impl<M> Clone for WindowCommands<M> {
 impl<M> WindowCommands<M> {
     /// Queue a real OS window and reserve its stable application identity.
     pub fn open(&self, config: WindowConfig, model: M) -> Result<WindowId, &'static str> {
+        self.queue_open(config, model, None)
+    }
+
+    /// Queue a window and report its creation result on the UI thread, after
+    /// the native window and presenter are ready or their setup has failed.
+    /// Rejected requests return immediately without calling the completion.
+    /// A creation failure leaves any existing windows running.
+    pub fn open_with_result(
+        &self,
+        config: WindowConfig,
+        model: M,
+        complete: impl FnOnce(Result<(), String>) + 'static,
+    ) -> Result<WindowId, &'static str> {
+        self.queue_open(config, model, Some(Box::new(complete)))
+    }
+
+    fn queue_open(
+        &self,
+        config: WindowConfig,
+        model: M,
+        complete: Option<OpenCompletion>,
+    ) -> Result<WindowId, &'static str> {
         if !config.size.w.is_finite()
             || !config.size.h.is_finite()
             || config.size.w <= 0.0
@@ -69,7 +93,9 @@ impl<M> WindowCommands<M> {
             return Err("window or command capacity reached");
         }
         let id = shared.manager.open(config.clone());
-        shared.commands.push_back(Command::Open(id, config, model));
+        shared
+            .commands
+            .push_back(Command::Open(id, config, model, complete));
         Ok(id)
     }
 
@@ -289,6 +315,7 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> Host<P, F> {
             app.resize(app.viewport);
         }
 
+        let presenter = CpuPresenter::new(window.clone())?;
         #[cfg(feature = "automation")]
         let automation = if let Some(directory) = std::env::var_os("IRUI_MULTI_AUTOMATION_DIR") {
             use std::io::Write;
@@ -315,7 +342,6 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> Host<P, F> {
         } else {
             None
         };
-        let presenter = CpuPresenter::new(window.clone())?;
         window.set_visible(true);
         window.request_redraw();
         self.windows.insert(
@@ -331,9 +357,6 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> Host<P, F> {
                 automation,
             },
         );
-        for host in self.windows.values() {
-            host.window.request_redraw();
-        }
         Ok(())
     }
 
@@ -415,14 +438,26 @@ impl<P: Program, F: FnMut(WindowId, &mut App<P>) -> CloseDecision> ApplicationHa
         for _ in 0..64 {
             let command = self.shared.borrow_mut().commands.pop_front();
             match command {
-                Some(Command::Open(id, config, model)) => {
-                    if let Err(error) = self.open(el, id, config, model) {
+                Some(Command::Open(id, config, model, complete)) => {
+                    let result = self.open(el, id, config, model);
+                    if result.is_err() {
                         self.shared
                             .borrow_mut()
                             .manager
                             .request_close(id, CloseDecision::Allow);
-                        self.fail(el, error);
-                        return;
+                    }
+                    let recoverable = complete.is_some() && !self.windows.is_empty();
+                    if let Some(complete) = complete {
+                        complete(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+                    }
+                    if let Err(error) = result {
+                        if !recoverable {
+                            self.fail(el, error);
+                            return;
+                        }
+                    }
+                    for host in self.windows.values() {
+                        host.window.request_redraw();
                     }
                 }
                 Some(Command::Close(id)) => self.close(id),

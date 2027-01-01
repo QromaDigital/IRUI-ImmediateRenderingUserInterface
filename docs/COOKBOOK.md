@@ -2,6 +2,16 @@
 
 Practical patterns for common desktop, embedded, and headless-tested apps.
 
+Use `ui.dock_workspace` with `DockState` for pointer and keyboard pane movement.
+Pick up a pane and drop before/after another tab or into a tab group. Undock calls
+the host callback with an independent pane tree; only successful window creation
+removes the pane from the source. The `docking_windows` example uses
+`dock_workspace_deferred` with `WindowCommands::open_with_result` to wait for
+the native window and presenter. If creation fails, the source keeps the pane
+and shows the error.
+Stable TileId values remain application content keys; share pane data explicitly
+between windows using signals or your existing model store.
+
 `NodeGraphState::ports` maps node IDs to `NodePorts { inputs, outputs }` labels.
 Missing entries retain one input/output for compatibility; explicit empty lists
 create source-only or sink-only nodes. Up to 256 sockets per direction are drawn

@@ -324,7 +324,7 @@ pub(crate) struct ContextMenuState {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Drag {
     key: u64,
-    source: NodeId,
+    pub(super) source: NodeId,
     start: Point,
     grab: Point,
     size: Size,
@@ -670,7 +670,7 @@ impl<M> Ui<'_, M> {
             .is_some_and(|m| r.contains(m) && self.inside_clip(m) && !self.occluded(m))
     }
 
-    fn released(&self) -> bool {
+    pub(super) fn released(&self) -> bool {
         self.ext.prev_mouse_down && !self.input.mouse_down
     }
 
@@ -1774,6 +1774,13 @@ impl<M> Ui<'_, M> {
         dragging
     }
 
+    pub(super) fn pointer_in_drop_region(&self, id: NodeId) -> bool {
+        // The drag ghost is a pass-through layer, so occlusion only counts
+        // layers that can block input.
+        self.prev_rect(id)
+            .is_some_and(|rect| self.hovered_rect(rect))
+    }
+
     /// A place to drop what a [`Ui::drag_source`] carries. Highlights while
     /// a drag hovers over it and returns the payload key on the frame the
     /// button is released over it.
@@ -1782,9 +1789,7 @@ impl<M> Ui<'_, M> {
         let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Container);
         let drag = self.ext.drag.filter(|d| d.active);
-        // Plain containment: the drag ghost floats right under the pointer
-        // and must not hide the target from itself.
-        let over = drag.is_some() && self.pointer_in(id);
+        let over = drag.is_some() && self.pointer_in_drop_region(id);
         let style = if over {
             style.border(t.accent).bg(t.accent.with_alpha(40))
         } else {

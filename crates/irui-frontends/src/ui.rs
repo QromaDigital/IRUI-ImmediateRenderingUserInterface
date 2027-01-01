@@ -4305,23 +4305,41 @@ impl<P: Program> App<P> {
     /// Rasterize custom widgets for projection hosts that cannot execute Rust paint.
     /// Images are opaque RGBA. Oversized scenes are downsampled to the projection budget.
     pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(false)
+        self.custom_images_where(|_| true)
+    }
+
+    /// Rasterize only the custom widgets retained by a projection host.
+    pub fn custom_images_where(
+        &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(false, retain)
     }
 
     /// Rasterized custom widgets and registered image widgets for native/browser hosts.
     /// Image keys remain local to the application's image store.
     pub fn projected_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(true)
+        self.projected_images_where(|_| true)
+    }
+
+    /// Rasterize retained custom and image nodes after the host projects the tree.
+    pub fn projected_images_where(
+        &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(true, retain)
     }
 
     fn projection_images(
         &self,
         include_images: bool,
+        mut retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         let mut sources = Vec::new();
         for node in self.arena_snapshot().into_iter().filter(|node| {
-            (node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id))
-                || (include_images && node.kind == Kind::Image)
+            (node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id)
+                || include_images && node.kind == Kind::Image)
+                && retain(node.id)
         }) {
             let (width, height) = (f64::from(node.rect.w), f64::from(node.rect.h));
             if !width.is_finite() || !height.is_finite() {
@@ -4338,8 +4356,12 @@ impl<P: Program> App<P> {
         }
         let extent = |width: f64, height: f64, scale: f64| {
             (
-                (width * scale).ceil().max(1.0) as u32,
-                (height * scale).ceil().max(1.0) as u32,
+                (width * scale)
+                    .ceil()
+                    .clamp(1.0, f64::from(MAX_PROJECTED_SIDE)) as u32,
+                (height * scale)
+                    .ceil()
+                    .clamp(1.0, f64::from(MAX_PROJECTED_SIDE)) as u32,
             )
         };
         let fits = |resolution: f64| {

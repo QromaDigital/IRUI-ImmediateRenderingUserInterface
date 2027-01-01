@@ -32,6 +32,7 @@ use crate::{
 };
 use irui_core::core::{register_wakeup_guard, Color, FastMap, NodeId, Size, WakeupGuard};
 use irui_core::tree::{Kind, NodeSnapshot};
+use irui_core::{core::Point, render::ImageData};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
 use std::cell::RefCell;
 use std::time::Instant;
@@ -39,7 +40,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
     GetLastError, SetLastError, HWND, LPARAM, LRESULT, RECT, WIN32_ERROR, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{CreateFontIndirectW, DeleteObject, HFONT, HGDIOBJ};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, InvalidateRect, StretchDIBits,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+};
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
     SystemParametersInfoForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -85,6 +89,14 @@ impl Drop for UnattachedMenu {
 
 thread_local! {
     static INPUT: RefCell<FastMap<usize, ControlEvents>> = RefCell::default();
+    static CANVASES: RefCell<FastMap<usize, Canvas>> = RefCell::default();
+}
+
+struct Canvas {
+    id: NodeId,
+    image: ImageData,
+    origin: Point,
+    scale: f32,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -118,19 +130,29 @@ pub(super) enum ControlInput {
     Click(NodeId),
     Edit(NodeId, String),
     Slider(NodeId, f64),
+    Pointer(NodeId, Point, bool, bool),
 }
 
 impl ControlInput {
     pub(super) fn id(&self) -> NodeId {
         match self {
-            Self::Click(id) | Self::Edit(id, _) | Self::Slider(id, _) => *id,
+            Self::Click(id) | Self::Edit(id, _) | Self::Slider(id, _) | Self::Pointer(id, ..) => {
+                *id
+            }
         }
     }
 
     fn queue(self, input: &mut ControlEvents) {
         let queue = &mut input.win32_input;
         // Coalesce consecutive values only. A click in between can observe either value.
-        if !matches!(self, Self::Click(_))
+        if matches!(self, Self::Pointer(_, _, false, true))
+            && queue.back().is_some_and(
+                |event| matches!(event, Self::Pointer(id, _, false, true) if *id == self.id()),
+            )
+        {
+            queue.pop_back();
+        }
+        if !matches!(self, Self::Click(_) | Self::Pointer(..))
             && queue.back().is_some_and(|event| {
                 event.id() == self.id()
                     && core::mem::discriminant(event) == core::mem::discriminant(&self)
@@ -169,6 +191,108 @@ unsafe extern "system" fn def_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_PAINT {
+        let painted = CANVASES.with(|canvases| {
+            let canvases = canvases.borrow();
+            let Some(canvas) = canvases.get(&(hwnd.0 as usize)) else {
+                return false;
+            };
+            let mut paint = PAINTSTRUCT::default();
+            // SAFETY: BeginPaint/EndPaint pair owns this live canvas's paint DC; bitmap storage lives through StretchDIBits.
+            unsafe {
+                let dc = BeginPaint(hwnd, &mut paint);
+                let mut bounds = RECT::default();
+                let _ = GetClientRect(hwnd, &mut bounds);
+                let info = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: canvas.image.width() as i32,
+                        biHeight: -(canvas.image.height() as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let bgra: Vec<u8> = canvas
+                    .image
+                    .rgba()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|pixel| [pixel[2], pixel[1], pixel[0], 255])
+                    .collect();
+                StretchDIBits(
+                    dc,
+                    0,
+                    0,
+                    bounds.right,
+                    bounds.bottom,
+                    0,
+                    0,
+                    canvas.image.width() as i32,
+                    canvas.image.height() as i32,
+                    Some(bgra.as_ptr().cast()),
+                    &info,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+                let _ = EndPaint(hwnd, &paint);
+            }
+            true
+        });
+        if painted {
+            return LRESULT(0);
+        }
+    }
+    if matches!(msg, 0x0200..=0x0202) {
+        let canvas = CANVASES.with(|canvases| {
+            canvases
+                .borrow()
+                .get(&(hwnd.0 as usize))
+                .map(|canvas| (canvas.id, canvas.origin, canvas.scale))
+        });
+        if let Some((id, origin, scale)) = canvas {
+            let down = msg == 0x0201 || (msg == 0x0200 && wparam.0 & 1 != 0);
+            if msg != 0x0200 || down {
+                let x = (lparam.0 as u16 as i16) as f32 / scale;
+                let y = ((lparam.0 >> 16) as u16 as i16) as f32 / scale;
+                // SAFETY: hwnd is a live custom child receiving this window message.
+                let root = unsafe { GetAncestor(hwnd, GA_ROOT) }.0 as usize;
+                INPUT.with(|input| {
+                    if let Some(input) = input.borrow_mut().get_mut(&root) {
+                        ControlInput::Pointer(
+                            id,
+                            Point::new(origin.x + x, origin.y + y),
+                            msg == 0x0201,
+                            down,
+                        )
+                        .queue(input);
+                    }
+                });
+                // SAFETY: the live custom window receives primary pointer capture until release.
+                unsafe {
+                    if msg == 0x0201 {
+                        windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
+                        if let Err(error) =
+                            windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd))
+                        {
+                            if GetFocus() != hwnd {
+                                eprintln!(
+                                    "irui: custom canvas could not receive keyboard focus: {error}"
+                                );
+                            }
+                        }
+                    }
+                    if msg == 0x0202 {
+                        let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+                    }
+                }
+                return LRESULT(0);
+            }
+        }
+    }
     let code = (wparam.0 >> 16) as u16 as u32;
     let route = |root: usize, f: &dyn Fn(&mut ControlEvents)| {
         INPUT.with(|m| m.borrow_mut().get_mut(&root).map(f).is_some())
@@ -605,6 +729,28 @@ impl Win32Host {
 }
 
 impl NativeHost for Win32Host {
+    fn set_custom_image(&mut self, id: NodeId, image: &ImageData) -> Result<(), HostError> {
+        let hwnd = self
+            .hwnd_of(id)
+            .ok_or_else(|| HostError::Runtime("custom HWND is absent".into()))?;
+        let (x, y) = self.origins.get(&id).copied().unwrap_or_default();
+        CANVASES.with(|canvases| {
+            canvases.borrow_mut().insert(
+                hwnd.0 as usize,
+                Canvas {
+                    id,
+                    image: image.clone(),
+                    origin: Point::new(x, y),
+                    scale: self.scale,
+                },
+            );
+        });
+        // SAFETY: host owns this HWND; WM_PAINT reads an owned bounded bitmap.
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+        Ok(())
+    }
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
         if let Some(hwnd) = self.map.get(&node.id).copied() {
@@ -665,6 +811,7 @@ impl NativeHost for Win32Host {
     fn remove(&mut self, id: NodeId) {
         self.origins.remove(&id);
         if let Some(hwnd) = self.map.remove(&id) {
+            CANVASES.with(|canvases| canvases.borrow_mut().remove(&(hwnd.0 as usize)));
             self.with_input_mut(|i| i.remove(hwnd.0 as usize, id));
             // SAFETY: `hwnd` was removed from host map and queues before destruction.
             unsafe {
@@ -676,6 +823,12 @@ impl NativeHost for Win32Host {
 
 impl Drop for Win32Host {
     fn drop(&mut self) {
+        CANVASES.with(|canvases| {
+            let mut canvases = canvases.borrow_mut();
+            for hwnd in self.map.values() {
+                canvases.remove(&(hwnd.0 as usize));
+            }
+        });
         INPUT.with(|m| m.borrow_mut().remove(&(self.root.0 as usize)));
         // SAFETY: host owns `root` and removed its input state above; the
         // font is deleted after the controls using it are destroyed.
@@ -732,15 +885,17 @@ fn waker(root: HWND) -> impl Fn() + Copy + Send + Sync + 'static {
 /// events back into frames.
 ///
 /// Native controls report clicks (buttons, checkboxes), text edits and
-/// slider moves. Custom widgets and drawn-only styling have no native
-/// counterpart and are not shown; use the `window` runner (`irui::run`) for
-/// pixel-exact rendering.
+/// slider moves. Custom widgets use bounded raster canvases with captured
+/// pointer gestures. Use the `window` runner (`irui::run`) for complete scene
+/// styling and custom-widget accessibility.
 pub struct Win32App<P: Program> {
     _wakeup_guard: WakeupGuard,
     /// The running app; its model and stats are public.
     pub app: App<P>,
     projector: Projector<Win32Host>,
     native_focus: Option<NodeId>,
+    pointer_input: FrameInput,
+    error: Option<HostError>,
     /// Loopback endpoint for tests and AI agents (`IRUI_AUTOMATION=1`).
     #[cfg(feature = "automation")]
     automation: Option<irui_frontends::automation::Automation>,
@@ -761,6 +916,8 @@ impl<P: Program> Win32App<P> {
             app: App::new(model, size),
             projector: Projector::new(host, (size.w, size.h)),
             native_focus: None,
+            pointer_input: FrameInput::default(),
+            error: None,
             #[cfg(feature = "automation")]
             automation: match irui_frontends::automation::Automation::from_env(wake) {
                 Some(Ok(a)) => Some(a),
@@ -776,7 +933,7 @@ impl<P: Program> Win32App<P> {
         me.app.set_waker(wake);
         me.sync_size();
         me.app.frame(&FrameInput::default());
-        me.project();
+        me.project()?;
         me.projector.host().with_input_mut(|i| i.resized = false);
         Ok(me)
     }
@@ -803,10 +960,16 @@ impl<P: Program> Win32App<P> {
         self.projector.host()
     }
 
+    /// Retrieve a projection failure after `pump` returns false. Normal window
+    /// close and application exit requests leave this empty.
+    pub fn take_error(&mut self) -> Option<HostError> {
+        self.error.take()
+    }
+
     /// Run until the window is closed.
     pub fn run(mut self) -> Result<(), HostError> {
         while self.pump(true) {}
-        Ok(())
+        self.error.take().map_or(Ok(()), Err)
     }
 
     /// Handle pending window messages and run the frames they call for.
@@ -875,11 +1038,11 @@ impl<P: Program> Win32App<P> {
         // snapshot (for example, two passwords with the same length).
         let mut framed = false;
         if inputs.is_empty() && (resized || focus_changed || woke || due) {
-            self.app.frame(&FrameInput::default());
+            self.app.frame(&self.pointer_input);
             framed = true;
         }
         for event in inputs {
-            let mut input = FrameInput::default();
+            let mut input = self.pointer_input.clone();
             match event {
                 ControlInput::Click(id) => input.access_click = Some(id),
                 ControlInput::Edit(id, text) => {
@@ -887,6 +1050,16 @@ impl<P: Program> Win32App<P> {
                 }
                 ControlInput::Slider(id, value) => {
                     input.access_value = Some((id, AccessValue::Number(value)))
+                }
+                ControlInput::Pointer(_, position, pressed, down) => {
+                    input.mouse = Some(position);
+                    input.click_edge = pressed;
+                    input.mouse_down = down;
+                    self.pointer_input = FrameInput {
+                        mouse: Some(position),
+                        mouse_down: down,
+                        ..Default::default()
+                    };
                 }
             }
             self.app.frame(&input);
@@ -900,7 +1073,11 @@ impl<P: Program> Win32App<P> {
             });
         }
         if framed {
-            self.project();
+            if let Err(error) = self.project() {
+                eprintln!("irui: native graphics projection failed: {error}");
+                self.error = Some(error);
+                return false;
+            }
         }
         !self.app.exit_requested()
     }
@@ -922,7 +1099,7 @@ impl<P: Program> Win32App<P> {
         }
     }
 
-    fn project(&mut self) {
+    fn project(&mut self) -> Result<(), HostError> {
         let snap = self.app.arena_snapshot();
         self.projector.apply_snapshot(&snap);
         // The native value may have changed and then been restored by a later
@@ -961,6 +1138,14 @@ impl<P: Program> Win32App<P> {
                 eprintln!("Win32 could not synchronize text input {}: {error}", n.id);
             }
         }
+        for (id, image) in self
+            .app
+            .custom_images()
+            .map_err(|error| HostError::Runtime(error.into()))?
+        {
+            self.projector.host().set_custom_image(id, &image)?;
+        }
+        Ok(())
     }
 }
 
@@ -987,6 +1172,63 @@ mod tests {
     // Showing another test window can deactivate the window whose focus is
     // being checked. Keep every native window alive under the same lock.
     static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn custom_canvas_paints_real_pixels_and_pointer_drags_reach_the_model() {
+        use irui_core::creative_models::KnobState;
+        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
+        let _window_lock = WINDOW_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        struct Knob;
+        impl Program for Knob {
+            type Model = KnobState;
+            type Msg = ();
+            fn update(_: &mut KnobState, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(model: &mut KnobState, ui: &mut Ui<'_, ()>) {
+                ui.knob("Gain", model, Style::default().size(64.0, 64.0));
+            }
+        }
+        let mut native = Win32App::<Knob>::new(
+            KnobState::new(0.0, 1.0, 0.5),
+            "custom graphics",
+            Size::new(180.0, 180.0),
+        )
+        .unwrap();
+        let (id, image) = native.app.custom_images().unwrap().remove(0);
+        let hwnd = native.host().hwnd_of(id).unwrap();
+        // SAFETY: HWND is owned by the live native app; paint and DC use stay on this test's UI thread.
+        unsafe {
+            send(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::WM_PAINT,
+                0,
+                0,
+            );
+            let dc = GetDC(Some(hwnd));
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds).unwrap();
+            let pixel = GetPixel(dc, bounds.right / 2, bounds.bottom / 2).0;
+            let _ = ReleaseDC(Some(hwnd), dc);
+            let expected = &image.rgba()[(32 * 64 + 32) * 4..][..3];
+            assert_eq!(
+                pixel,
+                u32::from(expected[0])
+                    | (u32::from(expected[1]) << 8)
+                    | (u32::from(expected[2]) << 16)
+            );
+            send(hwnd, 0x0201, 1, (4 << 16) | 32);
+            for x in 33..61 {
+                send(hwnd, 0x0200, 1, (32 << 16) | x);
+            }
+            send(hwnd, 0x0202, 0, (32 << 16) | 60);
+        }
+        assert!(native.pump(false));
+        assert_ne!(native.app.model.value, 0.5);
+        assert!(native.error.is_none());
+    }
 
     #[test]
     fn native_checkbox_edit_and_slider_bridge() {

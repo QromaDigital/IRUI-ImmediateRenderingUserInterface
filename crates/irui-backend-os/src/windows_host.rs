@@ -31,10 +31,11 @@ use crate::{
     relative_rect, validate_menu, ControlEvents, HostError, NativeHost, Projector, MAX_PENDING,
 };
 use irui_core::core::{register_wakeup_guard, Color, FastMap, NodeId, Size, WakeupGuard};
-use irui_core::tree::{Kind, NodeSnapshot};
+use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
 use irui_core::{core::Point, render::ImageData};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
 use std::cell::RefCell;
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -96,6 +97,68 @@ impl Drop for UnattachedMenu {
 thread_local! {
     static INPUT: RefCell<FastMap<usize, ControlEvents>> = RefCell::default();
     static CANVASES: RefCell<FastMap<usize, Canvas>> = RefCell::default();
+    static CANVAS_ACCESS: RefCell<FastMap<usize, CanvasAccess>> = RefCell::default();
+}
+
+struct CanvasAccess {
+    adapter: accesskit_windows::Adapter,
+    node: AccessNode,
+    scale: f32,
+}
+
+struct InitialCanvasTree(Option<accesskit::TreeUpdate>);
+impl accesskit::ActivationHandler for InitialCanvasTree {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        self.0.take()
+    }
+}
+
+struct CanvasActionSender {
+    sender: SyncSender<accesskit::ActionRequest>,
+    root: usize,
+}
+
+impl accesskit::ActionHandler for CanvasActionSender {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        if self.sender.try_send(request).is_ok() {
+            waker(HWND(self.root as *mut _))();
+        }
+    }
+}
+
+fn canvas_tree(node: &AccessNode, scale: f32, initial: bool) -> accesskit::TreeUpdate {
+    use accesskit::{Action, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+    let id = NodeId(node.id);
+    let mut slider = Node::new(Role::Slider);
+    slider.set_label(node.label.clone());
+    slider.set_bounds(accesskit::Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: f64::from(node.rect.w * scale),
+        y1: f64::from(node.rect.h * scale),
+    });
+    if let (Some(value), Some((minimum, maximum, step))) = (node.value, node.value_range) {
+        slider.set_numeric_value(value);
+        slider.set_min_numeric_value(minimum);
+        slider.set_max_numeric_value(maximum);
+        slider.set_numeric_value_step(step);
+        if !node.disabled && minimum < maximum {
+            slider.add_action(Action::SetValue);
+            slider.add_action(Action::Increment);
+            slider.add_action(Action::Decrement);
+        }
+    }
+    if node.disabled {
+        slider.set_disabled();
+    } else if node.focusable {
+        slider.add_action(Action::Focus);
+    }
+    TreeUpdate {
+        nodes: vec![(id, slider)],
+        tree: initial.then(|| TreeInfo::new(id)),
+        tree_id: TreeId::ROOT,
+        focus: id,
+    }
 }
 
 struct Canvas {
@@ -205,6 +268,34 @@ unsafe extern "system" fn def_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_GETOBJECT, WM_KILLFOCUS, WM_SETFOCUS};
+    if msg == WM_GETOBJECT {
+        let result = CANVAS_ACCESS.with(|states| {
+            let mut states = states.borrow_mut();
+            let state = states.get_mut(&(hwnd.0 as usize))?;
+            state.adapter.handle_wm_getobject(
+                windows_accesskit::Win32::Foundation::WPARAM(wparam.0),
+                windows_accesskit::Win32::Foundation::LPARAM(lparam.0),
+                &mut InitialCanvasTree(Some(canvas_tree(&state.node, state.scale, true))),
+            )
+        });
+        if let Some(result) = result {
+            let result: windows_accesskit::Win32::Foundation::LRESULT = result.into();
+            return LRESULT(result.0);
+        }
+    }
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) {
+        let events = CANVAS_ACCESS.with(|states| {
+            states
+                .borrow_mut()
+                .get_mut(&(hwnd.0 as usize))?
+                .adapter
+                .update_window_focus_state(msg == WM_SETFOCUS)
+        });
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_PAINT {
         let painted = CANVASES.with(|canvases| {
             let canvases = canvases.borrow();
@@ -438,6 +529,9 @@ impl Drop for OwnedFont {
 
 /// Live Win32 widget tree owned by one top-level window.
 pub struct Win32Host {
+    custom_nodes: FastMap<NodeId, ()>,
+    canvas_action_sender: SyncSender<accesskit::ActionRequest>,
+    canvas_actions: Receiver<accesskit::ActionRequest>,
     root: HWND,
     map: FastMap<NodeId, HWND>,
     origins: FastMap<NodeId, (f32, f32)>,
@@ -479,7 +573,11 @@ impl Win32Host {
             m.borrow_mut()
                 .insert(root.0 as usize, ControlEvents::default())
         });
+        let (canvas_action_sender, canvas_actions) = mpsc::sync_channel(MAX_PENDING);
         Ok(Self {
+            custom_nodes: FastMap::default(),
+            canvas_action_sender,
+            canvas_actions,
             root,
             map: FastMap::default(),
             origins: FastMap::default(),
@@ -868,6 +966,52 @@ impl NativeHost for Win32Host {
         let Some(hwnd) = self.hwnd_of(node.id) else {
             return;
         };
+        if self.custom_nodes.contains_key(&node.id) {
+            let key = hwnd.0 as usize;
+            if node.role == AccessRole::Slider && node.value_range.is_some() {
+                let scale = self.scale;
+                let exists = CANVAS_ACCESS.with(|states| states.borrow().contains_key(&key));
+                if !exists {
+                    let adapter = accesskit_windows::Adapter::new(
+                        windows_accesskit::Win32::Foundation::HWND(hwnd.0),
+                        // SAFETY: called on the owner thread of this live HWND.
+                        unsafe { GetFocus() == hwnd },
+                        CanvasActionSender {
+                            sender: self.canvas_action_sender.clone(),
+                            root: self.root.0 as usize,
+                        },
+                    );
+                    CANVAS_ACCESS.with(|states| {
+                        states.borrow_mut().insert(
+                            key,
+                            CanvasAccess {
+                                adapter,
+                                node: node.clone(),
+                                scale,
+                            },
+                        );
+                    });
+                } else {
+                    let events = CANVAS_ACCESS.with(|states| {
+                        let mut states = states.borrow_mut();
+                        let state = states.get_mut(&key)?;
+                        if state.node == *node && state.scale == scale {
+                            return None;
+                        }
+                        state.node = node.clone();
+                        state.scale = scale;
+                        state
+                            .adapter
+                            .update_if_active(|| canvas_tree(node, scale, false))
+                    });
+                    if let Some(events) = events {
+                        events.raise();
+                    }
+                }
+            } else {
+                CANVAS_ACCESS.with(|states| states.borrow_mut().remove(&key));
+            }
+        }
         // SAFETY: the host owns the live HWND; styles and control messages carry integers.
         unsafe {
             let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd, !node.disabled);
@@ -984,6 +1128,9 @@ impl NativeHost for Win32Host {
                     unsafe { send(h, TBM_SETRANGE, 1, (100 << 16) as isize) };
                 }
                 self.apply_value(h, node);
+                if node.kind == Kind::Custom {
+                    self.custom_nodes.insert(node.id, ());
+                }
             }
             Err(e) => eprintln!("irui-backend-os: create {:?} failed: {e}", node.kind),
         }
@@ -991,8 +1138,10 @@ impl NativeHost for Win32Host {
 
     fn remove(&mut self, id: NodeId) {
         self.origins.remove(&id);
+        self.custom_nodes.remove(&id);
         if let Some(hwnd) = self.map.remove(&id) {
             CANVASES.with(|canvases| canvases.borrow_mut().remove(&(hwnd.0 as usize)));
+            CANVAS_ACCESS.with(|states| states.borrow_mut().remove(&(hwnd.0 as usize)));
             self.with_input_mut(|i| i.remove(hwnd.0 as usize, id));
             // SAFETY: `hwnd` was removed from host map and queues before destruction.
             unsafe {
@@ -1009,6 +1158,12 @@ impl Drop for Win32Host {
             let mut canvases = canvases.borrow_mut();
             for hwnd in self.map.values() {
                 canvases.remove(&(hwnd.0 as usize));
+            }
+        });
+        CANVAS_ACCESS.with(|states| {
+            let mut states = states.borrow_mut();
+            for hwnd in self.map.values() {
+                states.remove(&(hwnd.0 as usize));
             }
         });
         INPUT.with(|m| m.borrow_mut().remove(&(self.root.0 as usize)));
@@ -1179,6 +1334,48 @@ impl<P: Program> Win32App<P> {
             if msg.message == WM_QUIT {
                 return false;
             }
+            if msg.message == WM_KEYDOWN {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_UP,
+                };
+                let request = CANVAS_ACCESS.with(|states| {
+                    use accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+                    let states = states.borrow();
+                    let node = &states.get(&(msg.hwnd.0 as usize))?.node;
+                    let (minimum, maximum, _) = node.value_range?;
+                    if node.disabled || minimum >= maximum {
+                        return None;
+                    }
+                    let (action, data) = match msg.wParam.0 as u16 {
+                        key if key == VK_LEFT.0 || key == VK_DOWN.0 => (Action::Decrement, None),
+                        key if key == VK_UP.0 || key == VK_RIGHT.0 => (Action::Increment, None),
+                        key if key == VK_HOME.0 => {
+                            (Action::SetValue, Some(ActionData::NumericValue(minimum)))
+                        }
+                        key if key == VK_END.0 => {
+                            (Action::SetValue, Some(ActionData::NumericValue(maximum)))
+                        }
+                        _ => return None,
+                    };
+                    Some(ActionRequest {
+                        action,
+                        target_tree: TreeId::ROOT,
+                        target_node: NodeId(node.id),
+                        data,
+                    })
+                });
+                if let Some(request) = request {
+                    if self
+                        .projector
+                        .host()
+                        .canvas_action_sender
+                        .try_send(request)
+                        .is_ok()
+                    {
+                        continue;
+                    }
+                }
+            }
             if !self.projector.host().handle_tab(&msg) {
                 // SAFETY: `msg` was filled in by PeekMessageW.
                 unsafe {
@@ -1203,6 +1400,24 @@ impl<P: Program> Win32App<P> {
         let inputs = host
             .with_input(|input| Some(core::mem::take(&mut input.win32_input)))
             .unwrap_or_default();
+        let canvas_actions: Vec<_> = host.canvas_actions.try_iter().take(MAX_PENDING).collect();
+        for request in canvas_actions
+            .iter()
+            .filter(|request| request.action == accesskit::Action::Focus)
+        {
+            let id = request.target_node.0;
+            if let Some(hwnd) = host
+                .hwnd_of(id)
+                .filter(|_| host.custom_nodes.contains_key(&id))
+            {
+                // SAFETY: hwnd was found in this live host's canvas map on the UI thread.
+                let result =
+                    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd)) };
+                if let Err(error) = result {
+                    eprintln!("irui-backend-os: focusing accessible canvas failed: {error}");
+                }
+            }
+        }
         let focus = host.focused_node();
         let focus_changed = core::mem::replace(&mut self.native_focus, focus) != focus;
         if focus_changed {
@@ -1252,6 +1467,16 @@ impl<P: Program> Win32App<P> {
             }
             self.app.frame(&input);
             framed = true;
+        }
+        for request in canvas_actions {
+            if let Some(value) = irui_frontends::extend::accesskit_widget_action(&self.app, request)
+            {
+                self.app.frame(&FrameInput {
+                    access_value: Some(value),
+                    ..self.pointer_input.clone()
+                });
+                framed = true;
+            }
         }
         #[cfg(feature = "automation")]
         if let Some(automation) = &self.automation {
@@ -1426,6 +1651,64 @@ mod tests {
         native.pump(false);
         assert!(!native.pointer_input.mouse_down);
         assert!(native.error.is_none());
+
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationRangeValuePattern, UIA_RangeValuePatternId,
+        };
+        let child = hwnd.0 as usize;
+        let reader = std::thread::spawn(move || {
+            // SAFETY: the reader uses its own COM apartment. The UI thread pumps until it
+            // completes, keeping the native child and its UI Automation provider alive.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+                {
+                    let automation: IUIAutomation =
+                        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+                    let element = automation.ElementFromHandle(HWND(child as *mut _)).unwrap();
+                    assert_eq!(
+                        String::from_utf16_lossy(&element.CurrentName().unwrap()),
+                        "Gain"
+                    );
+                    let range: IUIAutomationRangeValuePattern = element
+                        .GetCurrentPatternAs(UIA_RangeValuePatternId)
+                        .unwrap();
+                    assert_eq!(range.CurrentMinimum().unwrap(), 0.0);
+                    assert_eq!(range.CurrentMaximum().unwrap(), 1.0);
+                    range.SetValue(0.25).unwrap();
+                }
+                CoUninitialize();
+            }
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !reader.is_finished() {
+            assert!(Instant::now() < deadline, "UI Automation query stalled");
+            native.pump(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        reader.join().unwrap();
+        native.pump(false);
+        assert_eq!(native.app.model.value, 0.25);
+        // SAFETY: the test posts keyboard input to its live canvas and pumps on the UI thread.
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+            PostMessageW(
+                Some(hwnd),
+                WM_KEYDOWN,
+                WPARAM(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT
+                        .0
+                        .into(),
+                ),
+                LPARAM(0),
+            )
+            .unwrap();
+        }
+        native.pump(false);
+        assert!((native.app.model.value - 0.26).abs() < 0.000_01);
     }
 
     #[test]

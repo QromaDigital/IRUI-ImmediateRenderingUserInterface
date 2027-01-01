@@ -1693,6 +1693,8 @@ dependencies = [
 name = "irui-backend-os"
 version = "0.2.3"
 dependencies = [
+ "accesskit",
+ "accesskit_windows",
  "irui-core",
  "irui-frontends",
  "objc2 0.6.5",
@@ -1701,6 +1703,7 @@ dependencies = [
  "objc2-ui-kit 0.3.2",
  "png",
  "windows 0.101.0",
+ "windows 0.62.2",
 ]
 
 [[package]]

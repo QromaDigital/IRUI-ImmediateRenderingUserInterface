@@ -57,10 +57,10 @@ font. `Win32App` handles those calls automatically.
   as needed with a maximum raster side of 1,024 pixels. Logical geometry
   and pointer coordinates stay unchanged. These images add CPU raster work and do not make normal
   native-control styling pixel-exact. Custom graphics do not synthesize an OS
-  control's accessibility implementation; retain the widget's companion keyboard
-  controls and use the regular AccessKit-enabled GPU/CPU runner when custom
-  semantic actions are required. Paint-flash/inspector overlays still belong
-  to the regular window runner.
+  control's accessibility implementation by default. Win32 numeric canvases
+  expose their name, range, and value via UI Automation and support arrow keys,
+  Home, and End when focused. Other custom graphics use companion controls
+  where available. Paint-flash/inspector overlays belong to the regular runner.
 - **Custom graphics validation:** the Win32 regression reads a real canvas DC at
   the window's actual DPI and drives native mouse messages into a knob model.
   AppKit/UIKit runtime suites assert decoded image installation when executed on

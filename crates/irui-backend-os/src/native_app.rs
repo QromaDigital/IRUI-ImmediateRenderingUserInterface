@@ -13,15 +13,8 @@ pub(crate) fn numeric_value<P: Program>(app: &App<P>, id: NodeId, normalized: f6
         .iter()
         .find(|node| node.id == id)
         .and_then(|node| node.value_range)
-        .map_or(normalized, |(min, max, _)| {
-            let t = normalized.clamp(0.0, 1.0);
-            if t == 0.0 {
-                min
-            } else if t == 1.0 {
-                max
-            } else {
-                (min * (1.0 - t) + max * t).clamp(min, max)
-            }
+        .map_or(normalized, |range| {
+            crate::NumericRange::from(range).interpolate(normalized)
         })
 }
 
@@ -230,17 +223,19 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
 
     fn project(&mut self) -> Result<(), HostError> {
         let snapshot = self.app.arena_snapshot();
+        self.projector
+            .apply_accessible_snapshot(&snapshot, &self.app.accessibility_tree());
         if let Some(id) = self.pointer_owner.filter(|id| {
-            !snapshot
-                .iter()
-                .any(|node| node.id == *id && node.kind == Kind::Custom)
+            !self
+                .projector
+                .state()
+                .get(id)
+                .is_some_and(|node| node.kind == Kind::Custom)
         }) {
             self.pointer_owner = None;
             self.pointer_input = FrameInput::default();
             self.app.cancel_pointer_capture(id);
         }
-        self.projector
-            .apply_accessible_snapshot(&snapshot, &self.app.accessibility_tree());
         for node in &snapshot {
             if let Some((value, masked)) = self.app.native_text_binding(node.id) {
                 let host = self.projector.host();
@@ -251,7 +246,12 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         }
         for (id, image) in self
             .app
-            .custom_images()
+            .custom_images_where(|id| {
+                self.projector
+                    .state()
+                    .get(&id)
+                    .is_some_and(|node| node.kind == Kind::Custom)
+            })
             .map_err(|error| HostError::Runtime(error.into()))?
         {
             self.projector.host().set_custom_image(id, &image)?;

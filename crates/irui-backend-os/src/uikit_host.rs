@@ -229,6 +229,35 @@ impl UIKitHost {
 }
 
 impl NativeHost for UIKitHost {
+    fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
+        let Some(view) = self.map.get(&node.id) else {
+            return;
+        };
+        // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
+        unsafe {
+            let supports: bool =
+                objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
+            if supports {
+                let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+            }
+        }
+        view.setUserInteractionEnabled(!node.disabled);
+        // SAFETY: UIView implements UIAccessibility; NSString lives through each setter call.
+        unsafe {
+            let _: () = objc2::msg_send![view, setAccessibilityLabel: &*ns(&node.label)];
+            if node.checked.is_some() {
+                let value = if node.checked_mixed {
+                    "Mixed"
+                } else if node.checked == Some(true) {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let _: () = objc2::msg_send![view, setAccessibilityValue: &*ns(value)];
+            }
+        }
+    }
+
     fn set_custom_image(
         &mut self,
         id: NodeId,

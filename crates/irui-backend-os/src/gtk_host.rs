@@ -95,6 +95,9 @@ mod ffi {
         pub fn gtk_progress_bar_new() -> Widget;
         pub fn gtk_progress_bar_set_fraction(b: Widget, f: c_double);
         pub fn gtk_progress_bar_set_show_text(b: Widget, s: c_int);
+        pub fn gtk_widget_set_sensitive(widget: Widget, sensitive: c_int);
+        pub fn gtk_widget_set_focusable(widget: Widget, focusable: c_int);
+        pub fn gtk_check_button_set_inconsistent(widget: Widget, inconsistent: c_int);
         pub fn gtk_widget_set_size_request(w: Widget, wd: c_int, ht: c_int);
         pub fn gtk_widget_set_vexpand(w: Widget, e: c_int);
         pub fn gtk_widget_get_visible(w: Widget) -> c_int;
@@ -579,6 +582,25 @@ impl GtkHost {
 }
 
 impl NativeHost for GtkHost {
+    fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
+        let Some(widget) = self.widget_of(node.id) else {
+            return;
+        };
+        // SAFETY: the projector has installed this live widget with the matching semantic kind.
+        unsafe {
+            ffi::gtk_widget_set_sensitive(widget, (!node.disabled) as c_int);
+            ffi::gtk_widget_set_focusable(widget, (node.focusable && !node.disabled) as c_int);
+            if matches!(
+                node.role,
+                irui_core::tree::AccessRole::CheckBox
+                    | irui_core::tree::AccessRole::Switch
+                    | irui_core::tree::AccessRole::RadioButton
+            ) {
+                ffi::gtk_check_button_set_inconsistent(widget, node.checked_mixed as c_int);
+            }
+        }
+    }
+
     fn set_custom_image(
         &mut self,
         id: NodeId,

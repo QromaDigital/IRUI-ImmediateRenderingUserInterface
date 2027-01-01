@@ -341,6 +341,34 @@ impl AppKitHost {
 }
 
 impl NativeHost for AppKitHost {
+    fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
+        let Some(view) = self.map.get(&node.id) else {
+            return;
+        };
+        // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
+        unsafe {
+            let supports: bool =
+                objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
+            if supports {
+                let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+            }
+        }
+        if matches!(
+            node.role,
+            irui_core::tree::AccessRole::CheckBox
+                | irui_core::tree::AccessRole::Switch
+                | irui_core::tree::AccessRole::RadioButton
+        ) {
+            let button = as_ctrl::<NSButton>(view);
+            button.setAllowsMixedState(true);
+            button.setState(if node.checked_mixed {
+                -1
+            } else {
+                isize::from(node.checked.unwrap_or(false))
+            });
+        }
+    }
+
     fn set_custom_image(
         &mut self,
         id: NodeId,

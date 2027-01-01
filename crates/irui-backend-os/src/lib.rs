@@ -23,7 +23,7 @@ pub mod native_app;
 mod apple_loop;
 
 use irui_core::core::{FastMap, NodeId, Rect};
-use irui_core::tree::{Kind, NodeSnapshot};
+use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
 use std::collections::{BTreeMap, VecDeque};
 
 #[allow(dead_code)]
@@ -33,6 +33,9 @@ pub(crate) const MAX_PENDING: usize = 64;
 pub trait NativeHost {
     /// Creates or updates the native control for `node`.
     fn upsert(&mut self, node: &NodeSnapshot);
+    /// Apply enabled, focus and mixed-state semantics after visual projection.
+    /// Embedding hosts should override this alongside their native control mapping.
+    fn set_control_state(&mut self, _node: &AccessNode) {}
     /// Destroys the native control for `id`.
     fn remove(&mut self, id: NodeId);
     /// Present the custom widget's bounded, opaque local RGBA image.
@@ -68,6 +71,59 @@ impl<H: NativeHost> Projector<H> {
     /// The snapshot last applied to the host, by node.
     pub fn state(&self) -> &BTreeMap<NodeId, NodeSnapshot> {
         &self.state
+    }
+
+    /// Project semantic controls even when their visual implementation uses containers.
+    /// Children represented by the native control are omitted to avoid duplicate labels.
+    pub fn apply_accessible_snapshot(&mut self, snapshot: &[NodeSnapshot], access: &[AccessNode]) {
+        let mut projected = snapshot.to_vec();
+        let mut leaves = std::collections::BTreeSet::new();
+        for node in &mut projected {
+            let Some(control) = access.iter().find(|control| control.id == node.id) else {
+                continue;
+            };
+            let kind = match control.role {
+                AccessRole::CheckBox | AccessRole::Switch | AccessRole::RadioButton => {
+                    Some(Kind::Checkbox)
+                }
+                AccessRole::Slider if node.kind != Kind::Custom => Some(Kind::Slider),
+                role if role.is_clickable() && node.kind == Kind::Container => Some(Kind::Button),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                if kind != node.kind {
+                    leaves.insert(node.id);
+                }
+                node.kind = kind;
+                node.text.clone_from(&control.label);
+                node.checked = control.checked.unwrap_or(false);
+                if let (Some(value), Some((min, max, _))) = (control.value, control.value_range) {
+                    node.value = if max > min {
+                        ((value - min) / (max - min)).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+        let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
+        projected.retain(|node| {
+            let mut parent = node.parent;
+            for _ in 0..snapshot.len() {
+                let Some(id) = parent else { return true };
+                if leaves.contains(&id) {
+                    return false;
+                }
+                parent = parents.get(&id).copied().flatten();
+            }
+            false
+        });
+        self.apply_snapshot(&projected);
+        for control in access {
+            if self.state.contains_key(&control.id) {
+                self.host.set_control_state(control);
+            }
+        }
     }
 
     /// Project a new arena snapshot onto the host. Native controls repaint

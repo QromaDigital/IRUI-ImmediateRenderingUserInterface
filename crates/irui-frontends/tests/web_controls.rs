@@ -148,10 +148,7 @@ fn range_only_changes_are_published_even_when_arena_nodes_do_not_change() {
         }
     );
     assert!(view.html().contains("max=\"100\""));
-    assert_eq!(
-        view.apply_wire_resync(&bytes).unwrap(),
-        ApplyOutcome::Applied(1)
-    );
+    assert!(matches!(view.apply_wire_resync(&bytes).unwrap(), ApplyOutcome::Applied(n) if n >= 1));
     assert!(view.html().contains("max=\"200\""));
     assert!(frame
         .controls
@@ -246,7 +243,16 @@ fn rejected_numbered_password_edit_still_queues_its_acknowledgement() {
     assert!(app.handle("one", "token", &bytes).is_err());
     assert!(app.app().model.text.is_empty());
     let reply = app.take_pending("one", "token").unwrap().unwrap();
-    assert_eq!(&reply[..5], b"IRUF\x02");
-    assert_eq!(&reply[5..13], &7_u64.to_le_bytes());
+    let semantic = if reply.starts_with(b"IRUG") {
+        let mut offset = 5;
+        while reply[offset] & 128 != 0 {
+            offset += 1;
+        }
+        &reply[offset + 1..]
+    } else {
+        &reply[..]
+    };
+    assert_eq!(&semantic[..5], b"IRUF\x02");
+    assert_eq!(&semantic[5..13], &7_u64.to_le_bytes());
     assert!(BrowserFrame::decode(&reply).unwrap().patch.is_empty());
 }

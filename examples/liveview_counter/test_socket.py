@@ -16,6 +16,70 @@ from playwright.sync_api import sync_playwright, expect
 
 
 class SocketBrowserTest(unittest.TestCase):
+    def test_composite_activation_and_style(self):
+        client = Path(__file__).resolve().parents[2] / "crates" / "irui-backend-web" / "js"
+        with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+            page = browser.new_page()
+            page.route("http://liveview.test/", lambda route: route.fulfill(
+                content_type="text/html", body='<main id="fixture" style="position:relative"></main>',
+            ))
+            def serve_module(route):
+                module = urlsplit(route.request.url).path.rsplit("/", 1)[-1]
+                route.fulfill(path=client / module, content_type="text/javascript")
+
+            for module in ("irui_wire.js", "irui_liveview.js"):
+                page.route(f"http://liveview.test/{module}", serve_module)
+            page.goto("http://liveview.test/")
+            page.evaluate("""async () => {
+                const { sceneHtml } = await import('/irui_wire.js');
+                const { IruiLiveViewClient } = await import('/irui_liveview.js');
+                const style = { textFlags: 0, fontSize: 14, foreground: [0, 0, 0, 255],
+                    radius: 0, padding: [0, 0, 0, 0] };
+                const painted = { ...style, textFlags: 64, fontSize: 24, radius: 8,
+                    foreground: [255, 255, 255, 255], background: [0, 0, 255, 255],
+                    border: [0, 128, 0, 255], padding: [2, 3, 4, 5] };
+                const node = (id, parent, sibling, kind, text, rect, control = null,
+                              nodeStyle = style) =>
+                    ({ id, parent, sibling, kind, text, rect, control, style: nodeStyle });
+                const action = label => ({ role: "button", flags: 2, label });
+                const nodes = [
+                    node("1", null, 0, 0, "", [0, 0, 320, 44], action("Multi-part")),
+                    node("2", "1", 0, 1, "★", [0, 0, 30, 44]),
+                    node("3", "1", 1, 1, "Separate title", [30, 0, 130, 44]),
+                    node("4", "1", 2, 3, "Editor", [160, 0, 160, 44]),
+                    node("5", null, 1, 0, "", [0, 60, 320, 44], action("Container"), painted),
+                    node("6", "5", 0, 0, "", [0, 60, 320, 44]),
+                    node("7", "6", 0, 1, "Row title", [0, 60, 160, 44]),
+                    node("8", "6", 1, 2, "Nested action", [160, 60, 160, 44]),
+                    node("9", null, 2, 0, "", [0, 120, 320, 44],
+                        { ...action("Disabled"), flags: 3 }),
+                    node("10", "9", 0, 1, "Disabled icon", [0, 120, 100, 44]),
+                    node("11", "9", 1, 1, "Disabled title", [100, 120, 110, 44]),
+                    node("12", "9", 2, 3, "Other editor", [210, 120, 110, 44]),
+                ];
+                const view = new IruiLiveViewClient(document.querySelector("#fixture"), null);
+                window.activations = [];
+                view.awaitingSnapshot = false;
+                view.ws = { readyState: WebSocket.OPEN, send: bytes => {
+                    window.activations.push(new DataView(bytes.buffer).getBigUint64(7, true).toString());
+                }};
+                view.applyHtml(sceneHtml(new Map(nodes.map(node => [node.id, node]))));
+            }""")
+            page.get_by_text("Separate title", exact=True).click()
+            page.get_by_role("textbox", name="Editor", exact=True).click()
+            page.get_by_text("Row title", exact=True).click()
+            page.get_by_role("button", name="Nested action", exact=True).click()
+            page.get_by_text("Disabled title", exact=True).click()
+            self.assertEqual(page.evaluate("window.activations"), ["1", "5", "8"])
+
+            container = page.get_by_role("button", name="Container", exact=True)
+            for prop, value in {
+                "font-size": "24px", "font-weight": "700", "color": "rgb(255, 255, 255)",
+                "background-color": "rgb(0, 0, 255)", "border-top-color": "rgb(0, 128, 0)",
+                "border-top-width": "1px", "padding": "2px 3px 4px 5px", "border-radius": "8px",
+            }.items():
+                expect(container).to_have_css(prop, value)
+
     def test_shared_input_ime_reconnect_and_styles(self):
         with tempfile.TemporaryFile(mode="w+") as errors, subprocess.Popen(
             [sys.executable, "-u", "serve_socket.py"],

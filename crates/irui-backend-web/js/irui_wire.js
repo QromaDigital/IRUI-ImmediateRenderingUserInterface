@@ -197,18 +197,19 @@ export function sceneHtml(nodes) {
   const render = (node, origin) => {
     const [x, y, width, height] = node.rect;
     const s = node.style, t = s.textFlags;
-    const css = [`position:absolute`, `box-sizing:border-box`, `left:${x - origin[0]}px`, `top:${y - origin[1]}px`, `width:${width}px`, `height:${height}px`,
-      `font-size:${s.fontSize}px`, `color:${color(s.foreground)}`, `border-radius:${Math.max(0, s.radius)}px`,
+    const presentation = [`font-size:${s.fontSize}px`, `color:${color(s.foreground)}`, `border-radius:${Math.max(0, s.radius)}px`,
       `padding:${s.padding.map(value => `${Math.max(0, value)}px`).join(" ")}`, `line-height:${s.lineHeight ? s.lineHeight / 100 : 1.25}`,
       `text-align:${["start", "center", "end"][t & 3]}`, `white-space:${t & 32 || ((t & 16) && s.maxLines <= 1) ? "pre" : "pre-wrap"}`];
-    if (s.background) css.push(`background:${color(s.background)}`);
-    if (s.border) css.push(`border:1px solid ${color(s.border)}`);
-    if (t & 64) css.push("font-weight:700");
-    if (t & 128) css.push("font-style:italic");
-    if (t & 12) css.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
-    if (t & 16) css.push("text-overflow:ellipsis", "overflow:hidden");
-    if (s.maxLines > 1) css.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
-    if (s.clip) css.push("overflow:clip");
+    if (s.background) presentation.push(`background:${color(s.background)}`);
+    if (s.border) presentation.push(`border:1px solid ${color(s.border)}`);
+    if (t & 64) presentation.push("font-weight:700");
+    if (t & 128) presentation.push("font-style:italic");
+    if (t & 12) presentation.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
+    if (t & 16) presentation.push("text-overflow:ellipsis", "overflow:hidden");
+    if (s.maxLines > 1) presentation.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
+    if (s.clip) presentation.push("overflow:clip");
+    const css = [`position:absolute`, `box-sizing:border-box`, `left:${x - origin[0]}px`, `top:${y - origin[1]}px`,
+      `width:${width}px`, `height:${height}px`, ...presentation];
     const control = node.control;
     const numeric = control?.role === "slider";
     const checkable = checkRoles.has(control?.role);
@@ -263,11 +264,11 @@ export function sceneHtml(nodes) {
       const header = first && !interactive(first) && !hasInteractiveChildren.has(first.id) ? first : null;
       const [hx, hy, hw, hh] = header?.rect ?? [x, y, width, Math.min(height, 44)];
       const buttonStyle = ["position:absolute", "box-sizing:border-box",
-        `left:${hx - x}px`, `top:${hy - y}px`, `width:${hw}px`, `height:${hh}px`,
+        `left:${hx - x}px`, `top:${hy - y}px`, `width:${hw}px`, `height:${hh}px`, ...presentation,
         ...(header ? ["background:transparent", "border:0"] : [])
       ].join(";");
       const button = `<button${attrs.replace(`style="${css.join(";")}"`, `style="${buttonStyle}"`)}>${header ? "" : escapeHtml(control?.label ?? node.text)}</button>`;
-      return `<div style="${css.join(";")}">${header ? render(header, [x, y]) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y])).join("")}</div>`;
+      return `<div data-irui-composite style="${css.join(";")}">${header ? render(header, [x, y]) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y])).join("")}</div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

@@ -66,7 +66,14 @@ export class IruiLiveViewClient {
     };
     for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) this.root.addEventListener(event, pointer);
     this.root.addEventListener("click", event => {
-      const control = event.target.closest?.("button[data-irui-id]");
+      // Passive content in a composite shares its activation target. Stop at a
+      // nested control so its click never falls through to the outer activator.
+      const target = event.target.closest?.(
+        "button,input,textarea,select,a[href],[tabindex],[contenteditable],[data-irui-canvas-id],[data-irui-composite]",
+      );
+      const control = target?.hasAttribute("data-irui-composite")
+        ? target.querySelector(":scope > button[data-irui-id]")
+        : target?.matches("button[data-irui-id]") ? target : null;
       if (control && this.root.contains(control) && !control.disabled) {
         this.send({ tag: 0, id: control.dataset.iruiId });
       }

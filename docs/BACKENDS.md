@@ -10,8 +10,8 @@ and wgpu talks to the graphics API.
 | CPU window | `softbuffer` | `run_windowed_cpu` | IRUI's own CPU renderer, shown through softbuffer | Primary |
 | Bare metal | `no_std` core, no feature | [`embedded/`](../embedded/README.md) | Strips of pixels sent to the display | Primary; checked in a simulator and QEMU, not yet on a physical board |
 | Native Win32 controls | `win32` | `irui::run_native` | Windows' own controls | Experimental |
-| Native GTK / AppKit / UIKit | `gtk` / `appkit` / `uikit` | `irui::run_native` on the matching target | Platform controls | Experimental; Apple runtime verification is manual |
-| Browser LiveView | `web` | `WebApp`, `examples/liveview_counter` | Binary scene/control patches and browser DOM | Experimental; requires a Rust server |
+| Native GTK / AppKit / UIKit | `gtk` / `appkit` / `uikit` | `irui::run_native` on the matching target | Platform controls and bounded custom canvases | Experimental; Apple runtime verification is manual |
+| Browser LiveView | `web` | `WebApp`, `examples/liveview_counter` | Binary scene/control/graphics patches, browser DOM and canvas | Experimental; requires a Rust server |
 | Terminal | `tui` | | ANSI text through crossterm | Experimental |
 | Other CPU renderers | `tiny-skia`, `vello-cpu` | `TinySkiaDevice`, `VelloCpuDevice` | Native simple shapes; reference fallback for complete scenes | Offscreen devices |
 
@@ -27,7 +27,7 @@ correctness path, not a performance claim for those engines.
 Coordinated windows use `irui::MultiWindowApp::run` (CPU) or
 `irui::run_multi_window_gpu` (GPU with an explicit fallback policy). Each window
 owns its presentation surface and input; one window's GPU recovery does not
-replace the others. The `multi_window` example exercises window lifecycle.
+replace the others. The `multi_window` and `docking_windows` examples exercise lifecycle and pane tear-off.
 See [testing](../TESTING.md) for the real-window smoke checks.
 
 Terminal scenes retain real Unicode text and ANSI bold/italic attributes, with

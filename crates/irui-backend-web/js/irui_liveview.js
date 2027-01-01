@@ -5,6 +5,64 @@
 
 import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
 
+function sceneKey(node) {
+  if (node.nodeType !== 1) return null;
+  for (const name of ["data-irui-id", "data-irui-canvas-id", "data-irui-image-id"]) {
+    const id = node.getAttribute(name);
+    if (id !== null) return `${name}=${id}`;
+  }
+  return null;
+}
+
+function reconcileChildren(parent, incoming) {
+  const previous = Array.from(parent.childNodes);
+  const keyed = new Map();
+  const unkeyed = [];
+  for (const node of previous) {
+    const key = sceneKey(node);
+    if (key === null) unkeyed.push(node);
+    else keyed.set(key, node);
+  }
+  const retained = new Set();
+  let unkeyedIndex = 0;
+  const ordered = [];
+  for (const next of Array.from(incoming.childNodes)) {
+    const key = sceneKey(next);
+    const match = key === null ? unkeyed[unkeyedIndex++] : keyed.get(key);
+    let node = next;
+    if (match && match.nodeType === next.nodeType && match.nodeName === next.nodeName &&
+        (next.nodeName !== "INPUT" || match.type === next.type)) {
+      node = match;
+      retained.add(match);
+      if (node.nodeType === 1) {
+        for (const { name } of Array.from(node.attributes)) {
+          if (!next.hasAttribute(name)) node.removeAttribute(name);
+        }
+        for (const { name, value } of next.attributes) {
+          if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+        }
+        reconcileChildren(node, next);
+        if (node.nodeName === "INPUT" && node.type !== "file") {
+          if (node.value !== next.value) node.value = next.value;
+          if (node.checked !== next.checked) node.checked = next.checked;
+        }
+        if (node.nodeName === "TEXTAREA" && node.value !== next.value) node.value = next.value;
+      } else if (node.nodeValue !== next.nodeValue) {
+        node.nodeValue = next.nodeValue;
+      }
+    }
+    ordered.push(node);
+  }
+  for (const node of previous) {
+    if (!retained.has(node)) node.remove();
+  }
+  let cursor = parent.firstChild;
+  for (const node of ordered) {
+    if (node !== cursor) parent.insertBefore(node, cursor);
+    cursor = node.nextSibling;
+  }
+}
+
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
@@ -22,6 +80,8 @@ export class IruiLiveViewClient {
     this.pendingPasswords = new Map();
     this.numberDrafts = new Map();
     this.replacingControls = false;
+    this.sceneDom = false;
+    this.paintedCanvases = new WeakMap();
     this.lastSeq = null;
     this.awaitingSnapshot = true;
     this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
@@ -32,9 +92,9 @@ export class IruiLiveViewClient {
     this.root.addEventListener("compositionend", (event) => {
       this.composing = false;
       if (!this.closed && this.pendingHtml !== null) {
-        const html = this.pendingHtml;
+        const { html, scene } = this.pendingHtml;
         this.pendingHtml = null;
-        this.applyHtml(html, event.target);
+        this.applyHtml(html, event.target, scene);
       }
       this.sendInput(event.target);
     });
@@ -195,7 +255,7 @@ export class IruiLiveViewClient {
       this.root.style.width = `${Math.max(0, patch.viewport[0])}px`;
       this.root.style.height = `${Math.max(0, patch.viewport[1])}px`;
     }
-    this.applyHtml(html);
+    this.applyHtml(html, null, true);
   }
 
   connect() {
@@ -251,9 +311,9 @@ export class IruiLiveViewClient {
     }
   }
 
-  applyHtml(html, committedInput = null) {
+  applyHtml(html, committedInput = null, scene = false) {
     if (this.composing) {
-      this.pendingHtml = html;
+      this.pendingHtml = { html, scene };
       return;
     }
     // Snapshot focus, selection, and scroll positions keyed by data-irui-id.
@@ -321,11 +381,18 @@ export class IruiLiveViewClient {
       if (!node?.image || (node.control?.flags & 1)) this.clearCanvasPointer();
     }
     this.replacingControls = true;
-    try { this.root.replaceChildren(template.content); }
+    try {
+      if (scene && this.sceneDom) reconcileChildren(this.root, template.content);
+      else this.root.replaceChildren(template.content);
+      this.sceneDom = scene;
+    }
     finally { this.replacingControls = false; }
     for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id],canvas[data-irui-image-id]")) {
       const image = this.nodes.get(canvas.dataset.iruiCanvasId ?? canvas.dataset.iruiImageId)?.image;
-      if (image) canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+      if (image && this.paintedCanvases.get(canvas) !== image) {
+        canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+        this.paintedCanvases.set(canvas, image);
+      }
     }
     for (const id of this.pendingPasswords.keys()) this.flushPassword(id);
 

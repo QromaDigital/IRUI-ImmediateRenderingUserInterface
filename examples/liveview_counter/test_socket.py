@@ -39,7 +39,14 @@ class SocketBrowserTest(unittest.TestCase):
                         second.goto(origin)
                         for page in [first, second]:
                             expect(page.locator("#app")).to_contain_text("Count: 0")
-                        first.get_by_role("button", name="Increase", exact=True).click()
+                        first.get_by_role("button", name="Increase", exact=True).evaluate(
+                            "button => { window.originalIncrease = button; }"
+                        )
+                        second.get_by_role("button", name="Increase", exact=True).click()
+                        expect(first.locator("#app")).to_contain_text("Count: 1")
+                        self.assertTrue(first.get_by_role("button", name="Increase", exact=True).evaluate(
+                            "button => button === window.originalIncrease"
+                        ))
                         expect(second.locator("#app")).to_contain_text("Count: 1")
                         count = first.locator("#app span").filter(has_text="Count: 1")
                         expect(count).to_have_css("font-weight", "700")

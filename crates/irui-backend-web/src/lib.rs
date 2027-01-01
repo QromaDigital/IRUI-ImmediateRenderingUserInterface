@@ -416,6 +416,14 @@ impl Cursor<'_> {
         let len = usize::try_from(self.uvarint()?).map_err(|_| DecodeError::Truncated)?;
         String::from_utf8(self.bytes(len)?.to_vec()).map_err(|_| DecodeError::InvalidUtf8)
     }
+
+    pub(crate) fn bounded_string(&mut self, limit: usize) -> Result<String, DecodeError> {
+        let len = usize::try_from(self.uvarint()?).map_err(|_| DecodeError::Truncated)?;
+        if len > limit {
+            return Err(DecodeError::InvalidData("control string budget exceeded"));
+        }
+        String::from_utf8(self.bytes(len)?.to_vec()).map_err(|_| DecodeError::InvalidUtf8)
+    }
     pub(crate) fn opt<T>(
         &mut self,
         err: &'static str,

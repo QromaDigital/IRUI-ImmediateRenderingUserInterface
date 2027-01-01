@@ -602,8 +602,7 @@ impl<M> Ui<'_, M> {
             if let Some(rect) = clip {
                 let effective = ui
                     .ext
-                    .clip_stack
-                    .last()
+                    .active_clip()
                     .map_or(rect, |parent| parent.intersect(rect));
                 ui.ext.clip_stack.push(effective);
             }
@@ -1555,7 +1554,10 @@ impl<M> Ui<'_, M> {
             .id()
             .is_some_and(|id| self.pointer_in_drop_region(id));
         let over = eligible && (over_control || self.pointer_in_drop_region(id));
-        let dropped_on_control = over_control && self.dragging().is_some() && self.released();
+        let dropped_on_control = over_control
+            && self.dragging().is_some()
+            && self.released()
+            && control.id().is_some_and(|id| self.click_winner == Some(id));
         if over || control.clicked() {
             session.set_hover(id, DropPosition::Inside, DropEffect::Move);
         }

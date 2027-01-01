@@ -21,8 +21,9 @@ The optional frontend `web` feature exposes `WebApp`; `irui` reexports it as
 `irui::web::WebApp`. An embedding transport calls `connect`, `handle`, and
 `take_pending` for each client, then `disconnect` on close. App-side mutations
 go through `update`. Drain every client's queue after an event. Normal replies
-are IRUF frames; full snapshots start with `IRUS` followed by an IRUF frame.
-Each IRUF frame contains an IRUI patch. The browser treats snapshots as a new
+are IRUF semantic frames, or IRUG graphics frames that wrap an IRUF frame. Full
+snapshots start with `IRUS` followed by either form. This example uses IRUG for
+its canvases. Each IRUF frame contains an IRUI patch. The browser treats snapshots as a new
 sequence baseline. Slow-client queue overflow requests a snapshot instead of
 silently dropping removals.
 Scenes are limited to 4096 nodes, 1 MiB per text/input and 4 MiB per reply.

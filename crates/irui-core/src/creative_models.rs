@@ -49,7 +49,19 @@ impl KnobState {
     /// Value mapped back into `[min, max]`.
     pub fn scaled(&self) -> f32 {
         let min = f64::from(self.min);
-        (min + (f64::from(self.max) - min) * f64::from(self.value)) as f32
+        if self.value == 0.0 {
+            return self.min;
+        }
+        if self.value == 1.0 {
+            return self.max;
+        }
+        let value = (min + (f64::from(self.max) - min) * f64::from(self.value)) as f32;
+        // The bounds are public; avoid panicking if a caller supplied invalid ones.
+        if self.min <= self.max {
+            value.clamp(self.min, self.max)
+        } else {
+            value
+        }
     }
 }
 

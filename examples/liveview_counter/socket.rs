@@ -136,16 +136,32 @@ impl Program for Counter {
             );
             ui.add(Button::new("Increase later").on_press(Message::Later));
             ui.row(Style::default().gap(12.0), |ui| {
-                let knob = model.knob.get_or_insert_with(|| irui_core::creative_models::KnobState::new(0.0, 1.0, 0.5));
+                let knob = model.knob.get_or_insert_with(|| {
+                    irui_core::creative_models::KnobState::new(0.0, 1.0, 0.5)
+                });
                 ui.knob("Gain", knob, Style::default().size(64.0, 64.0));
-                if let Some(code) = &model.code { ui.qr_code(code, Style::default().size(116.0, 116.0)); }
+                if let Some(code) = &model.code {
+                    ui.qr_code(code, Style::default().size(116.0, 116.0));
+                }
             });
-            ui.label(format!("Gain: {:.2}", model.knob.as_ref().map_or(0.5, |knob| knob.value)));
+            ui.label(format!(
+                "Gain: {:.2}",
+                model.knob.as_ref().map_or(0.5, |knob| knob.value)
+            ));
             ui.menu_button("Actions", |ui| {
                 ui.menu_item("Example action");
             });
         });
     }
+}
+
+fn pump_and_notify<P: Program>(app: &mut WebApp<P>, output: &mut impl Write) -> io::Result<()> {
+    if app.pump() {
+        // Reserved length: notify the server to drain all client queues.
+        output.write_all(&u32::MAX.to_le_bytes())?;
+        output.flush()?;
+    }
+    Ok(())
 }
 
 fn main() -> io::Result<()> {
@@ -154,7 +170,10 @@ fn main() -> io::Result<()> {
             password: "preset-password".into(),
             mixed: CheckState::Indeterminate,
             number: 45.0,
-            code: Some(irui_frontends::qr::QrCode::encode_text("https://irui.dev", "IRUI QR code").map_err(io::Error::other)?),
+            code: Some(
+                irui_frontends::qr::QrCode::encode_text("https://irui.dev", "IRUI QR code")
+                    .map_err(io::Error::other)?,
+            ),
             ..Model::default()
         },
         Size::new(480.0, 850.0),
@@ -175,11 +194,7 @@ fn main() -> io::Result<()> {
     });
     let mut output = io::stdout().lock();
     loop {
-        if app.pump() {
-            // Reserved length: notify the server to drain all client queues.
-            output.write_all(&u32::MAX.to_le_bytes())?;
-            output.flush()?;
-        }
+        pump_and_notify(&mut app, &mut output)?;
         let event = match app.wake_deadline() {
             Some(deadline) => match events
                 .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
@@ -198,14 +213,19 @@ fn main() -> io::Result<()> {
             Event::Closed(result) => return result,
             Event::Command(command, id, bytes) => (command, id.to_string(), bytes),
         };
+        // Time can advance while waiting for a command. Drains never pump;
+        // any work published here must also reach already connected clients.
+        if command != 2 {
+            pump_and_notify(&mut app, &mut output)?;
+        }
         let response = match command {
             0 => app
                 .connect(&id, "")
-                .and_then(|()| app.take_pending(&id, "")),
+                .and_then(|()| app.drain_pending(&id, "")),
             1 => app
                 .handle(&id, "", &bytes)
-                .and_then(|()| app.take_pending(&id, "")),
-            2 => app.take_pending(&id, ""),
+                .and_then(|()| app.drain_pending(&id, "")),
+            2 => app.drain_pending(&id, ""),
             3 => app.disconnect(&id, "").map(|()| None),
             _ => return Err(io::Error::other("unknown bridge command")),
         };
@@ -220,5 +240,60 @@ fn main() -> io::Result<()> {
         output.write_all(&(response.len() as u32).to_le_bytes())?;
         output.write_all(&response)?;
         output.flush()?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    struct Timer;
+    impl Program for Timer {
+        type Model = u8;
+        type Msg = bool;
+        fn update(model: &mut u8, done: bool) -> Task<bool> {
+            if done {
+                *model = 2;
+                Task::none()
+            } else {
+                Task::after(Duration::from_millis(30), true)
+            }
+        }
+        fn view(model: &mut u8, ui: &mut Ui<'_, bool>) {
+            if *model == 0 {
+                *model = 1;
+                ui.pending.push(false);
+            }
+            ui.label(format!("Timer: {model}"));
+        }
+    }
+
+    #[test]
+    fn newcomer_pump_notifies_publisher_for_idle_peer() {
+        let mut app = WebApp::<Timer>::new(0, Size::new(200.0, 100.0), 2);
+        app.connect("1", "").unwrap();
+        app.drain_pending("1", "").unwrap().unwrap();
+        assert!(app.app().wake_deadline().is_some());
+        // Cross the 30 ms effect deadline even if an immediate settle is also due.
+        std::thread::sleep(Duration::from_millis(100));
+        // An idle publisher poll cannot consume the timer.
+        assert!(app.drain_pending("1", "").unwrap().is_none());
+        let mut notice = Vec::new();
+        pump_and_notify(&mut app, &mut notice).unwrap();
+        app.connect("2", "").unwrap();
+        assert!(app
+            .drain_pending("2", "")
+            .unwrap()
+            .unwrap()
+            .starts_with(b"IRUS"));
+        assert_eq!(notice, u32::MAX.to_le_bytes());
+        let patch = app.drain_pending("1", "").unwrap().unwrap();
+        let frame = irui_backend_web::controls::BrowserFrame::decode(&patch).unwrap();
+        assert!(frame
+            .patch
+            .upserts
+            .iter()
+            .any(|node| node.text == "Timer: 2"));
     }
 }

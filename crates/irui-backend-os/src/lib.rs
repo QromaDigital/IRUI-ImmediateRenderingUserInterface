@@ -154,6 +154,8 @@ pub(crate) struct ControlEvents {
     pub(crate) edits: FastMap<usize, Edit>,
     sliders: FastMap<usize, NodeId>,
     canvases: FastMap<usize, NodeId>,
+    #[cfg(all(target_os = "linux", feature = "gtk"))]
+    drag_origins: FastMap<usize, (f64, f64)>,
     #[cfg(all(windows, feature = "windows"))]
     win32_input: VecDeque<windows_host::ControlInput>,
     pub(crate) menu_ids: Vec<u16>,
@@ -193,6 +195,8 @@ impl ControlEvents {
         self.edits.remove(&key);
         self.sliders.remove(&key);
         self.canvases.remove(&key);
+        #[cfg(all(target_os = "linux", feature = "gtk"))]
+        self.drag_origins.remove(&key);
         self.input.retain(|event| event.id() != id);
         #[cfg(all(windows, feature = "windows"))]
         self.win32_input.retain(|event| event.id() != id);
@@ -226,7 +230,16 @@ impl ControlEvents {
             return;
         }
         if !pressed && down && self.input.back().is_some_and(|input| matches!(input, ControlInput::Pointer { id: target, pressed: false, down: true, .. } if *target == id)) { self.input.pop_back(); }
-        if self.input.len() < MAX_PENDING {
+        if !down && self.input.len() >= MAX_PENDING {
+            // Discard the newest non-release rather than strand a held pointer.
+            let index = self
+                .input
+                .iter()
+                .rposition(|event| !matches!(event, ControlInput::Pointer { down: false, .. }))
+                .unwrap_or(0);
+            self.input.remove(index);
+        }
+        if !down || self.input.len() < MAX_PENDING {
             self.input.push_back(ControlInput::Pointer {
                 id,
                 position,
@@ -579,6 +592,33 @@ mod tests {
         fn remove(&mut self, id: NodeId) {
             self.0.push(format!("remove:{id}"));
         }
+    }
+
+    #[test]
+    fn full_input_queue_preserves_canvas_release() {
+        let mut events = ControlEvents::default();
+        events.register(1, Kind::Custom, 1);
+        events.register(2, Kind::Button, 2);
+        let point = irui_core::core::Point::ZERO;
+        events.pointer(1, point, true, true);
+        for _ in 1..MAX_PENDING {
+            events.click(2);
+        }
+        assert_eq!(events.input.len(), MAX_PENDING);
+        events.pointer(1, point, false, false);
+        assert_eq!(events.input.len(), MAX_PENDING);
+        assert!(matches!(
+            events.input.front(),
+            Some(ControlInput::Pointer { pressed: true, .. })
+        ));
+        assert!(matches!(
+            events.input.back(),
+            Some(ControlInput::Pointer {
+                id: 1,
+                down: false,
+                ..
+            })
+        ));
     }
 
     #[test]

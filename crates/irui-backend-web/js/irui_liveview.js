@@ -40,13 +40,15 @@ export class IruiLiveViewClient {
     });
     this.canvasPointer = null;
     const pointer = event => {
-      if (this.canvasPointer && this.canvasPointer.pointerId !== event.pointerId) return;
+      if (event.button > 0 || (this.canvasPointer && this.canvasPointer.pointerId !== event.pointerId)) return;
       const canvas = this.canvasPointer
         ? Array.from(this.root.querySelectorAll("[data-irui-canvas-id]")).find(canvas => canvas.dataset.iruiCanvasId === this.canvasPointer.id)
         : event.target.closest?.("[data-irui-canvas-id]");
-      if (!canvas || !this.root.contains(canvas) || event.button > 0 || this.awaitingSnapshot || this.ws?.readyState !== WebSocket.OPEN) return;
       const down = event.type !== "pointerup" && event.type !== "pointercancel";
-      if (event.type === "pointermove" && !this.canvasPointer) return;
+      const active = this.canvasPointer;
+      if (!down && active) this.clearCanvasPointer();
+      if (!canvas || !this.root.contains(canvas) || this.awaitingSnapshot || this.ws?.readyState !== WebSocket.OPEN) return;
+      if (event.type !== "pointerdown" && !active) return;
       const id = canvas.dataset.iruiCanvasId, node = this.nodes.get(id);
       if (!node || node.control?.flags & 1) return;
       const rect = canvas.getBoundingClientRect();
@@ -59,9 +61,6 @@ export class IruiLiveViewClient {
         this.canvasPointer = { id, pointerId: event.pointerId };
         this.root.setPointerCapture?.(event.pointerId);
         canvas.parentElement.querySelector("input")?.focus();
-      } else if (!down) {
-        this.canvasPointer = null;
-        this.root.releasePointerCapture?.(event.pointerId);
       }
       event.preventDefault();
     };
@@ -283,6 +282,10 @@ export class IruiLiveViewClient {
         replacement.value = committedInput.value;
       }
     }
+    if (this.canvasPointer) {
+      const node = this.nodes.get(this.canvasPointer.id);
+      if (!node?.image || (node.control?.flags & 1)) this.clearCanvasPointer();
+    }
     this.replacingControls = true;
     try { this.root.replaceChildren(template.content); }
     finally { this.replacingControls = false; }
@@ -309,6 +312,14 @@ export class IruiLiveViewClient {
           } catch (_) {}
         }
       }
+    }
+  }
+
+  clearCanvasPointer() {
+    const active = this.canvasPointer;
+    this.canvasPointer = null;
+    if (active && this.root.hasPointerCapture?.(active.pointerId)) {
+      this.root.releasePointerCapture(active.pointerId);
     }
   }
 

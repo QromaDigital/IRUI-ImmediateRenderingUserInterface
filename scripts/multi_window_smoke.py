@@ -73,7 +73,7 @@ def main():
             assert main_window.request(cmd="stats")["frames"] == before
             main_window.click("Close window")
             assert process.wait(timeout=10) == 0
-            if env.get("IRUI_MULTI_GPU"):
+            if "IRUI_MULTI_GPU" in env:
                 log.seek(0)
                 diagnostics = log.read()
                 assert diagnostics.count("coordinated window uses GPU presentation") >= 2, diagnostics

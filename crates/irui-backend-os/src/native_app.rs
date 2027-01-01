@@ -167,8 +167,8 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                         continue;
                     };
                     input.mouse = Some(irui_core::core::Point::new(
-                        node.rect.x + position.x.clamp(0.0, node.rect.w),
-                        node.rect.y + position.y.clamp(0.0, node.rect.h),
+                        node.rect.x + position.x,
+                        node.rect.y + position.y,
                     ));
                     input.click_edge = pressed;
                     input.mouse_down = down;

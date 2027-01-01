@@ -53,11 +53,6 @@ mod ffi {
         pub fn gtk_picture_new() -> Widget;
         pub fn gtk_gesture_drag_new() -> *mut c_void;
         pub fn gtk_gesture_single_set_button(gesture: *mut c_void, button: u32);
-        pub fn gtk_gesture_drag_get_start_point(
-            gesture: *mut c_void,
-            x: *mut c_double,
-            y: *mut c_double,
-        ) -> c_int;
         pub fn gtk_event_controller_get_widget(controller: *mut c_void) -> Widget;
         pub fn gtk_widget_add_controller(widget: Widget, controller: *mut c_void);
         pub fn gtk_picture_set_paintable(widget: Widget, texture: *mut c_void);
@@ -261,6 +256,7 @@ unsafe extern "C" fn on_canvas_begin(
     // SAFETY: drag-begin supplies a live controller and local widget coordinates.
     let widget = unsafe { ffi::gtk_event_controller_get_widget(gesture) };
     with_input(widget, |input| {
+        input.drag_origins.insert(widget as usize, (x, y));
         input.pointer(
             widget as usize,
             irui_core::core::Point::new(x as f32, y as f32),
@@ -271,22 +267,23 @@ unsafe extern "C" fn on_canvas_begin(
     });
 }
 unsafe fn canvas_offset(gesture: *mut c_void, x: c_double, y: c_double, down: bool) {
-    let (mut start_x, mut start_y) = (0.0, 0.0);
-    // SAFETY: live GtkGestureDrag supplies a retained drag start until drag-end returns.
-    unsafe {
-        let widget = ffi::gtk_event_controller_get_widget(gesture);
-        if ffi::gtk_gesture_drag_get_start_point(gesture, &mut start_x, &mut start_y) != 0 {
-            with_input(widget, |input| {
-                input.pointer(
-                    widget as usize,
-                    irui_core::core::Point::new((start_x + x) as f32, (start_y + y) as f32),
-                    false,
-                    down,
-                );
-                Some(())
-            });
-        }
-    }
+    // SAFETY: GTK supplies a live gesture controller to its signal callbacks.
+    let widget = unsafe { ffi::gtk_event_controller_get_widget(gesture) };
+    with_input(widget, |input| {
+        let key = widget as usize;
+        let (start_x, start_y) = if down {
+            input.drag_origins.get(&key).copied()
+        } else {
+            input.drag_origins.remove(&key)
+        }?;
+        input.pointer(
+            key,
+            irui_core::core::Point::new((start_x + x) as f32, (start_y + y) as f32),
+            false,
+            down,
+        );
+        Some(())
+    });
 }
 unsafe extern "C" fn on_canvas_update(
     gesture: *mut c_void,

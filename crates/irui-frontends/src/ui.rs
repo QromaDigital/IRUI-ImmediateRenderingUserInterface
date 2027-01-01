@@ -4844,9 +4844,12 @@ impl<P: Program> App<P> {
                 }
             }
         }
-        let click_winner = input.mouse.filter(|_| input.click_edge).and_then(|pt| {
-            (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
-        });
+        let click_winner = input
+            .mouse
+            .filter(|_| input.click_edge || (d.ext.prev_mouse_down && !input.mouse_down))
+            .and_then(|pt| {
+                (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
+            });
         let native_focus = d
             .pending_native_focus
             .take()

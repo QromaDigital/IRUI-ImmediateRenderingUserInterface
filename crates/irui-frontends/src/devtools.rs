@@ -333,7 +333,9 @@ impl DevTools {
             if (previous.mouse_down && !input.mouse_down)
                 || (previous.mouse.is_some() && input.mouse.is_none())
                 || (previous.ime_composition.is_some() && input.ime_composition.is_none())
-                || (previous.ime_cursor.is_some() && input.ime_cursor.is_none()));
+                || (previous.ime_cursor.is_some() && input.ime_cursor.is_none())
+                || previous.mods != input.mods
+                || previous.shortcut_mods != input.shortcut_mods);
         // A pure inspector selection should not create a pointer-only step.
         let has_input = function_key.is_some()
             || input.access_click.is_some()
@@ -410,6 +412,22 @@ impl DevTools {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_includes_modifier_release_without_pointer_input() {
+        use crate::{recorder::RecordedStep, ui::FrameInput};
+        let mut tools = super::DevTools::default();
+        tools.is_recording = true;
+        let mut held = FrameInput::default();
+        held.mods.shift = true;
+        held.shortcut_mods.shift = true;
+        tools.record_input(&held, false);
+        tools.record_input(&FrameInput::default(), false);
+        let [_, RecordedStep::Frame { input }] = tools.recorder.steps() else {
+            panic!("modifier release must be recorded");
+        };
+        assert!(!input.mods.shift && !input.shortcut_mods.shift);
+    }
+
     use super::*;
 
     #[test]

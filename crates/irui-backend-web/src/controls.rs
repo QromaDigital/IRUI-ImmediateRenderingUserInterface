@@ -14,6 +14,9 @@ pub const PASSWORD: u16 = 8;
 /// The password model is empty.
 pub const PASSWORD_EMPTY: u16 = 16;
 
+/// Maximum UTF-8 byte length of a semantic label or text value, shared with the browser.
+pub const MAX_CONTROL_STRING_BYTES: usize = 1024 * 1024;
+
 const ROLES: [AccessRole; 19] = [
     AccessRole::Button,
     AccessRole::CheckBox,
@@ -195,7 +198,7 @@ impl BrowserFrame {
                 return Err(DecodeError::InvalidData("duplicate control identity"));
             }
             let role = c.tag(&ROLES, "control role")?;
-            let label = c.string()?;
+            let label = c.bounded_string(MAX_CONTROL_STRING_BYTES)?;
             let flags = u16::from_le_bytes(c.bytes(2)?.try_into().unwrap());
             if flags & !31 != 0 {
                 return Err(DecodeError::InvalidData("control flags"));
@@ -206,7 +209,9 @@ impl BrowserFrame {
             if range.is_some_and(|(min, max, step)| min > max || step <= 0.0) {
                 return Err(DecodeError::InvalidData("control range"));
             }
-            let text = c.opt("text option", Cursor::string)?;
+            let text = c.opt("text option", |c| {
+                c.bounded_string(MAX_CONTROL_STRING_BYTES)
+            })?;
             if flags & PASSWORD != 0 && text.is_some() {
                 return Err(DecodeError::InvalidData(
                     "password text must not be transported",

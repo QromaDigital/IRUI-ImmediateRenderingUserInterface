@@ -89,3 +89,46 @@ fn custom_images_cross_the_wire_and_pointer_frames_change_the_model() {
     duplicate.images.push(duplicate.images[0].clone());
     assert!(GraphicsFrame::decode(&duplicate.encode(None)).is_err());
 }
+
+#[test]
+fn removing_captured_canvas_releases_ownership_to_another_client() {
+    struct TwoCanvases;
+    impl Program for TwoCanvases {
+        type Model = (bool, KnobState, KnobState);
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            if model.0 {
+                ui.knob("First", &mut model.1, Style::default().size(64.0, 64.0));
+            }
+            ui.knob("Second", &mut model.2, Style::default().size(64.0, 64.0));
+        }
+    }
+    let knob = || KnobState::new(0.0, 1.0, 0.5);
+    let mut app = WebApp::<TwoCanvases>::new((true, knob(), knob()), Size::new(200.0, 200.0), 2);
+    app.connect("one", "").unwrap();
+    app.connect("two", "").unwrap();
+    let id = |app: &WebApp<TwoCanvases>, label: &str| {
+        app.app()
+            .accessibility_tree()
+            .into_iter()
+            .find(|node| node.label == label)
+            .unwrap()
+            .id
+    };
+    let first = id(&app, "First");
+    app.handle("one", "", &pointer(first, 60.0, 32.0, 3))
+        .unwrap();
+    app.update(|app| app.model.0 = false);
+    let second = id(&app, "Second");
+    let before = app.app().model.2.value;
+    app.handle("two", "", &pointer(second, 60.0, 32.0, 3))
+        .unwrap();
+    app.handle("two", "", &pointer(second, 32.0, 60.0, 1))
+        .unwrap();
+    app.handle("two", "", &pointer(second, 32.0, 60.0, 0))
+        .unwrap();
+    assert_ne!(app.app().model.2.value, before);
+}

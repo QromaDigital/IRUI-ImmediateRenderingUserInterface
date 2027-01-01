@@ -151,3 +151,42 @@ test("sanitization strips obfuscated schemes and SVG links", () => {
     assert.deepEqual(removed, [name]);
   }
 });
+
+test("pointer release clears capture even after the canvas disappears", () => {
+  const handlers = new Map();
+  const sent = [];
+  let captured = false;
+  const canvas = id => ({
+    dataset: { iruiCanvasId: id },
+    closest() { return this; },
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 64, height: 64 }),
+    parentElement: { querySelector: () => null }
+  });
+  const first = canvas("1");
+  const second = canvas("2");
+  let canvases = [first, second];
+  const root = {
+    addEventListener: (type, handler) => handlers.set(type, handler),
+    querySelectorAll: () => canvases,
+    contains: target => canvases.includes(target),
+    setPointerCapture: () => { captured = true; },
+    hasPointerCapture: () => captured,
+    releasePointerCapture: () => { captured = false; }
+  };
+  const client = new IruiLiveViewClient(root, "ws://fixture");
+  client.awaitingSnapshot = false;
+  client.ws = { readyState: WebSocket.OPEN, send: bytes => sent.push(bytes) };
+  for (const id of ["1", "2"]) client.nodes.set(id, { rect: [0, 0, 64, 64] });
+  const pointer = (type, target) => handlers.get(type)({
+    type, target, pointerId: 1, button: 0, clientX: 16, clientY: 16, preventDefault() {}
+  });
+  pointer("pointerdown", first);
+  assert.equal(captured, true);
+  canvases = [second];
+  pointer("pointerup", root);
+  assert.equal(client.canvasPointer, null);
+  assert.equal(captured, false);
+  pointer("pointerdown", second);
+  assert.equal(client.canvasPointer.id, "2");
+  assert.equal(sent.length, 2);
+});

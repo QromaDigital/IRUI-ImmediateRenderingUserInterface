@@ -72,8 +72,8 @@ the exact invocation. Run
 tear-off, including failed secondary-window creation. These are real window
 tests; cross-compilation and headless model tests are separate evidence.
 
-Native custom canvas pixel/input coverage runs in the Win32 suite and GTK
-host suite. AppKit and UIKit runtime suites must run on their respective Apple
+The Win32 suite checks native custom canvas pixels and pointer input. The GTK
+host suite checks texture installation and dimensions. AppKit and UIKit runtime suites must run on their respective Apple
 platforms. Cross-target Clippy establishes compilation/lint coverage only.
 
 ## GPU and window smoke runs

@@ -216,6 +216,10 @@ impl LiveView {
                 DecodeError::InvalidData("patch makes a cycle or a tree deeper than 256").into(),
             );
         }
+        for id in &patch.removes {
+            self.controls.remove(id);
+            self.images.remove(id);
+        }
         if let Some(seq) = patch.seq {
             self.expected_seq = Some(seq.wrapping_add(1));
         }

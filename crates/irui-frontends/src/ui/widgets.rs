@@ -292,7 +292,7 @@ pub(crate) struct WidgetState {
     pub(crate) passive_focusables: Vec<NodeId>,
     pub(crate) suppress_autofocus: bool,
     /// The floating subtrees being built, outermost first.
-    floating_layers: Vec<NodeId>,
+    floating_layers: Vec<(NodeId, usize)>,
     pub(super) previous_modal: Option<NodeId>,
     pub(super) modal: Option<NodeId>,
     pub(super) modal_focus: Option<std::ops::Range<usize>>,
@@ -303,6 +303,11 @@ pub(crate) struct WidgetState {
 }
 
 impl WidgetState {
+    pub(super) fn active_clip(&self) -> Option<&Rect> {
+        let inherited = self.floating_layers.last().map_or(0, |&(_, depth)| depth);
+        self.clip_stack.get(inherited..)?.last()
+    }
+
     pub(super) fn input_scope_depths(&self) -> (usize, usize) {
         (self.clip_stack.len(), self.floating_layers.len())
     }
@@ -635,7 +640,7 @@ impl<M> Ui<'_, M> {
     pub(super) fn occluded(&self, p: Point) -> bool {
         // Only layers painted above the one being built can cover it. A layer
         // that is new this frame is on top of everything.
-        let above = self.ext.floating_layers.last().map_or(0, |layer| {
+        let above = self.ext.floating_layers.last().map_or(0, |(layer, _)| {
             let at = self
                 .ext
                 .prev_floating
@@ -659,8 +664,7 @@ impl<M> Ui<'_, M> {
 
     pub(super) fn inside_clip(&self, point: Point) -> bool {
         self.ext
-            .clip_stack
-            .last()
+            .active_clip()
             .is_none_or(|clip| clip.contains(point))
     }
 
@@ -886,8 +890,7 @@ impl<M> Ui<'_, M> {
             let pushed_clip = if let Some(vr) = prev_vp {
                 let effective = ui
                     .ext
-                    .clip_stack
-                    .last()
+                    .active_clip()
                     .map_or(vr, |parent| parent.intersect(vr));
                 ui.ext.clip_stack.push(effective);
                 true
@@ -1021,7 +1024,9 @@ impl<M> Ui<'_, M> {
         let idx = self.arena.alloc(node);
         self.ext.floating.push((idx, pos, false));
         self.push_frame(idx);
-        self.ext.floating_layers.push(id);
+        self.ext
+            .floating_layers
+            .push((id, self.ext.clip_stack.len()));
         f(self);
         self.ext.floating_layers.pop();
         self.stack.pop();

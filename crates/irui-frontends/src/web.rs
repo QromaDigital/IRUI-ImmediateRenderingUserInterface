@@ -1,8 +1,8 @@
 //! One app shared by bounded browser sessions. A transport feeds binary IRUE
 //! events or IRUR resync requests into `handle`, then drains `take_pending` for
-//! each connection. Full snapshots have an `IRUS` prefix followed by an IRUF
-//! semantic frame; ordinary updates are IRUF frames. Their embedded arena
-//! patches remain IRUI compatible. Hosts pump on wake notifications and actual
+//! each connection. Full snapshots prefix the normal frame with `IRUS`.
+//! The frame is IRUF (semantics wrapping an IRUI patch) or IRUG (graphics
+//! wrapping IRUF). Hosts pump on wake notifications and actual
 //! app deadlines, so effects do not depend on further browser input.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +15,8 @@ use std::time::Instant;
 
 use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
-    BrowserFrame, ControlState, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY,
+    BrowserFrame, ControlState, DISABLED, FOCUSABLE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD,
+    PASSWORD_EMPTY,
 };
 use irui_backend_web::{
     diff,
@@ -80,7 +81,7 @@ pub struct WebApp<P: Program> {
     controls: Vec<ControlState>,
     images: Result<Vec<CanvasImage>, &'static str>,
     has_graphics: bool,
-    pointer_owner: Option<String>,
+    pointer_owner: Option<(String, NodeId)>,
     pointer_position: Option<Point>,
 }
 impl<P: Program> WebApp<P> {
@@ -193,7 +194,11 @@ impl<P: Program> WebApp<P> {
         self.sessions.remove(id);
         self.resync.remove(id);
         self.password_acks.remove(id);
-        if self.pointer_owner.as_deref() == Some(id) {
+        if self
+            .pointer_owner
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == id)
+        {
             self.pointer_owner = None;
             self.pointer_position = None;
             self.app.frame(&self.idle_input());
@@ -251,15 +256,19 @@ impl<P: Program> WebApp<P> {
             if bytes[21] & 2 != 0 {
                 if self
                     .pointer_owner
-                    .as_deref()
-                    .is_some_and(|owner| owner != id)
+                    .as_ref()
+                    .is_some_and(|(owner, _)| owner != id)
                 {
                     return Err(WebError::Input(
                         "another client owns the pointer gesture".into(),
                     ));
                 }
-                self.pointer_owner = Some(id.into());
-            } else if self.pointer_owner.as_deref() != Some(id) {
+                self.pointer_owner = Some((id.into(), target));
+            } else if !self
+                .pointer_owner
+                .as_ref()
+                .is_some_and(|(owner, canvas)| owner == id && *canvas == target)
+            {
                 return Err(WebError::Input(
                     "custom pointer gesture has not started".into(),
                 ));
@@ -421,9 +430,24 @@ impl<P: Program> WebApp<P> {
     }
 
     fn publish(&mut self) {
-        let next = self.app.arena_snapshot();
-        let controls = self.collect_controls();
-        let images = self.collect_images();
+        let mut next = self.app.arena_snapshot();
+        let mut controls = self.collect_controls();
+        let mut images = self.collect_images();
+        if self.pointer_owner.as_ref().is_some_and(|(_, target)| {
+            !images
+                .as_ref()
+                .is_ok_and(|images| images.iter().any(|image| image.id == *target))
+                || controls
+                    .iter()
+                    .any(|control| control.id == *target && control.flags & DISABLED != 0)
+        }) {
+            self.pointer_owner = None;
+            self.pointer_position = None;
+            self.app.frame(&self.idle_input());
+            next = self.app.arena_snapshot();
+            controls = self.collect_controls();
+            images = self.collect_images();
+        }
         self.has_graphics |= images.as_ref().is_ok_and(|images| !images.is_empty());
         let patch = diff(
             &self.previous,
@@ -509,11 +533,25 @@ impl<P: Program> WebApp<P> {
     pub fn take_pending(&mut self, id: &str, token: &str) -> Result<Option<Vec<u8>>, WebError> {
         self.authorize(id, token)?;
         self.pump();
+        self.drain_pending(id, token)
+    }
+
+    /// Drain queued frames without advancing timers or effects. Transports that
+    /// broadcast on wake should call `pump` separately and notify all clients.
+    pub fn drain_pending(&mut self, id: &str, token: &str) -> Result<Option<Vec<u8>>, WebError> {
+        self.authorize(id, token)?;
         if self.previous.len() > 4096
             || self
                 .previous
                 .iter()
                 .any(|node| node.text.len() > 1024 * 1024)
+            || self.controls.iter().any(|control| {
+                control.label.len() > MAX_CONTROL_STRING_BYTES
+                    || control
+                        .text
+                        .as_ref()
+                        .is_some_and(|text| text.len() > MAX_CONTROL_STRING_BYTES)
+            })
         {
             return Err(WebError::Input(
                 "scene exceeds the browser decoding budget".into(),

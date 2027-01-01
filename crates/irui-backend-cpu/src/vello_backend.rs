@@ -68,7 +68,17 @@ impl VelloCpuDevice {
 
 impl GpuDevice for VelloCpuDevice {
     fn draw(&mut self, _: &[Batch], items: &[DisplayItem], inr: &Interner) {
-        if self.fallback.needed(items) {
+        if self.fallback.needed(items)
+            || items.iter().any(|item| {
+                if let DisplayItem::Rect { rect, .. } = item {
+                    [rect.x, rect.y, rect.right(), rect.bottom()]
+                        .iter()
+                        .any(|edge| edge.fract() != 0.0)
+                } else {
+                    false
+                }
+            })
+        {
             let pixels =
                 self.fallback
                     .rasterize(u32::from(self.width), u32::from(self.height), items, inr);
@@ -153,6 +163,32 @@ irui_core::impl_gpu_backend!(
 mod tests {
     use super::*;
     use irui_core::backend::{Frame, IRUIBackend};
+
+    #[test]
+    fn fractional_rectangle_is_stable_when_an_unrelated_clip_is_added() {
+        let mut device = VelloCpuDevice::new(8, 4);
+        let interner = Interner::new();
+        let rect = DisplayItem::Rect {
+            rect: Rect::new(0.75, 0.75, 3.0, 2.0),
+            color: Color::WHITE,
+            radius: 0.0,
+            border: None,
+        };
+        device.draw(&[], std::slice::from_ref(&rect), &interner);
+        let expected = device.framebuffer_argb();
+        device.draw(
+            &[],
+            &[
+                rect,
+                DisplayItem::PushClip {
+                    rect: Rect::new(6.0, 0.0, 2.0, 4.0),
+                },
+                DisplayItem::PopClip,
+            ],
+            &interner,
+        );
+        assert_eq!(device.framebuffer_argb(), expected);
+    }
 
     #[test]
     fn vello_cpu_draw_and_backend() {

@@ -97,6 +97,7 @@ struct Canvas {
     image: ImageData,
     origin: Point,
     scale: f32,
+    held_position: Option<Point>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -159,6 +160,13 @@ impl ControlInput {
             })
         {
             queue.pop_back();
+        }
+        if matches!(self, Self::Pointer(_, _, false, false)) && queue.len() >= MAX_PENDING {
+            let index = queue
+                .iter()
+                .rposition(|event| !matches!(event, Self::Pointer(_, _, false, false)))
+                .unwrap_or(0);
+            queue.remove(index);
         }
         if queue.len() < MAX_PENDING {
             queue.push_back(self);
@@ -246,6 +254,23 @@ unsafe extern "system" fn def_wndproc(
             return LRESULT(0);
         }
     }
+    if msg == 0x0215 {
+        // WM_CAPTURECHANGED
+        let held = CANVASES.with(|canvases| {
+            let mut canvases = canvases.borrow_mut();
+            let canvas = canvases.get_mut(&(hwnd.0 as usize))?;
+            Some((canvas.id, canvas.held_position.take()?))
+        });
+        if let Some((id, position)) = held {
+            // SAFETY: hwnd is the live child receiving the capture change.
+            let root = unsafe { GetAncestor(hwnd, GA_ROOT) }.0 as usize;
+            INPUT.with(|input| {
+                if let Some(input) = input.borrow_mut().get_mut(&root) {
+                    ControlInput::Pointer(id, position, false, false).queue(input);
+                }
+            });
+        }
+    }
     if matches!(msg, 0x0200..=0x0202) {
         let canvas = CANVASES.with(|canvases| {
             canvases
@@ -258,17 +283,24 @@ unsafe extern "system" fn def_wndproc(
             if msg != 0x0200 || down {
                 let x = (lparam.0 as u16 as i16) as f32 / scale;
                 let y = ((lparam.0 >> 16) as u16 as i16) as f32 / scale;
+                let position = Point::new(origin.x + x, origin.y + y);
+                let deliver = CANVASES.with(|canvases| {
+                    let mut canvases = canvases.borrow_mut();
+                    let Some(canvas) = canvases.get_mut(&(hwnd.0 as usize)) else {
+                        return false;
+                    };
+                    let deliver = msg == 0x0201 || canvas.held_position.is_some();
+                    canvas.held_position = (deliver && down).then_some(position);
+                    deliver
+                });
+                if !deliver {
+                    return LRESULT(0);
+                }
                 // SAFETY: hwnd is a live custom child receiving this window message.
                 let root = unsafe { GetAncestor(hwnd, GA_ROOT) }.0 as usize;
                 INPUT.with(|input| {
                     if let Some(input) = input.borrow_mut().get_mut(&root) {
-                        ControlInput::Pointer(
-                            id,
-                            Point::new(origin.x + x, origin.y + y),
-                            msg == 0x0201,
-                            down,
-                        )
-                        .queue(input);
+                        ControlInput::Pointer(id, position, msg == 0x0201, down).queue(input);
                     }
                 });
                 // SAFETY: the live custom window receives primary pointer capture until release.
@@ -735,13 +767,18 @@ impl NativeHost for Win32Host {
             .ok_or_else(|| HostError::Runtime("custom HWND is absent".into()))?;
         let (x, y) = self.origins.get(&id).copied().unwrap_or_default();
         CANVASES.with(|canvases| {
-            canvases.borrow_mut().insert(
+            let mut canvases = canvases.borrow_mut();
+            let held_position = canvases
+                .get(&(hwnd.0 as usize))
+                .and_then(|canvas| canvas.held_position);
+            canvases.insert(
                 hwnd.0 as usize,
                 Canvas {
                     id,
                     image: image.clone(),
                     origin: Point::new(x, y),
                     scale: self.scale,
+                    held_position,
                 },
             );
         });

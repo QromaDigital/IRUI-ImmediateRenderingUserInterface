@@ -1294,6 +1294,7 @@ impl<M> Ui<'_, M> {
             AccessRole::Switch,
             format!("{text}: {}", if state { "on" } else { "off" }),
         );
+        self.access_state.entry(id).or_default().checked = Some(state);
         hit
     }
 

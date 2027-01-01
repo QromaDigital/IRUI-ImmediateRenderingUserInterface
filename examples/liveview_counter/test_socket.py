@@ -16,27 +16,36 @@ from playwright.sync_api import sync_playwright, expect
 
 
 class SocketBrowserTest(unittest.TestCase):
-    def test_live_regions_survive_scene_replacement(self):
+    @staticmethod
+    def client_page(browser):
         client_js = Path(__file__).resolve().parents[2] / "crates/irui-backend-web/js"
+        page = browser.new_page()
+        page.route("http://irui.test/", lambda route: route.fulfill(
+            body='<main id="app"></main>', content_type="text/html"))
+        for module in ("irui_liveview.js", "irui_wire.js"):
+            page.route(f"http://irui.test/{module}", lambda route, _request, name=module: route.fulfill(
+                path=client_js / name, content_type="text/javascript"))
+        page.goto("http://irui.test/")
+        return page
+
+    def test_live_regions_survive_scene_replacement(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
-            page = browser.new_page()
-            page.route("http://irui.test/", lambda route: route.fulfill(
-                body='<main id="app"></main>', content_type="text/html"))
-            for module in ("irui_liveview.js", "irui_wire.js"):
-                page.route(f"http://irui.test/{module}", lambda route, _request, name=module: route.fulfill(
-                    path=client_js / name, content_type="text/javascript"))
-            page.goto("http://irui.test/")
+            page = self.client_page(browser)
             self.assertEqual(page.evaluate("""async () => {
                 const { IruiLiveViewClient } = await import("/irui_liveview.js");
                 const root = document.querySelector("#app");
                 const client = new IruiLiveViewClient(root, "");
-                const scene = (message, label) => `
-                    <span data-irui-id="1" aria-live="polite">${message}</span>
+                const scene = (status, label, editorValue) => `
+                    <div data-irui-id="1" aria-live="polite" aria-label="Status">
+                        <canvas aria-label="${status}"></canvas>
+                        <input type="password" value="${editorValue}">
+                        <textarea>${editorValue}</textarea>
+                    </div>
                     <img data-irui-id="2" aria-live="assertive" aria-label="${label}">
                 `;
                 const asserts = [];
-                client.applyHtml(scene("Starting", "Waiting"));
+                client.applyHtml(scene("Starting", "Waiting", "first draft"));
                 const polite = root.querySelector('[aria-live="polite"]');
                 const assertive = root.querySelector('[aria-live="assertive"]');
                 asserts.push(polite.textContent === "" && assertive.textContent === "");
@@ -44,9 +53,9 @@ class SocketBrowserTest(unittest.TestCase):
                     () => requestAnimationFrame(resolve)));
                 asserts.push(polite.textContent === "Starting" && assertive.textContent === "Waiting");
                 const text = polite.firstChild;
-                client.applyHtml(scene("Starting", "Ready"));
+                client.applyHtml(scene("Starting", "Ready", "second draft"));
                 asserts.push(polite.firstChild === text && assertive.textContent === "Ready");
-                client.applyHtml(scene("Finished", "Ready"));
+                client.applyHtml(scene("Finished", "Ready", "second draft"));
                 asserts.push(root.querySelector('[aria-live="polite"]') === polite &&
                     root.querySelector('[aria-live="assertive"]') === assertive &&
                     polite.textContent === "Finished");
@@ -54,6 +63,37 @@ class SocketBrowserTest(unittest.TestCase):
                 asserts.push(!polite.isConnected && !assertive.isConnected);
                 return asserts;
             }"""), [True] * 5)
+            browser.close()
+
+    def test_keyboard_activation_for_raster_and_native_buttons(self):
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = self.client_page(browser)
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const client = new IruiLiveViewClient(document.querySelector("#app"), "");
+                window.sent = [];
+                client.send = event => { window.sent.push(event); return true; };
+                client.applyHtml(`
+                    <canvas role="button" aria-label="Canvas button" data-irui-id="1" tabindex="0"></canvas>
+                    <div role="button" aria-label="Image button" data-irui-id="2" tabindex="0"><img alt=""></div>
+                    <button type="button" data-irui-id="3">Native button</button>
+                    <canvas role="button" aria-label="Disabled button" aria-disabled="true"
+                        data-irui-id="4" tabindex="-1"></canvas>
+                `);
+            }""")
+            for name in ("Canvas button", "Image button", "Native button"):
+                page.keyboard.press("Tab")
+                expect(page.get_by_role("button", name=name, exact=True)).to_be_focused()
+                page.keyboard.press("Enter")
+                page.keyboard.press("Space")
+            page.get_by_role("button", name="Disabled button").focus()
+            page.keyboard.press("Enter")
+            page.keyboard.press("Space")
+            self.assertEqual(page.evaluate("window.sent"), [
+                {"tag": 0, "id": str(id_)}
+                for id_ in (1, 2, 3) for _ in range(2)
+            ])
             browser.close()
 
     def test_shared_input_ime_reconnect_and_styles(self):

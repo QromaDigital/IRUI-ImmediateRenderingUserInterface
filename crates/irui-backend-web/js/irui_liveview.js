@@ -5,6 +5,22 @@
 
 import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
 
+// Read rendered text and text alternatives, excluding editable content.
+function announcementText(element) {
+  if (element.matches('[hidden],[aria-hidden="true"]')) return "";
+  let text = "";
+  if (!element.matches("input,textarea,select,[contenteditable]")) {
+    for (const child of element.childNodes) {
+      if (child.nodeType === 3) text += child.nodeValue;
+      else if (child.nodeType === 1) text += announcementText(child);
+    }
+  }
+  if (text.trim()) return text;
+  const label = element.getAttribute("aria-label")?.trim() ||
+    (element.tagName === "IMG" ? element.getAttribute("alt")?.trim() : "");
+  return label ? ` ${label} ` : text;
+}
+
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
@@ -129,6 +145,14 @@ export class IruiLiveViewClient {
       // Editable controls use browser editing and send their complete value.
       // Tab stays native, preserving DOM focus traversal without round trips.
       if (!control || (control.tagName === "BUTTON" && (key === 6 || key === 9)) || key < 0 || key === 7 || key === 8 || control.tagName === "INPUT" || control.tagName === "TEXTAREA") return;
+      if (!editor && (event.key === "Enter" || event.key === " ") && control.getAttribute("role") === "button") {
+        // Native buttons generate a click themselves; rasterized buttons don't.
+        event.preventDefault();
+        if (!event.repeat && control.getAttribute("aria-disabled") !== "true") {
+          this.send({ tag: 0, id: control.dataset.iruiId });
+        }
+        return;
+      }
       if (this.send({ tag: 4, id: control.dataset.iruiId, key })) event.preventDefault();
     });
   }
@@ -387,9 +411,7 @@ export class IruiLiveViewClient {
       } else if (entry.region.getAttribute("aria-live") !== politeness) {
         entry.region.setAttribute("aria-live", politeness);
       }
-      // Raster and input nodes have no text children. Use their label, never
-      // the value of an editor.
-      entry.text = source.textContent.trim() || source.getAttribute("aria-label") || "";
+      entry.text = announcementText(source).trim();
       if (entry.ready && entry.region.textContent !== entry.text) entry.region.textContent = entry.text;
     }
     for (const [id, entry] of this.liveRegions) {

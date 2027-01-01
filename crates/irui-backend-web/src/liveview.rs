@@ -343,7 +343,7 @@ fn write_escaped(out: &mut String, text: &str) {
 fn write_semantic_attrs(s: &mut String, tag: &str, control: &crate::controls::ControlState) {
     use crate::controls::{
         role_name, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE, LIVE_POLITE,
-        REQUIRED, SELECTED, UNSELECTED,
+        MIXED, REQUIRED, SELECTED, UNSELECTED,
     };
     if let Some(role) = role_name(control.role) {
         let _ = write!(s, " role=\"{role}\"");
@@ -378,6 +378,23 @@ fn write_semantic_attrs(s: &mut String, tag: &str, control: &crate::controls::Co
         s.push_str(" aria-live=\"polite\"");
     } else if control.flags & LIVE_ASSERTIVE != 0 {
         s.push_str(" aria-live=\"assertive\"");
+    }
+    use irui_core::tree::AccessRole;
+    if matches!(
+        control.role,
+        AccessRole::CheckBox | AccessRole::RadioButton | AccessRole::Switch
+    ) {
+        let _ = write!(
+            s,
+            " aria-checked=\"{}\"",
+            if control.flags & MIXED != 0 {
+                "mixed"
+            } else if control.checked == Some(true) {
+                "true"
+            } else {
+                "false"
+            }
+        );
     }
 }
 
@@ -469,7 +486,7 @@ fn write_attrs(
     s.push('"');
     let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
     if let Some(control) = control {
-        use crate::controls::{MIXED, PASSWORD, PASSWORD_EMPTY};
+        use crate::controls::{PASSWORD, PASSWORD_EMPTY};
         use irui_core::tree::AccessRole;
         let tag = semantic_tag(node, Some(control));
         write_semantic_attrs(s, tag, control);
@@ -503,17 +520,6 @@ fn write_attrs(
                 return;
             }
             AccessRole::CheckBox | AccessRole::RadioButton | AccessRole::Switch => {
-                let _ = write!(
-                    s,
-                    " aria-checked=\"{}\"",
-                    if control.flags & MIXED != 0 {
-                        "mixed"
-                    } else if control.checked == Some(true) {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                );
                 if tag == "input" {
                     s.push_str(" type=\"checkbox\"");
                     if control.checked == Some(true) {
@@ -1034,7 +1040,7 @@ mod tests {
         use irui_core::tree::AccessRole;
 
         let state = to_state(&[snap(1, None, Kind::Custom, "", (0.0, 0.0, 20.0, 20.0))]);
-        let controls = BTreeMap::from([(
+        let mut controls = BTreeMap::from([(
             1,
             ControlState {
                 id: 1,
@@ -1072,6 +1078,29 @@ mod tests {
         }
         assert!(html.contains("<img data-irui-canvas-id=\"1\""));
         assert!(html.contains("alt=\"\" aria-hidden=\"true\""));
+
+        for (role, checked, flags, expected) in [
+            (AccessRole::CheckBox, Some(true), 0, "true"),
+            (AccessRole::RadioButton, Some(false), 0, "false"),
+            (
+                AccessRole::Switch,
+                Some(false),
+                crate::controls::MIXED,
+                "mixed",
+            ),
+        ] {
+            let control = controls.get_mut(&1).unwrap();
+            control.role = role;
+            control.checked = checked;
+            control.flags = flags;
+            let html = project_with_controls(&state, &controls, &images);
+            let wrapper = html.split('>').next().unwrap();
+            assert!(
+                wrapper.contains(&alloc::format!(" aria-checked=\"{expected}\"")),
+                "{html}"
+            );
+            assert!(!html.contains("type=\"checkbox\""), "{html}");
+        }
     }
 
     #[test]

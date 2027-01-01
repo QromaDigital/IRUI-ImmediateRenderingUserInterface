@@ -169,6 +169,7 @@ impl<H: NativeHost> Projector<H> {
         let mut leaves = BTreeSet::new();
         let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
         let access_by_id: BTreeMap<_, _> = access.iter().map(|node| (node.id, node)).collect();
+        let mut readouts = BTreeMap::new();
         // Keep distinct descendant text in the caption of promoted buttons.
         let mut extra_text: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for label in snapshot
@@ -178,10 +179,16 @@ impl<H: NativeHost> Projector<H> {
             let mut parent = label.parent;
             for _ in 0..snapshot.len() {
                 let Some(id) = parent else { break };
-                if access_by_id
-                    .get(&id)
-                    .is_some_and(|control| control.label != label.text)
-                {
+                if access_by_id.get(&id).is_some_and(|control| {
+                    let heading = control.expanded.and_then(|expanded| {
+                        control.label.strip_suffix(if expanded {
+                            " (expanded)"
+                        } else {
+                            " (collapsed)"
+                        })
+                    });
+                    control.label != label.text && heading != Some(label.text.as_str())
+                }) {
                     extra_text.entry(id).or_default().push(&label.text);
                 }
                 parent = parents.get(&id).copied().flatten();
@@ -204,6 +211,27 @@ impl<H: NativeHost> Projector<H> {
             if let Some(kind) = kind {
                 if kind != node.kind {
                     leaves.insert(node.id);
+                    if kind == Kind::Slider {
+                        if let Some(label) = snapshot.iter().find(|label| {
+                            label.parent == Some(node.id)
+                                && label.kind == Kind::Label
+                                && label.text == control.label
+                        }) {
+                            // Native sliders cannot host children. Keep the readout as
+                            // a sibling, using the original field's width for both.
+                            let mut readout = label.clone();
+                            let width = label.rect.w.clamp(0.0, node.rect.w.max(0.0) * 2.0 / 3.0);
+                            node.rect.w -= width;
+                            readout.parent = node.parent;
+                            readout.rect = irui_core::core::Rect::new(
+                                node.rect.right(),
+                                node.rect.y,
+                                width,
+                                node.rect.h,
+                            );
+                            readouts.insert(label.id, readout);
+                        }
+                    }
                 }
                 node.kind = kind;
                 node.text.clone_from(&control.label);
@@ -230,6 +258,7 @@ impl<H: NativeHost> Projector<H> {
             }
             false
         });
+        projected.extend(readouts.into_values());
         self.apply_snapshot(&projected);
         for node in projected
             .iter()

@@ -6,7 +6,7 @@ use windows::Win32::{
     Foundation::{LPARAM, WPARAM},
     UI::{
         Input::KeyboardAndMouse::IsWindowEnabled,
-        WindowsAndMessaging::{GetAncestor, GetClassNameW, SendMessageW, GA_ROOT},
+        WindowsAndMessaging::{GetAncestor, GetClassNameW, GetWindowTextW, SendMessageW, GA_ROOT},
     },
 };
 struct Controls;
@@ -22,6 +22,7 @@ impl Program for Controls {
             model.2 = 10.0;
         }
         ui.drag_value(&mut model.2, 10.0, 100.0, 5.0, " units", Style::default());
+        ui.collapsing("More", true, |_| {});
     }
 }
 #[test]
@@ -48,6 +49,28 @@ fn native_semantic_controls_preserve_mixed_disabled_and_numeric_domains() {
         })
         .unwrap();
     let numeric = app.host().hwnd_of(slider.id).unwrap();
+    let readout_id = app
+        .app
+        .arena_snapshot()
+        .iter()
+        .find(|node| node.parent == Some(slider.id) && node.text.ends_with(" units"))
+        .unwrap()
+        .id;
+    let readout = app.host().hwnd_of(readout_id).unwrap();
+    let header = tree
+        .iter()
+        .find(|node| node.label == "More (expanded)")
+        .unwrap();
+    let header = app.host().hwnd_of(header.id).unwrap();
+    let caption = |hwnd| {
+        let mut text = [0u16; 64];
+        // SAFETY: each tested HWND belongs to the live native app and text is writable.
+        let count = unsafe { GetWindowTextW(hwnd, &mut text) } as usize;
+        String::from_utf16_lossy(&text[..count])
+    };
+    assert_eq!(caption(header), "More (expanded)");
+    assert_eq!(caption(readout), "55 units");
+
     // SAFETY: the live app owns these controls on this test's UI thread.
     unsafe {
         assert!(!IsWindowEnabled(disabled).as_bool());
@@ -72,6 +95,7 @@ fn native_semantic_controls_preserve_mixed_disabled_and_numeric_domains() {
     }
     app.pump(false);
     assert_eq!(app.app.model.2, 100.0);
+    assert_eq!(caption(readout), "100 units");
     app.app.model.1 = true;
     app.app.wake_in(std::time::Duration::ZERO);
     app.pump(false);

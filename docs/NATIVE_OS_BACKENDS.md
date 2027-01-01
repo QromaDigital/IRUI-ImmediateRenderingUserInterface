@@ -64,7 +64,8 @@ Overview of IRUI's native control projection hosts:
 
 Native application runners project the accessibility role alongside arena geometry.
 Container-backed checkboxes and numeric editors become real platform controls;
-their decorative children are omitted to avoid duplicate native labels. Mixed
+their decorative children are omitted to avoid duplicate native labels. Numeric
+editors retain a separate value-and-unit readout beside the slider. Mixed
 checkbox state, disabled state and focus eligibility update after each projection,
 including changes that do not alter layout. Native slider input is mapped back
 into the declared numeric domain before reaching the frontend. Direct embedders

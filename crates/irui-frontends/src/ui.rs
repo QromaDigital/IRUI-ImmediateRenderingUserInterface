@@ -4303,8 +4303,7 @@ impl<P: Program> App<P> {
         &self.inner.interner
     }
     /// Rasterize custom widgets for projection hosts that cannot execute Rust paint.
-    /// Images are opaque RGBA in widget-local logical pixels. Work is bounded to
-    /// 64 widgets, 1024 pixels per side and 262144 pixels per frame.
+    /// Images are opaque RGBA. Oversized scenes are downsampled to the projection budget.
     pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         self.custom_images_where(|_| true)
     }
@@ -4336,28 +4335,66 @@ impl<P: Program> App<P> {
         include_images: bool,
         mut retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        let mut images = Vec::new();
-        let mut pixels = 0usize;
+        let mut sources = Vec::new();
         for node in self.arena_snapshot().into_iter().filter(|node| {
             (node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id)
                 || include_images && node.kind == Kind::Image)
                 && retain(node.id)
         }) {
-            if node.rect.w <= 0.0 || node.rect.h <= 0.0 {
+            let (width, height) = (f64::from(node.rect.w), f64::from(node.rect.h));
+            if !width.is_finite() || !height.is_finite() {
+                return Err("non-finite projected image extent");
+            }
+            if width <= 0.0 || height <= 0.0 {
                 continue;
             }
-            if !node.rect.w.is_finite()
-                || !node.rect.h.is_finite()
-                || node.rect.w > 1024.0
-                || node.rect.h > 1024.0
-            {
-                return Err("custom canvas exceeds 1024-pixel extent");
+            if sources.len() == MAX_PROJECTED_IMAGES {
+                return Err("too many projected images");
             }
-            let (width, height) = (node.rect.w.ceil() as u32, node.rect.h.ceil() as u32);
-            pixels += width as usize * height as usize;
-            if images.len() >= 64 || pixels > 262144 {
-                return Err("custom canvases exceed frame pixel budget");
+            let scale = (f64::from(MAX_PROJECTED_SIDE) / width.max(height)).min(1.0);
+            sources.push((node, width, height, scale));
+        }
+        let extent = |width: f64, height: f64, scale: f64| {
+            (
+                (width * scale)
+                    .ceil()
+                    .clamp(1.0, f64::from(MAX_PROJECTED_SIDE)) as u32,
+                (height * scale)
+                    .ceil()
+                    .clamp(1.0, f64::from(MAX_PROJECTED_SIDE)) as u32,
+            )
+        };
+        let fits = |resolution: f64| {
+            let mut remaining = MAX_PROJECTED_PIXELS;
+            sources.iter().all(|(_, width, height, scale)| {
+                let (w, h) = extent(*width, *height, scale * resolution);
+                let Some(left) = remaining.checked_sub(w as usize * h as usize) else {
+                    return false;
+                };
+                remaining = left;
+                true
+            })
+        };
+        // Maximize a shared resolution while keeping every image in the frame.
+        let resolution = if fits(1.0) {
+            1.0
+        } else {
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..20 {
+                let middle = (low + high) * 0.5;
+                if fits(middle) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
             }
+            low
+        };
+        let mut images = Vec::with_capacity(sources.len());
+        let mut scaled_items = Vec::new();
+        for (node, logical_width, logical_height, scale) in sources {
+            let scale = scale * resolution;
+            let (width, height) = extent(logical_width, logical_height, scale);
             let rect = Rect::new(0.0, 0.0, node.rect.w, node.rect.h);
             let mut items = vec![DisplayItem::PushClip { rect }];
             if node.kind == Kind::Custom {
@@ -4379,7 +4416,13 @@ impl<P: Program> App<P> {
                 });
             }
             items.push(DisplayItem::PopClip);
-            let renderer = self.rasterize_snapshot(width, height, &items);
+            let items = if scale == 1.0 {
+                &items
+            } else {
+                scale_items_into(&items, scale as f32, &mut scaled_items);
+                &scaled_items
+            };
+            let renderer = self.rasterize_snapshot(width, height, items);
             let rgba = renderer
                 .fb
                 .iter()

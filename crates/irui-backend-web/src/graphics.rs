@@ -1,6 +1,7 @@
 //! Bounded RGBA custom canvases around semantic browser frames.
 use crate::{controls::BrowserFrame, put_uvarint, Cursor, DecodeError};
 use alloc::{collections::BTreeSet, vec::Vec};
+use irui_core::render::{MAX_PROJECTED_IMAGES, MAX_PROJECTED_PIXELS, MAX_PROJECTED_SIDE};
 
 /// One custom widget's RGBA image in local logical pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,16 +55,16 @@ impl GraphicsFrame {
             ));
         }
         let frame = BrowserFrame::decode(inner)?;
-        let image_count = count(&mut c, 64)?;
+        let image_count = count(&mut c, MAX_PROJECTED_IMAGES)?;
         let mut images = Vec::with_capacity(image_count);
         let mut ids = BTreeSet::new();
         let mut pixels = 0usize;
         for _ in 0..image_count {
             let id = c.u64()?;
-            let width = count(&mut c, 1024)?;
-            let height = count(&mut c, 1024)?;
+            let width = count(&mut c, MAX_PROJECTED_SIDE as usize)?;
+            let height = count(&mut c, MAX_PROJECTED_SIDE as usize)?;
             pixels += width * height;
-            if width == 0 || height == 0 || pixels > 262144 || !ids.insert(id) {
+            if width == 0 || height == 0 || pixels > MAX_PROJECTED_PIXELS || !ids.insert(id) {
                 return Err(DecodeError::InvalidData("invalid custom canvas"));
             }
             let rgba = c.bytes(width * height * 4)?.to_vec();

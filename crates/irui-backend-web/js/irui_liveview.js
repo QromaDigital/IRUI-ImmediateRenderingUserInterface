@@ -3,7 +3,7 @@
 // while applying HTML snapshots or node-level updates over a reconnecting
 // WebSocket transport. Zero external dependencies.
 
-import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer } from "./irui_wire.js";
+import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
 
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
@@ -90,8 +90,33 @@ export class IruiLiveViewClient {
       const canvas = event.target.parentElement?.querySelector?.("[data-irui-canvas-id]");
       if (canvas) { canvas.style.outline = name === "focusin" ? "2px solid currentColor" : ""; canvas.style.outlineOffset = "-2px"; }
     });
+    if (opts.captureWheel) this.root.addEventListener("wheel", event => {
+      if (event.defaultPrevented || event.ctrlKey || event.metaKey || this.canvasPointer ||
+          event.target.closest?.("input,textarea,select") || !this.viewport) return;
+      const [width, height] = this.viewport;
+      const rect = this.root.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = (event.clientX - rect.left) / rect.width * width;
+      const y = (event.clientY - rect.top) / rect.height * height;
+      const linePixels = 28;
+      const scaleX = event.deltaMode === 2 ? width : event.deltaMode === 1 ? linePixels : width / rect.width;
+      const scaleY = event.deltaMode === 2 ? height : event.deltaMode === 1 ? linePixels : height / rect.height;
+      if (x >= 0 && x <= width && y >= 0 && y <= height &&
+          this.sendFrame(() => encodeWheel(x, y, event.deltaX * scaleX, event.deltaY * scaleY))) {
+        event.preventDefault();
+      }
+    }, { passive: false });
     this.root.addEventListener("keydown", event => {
-      if (this.composing || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+      if (this.composing || event.isComposing || event.defaultPrevented) return;
+      const editor = event.target.closest?.("input,textarea,select,[contenteditable]");
+      if (!editor && !event.getModifierState?.("AltGraph") && opts.captureShortcut?.(event)) {
+        const frame = encodeShortcut(event);
+        if (frame && this.sendFrame(() => frame)) {
+          event.preventDefault();
+          return;
+        }
+      }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       const keys = ["ArrowLeft", "ArrowRight", "Home", "End", "Delete", "Backspace", "Enter", "Tab", "BackTab", " ", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "Escape"];
       const key = keys.indexOf(event.key === "Tab" && event.shiftKey ? "BackTab" : event.key);
       const control = event.target.closest?.("[data-irui-id]");
@@ -103,8 +128,12 @@ export class IruiLiveViewClient {
   }
 
   send(event) {
+    return this.sendFrame(() => encodeEvent(event));
+  }
+
+  sendFrame(encode) {
     if (this.closed || this.awaitingSnapshot || this.ws?.readyState !== 1) return false;
-    try { this.ws.send(encodeEvent(event)); return true; }
+    try { this.ws.send(encode()); return true; }
     catch (error) { this.onError(error); return false; }
   }
 
@@ -158,6 +187,7 @@ export class IruiLiveViewClient {
     this.lastSeq = patch.seq ?? this.lastSeq;
     this.awaitingSnapshot = false;
     if (patch.viewport) {
+      this.viewport = patch.viewport;
       this.root.style.width = `${Math.max(0, patch.viewport[0])}px`;
       this.root.style.height = `${Math.max(0, patch.viewport[1])}px`;
     }

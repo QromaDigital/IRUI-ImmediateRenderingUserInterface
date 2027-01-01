@@ -267,6 +267,25 @@ export function encodeEvent(event) {
   return writer.finish();
 }
 
+export function encodeWheel(x, y, dx, dy) {
+  const bytes = new Uint8Array(21);
+  bytes.set([73, 82, 85, 87, 1]); // IRUW v1
+  const view = new DataView(bytes.buffer);
+  [x, y, dx, dy].forEach((value, index) => view.setFloat32(5 + index * 4, value, true));
+  return bytes;
+}
+
+export function encodeShortcut(event) {
+  const functionKey = /^F([1-9]|1[0-2])$/.exec(event.key);
+  const flags = (event.ctrlKey ? 1 : 0) | (event.altKey ? 2 : 0) |
+    (event.shiftKey ? 4 : 0) | (event.metaKey ? 8 : 0) | (event.repeat ? 16 : 0);
+  if (!functionKey && (!(flags & 11) || Array.from(event.key).length !== 1)) return null;
+  const bytes = new Uint8Array(11);
+  bytes.set([73, 82, 85, 75, 1, functionKey ? 1 : 0, flags]); // IRUK v1
+  new DataView(bytes.buffer).setUint32(7, functionKey ? Number(functionKey[1]) : event.key.codePointAt(0), true);
+  return bytes;
+}
+
 export function encodePointer(id, x, y, down, edge) {
   if (![x, y].every(Number.isFinite) || x < 0 || y < 0) throw new Error("Invalid canvas pointer");
   const writer = new Writer("IRUP"); writer.u64(id);

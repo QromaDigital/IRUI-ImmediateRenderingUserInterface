@@ -16,6 +16,9 @@ button, input { min-height: 44px; font: inherit; }
 import { IruiLiveViewClient } from "/irui_liveview.js";
 const status = document.querySelector("#status");
 const client = new IruiLiveViewClient(document.querySelector("#app"), `ws://${location.host}/ws`, {
+  captureWheel: true,
+  captureShortcut: event => (event.ctrlKey || event.metaKey) && !event.altKey &&
+    !event.shiftKey && !event.repeat && event.key.toLowerCase() === "s",
   onError: error => { status.textContent = error.message; },
 });
 window.iruiClient = client;

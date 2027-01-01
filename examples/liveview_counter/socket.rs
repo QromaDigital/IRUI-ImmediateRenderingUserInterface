@@ -1,9 +1,9 @@
 //! Length-framed bridge for serve.py: command u8, session u64 LE, payload
 //! length u32 LE and payload. Replies are u32 length + binary payload.
-use irui_core::core::{Size, Style};
+use irui_core::core::{KeyModifiers, Size, Style};
 use irui_frontends::{
     effect::Task,
-    ui::{CheckState, Program, Ui},
+    ui::{CheckState, Program, ScrollAreaState, Ui},
     web::WebApp,
     widget::Button,
 };
@@ -43,6 +43,8 @@ fn read_commands(sender: &SyncSender<Event>) -> io::Result<()> {
 #[derive(Default)]
 struct Model {
     count: i64,
+    shortcuts: u32,
+    scroll: ScrollAreaState,
     note: String,
     enabled: bool,
     level: f64,
@@ -73,6 +75,9 @@ impl Program for Counter {
         }
     }
     fn view(model: &mut Model, ui: &mut Ui<'_, Message>) {
+        if ui.shortcut(KeyModifiers::CTRL, 's') || ui.shortcut(KeyModifiers::META, 's') {
+            model.shortcuts = model.shortcuts.saturating_add(1);
+        }
         ui.column(Style::default().padding_all(12.0).gap(8.0), |ui| {
             ui.label_styled(
                 format!("Count: {}", model.count),
@@ -148,6 +153,17 @@ impl Program for Counter {
                 "Gain: {:.2}",
                 model.knob.as_ref().map_or(0.5, |knob| knob.value)
             ));
+            ui.label(format!("Shortcuts: {}", model.shortcuts));
+            ui.scroll_area(
+                &mut model.scroll,
+                Style::default().size(200.0, 48.0),
+                |ui| {
+                    for row in 1..=10 {
+                        ui.label_styled(format!("Wheel row {row}"), Style::default().height(24.0));
+                    }
+                },
+            );
+            ui.label(format!("Wheel offset: {:.0}", model.scroll.offset_y));
             ui.menu_button("Actions", |ui| {
                 ui.menu_item("Example action");
             });

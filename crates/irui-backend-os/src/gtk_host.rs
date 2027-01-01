@@ -72,6 +72,8 @@ mod ffi {
         pub fn gtk_label_new(t: *const c_char) -> Widget;
         pub fn gtk_label_set_text(l: Widget, t: *const c_char);
         pub fn gtk_button_new_with_label(t: *const c_char) -> Widget;
+        #[cfg(test)]
+        pub fn gtk_button_get_label(b: Widget) -> *const c_char;
         pub fn gtk_button_set_label(b: Widget, t: *const c_char);
         pub fn gtk_check_button_new_with_label(t: *const c_char) -> Widget;
         pub fn gtk_check_button_set_label(b: Widget, t: *const c_char);
@@ -97,6 +99,8 @@ mod ffi {
         pub fn gtk_progress_bar_set_show_text(b: Widget, s: c_int);
         pub fn gtk_widget_set_sensitive(widget: Widget, sensitive: c_int);
         pub fn gtk_widget_set_focusable(widget: Widget, focusable: c_int);
+        pub fn gtk_check_button_get_type() -> usize;
+        pub fn gtk_check_button_get_active(widget: Widget) -> c_int;
         pub fn gtk_check_button_set_inconsistent(widget: Widget, inconsistent: c_int);
         pub fn gtk_widget_set_size_request(w: Widget, wd: c_int, ht: c_int);
         pub fn gtk_widget_set_vexpand(w: Widget, e: c_int);
@@ -137,6 +141,7 @@ mod ffi {
     }
     #[link(name = "gobject-2.0")]
     unsafe extern "C" {
+        pub fn g_type_check_instance_is_a(instance: *mut c_void, ty: usize) -> c_int;
         pub fn g_object_ref_sink(o: *mut c_void) -> *mut c_void;
         pub fn g_object_unref(o: *mut c_void);
         pub fn g_signal_connect_data(
@@ -582,6 +587,31 @@ impl GtkHost {
 }
 
 impl NativeHost for GtkHost {
+    fn reconcile_value(&mut self, node: &NodeSnapshot) {
+        let Some(widget) = self.widget_of(node.id) else {
+            return;
+        };
+        let _guard = SuppressGuard::new();
+        // SAFETY: widget is live and was created for the projected kind.
+        unsafe {
+            match node.kind {
+                Kind::Slider => {
+                    let expected = node.value.clamp(0.0, 1.0) * 100.0;
+                    if ffi::gtk_range_get_value(widget) != expected {
+                        ffi::gtk_range_set_value(widget, expected);
+                    }
+                }
+                Kind::Checkbox => {
+                    let expected = node.checked as c_int;
+                    if ffi::gtk_check_button_get_active(widget) != expected {
+                        ffi::gtk_check_button_set_active(widget, expected);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
         let Some(widget) = self.widget_of(node.id) else {
             return;
@@ -590,12 +620,8 @@ impl NativeHost for GtkHost {
         unsafe {
             ffi::gtk_widget_set_sensitive(widget, (!node.disabled) as c_int);
             ffi::gtk_widget_set_focusable(widget, (node.focusable && !node.disabled) as c_int);
-            if matches!(
-                node.role,
-                irui_core::tree::AccessRole::CheckBox
-                    | irui_core::tree::AccessRole::Switch
-                    | irui_core::tree::AccessRole::RadioButton
-            ) {
+            if ffi::g_type_check_instance_is_a(widget.cast(), ffi::gtk_check_button_get_type()) != 0
+            {
                 ffi::gtk_check_button_set_inconsistent(widget, node.checked_mixed as c_int);
             }
         }
@@ -724,6 +750,7 @@ mod tests {
     #[test]
     fn gtk_native_runtime() {
         test_app_pump_and_loop();
+        test_promoted_controls();
         test_viewport_shrinks();
         let mut h = GtkHost::new("irui projector test", 320, 200);
         h.upsert(&s(1, None, Kind::Container, "", [0.0, 0.0, 300.0, 150.0]));
@@ -1029,7 +1056,7 @@ fn test_app_pump_and_loop() {
                 Message::Increment => model.count += 1,
                 Message::Finished => model.finished = true,
                 Message::Start => {
-                    return Task::after(std::time::Duration::from_millis(30), Message::Finished)
+                    return Task::after(std::time::Duration::from_millis(30), Message::Finished);
                 }
             }
             Task::none()
@@ -1076,4 +1103,134 @@ fn test_app_pump_and_loop() {
     run::<Demo>(Model::default(), "deadline loop fixture", size).unwrap();
     assert!(started.elapsed() >= std::time::Duration::from_millis(25));
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[cfg(test)]
+fn test_promoted_controls() {
+    use irui_core::{
+        core::{Rect, Size, Style},
+        render::DisplayItem,
+        tree::{AccessInfo, AccessRole, CustomWidget},
+    };
+    use irui_frontends::{
+        effect::Task,
+        ui::{Program, Ui},
+    };
+
+    struct CheckCanvas;
+    impl CustomWidget for CheckCanvas {
+        fn measure(&self, _: Size) -> Size {
+            Size::new(16.0, 16.0)
+        }
+        fn paint(&self, _: Rect, _: &mut Vec<DisplayItem>) {}
+        fn accessibility(&self) -> Option<AccessInfo> {
+            Some(AccessInfo {
+                role: AccessRole::CheckBox,
+                label: "Canvas".into(),
+            })
+        }
+    }
+    struct Demo;
+    impl Program for Demo {
+        type Model = (bool, f64, bool, bool);
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.key(1);
+            if model.0 {
+                ui.toggle(&mut model.2, "Enabled");
+            } else {
+                ui.drag_value(&mut model.1, 10.0, 100.0, 5.0, "", Style::default());
+            }
+            if ui.list_tile("Title", "Subtitle", model.3) {
+                model.3 = true;
+            }
+            ui.combo_box(&mut 0, &["Option"]);
+            ui.custom(Box::new(CheckCanvas), Style::default());
+        }
+    }
+
+    let size = Size::new(320.0, 240.0);
+    let host = GtkHost::new("semantic controls", 320, 240);
+    let mut app = crate::native_app::NativeApp::<Demo, _>::new(
+        (false, 55.0, true, false),
+        "Fixture",
+        size,
+        host,
+        || {},
+    )
+    .unwrap();
+    let access = app.app.accessibility_tree();
+    let slider = access
+        .iter()
+        .find(|node| node.role == AccessRole::Slider)
+        .unwrap()
+        .id;
+    let combo = access
+        .iter()
+        .find(|node| node.role == AccessRole::ComboBox)
+        .unwrap()
+        .id;
+    let canvas = access
+        .iter()
+        .find(|node| node.label == "Canvas")
+        .unwrap()
+        .id;
+    let original = app.app.arena_snapshot();
+    let chevron = original
+        .iter()
+        .find(|node| node.parent == Some(combo) && node.kind == Kind::Custom)
+        .unwrap()
+        .id;
+    let tile = access.iter().find(|node| node.label == "Title").unwrap().id;
+    assert!(app.host().widget_of(chevron).is_none());
+    let tile_button = app.host().widget_of(tile).unwrap();
+    // SAFETY: the promoted tile is a live GtkButton; GTK owns the returned caption.
+    unsafe {
+        let caption = ffi::gtk_button_get_label(tile_button);
+        assert!(!caption.is_null());
+        assert_eq!(std::ffi::CStr::from_ptr(caption), c"Title\nSubtitle");
+        ffi::g_signal_emit_by_name(tile_button.cast(), c"clicked".as_ptr());
+    }
+    assert!(app.pump().unwrap());
+    assert!(app.app.model.3);
+    // SAFETY: the retained custom checkable widget must still be a GtkPicture.
+    assert!(
+        !unsafe { ffi::gtk_picture_get_paintable(app.host().widget_of(canvas).unwrap()) }.is_null()
+    );
+
+    let range = app.host().widget_of(slider).unwrap();
+    // SAFETY: the active numeric editor is projected as GtkScale.
+    unsafe { ffi::gtk_range_set_value(range, 51.0) };
+    assert!(app.pump().unwrap());
+    assert_eq!(app.app.model.1, 55.0);
+    // SAFETY: the unchanged numeric editor is still the same live GtkScale.
+    assert_eq!(unsafe { ffi::gtk_range_get_value(range) }, 50.0);
+
+    app.app.model.0 = true;
+    // Schedule a frame through the regular native input path.
+    unsafe { ffi::gtk_range_set_value(range, 52.0) };
+    assert!(app.pump().unwrap());
+    let switch = app
+        .app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.role == AccessRole::Switch)
+        .unwrap();
+    assert_eq!(switch.id, slider);
+    assert_eq!(switch.checked, Some(true));
+    let button = app.host().widget_of(switch.id).unwrap();
+    // SAFETY: confirm the replacement is a check button before its type-specific calls.
+    unsafe {
+        assert_ne!(
+            ffi::g_type_check_instance_is_a(button.cast(), ffi::gtk_check_button_get_type()),
+            0
+        );
+        assert_eq!(ffi::gtk_check_button_get_active(button), 1);
+        ffi::gtk_check_button_set_active(button, 0);
+    }
+    assert!(app.pump().unwrap());
+    assert!(!app.app.model.2);
 }

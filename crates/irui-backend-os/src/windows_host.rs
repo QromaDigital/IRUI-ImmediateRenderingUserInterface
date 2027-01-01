@@ -63,7 +63,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS_NAME: &str = "IRUIProjectorWindow";
+const BS_MULTILINE: u32 = 0x0000_2000;
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BS_AUTO3STATE: usize = 6;
+const BS_AUTOCHECKBOX_STYLE: usize = BS_AUTOCHECKBOX as usize;
+const BM_SETSTYLE: u32 = 0x00F4;
+const BST_INDETERMINATE: usize = 2;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
@@ -395,7 +400,7 @@ fn kind_class(kind: Kind) -> (&'static str, u32) {
     match kind {
         Kind::Container | Kind::Custom => (CLASS_NAME, 0),
         Kind::Label | Kind::Image => ("STATIC", 0),
-        Kind::Button => ("BUTTON", 0),
+        Kind::Button => ("BUTTON", BS_MULTILINE),
         Kind::Checkbox => ("BUTTON", BS_AUTOCHECKBOX),
         Kind::TextInput => ("EDIT", ES_AUTOHSCROLL),
         Kind::Slider => ("msctls_trackbar32", 0),
@@ -844,6 +849,60 @@ impl Win32Host {
 }
 
 impl NativeHost for Win32Host {
+    fn reconcile_value(&mut self, node: &NodeSnapshot) {
+        let Some(hwnd) = self.hwnd_of(node.id) else {
+            return;
+        };
+        let (message, expected) = match node.kind {
+            Kind::Checkbox => (BM_GETCHECK, isize::from(node.checked)),
+            Kind::Slider => (TBM_GETPOS, Self::slider_position(node.value)),
+            _ => return,
+        };
+        // SAFETY: hwnd is a live projected control of the corresponding kind.
+        if unsafe { send(hwnd, message, 0, 0) } != expected {
+            self.apply_value(hwnd, node);
+        }
+    }
+
+    fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
+        let Some(hwnd) = self.hwnd_of(node.id) else {
+            return;
+        };
+        // SAFETY: the host owns the live HWND; styles and control messages carry integers.
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd, !node.disabled);
+            let mut style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+            );
+            if node.focusable && !node.disabled {
+                style |= WS_TABSTOP.0 as isize;
+            } else {
+                style &= !(WS_TABSTOP.0 as isize);
+            }
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                style,
+            );
+            // The low four bits encode the style of a BUTTON. The host only
+            // uses these two styles for its native checkboxes.
+            if matches!(style as usize & 0xF, BS_AUTOCHECKBOX_STYLE | BS_AUTO3STATE) {
+                send(hwnd, BM_SETSTYLE, BS_AUTO3STATE, 1); // BM_SETSTYLE / BS_AUTO3STATE; App owns transitions.
+                send(
+                    hwnd,
+                    BM_SETCHECK,
+                    if node.checked_mixed {
+                        BST_INDETERMINATE
+                    } else {
+                        usize::from(node.checked.unwrap_or(false))
+                    },
+                    0,
+                );
+            }
+        }
+    }
+
     fn set_custom_image(&mut self, id: NodeId, image: &ImageData) -> Result<(), HostError> {
         let hwnd = self
             .hwnd_of(id)
@@ -1171,7 +1230,10 @@ impl<P: Program> Win32App<P> {
                     input.access_value = Some((id, AccessValue::Text(text)))
                 }
                 ControlInput::Slider(id, value) => {
-                    input.access_value = Some((id, AccessValue::Number(value)))
+                    input.access_value = Some((
+                        id,
+                        AccessValue::Number(crate::native_app::numeric_value(&self.app, id, value)),
+                    ))
                 }
                 ControlInput::Pointer(id, position, pressed, down) => {
                     if !pressed && self.pointer_owner != Some(id) {
@@ -1227,34 +1289,18 @@ impl<P: Program> Win32App<P> {
 
     fn project(&mut self) -> Result<(), HostError> {
         let snap = self.app.arena_snapshot();
+        self.projector
+            .apply_accessible_snapshot(&snap, &self.app.accessibility_tree());
         if let Some(id) = self.pointer_owner.filter(|id| {
-            !snap
-                .iter()
-                .any(|node| node.id == *id && node.kind == Kind::Custom)
+            !self
+                .projector
+                .state()
+                .get(id)
+                .is_some_and(|node| node.kind == Kind::Custom)
         }) {
             self.pointer_owner = None;
             self.pointer_input = FrameInput::default();
             self.app.cancel_pointer_capture(id);
-        }
-        self.projector.apply_snapshot(&snap);
-        // The native value may have changed and then been restored by a later
-        // action in the same pump. Compare against the control itself.
-        let host = self.projector.host();
-        for n in snap
-            .iter()
-            .filter(|n| matches!(n.kind, Kind::Checkbox | Kind::Slider))
-        {
-            if let Some(hwnd) = host.hwnd_of(n.id) {
-                let (message, expected) = if n.kind == Kind::Checkbox {
-                    (BM_GETCHECK, n.checked as isize)
-                } else {
-                    (TBM_GETPOS, Win32Host::slider_position(n.value))
-                };
-                // SAFETY: hwnd is a live projected control of the corresponding kind.
-                if unsafe { send(hwnd, message, 0, 0) } != expected {
-                    host.apply_value(hwnd, n);
-                }
-            }
         }
         for n in snap.iter().filter(|n| n.kind == Kind::TextInput) {
             let Some((value, masked)) = self.app.native_text_binding(n.id) else {
@@ -1275,7 +1321,12 @@ impl<P: Program> Win32App<P> {
         }
         for (id, image) in self
             .app
-            .custom_images()
+            .custom_images_where(|id| {
+                self.projector
+                    .state()
+                    .get(&id)
+                    .is_some_and(|node| node.kind == Kind::Custom)
+            })
             .map_err(|error| HostError::Runtime(error.into()))?
         {
             self.projector.host().set_custom_image(id, &image)?;

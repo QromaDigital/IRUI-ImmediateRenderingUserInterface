@@ -424,7 +424,7 @@ pub struct AccessNode {
     pub disabled: bool,
     /// Whether the control can take keyboard focus.
     pub focusable: bool,
-    /// Whether a checkbox or radio button is ticked; `None` for anything else.
+    /// Whether a checkbox, radio button or switch is on; `None` for anything else.
     pub checked: Option<bool>,
     /// Whether the checkbox represents a mixture of checked and unchecked items.
     pub checked_mixed: bool,

@@ -4306,12 +4306,21 @@ impl<P: Program> App<P> {
     /// Images are opaque RGBA in widget-local logical pixels. Work is bounded to
     /// 64 widgets, 1024 pixels per side and 262144 pixels per frame.
     pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.custom_images_where(|_| true)
+    }
+
+    /// Rasterize only the custom widgets retained by a projection host.
+    /// Omitted widgets do not count toward the frame image budget.
+    pub fn custom_images_where(
+        &self,
+        mut retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         let mut images = Vec::new();
         let mut pixels = 0usize;
         for node in self
             .arena_snapshot()
             .into_iter()
-            .filter(|node| node.kind == Kind::Custom)
+            .filter(|node| node.kind == Kind::Custom && retain(node.id))
         {
             let Some(widget) = self.inner.customs.get(&node.id) else {
                 continue;

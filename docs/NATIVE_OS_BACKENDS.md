@@ -70,3 +70,16 @@ font. `Win32App` handles those calls automatically.
   Passwords use the EDIT control's password character; masked snapshot text is
   never installed as the editable value. Native focus changes run a frame and
   synchronize App/accessibility focus. Signal callbacks unregister on app drop.
+
+## Semantic control projection
+
+Native application runners project the accessibility role alongside arena geometry.
+Container-backed checkboxes and numeric editors become real platform controls;
+their decorative children are omitted to avoid duplicate native labels. Numeric
+editors retain a separate value-and-unit readout beside the slider. Mixed
+checkbox state, disabled state and focus eligibility update after each projection,
+including changes that do not alter layout. Native slider input is mapped back
+into the declared numeric domain before reaching the frontend. Direct embedders
+can use `Projector::apply_accessible_snapshot` and implement
+`NativeHost::set_control_state` for their own hosts. Custom canvas accessibility
+and per-control typography are separate projection responsibilities.

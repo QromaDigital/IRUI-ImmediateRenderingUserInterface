@@ -57,7 +57,7 @@ export function decodePatch(bytes) {
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUF") throw new Error("Invalid graphics frame");
     const patch = decodePatch(embedded), ids = new Set();
     let pixels = 0;
-    patch.images = Array.from({ length: reader.count(64) }, () => {
+    patch.images = Array.from({ length: reader.count(LIMIT) }, () => {
       const id = reader.u64().toString(), width = reader.count(1024), height = reader.count(1024);
       pixels += width * height;
       if (!width || !height || pixels > 262144 || ids.has(id)) throw new Error("Invalid canvas budget or identity");
@@ -146,7 +146,7 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
   }
   if (patch.images) {
     const images = new Map(patch.images.map(image => [image.id, image]));
-    for (const [id] of images) if (next.get(id)?.kind !== 8) throw new Error("Canvas node is absent or not custom");
+    for (const [id] of images) if (![7, 8].includes(next.get(id)?.kind)) throw new Error("Canvas node is absent or not custom");
     for (const node of next.values()) next.set(node.id, { ...node, image: images.get(node.id) ?? null });
   }
   if (next.size > LIMIT) throw new Error("Scene exceeds node budget");
@@ -222,7 +222,7 @@ export function sceneHtml(nodes) {
     if (node.image) {
       const image = node.image;
       const input = numeric ? `<input${attrs.replace(`style="${css.join(";")}"`, 'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"')}>` : "";
-      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas data-irui-canvas-id="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
+      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

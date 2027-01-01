@@ -9,6 +9,17 @@ Overview of IRUI's native control projection hosts:
 | **Linux** | `gtk` | GTK4 event-loop runner (`libgtk-4` required) | Ubuntu GTK host tests |
 | **iOS** | `uikit` | UIApplication delegate and run-loop integration | Cross-compilation; device runtime unverified |
 
+### Win32 typography
+
+Native labels, buttons, checkboxes, and edit controls use the system
+message font family at the IRUI style's logical font size. Bold, italic,
+underline, and strikethrough apply to the entire native control. The host
+refreshes the selected fonts after style changes and per-monitor DPI
+changes. Rich text spans use their projected native label controls.
+Direct users of `Projector<Win32Host>` should call `Win32Host::set_dpi`
+before projection and after each DPI change to load the system message
+font. `Win32App` handles those calls automatically.
+
 ## Notes
 
 - **Cross-platform dispatch (`A4`):** `irui::run_native` and application-builder
@@ -42,13 +53,14 @@ Overview of IRUI's native control projection hosts:
   uses a texture/picture, and AppKit/UIKit decode PNGs into image views. Pointer
   press/move/release or touch/cancel events return to the original Rust custom
   widget. Native pumps preserve held pointer state across background frames.
-  Limits are 64 canvases, 1024 pixels per side and 262144 pixels total; excess
-  produces a host error. These images add CPU/raster work and do not make normal
+  The host shares 262,144 pixels across up to 4,096 images, downsampling
+  as needed with a maximum raster side of 1,024 pixels. Logical geometry
+  and pointer coordinates stay unchanged. These images add CPU raster work and do not make normal
   native-control styling pixel-exact. Custom graphics do not synthesize an OS
-  control's accessibility implementation; retain the widget's companion keyboard
-  controls and use the regular AccessKit-enabled GPU/CPU runner when custom
-  semantic actions are required. Paint-flash/inspector overlays still belong
-  to the regular window runner.
+  control's accessibility implementation by default. Win32 numeric canvases
+  expose their name, range, and value via UI Automation and support arrow keys,
+  Home, and End when focused. Other custom graphics use companion controls
+  where available. Paint-flash/inspector overlays belong to the regular runner.
 - **Custom graphics validation:** the Win32 regression reads a real canvas DC at
   the window's actual DPI and drives native mouse messages into a knob model.
   AppKit/UIKit runtime suites assert decoded image installation when executed on
@@ -59,3 +71,38 @@ Overview of IRUI's native control projection hosts:
   Passwords use the EDIT control's password character; masked snapshot text is
   never installed as the editable value. Native focus changes run a frame and
   synchronize App/accessibility focus. Signal callbacks unregister on app drop.
+
+### Apple numeric canvases
+
+AppKit exposes each numeric canvas as a slider with its label, current
+value, minimum, and maximum. Accessibility increment, decrement, and
+set-value actions use the same model as drag input. Focused canvases
+also accept arrow keys, Home, and End. UIKit exposes numeric canvases
+as adjustable VoiceOver elements with increment and decrement actions.
+
+The AppKit and UIKit runtime test binaries exercise an accessibility
+increment through each native view. Run those binaries on the relevant
+Apple platform to verify native behavior.
+
+## Semantic control projection
+
+Native application runners project the accessibility role alongside arena geometry.
+Container-backed checkboxes and numeric editors become real platform controls;
+their decorative children are omitted to avoid duplicate native labels. Numeric
+editors retain a separate value-and-unit readout beside the slider. Mixed
+checkbox state, disabled state and focus eligibility update after each projection,
+including changes that do not alter layout. Native slider input is mapped back
+into the numeric domain installed on the control before reaching the frontend.
+Win32 delivers canvas keys and accessibility actions in the native input queue.
+Direct embedders
+can use `Projector::apply_accessible_snapshot` and implement
+`NativeHost::set_control_state` for their own hosts. Custom canvas accessibility
+and per-control typography are separate projection responsibilities.
+
+
+### GTK numeric canvases
+
+A numeric canvas uses a GTK range to expose its label and numeric
+domain to keyboard and assistive technology. The canvas retains
+its picture and pointer gestures. The same widget receives focus and
+updates the Rust value through native range signals.

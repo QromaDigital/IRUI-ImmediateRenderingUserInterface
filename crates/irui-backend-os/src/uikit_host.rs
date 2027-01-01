@@ -12,7 +12,9 @@
 //! commit, and there is no menu-bar surface to project menus onto.
 //! CI type-checks this module for iOS (`cargo check --target aarch64-apple-ios`).
 
-use crate::apple_common::{as_ctrl, key_of, ns, EventSink};
+use crate::apple_common::{
+    as_ctrl, focus_control, key_of, ns, set_focus_eligible, CanvasState, EventSink,
+};
 use crate::{relative_rect, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId};
 use irui_core::tree::{Kind, NodeSnapshot};
@@ -22,18 +24,35 @@ use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_ui_kit::{
-    UIButton, UIButtonType, UIControlEvents, UIControlState, UILabel, UIProgressView, UIScreen,
+    UIButton, UIColor, UIControlEvents, UIControlState, UILabel, UIProgressView, UIScreen,
     UISlider, UISwitch, UITextField, UITextInputTraits, UIView, UIViewController, UIWindow,
 };
+
+focus_control!(FocusButton, UIButton, canBecomeFocused);
+focus_control!(FocusSwitch, UISwitch, canBecomeFocused);
+focus_control!(FocusTextField, UITextField, canBecomeFocused);
+focus_control!(FocusSlider, UISlider, canBecomeFocused);
 
 objc2::define_class!(
     // SAFETY: UIImageView retains UIKit's main-thread contract and an owning event sink.
     #[unsafe(super(objc2_ui_kit::UIImageView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Retained<EventSink>]
+    #[ivars = CanvasState]
     #[derive(Debug)]
     struct CanvasView;
     impl CanvasView {
+        #[unsafe(method(accessibilityIncrement))]
+        fn increase(&self) {
+            self.ivars().adjust(self as *const Self as usize, true);
+        }
+        #[unsafe(method(accessibilityDecrement))]
+        fn decrease(&self) {
+            self.ivars().adjust(self as *const Self as usize, false);
+        }
+        #[unsafe(method_id(accessibilityValue))]
+        fn numeric_value(&self) -> Option<Retained<objc2_foundation::NSString>> {
+            self.ivars().range.get().map(|range| ns(&range.value.to_string()))
+        }
         #[unsafe(method(touchesBegan:withEvent:))]
         fn pressed(&self, touches: &objc2_foundation::NSSet<objc2_ui_kit::UITouch>, _: Option<&objc2_ui_kit::UIEvent>) { self.pointer(touches,true,true); }
         #[unsafe(method(touchesMoved:withEvent:))]
@@ -46,7 +65,7 @@ objc2::define_class!(
 );
 impl CanvasView {
     fn new_canvas(mtm: MainThreadMarker, sink: &Retained<EventSink>) -> Retained<Self> {
-        let allocated = Self::alloc(mtm).set_ivars(sink.clone());
+        let allocated = Self::alloc(mtm).set_ivars(CanvasState::new(sink));
         // SAFETY: designated superclass initializer receives initialized retained Rust ivars.
         let view: Retained<Self> = unsafe {
             msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0.0,0.0),NSSize::new(0.0,0.0))]
@@ -63,7 +82,7 @@ impl CanvasView {
     ) {
         if let Some(touch) = touches.anyObject() {
             let point = touch.locationInView(Some(self));
-            self.ivars().ivars().borrow_mut().pointer(
+            self.ivars().sink.ivars().borrow_mut().pointer(
                 self as *const Self as usize,
                 irui_core::core::Point::new(point.x as f32, point.y as f32),
                 pressed,
@@ -178,8 +197,18 @@ impl UIKitHost {
         let bound = node.kind == Kind::TextInput && self.state(|s| s.is_bound_edit(key_of(view)));
         match node.kind {
             Kind::Label | Kind::Image => as_ctrl::<UILabel>(view).setText(Some(&ns(&node.text))),
-            Kind::Button => as_ctrl::<UIButton>(view)
-                .setTitle_forState(Some(&ns(&node.text)), UIControlState::Normal),
+            Kind::Button => {
+                let button = as_ctrl::<UIButton>(view);
+                // A frame-initialized UIButton subclass defaults to custom styling.
+                button
+                    .setTitleColor_forState(button.tintColor().as_deref(), UIControlState::Normal);
+                button
+                    .setTitleColor_forState(Some(&UIColor::grayColor()), UIControlState::Disabled);
+                button.setTitle_forState(Some(&ns(&node.text)), UIControlState::Normal);
+                if let Some(label) = button.titleLabel() {
+                    label.setNumberOfLines(if node.text.contains('\n') { 0 } else { 1 });
+                }
+            }
             Kind::Checkbox => as_ctrl::<UISwitch>(view).setOn(node.checked),
             Kind::TextInput if !bound => {
                 as_ctrl::<UITextField>(view).setText(Some(&ns(&node.text)))
@@ -211,14 +240,22 @@ impl UIKitHost {
                 .into_super(),
             Kind::Label | Kind::Image => UILabel::new(mtm).into_super(),
             Kind::Button => wire!(
-                UIButton::buttonWithType(UIButtonType::System, mtm),
+                FocusButton::new_control(mtm).into_super(),
                 clicked,
                 TouchUpInside
             ),
-            Kind::Checkbox => wire!(UISwitch::new(mtm), clicked, ValueChanged),
-            Kind::TextInput => wire!(UITextField::new(mtm), textEdited, EditingChanged),
+            Kind::Checkbox => wire!(
+                FocusSwitch::new_control(mtm).into_super(),
+                clicked,
+                ValueChanged
+            ),
+            Kind::TextInput => wire!(
+                FocusTextField::new_control(mtm).into_super(),
+                textEdited,
+                EditingChanged
+            ),
             Kind::Slider => {
-                let s = UISlider::new(mtm);
+                let s = FocusSlider::new_control(mtm).into_super();
                 s.setMinimumValue(0.0);
                 s.setMaximumValue(100.0);
                 wire!(s, sliderMoved, ValueChanged)
@@ -229,6 +266,80 @@ impl UIKitHost {
 }
 
 impl NativeHost for UIKitHost {
+    fn reconcile_value(&mut self, node: &NodeSnapshot) {
+        let Some(view) = self.map.get(&node.id) else {
+            return;
+        };
+        match node.kind {
+            Kind::Slider => {
+                let slider = as_ctrl::<UISlider>(view);
+                let expected = (node.value.clamp(0.0, 1.0) * 100.0) as f32;
+                if slider.value() != expected {
+                    slider.setValue(expected);
+                }
+            }
+            Kind::Checkbox => {
+                let switch = as_ctrl::<UISwitch>(view);
+                if switch.isOn() != node.checked {
+                    switch.setOn(node.checked);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
+        let Some(view) = self.map.get(&node.id) else {
+            return;
+        };
+        if let Some(canvas) = view.downcast_ref::<CanvasView>() {
+            use objc2_ui_kit::{UIAccessibilityTraitAdjustable, UIAccessibilityTraitNotEnabled};
+            let had_range = canvas.ivars().range.get().is_some();
+            if let Some(range) = canvas.ivars().sync(key_of(view), node) {
+                // SAFETY: these are UIKit's declared accessibility traits and UIView selectors.
+                unsafe {
+                    let traits = UIAccessibilityTraitAdjustable
+                        | if range.enabled {
+                            0
+                        } else {
+                            UIAccessibilityTraitNotEnabled
+                        };
+                    let _: () = msg_send![canvas, setAccessibilityTraits: traits];
+                    let _: () = msg_send![canvas, setIsAccessibilityElement: true];
+                }
+            } else if had_range {
+                // SAFETY: this CanvasView inherits UIView's accessibility setter.
+                unsafe {
+                    let _: () = msg_send![canvas, setIsAccessibilityElement: false];
+                }
+            }
+        }
+        set_focus_eligible(&**view, node.focusable && !node.disabled);
+        // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
+        unsafe {
+            let supports: bool =
+                objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
+            if supports {
+                let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+            }
+        }
+        view.setUserInteractionEnabled(!node.disabled);
+        // SAFETY: UIView implements UIAccessibility; NSString lives through each setter call.
+        unsafe {
+            let _: () = objc2::msg_send![view, setAccessibilityLabel: &*ns(&node.label)];
+            if node.checked.is_some() {
+                let value = if node.checked_mixed {
+                    "Mixed"
+                } else if node.checked == Some(true) {
+                    "On"
+                } else {
+                    "Off"
+                };
+                let _: () = objc2::msg_send![view, setAccessibilityValue: &*ns(value)];
+            }
+        }
+    }
+
     fn set_custom_image(
         &mut self,
         id: NodeId,

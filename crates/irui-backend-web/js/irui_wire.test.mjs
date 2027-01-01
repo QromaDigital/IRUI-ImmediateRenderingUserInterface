@@ -234,3 +234,13 @@ test("pointer release clears capture even after the canvas disappears", () => {
   assert.equal(client.canvasPointer, null);
   assert.deepEqual(sent.slice(3).map(frame => frame.at(-1)), [3, 1, 0]);
 });
+
+test("registered image pixels render without enabling custom pointer input", () => {
+  const nodes = applyPatch(new Map(), decodePatch(fixture()), null, true);
+  const node = nodes.values().next().value;
+  node.kind = 7;
+  node.image = {width:1,height:1,rgba:new Uint8Array([20,180,40,255])};
+  const html = sceneHtml(nodes);
+  assert.match(html, /data-irui-image-id=/);
+  assert.doesNotMatch(html, /data-irui-canvas-id=/);
+});

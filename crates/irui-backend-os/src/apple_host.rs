@@ -10,7 +10,9 @@
 //! Runtime behaviour is exercised on macOS; everywhere else this module
 //! is only type-checked (`cargo check --target x86_64-apple-darwin`).
 
-use crate::apple_common::{as_ctrl, key_of, ns, EventSink};
+use crate::apple_common::{
+    as_ctrl, focus_control, key_of, ns, set_focus_eligible, CanvasState, EventSink,
+};
 use crate::{validate_menu, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId, Rect};
 use irui_core::tree::{Kind, NodeSnapshot};
@@ -25,14 +27,59 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
+focus_control!(FocusButton, NSButton, acceptsFirstResponder);
+focus_control!(FocusTextField, NSTextField, acceptsFirstResponder);
+focus_control!(FocusSlider, NSSlider, acceptsFirstResponder);
+
 objc2::define_class!(
     // SAFETY: NSImageView's main-thread view contract is preserved; the sink is retained.
     #[unsafe(super(objc2_app_kit::NSImageView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Retained<EventSink>]
+    #[ivars = CanvasState]
     #[derive(Debug)]
     struct CanvasView;
     impl CanvasView {
+        #[unsafe(method(accessibilityPerformIncrement))]
+        fn increase(&self) -> bool {
+            self.ivars().adjust(self as *const Self as usize, true)
+        }
+        #[unsafe(method(accessibilityPerformDecrement))]
+        fn decrease(&self) -> bool {
+            self.ivars().adjust(self as *const Self as usize, false)
+        }
+        #[unsafe(method_id(accessibilityValue))]
+        fn numeric_value(&self) -> Option<Retained<objc2_foundation::NSNumber>> {
+            self.ivars().range.get().map(|range| objc2_foundation::NSNumber::new_f64(range.value))
+        }
+        #[unsafe(method(setAccessibilityValue:))]
+        fn set_numeric_value(&self, value: Option<&objc2::runtime::AnyObject>) {
+            if let Some(value) = value.and_then(|value| value.downcast_ref::<objc2_foundation::NSNumber>()) {
+                self.ivars().set_value(self as *const Self as usize, value.as_f64());
+            }
+        }
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_focus(&self) -> bool {
+            self.ivars().focusable.get()
+        }
+        #[unsafe(method(keyDown:))]
+        fn handle_key(&self, event: &NSEvent) {
+            use objc2_app_kit::{NSDownArrowFunctionKey, NSEndFunctionKey, NSHomeFunctionKey,
+                NSLeftArrowFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey};
+            let code = event.charactersIgnoringModifiers().and_then(|text| text.to_string().chars().next()).map(u32::from);
+            let key = self as *const Self as usize;
+            let state = self.ivars();
+            let handled = match code {
+                Some(code) if code == NSUpArrowFunctionKey || code == NSRightArrowFunctionKey => state.adjust(key, true),
+                Some(code) if code == NSDownArrowFunctionKey || code == NSLeftArrowFunctionKey => state.adjust(key, false),
+                Some(code) if code == NSHomeFunctionKey => state.range.get().is_some_and(|range| state.set_value(key, range.minimum)),
+                Some(code) if code == NSEndFunctionKey => state.range.get().is_some_and(|range| state.set_value(key, range.maximum)),
+                _ => false,
+            };
+            if !handled {
+                // SAFETY: forwards the same NSEvent to this view's superclass.
+                unsafe { let _: () = msg_send![super(self), keyDown: event]; }
+            }
+        }
         #[unsafe(method(mouseDown:))]
         fn pressed(&self, event: &NSEvent) { self.pointer(event,true,true); }
         #[unsafe(method(mouseDragged:))]
@@ -43,19 +90,24 @@ objc2::define_class!(
 );
 impl CanvasView {
     fn new_canvas(mtm: MainThreadMarker, sink: &Retained<EventSink>) -> Retained<Self> {
-        let allocated = Self::alloc(mtm).set_ivars(sink.clone());
+        let allocated = Self::alloc(mtm).set_ivars(CanvasState::new(sink));
         // SAFETY: designated superclass initializer receives an initialized retained sink.
         unsafe {
             msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0.0,0.0),NSSize::new(0.0,0.0))]
         }
     }
     fn pointer(&self, event: &NSEvent, pressed: bool, down: bool) {
+        if pressed && self.ivars().focusable.get() {
+            if let Some(window) = self.window() {
+                let _ = window.makeFirstResponder(Some(self));
+            }
+        }
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
         let position = irui_core::core::Point::new(
             point.x as f32,
             (self.bounds().size.height - point.y) as f32,
         );
-        self.ivars().ivars().borrow_mut().pointer(
+        self.ivars().sink.ivars().borrow_mut().pointer(
             self as *const Self as usize,
             position,
             pressed,
@@ -260,7 +312,13 @@ impl AppKitHost {
             Kind::Label | Kind::Image => {
                 as_ctrl::<NSTextField>(view).setStringValue(&ns(&node.text))
             }
-            Kind::Button => as_ctrl::<NSButton>(view).setTitle(&ns(&node.text)),
+            Kind::Button => {
+                let button = as_ctrl::<NSButton>(view);
+                if let Some(cell) = button.cell() {
+                    cell.setWraps(node.text.contains('\n'));
+                }
+                button.setTitle(&ns(&node.text));
+            }
             Kind::Checkbox => {
                 let b = as_ctrl::<NSButton>(view);
                 b.setTitle(&ns(&node.text));
@@ -300,7 +358,7 @@ impl AppKitHost {
                 f.into_super().into_super()
             }
             Kind::Button | Kind::Checkbox => {
-                let b = NSButton::new(mtm);
+                let b = FocusButton::new_control(mtm).into_super();
                 if node.kind == Kind::Checkbox {
                     b.setButtonType(NSButtonType::Switch);
                 }
@@ -312,14 +370,14 @@ impl AppKitHost {
                 b.into_super().into_super()
             }
             Kind::TextInput => {
-                let f = NSTextField::new(mtm);
+                let f = FocusTextField::new_control(mtm).into_super();
                 f.setEditable(true);
                 // SAFETY: the host owns the delegate for the field's lifetime.
                 unsafe { f.setDelegate(Some(ProtocolObject::from_ref(&*self.sink))) };
                 f.into_super().into_super()
             }
             Kind::Slider => {
-                let s = NSSlider::new(mtm);
+                let s = FocusSlider::new_control(mtm).into_super();
                 s.setMinValue(0.0);
                 s.setMaxValue(100.0);
                 // SAFETY: host owns `sink` for as long as controls live.
@@ -341,6 +399,73 @@ impl AppKitHost {
 }
 
 impl NativeHost for AppKitHost {
+    fn reconcile_value(&mut self, node: &NodeSnapshot) {
+        let Some(view) = self.map.get(&node.id) else {
+            return;
+        };
+        if node.kind == Kind::Slider {
+            let slider = as_ctrl::<NSSlider>(view);
+            let expected = node.value.clamp(0.0, 1.0) * 100.0;
+            if slider.doubleValue() != expected {
+                slider.setDoubleValue(expected);
+            }
+        }
+    }
+
+    fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
+        let Some(view) = self.map.get(&node.id) else {
+            return;
+        };
+        if let Some(canvas) = view.downcast_ref::<CanvasView>() {
+            use objc2_app_kit::{NSAccessibility, NSAccessibilitySliderRole};
+            let had_range = canvas.ivars().range.get().is_some();
+            if let Some(range) = canvas.ivars().sync(key_of(view), node) {
+                // SAFETY: the linked AppKit accessibility role is a static NSString.
+                let role = unsafe { NSAccessibilitySliderRole };
+                canvas.setAccessibilityElement(true);
+                canvas.setAccessibilityRole(Some(role));
+                canvas.setAccessibilityLabel(Some(&ns(&node.label)));
+                canvas.setAccessibilityEnabled(range.enabled);
+                // SAFETY: NSNumber is the required accessible value type for an NSSlider range.
+                unsafe {
+                    canvas.setAccessibilityMinValue(Some(&objc2_foundation::NSNumber::new_f64(
+                        range.minimum,
+                    )));
+                    canvas.setAccessibilityMaxValue(Some(&objc2_foundation::NSNumber::new_f64(
+                        range.maximum,
+                    )));
+                }
+            } else if had_range {
+                canvas.setAccessibilityElement(false);
+            }
+        }
+        set_focus_eligible(&**view, node.focusable && !node.disabled);
+        // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
+        unsafe {
+            let supports: bool =
+                objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
+            if supports {
+                let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+            }
+        }
+        if matches!(
+            node.role,
+            irui_core::tree::AccessRole::CheckBox
+                | irui_core::tree::AccessRole::Switch
+                | irui_core::tree::AccessRole::RadioButton
+        ) {
+            let Ok(button) = view.clone().downcast::<NSButton>() else {
+                return;
+            };
+            button.setAllowsMixedState(true);
+            button.setState(if node.checked_mixed {
+                -1
+            } else {
+                isize::from(node.checked.unwrap_or(false))
+            });
+        }
+    }
+
     fn set_custom_image(
         &mut self,
         id: NodeId,

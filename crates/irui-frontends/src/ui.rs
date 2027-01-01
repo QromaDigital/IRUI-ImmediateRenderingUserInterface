@@ -4303,39 +4303,150 @@ impl<P: Program> App<P> {
         &self.inner.interner
     }
     /// Rasterize custom widgets for projection hosts that cannot execute Rust paint.
-    /// Images are opaque RGBA in widget-local logical pixels. Work is bounded to
-    /// 64 widgets, 1024 pixels per side and 262144 pixels per frame.
+    /// Images are opaque RGBA. Oversized scenes are downsampled to the projection budget.
     pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        let mut images = Vec::new();
-        let mut pixels = 0usize;
-        for node in self
-            .arena_snapshot()
-            .into_iter()
-            .filter(|node| node.kind == Kind::Custom)
-        {
-            let Some(widget) = self.inner.customs.get(&node.id) else {
-                continue;
-            };
-            if node.rect.w <= 0.0 || node.rect.h <= 0.0 {
-                continue;
-            }
-            if !node.rect.w.is_finite()
-                || !node.rect.h.is_finite()
-                || node.rect.w > 1024.0
-                || node.rect.h > 1024.0
+        self.custom_images_where(|_| true)
+    }
+
+    /// Rasterize only the custom widgets retained by a projection host.
+    pub fn custom_images_where(
+        &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(false, false, retain)
+    }
+
+    /// Rasterized custom widgets and registered image widgets for native/browser hosts.
+    /// Unregistered paths are left to the browser's image projection.
+    pub fn projected_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(true, true, |_| true)
+    }
+
+    /// Rasterize retained custom and image nodes after the host projects the tree.
+    pub fn projected_images_where(
+        &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(true, false, retain)
+    }
+
+    fn projection_images(
+        &self,
+        include_images: bool,
+        registered_only: bool,
+        mut retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        let mut sources = Vec::new();
+        let mut opacity_by_id = FastMap::default();
+        for node in self.arena_snapshot() {
+            let parent_opacity = node
+                .parent
+                .and_then(|id| opacity_by_id.get(&id).copied())
+                .unwrap_or(1.0);
+            let opacity = parent_opacity * node.style.opacity.clamp(0.0, 1.0);
+            opacity_by_id.insert(node.id, opacity);
+            let image = include_images
+                && node.kind == Kind::Image
+                && (!registered_only || self.images().contains_key(&image_key(&node.text)));
+            if !(image || node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id))
+                || !retain(node.id)
             {
-                return Err("custom canvas exceeds 1024-pixel extent");
+                continue;
             }
-            let (width, height) = (node.rect.w.ceil() as u32, node.rect.h.ceil() as u32);
-            pixels += width as usize * height as usize;
-            if images.len() >= 64 || pixels > 262144 {
-                return Err("custom canvases exceed frame pixel budget");
+            let (width, height) = (f64::from(node.rect.w), f64::from(node.rect.h));
+            if !width.is_finite() || !height.is_finite() {
+                return Err("non-finite projected image extent");
             }
+            if width <= 0.0 || height <= 0.0 {
+                continue;
+            }
+            if sources.len() == MAX_PROJECTED_IMAGES {
+                return Err("too many projected images");
+            }
+            let scale = (f64::from(MAX_PROJECTED_SIDE) / width.max(height)).min(1.0);
+            sources.push((node, width, height, scale, opacity));
+        }
+        let extent = |width: f64, height: f64, scale: f64| {
+            (
+                (width * scale)
+                    .ceil()
+                    .clamp(1.0, f64::from(MAX_PROJECTED_SIDE)) as u32,
+                (height * scale)
+                    .ceil()
+                    .clamp(1.0, f64::from(MAX_PROJECTED_SIDE)) as u32,
+            )
+        };
+        let fits = |resolution: f64| {
+            let mut remaining = MAX_PROJECTED_PIXELS;
+            sources.iter().all(|(_, width, height, scale, _)| {
+                let (w, h) = extent(*width, *height, scale * resolution);
+                let Some(left) = remaining.checked_sub(w as usize * h as usize) else {
+                    return false;
+                };
+                remaining = left;
+                true
+            })
+        };
+        // Maximize a shared resolution while keeping every image in the frame.
+        let resolution = if fits(1.0) {
+            1.0
+        } else {
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..20 {
+                let middle = (low + high) * 0.5;
+                if fits(middle) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            low
+        };
+        let mut images = Vec::with_capacity(sources.len());
+        let mut scaled_items = Vec::new();
+        for (node, logical_width, logical_height, scale, opacity) in sources {
+            let scale = scale * resolution;
+            let (width, height) = extent(logical_width, logical_height, scale);
             let rect = Rect::new(0.0, 0.0, node.rect.w, node.rect.h);
             let mut items = vec![DisplayItem::PushClip { rect }];
-            widget.paint(rect, &mut items);
+            if node.kind == Kind::Custom {
+                let Some(widget) = self.inner.customs.get(&node.id) else {
+                    continue;
+                };
+                widget.paint(rect, &mut items);
+            } else {
+                let path = self
+                    .inner
+                    .interner
+                    .lookup(&node.text)
+                    .ok_or("image key is absent from the interner")?;
+                let width = node.style.width.map_or(rect.w, |width| width.min(rect.w));
+                let height = node
+                    .style
+                    .height
+                    .map_or(rect.h, |height| height.min(rect.h));
+                if opacity > 0.001 {
+                    items.push(DisplayItem::Image {
+                        rect: Rect::new(
+                            (rect.w - width) * 0.5,
+                            (rect.h - height) * 0.5,
+                            width,
+                            height,
+                        ),
+                        path,
+                        radius: node.style.radius,
+                        opacity: (255.0 * opacity + 0.5) as u8,
+                    });
+                }
+            }
             items.push(DisplayItem::PopClip);
-            let renderer = self.rasterize_snapshot(width, height, &items);
+            let items = if scale == 1.0 {
+                &items
+            } else {
+                scale_items_into(&items, scale as f32, &mut scaled_items);
+                &scaled_items
+            };
+            let renderer = self.rasterize_snapshot(width, height, items);
             let rgba = renderer
                 .fb
                 .iter()

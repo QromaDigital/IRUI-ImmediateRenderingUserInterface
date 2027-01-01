@@ -223,8 +223,11 @@ and require a server that handles the corresponding messages.
 The WebApp driver sends custom Rust widget paint as bounded opaque RGBA canvases
 inside an IRUG v1 envelope around the existing IRUF semantic frame. QR modules,
 knobs, XY pads and graph geometry therefore use the same CPU paint operations in
-the browser. The driver permits 64 canvases, 1024 pixels per side and 262144 total
-pixels per frame; exceeding a budget reports an error. Raster transport favors
+the browser. Up to 4,096 images share 262,144 raster pixels per frame.
+The driver lowers raster resolution when an image exceeds 1,024 pixels per
+side or the frame exceeds the pixel budget. Layout and pointer coordinates
+stay in logical pixels. For frames with more than 64 images, use a client
+that supports the expanded image count. Raster transport favors
 compatibility over bandwidth, so large/rapid canvases belong in the local GPU
 runner. Images and removals accompany metadata-only updates as well as layout
 changes. Plain IRUI/IRUF frames remain readable. Rust LiveView renders the same
@@ -238,3 +241,13 @@ keyboard/accessibility and show a focus outline over the visual. Companion graph
 port/coordinate controls remain available. Pixel rendering does not download or
 execute widget code. The WebSocket counter includes real QR/knob graphics and a
 Chromium regression covering pixels, keyboard, dragging and shared updates.
+
+Registered `ui.image` assets are projected to native and LiveView hosts through
+`App::projected_images`, alongside custom graphics. Hosts receive bounded RGBA
+pixels from the application image store; asset keys are not interpreted as browser
+URLs. Unregistered paths stay available to the Rust LiveView URL renderer.
+Image rasters respect the original painted size and inherited opacity, blended
+against the raster clear color. Embedding native hosts should use the accessible
+projector and install the rasters from `App::projected_images_where` through
+`NativeHost::set_custom_image`. The existing opaque raster budget applies to both
+image and custom-widget projection.

@@ -31,10 +31,12 @@ use crate::{
     relative_rect, validate_menu, ControlEvents, HostError, NativeHost, Projector, MAX_PENDING,
 };
 use irui_core::core::{register_wakeup_guard, Color, FastMap, NodeId, Size, WakeupGuard};
-use irui_core::tree::{Kind, NodeSnapshot};
+use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
 use irui_core::{core::Point, render::ImageData};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -42,7 +44,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, InvalidateRect, StretchDIBits,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -62,7 +65,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS_NAME: &str = "IRUIProjectorWindow";
+const BS_MULTILINE: u32 = 0x0000_2000;
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
+const BS_AUTO3STATE: usize = 6;
+const BS_AUTOCHECKBOX_STYLE: usize = BS_AUTOCHECKBOX as usize;
+const BM_SETSTYLE: u32 = 0x00F4;
+const BST_INDETERMINATE: usize = 2;
 const ES_AUTOHSCROLL: u32 = 0x0080;
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
@@ -90,6 +98,95 @@ impl Drop for UnattachedMenu {
 thread_local! {
     static INPUT: RefCell<FastMap<usize, ControlEvents>> = RefCell::default();
     static CANVASES: RefCell<FastMap<usize, Canvas>> = RefCell::default();
+    static CANVAS_ACCESS: RefCell<FastMap<usize, CanvasAccess>> = RefCell::default();
+}
+
+struct CanvasAccess {
+    adapter: accesskit_windows::Adapter,
+    node: AccessNode,
+    scale: f32,
+}
+
+struct InitialCanvasTree(Option<accesskit::TreeUpdate>);
+impl accesskit::ActivationHandler for InitialCanvasTree {
+    fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
+        self.0.take()
+    }
+}
+
+pub(crate) type NativeInputQueue = Arc<Mutex<VecDeque<ControlInput>>>;
+
+struct CanvasActionSender {
+    queue: NativeInputQueue,
+    root: usize,
+}
+
+impl accesskit::ActionHandler for CanvasActionSender {
+    fn do_action(&mut self, request: accesskit::ActionRequest) {
+        {
+            let mut queue = self.queue.lock().expect("native input queue poisoned");
+            if queue.len() >= MAX_PENDING {
+                return;
+            }
+            queue.push_back(ControlInput::CanvasAction(request));
+        }
+        waker(HWND(self.root as *mut _))();
+    }
+}
+
+fn canvas_can_focus(hwnd: HWND) -> bool {
+    CANVAS_ACCESS.with(|states| {
+        states
+            .borrow()
+            .get(&(hwnd.0 as usize))
+            .is_some_and(|state| state.node.focusable && !state.node.disabled)
+    })
+}
+
+fn focus_canvas(hwnd: HWND) {
+    // SAFETY: caller has validated the live canvas on its UI thread.
+    let result = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd)) };
+    if let Err(error) = result {
+        // SAFETY: queries focus on this window's owning thread.
+        if unsafe { GetFocus() } != hwnd {
+            eprintln!("irui-backend-os: focusing accessible canvas failed: {error}");
+        }
+    }
+}
+
+fn canvas_tree(node: &AccessNode, scale: f32, initial: bool) -> accesskit::TreeUpdate {
+    use accesskit::{Action, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate};
+    let id = NodeId(node.id);
+    let mut slider = Node::new(Role::Slider);
+    slider.set_label(node.label.clone());
+    slider.set_bounds(accesskit::Rect {
+        x0: 0.0,
+        y0: 0.0,
+        x1: f64::from(node.rect.w * scale),
+        y1: f64::from(node.rect.h * scale),
+    });
+    if let (Some(value), Some((minimum, maximum, step))) = (node.value, node.value_range) {
+        slider.set_numeric_value(value);
+        slider.set_min_numeric_value(minimum);
+        slider.set_max_numeric_value(maximum);
+        slider.set_numeric_value_step(step);
+        if !node.disabled && minimum < maximum {
+            slider.add_action(Action::SetValue);
+            slider.add_action(Action::Increment);
+            slider.add_action(Action::Decrement);
+        }
+    }
+    if node.disabled {
+        slider.set_disabled();
+    } else if node.focusable {
+        slider.add_action(Action::Focus);
+    }
+    TreeUpdate {
+        nodes: vec![(id, slider)],
+        tree: initial.then(|| TreeInfo::new(id)),
+        tree_id: TreeId::ROOT,
+        focus: id,
+    }
 }
 
 struct Canvas {
@@ -127,7 +224,8 @@ fn read_edit(hwnd: HWND) -> Option<String> {
 }
 
 #[derive(Debug)]
-pub(super) enum ControlInput {
+pub(crate) enum ControlInput {
+    CanvasAction(accesskit::ActionRequest),
     Click(NodeId),
     Edit(NodeId, String),
     Slider(NodeId, f64),
@@ -137,6 +235,7 @@ pub(super) enum ControlInput {
 impl ControlInput {
     pub(super) fn id(&self) -> NodeId {
         match self {
+            Self::CanvasAction(request) => request.target_node.0,
             Self::Click(id) | Self::Edit(id, _) | Self::Slider(id, _) | Self::Pointer(id, ..) => {
                 *id
             }
@@ -144,7 +243,10 @@ impl ControlInput {
     }
 
     fn queue(self, input: &mut ControlEvents) {
-        let queue = &mut input.win32_input;
+        let mut queue = input
+            .win32_input
+            .lock()
+            .expect("native input queue poisoned");
         // Coalesce consecutive values only. A click in between can observe either value.
         if matches!(self, Self::Pointer(_, _, false, true))
             && queue.back().is_some_and(
@@ -153,12 +255,13 @@ impl ControlInput {
         {
             queue.pop_back();
         }
-        if !matches!(self, Self::Click(_) | Self::Pointer(..))
-            && queue.back().is_some_and(|event| {
-                event.id() == self.id()
-                    && core::mem::discriminant(event) == core::mem::discriminant(&self)
-            })
-        {
+        if !matches!(
+            self,
+            Self::Click(_) | Self::Pointer(..) | Self::CanvasAction(_)
+        ) && queue.back().is_some_and(|event| {
+            event.id() == self.id()
+                && core::mem::discriminant(event) == core::mem::discriminant(&self)
+        }) {
             queue.pop_back();
         }
         if matches!(self, Self::Pointer(_, _, false, false)) && queue.len() >= MAX_PENDING {
@@ -199,6 +302,75 @@ unsafe extern "system" fn def_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_GETOBJECT, WM_KILLFOCUS, WM_SETFOCUS};
+    if msg == WM_GETOBJECT {
+        let result = CANVAS_ACCESS.with(|states| {
+            let mut states = states.borrow_mut();
+            let state = states.get_mut(&(hwnd.0 as usize))?;
+            state.adapter.handle_wm_getobject(
+                windows_accesskit::Win32::Foundation::WPARAM(wparam.0),
+                windows_accesskit::Win32::Foundation::LPARAM(lparam.0),
+                &mut InitialCanvasTree(Some(canvas_tree(&state.node, state.scale, true))),
+            )
+        });
+        if let Some(result) = result {
+            let result: windows_accesskit::Win32::Foundation::LRESULT = result.into();
+            return LRESULT(result.0);
+        }
+    }
+    if matches!(msg, WM_SETFOCUS | WM_KILLFOCUS) {
+        let events = CANVAS_ACCESS.with(|states| {
+            states
+                .borrow_mut()
+                .get_mut(&(hwnd.0 as usize))?
+                .adapter
+                .update_window_focus_state(msg == WM_SETFOCUS)
+        });
+        if let Some(events) = events {
+            events.raise();
+        }
+    }
+    if msg == WM_KEYDOWN {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_UP,
+        };
+        let request = CANVAS_ACCESS.with(|states| {
+            use accesskit::{Action, ActionData, ActionRequest, NodeId, TreeId};
+            let states = states.borrow();
+            let node = &states.get(&(hwnd.0 as usize))?.node;
+            let (minimum, maximum, _) = node.value_range?;
+            if !node.focusable || node.disabled || minimum >= maximum {
+                return None;
+            }
+            let (action, data) = match wparam.0 as u16 {
+                key if key == VK_LEFT.0 || key == VK_DOWN.0 => (Action::Decrement, None),
+                key if key == VK_UP.0 || key == VK_RIGHT.0 => (Action::Increment, None),
+                key if key == VK_HOME.0 => {
+                    (Action::SetValue, Some(ActionData::NumericValue(minimum)))
+                }
+                key if key == VK_END.0 => {
+                    (Action::SetValue, Some(ActionData::NumericValue(maximum)))
+                }
+                _ => return None,
+            };
+            Some(ActionRequest {
+                action,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(node.id),
+                data,
+            })
+        });
+        if let Some(request) = request {
+            // SAFETY: hwnd is the live child receiving its keyboard message.
+            let root = unsafe { GetAncestor(hwnd, GA_ROOT) }.0 as usize;
+            INPUT.with(|input| {
+                if let Some(input) = input.borrow_mut().get_mut(&root) {
+                    ControlInput::CanvasAction(request).queue(input);
+                }
+            });
+            return LRESULT(0);
+        }
+    }
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_PAINT {
         let painted = CANVASES.with(|canvases| {
             let canvases = canvases.borrow();
@@ -307,14 +479,11 @@ unsafe extern "system" fn def_wndproc(
                 unsafe {
                     if msg == 0x0201 {
                         windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
-                        if let Err(error) =
-                            windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(Some(hwnd))
-                        {
-                            if GetFocus() != hwnd {
-                                eprintln!(
-                                    "irui: custom canvas could not receive keyboard focus: {error}"
-                                );
-                            }
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            GetWindowLongPtrW, GWL_STYLE,
+                        };
+                        if GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_TABSTOP.0 as isize != 0 {
+                            focus_canvas(hwnd);
                         }
                     }
                     if msg == 0x0202 {
@@ -394,7 +563,7 @@ fn kind_class(kind: Kind) -> (&'static str, u32) {
     match kind {
         Kind::Container | Kind::Custom => (CLASS_NAME, 0),
         Kind::Label | Kind::Image => ("STATIC", 0),
-        Kind::Button => ("BUTTON", 0),
+        Kind::Button => ("BUTTON", BS_MULTILINE),
         Kind::Checkbox => ("BUTTON", BS_AUTOCHECKBOX),
         Kind::TextInput => ("EDIT", ES_AUTOHSCROLL),
         Kind::Slider => ("msctls_trackbar32", 0),
@@ -402,15 +571,45 @@ fn kind_class(kind: Kind) -> (&'static str, u32) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ControlTypography {
+    size: f32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    fn new(spec: &LOGFONTW) -> Option<Self> {
+        // SAFETY: spec is initialized and lives through the call.
+        let font = unsafe { CreateFontIndirectW(spec) };
+        (!font.is_invalid()).then_some(Self(font))
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        // SAFETY: each owned font is dropped after it is detached or its HWND is destroyed.
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.0 .0));
+        }
+    }
+}
+
 /// Live Win32 widget tree owned by one top-level window.
 pub struct Win32Host {
+    custom_nodes: FastMap<NodeId, ()>,
     root: HWND,
     map: FastMap<NodeId, HWND>,
     origins: FastMap<NodeId, (f32, f32)>,
     /// Physical pixels per logical pixel; node rects are scaled by it.
     scale: f32,
-    /// The system message font at the window's DPI, set on every control.
-    font: Option<HFONT>,
+    font_template: LOGFONTW,
+    font: Option<OwnedFont>,
+    control_fonts: FastMap<NodeId, (ControlTypography, OwnedFont)>,
 }
 
 impl Win32Host {
@@ -445,11 +644,14 @@ impl Win32Host {
                 .insert(root.0 as usize, ControlEvents::default())
         });
         Ok(Self {
+            custom_nodes: FastMap::default(),
             root,
             map: FastMap::default(),
             origins: FastMap::default(),
             scale: 1.0,
+            font_template: LOGFONTW::default(),
             font: None,
+            control_fonts: FastMap::default(),
         })
     }
 
@@ -464,7 +666,7 @@ impl Win32Host {
     }
 
     /// Follow the window's DPI: scale node rects by `dpi / 96` and switch
-    /// every control to the system message font at that DPI. Re-project the
+    /// control fonts to the new DPI. Re-project the
     /// tree afterwards (for example by resizing the app) to move controls.
     pub fn set_dpi(&mut self, dpi: u32) {
         let dpi = if dpi == 0 { USER_DEFAULT_DPI } else { dpi };
@@ -474,7 +676,7 @@ impl Win32Host {
             ..Default::default()
         };
         // SAFETY: `m` is a correctly sized NONCLIENTMETRICSW that outlives the call.
-        let font = unsafe {
+        let metrics = unsafe {
             SystemParametersInfoForDpi(
                 SPI_GETNONCLIENTMETRICS.0,
                 m.cbSize,
@@ -482,27 +684,78 @@ impl Win32Host {
                 0,
                 dpi,
             )
+        };
+        if let Err(error) = metrics {
+            eprintln!("irui-backend-os: reading system font failed: {error}");
+        } else {
+            self.font_template = m.lfMessageFont;
         }
-        .ok()
-        // SAFETY: lfMessageFont was filled in by SystemParametersInfoForDpi.
-        .map(|_| unsafe { CreateFontIndirectW(&m.lfMessageFont) })
-        .filter(|f| !f.is_invalid());
-        let old = core::mem::replace(&mut self.font, font);
-        for &h in self.map.values() {
-            self.apply_font(h);
-        }
-        if let Some(f) = old {
-            // SAFETY: no control uses the old font any more; the host owns it.
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(f.0));
+        let font = OwnedFont::new(&self.font_template);
+        let old_default = core::mem::replace(&mut self.font, font);
+        let old_controls = core::mem::take(&mut self.control_fonts);
+        for (&id, &hwnd) in &self.map {
+            Self::send_font(hwnd, self.font.as_ref());
+            if let Some((typography, _)) = old_controls.get(&id) {
+                if let Some(font) = self.make_control_font(*typography) {
+                    Self::send_font(hwnd, Some(&font));
+                    self.control_fonts.insert(id, (*typography, font));
+                }
             }
         }
+        drop((old_default, old_controls));
     }
 
-    fn apply_font(&self, hwnd: HWND) {
-        if let Some(f) = self.font {
-            // SAFETY: `hwnd` is a live child; WM_SETFONT takes the HFONT by value.
-            unsafe { send(hwnd, WM_SETFONT, f.0 as usize, 1) };
+    fn send_font(hwnd: HWND, font: Option<&OwnedFont>) {
+        let handle = font.map_or(0, |font| font.0 .0 as usize);
+        // SAFETY: hwnd is a live child and the caller retains the selected font.
+        unsafe { send(hwnd, WM_SETFONT, handle, 1) };
+    }
+
+    fn make_control_font(&self, typography: ControlTypography) -> Option<OwnedFont> {
+        let mut spec = self.font_template;
+        spec.lfHeight = -(typography.size * self.scale)
+            .round()
+            .clamp(1.0, i16::MAX as f32) as i32;
+        spec.lfWeight = if typography.bold { 700 } else { 400 };
+        spec.lfItalic = typography.italic.into();
+        spec.lfUnderline = typography.underline.into();
+        spec.lfStrikeOut = typography.strike.into();
+        let font = OwnedFont::new(&spec);
+        if font.is_none() {
+            eprintln!("irui-backend-os: creating control font failed");
+        }
+        font
+    }
+
+    fn apply_node_font(&mut self, hwnd: HWND, node: &NodeSnapshot) {
+        if !matches!(
+            node.kind,
+            Kind::Label | Kind::Button | Kind::Checkbox | Kind::TextInput
+        ) {
+            return;
+        }
+        let text = node.style.text;
+        let typography = ControlTypography {
+            size: if node.style.font_size.is_finite() && node.style.font_size > 0.0 {
+                node.style.font_size
+            } else {
+                irui_core::core::Style::default().font_size
+            },
+            bold: text.bold,
+            italic: text.italic,
+            underline: text.underline,
+            strike: text.strikethrough,
+        };
+        if self
+            .control_fonts
+            .get(&node.id)
+            .is_some_and(|(current, _)| *current == typography)
+        {
+            return;
+        }
+        if let Some(font) = self.make_control_font(typography) {
+            Self::send_font(hwnd, Some(&font));
+            self.control_fonts.insert(node.id, (typography, font));
         }
     }
 
@@ -701,8 +954,12 @@ impl Win32Host {
 
     fn take_control_input(&self, matches: impl Fn(&ControlInput) -> bool) -> Option<ControlInput> {
         self.with_input(|input| {
-            let index = input.win32_input.iter().position(&matches)?;
-            input.win32_input.remove(index)
+            let mut queue = input
+                .win32_input
+                .lock()
+                .expect("native input queue poisoned");
+            let index = queue.iter().position(&matches)?;
+            queue.remove(index)
         })
     }
 
@@ -761,6 +1018,110 @@ impl Win32Host {
 }
 
 impl NativeHost for Win32Host {
+    fn reconcile_value(&mut self, node: &NodeSnapshot) {
+        let Some(hwnd) = self.hwnd_of(node.id) else {
+            return;
+        };
+        let (message, expected) = match node.kind {
+            Kind::Checkbox => (BM_GETCHECK, isize::from(node.checked)),
+            Kind::Slider => (TBM_GETPOS, Self::slider_position(node.value)),
+            _ => return,
+        };
+        // SAFETY: hwnd is a live projected control of the corresponding kind.
+        if unsafe { send(hwnd, message, 0, 0) } != expected {
+            self.apply_value(hwnd, node);
+        }
+    }
+
+    fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
+        let Some(hwnd) = self.hwnd_of(node.id) else {
+            return;
+        };
+        if self.custom_nodes.contains_key(&node.id) {
+            let key = hwnd.0 as usize;
+            if node.role == AccessRole::Slider && node.value_range.is_some() {
+                let scale = self.scale;
+                let exists = CANVAS_ACCESS.with(|states| states.borrow().contains_key(&key));
+                if !exists {
+                    let Some(queue) = self.with_input(|input| Some(input.win32_input.clone()))
+                    else {
+                        return;
+                    };
+                    let adapter = accesskit_windows::Adapter::new(
+                        windows_accesskit::Win32::Foundation::HWND(hwnd.0),
+                        // SAFETY: called on the owner thread of this live HWND.
+                        unsafe { GetFocus() == hwnd },
+                        CanvasActionSender {
+                            queue,
+                            root: self.root.0 as usize,
+                        },
+                    );
+                    CANVAS_ACCESS.with(|states| {
+                        states.borrow_mut().insert(
+                            key,
+                            CanvasAccess {
+                                adapter,
+                                node: node.clone(),
+                                scale,
+                            },
+                        );
+                    });
+                } else {
+                    let events = CANVAS_ACCESS.with(|states| {
+                        let mut states = states.borrow_mut();
+                        let state = states.get_mut(&key)?;
+                        if state.node == *node && state.scale == scale {
+                            return None;
+                        }
+                        state.node = node.clone();
+                        state.scale = scale;
+                        state
+                            .adapter
+                            .update_if_active(|| canvas_tree(node, scale, false))
+                    });
+                    if let Some(events) = events {
+                        events.raise();
+                    }
+                }
+            } else {
+                CANVAS_ACCESS.with(|states| states.borrow_mut().remove(&key));
+            }
+        }
+        // SAFETY: the host owns the live HWND; styles and control messages carry integers.
+        unsafe {
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow(hwnd, !node.disabled);
+            let mut style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+            );
+            if node.focusable && !node.disabled {
+                style |= WS_TABSTOP.0 as isize;
+            } else {
+                style &= !(WS_TABSTOP.0 as isize);
+            }
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                style,
+            );
+            // The low four bits encode the style of a BUTTON. The host only
+            // uses these two styles for its native checkboxes.
+            if matches!(style as usize & 0xF, BS_AUTOCHECKBOX_STYLE | BS_AUTO3STATE) {
+                send(hwnd, BM_SETSTYLE, BS_AUTO3STATE, 1); // BM_SETSTYLE / BS_AUTO3STATE; App owns transitions.
+                send(
+                    hwnd,
+                    BM_SETCHECK,
+                    if node.checked_mixed {
+                        BST_INDETERMINATE
+                    } else {
+                        usize::from(node.checked.unwrap_or(false))
+                    },
+                    0,
+                );
+            }
+        }
+    }
+
     fn set_custom_image(&mut self, id: NodeId, image: &ImageData) -> Result<(), HostError> {
         let hwnd = self
             .hwnd_of(id)
@@ -791,6 +1152,7 @@ impl NativeHost for Win32Host {
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
         if let Some(hwnd) = self.map.get(&node.id).copied() {
+            self.apply_node_font(hwnd, node);
             self.apply_state(hwnd, node);
             return;
         }
@@ -833,13 +1195,17 @@ impl NativeHost for Win32Host {
         match hwnd {
             Ok(h) => {
                 self.map.insert(node.id, h);
-                self.apply_font(h);
+                Self::send_font(h, self.font.as_ref());
+                self.apply_node_font(h, node);
                 self.with_input_mut(|i| i.register(h.0 as usize, node.kind, node.id));
                 if node.kind == Kind::Slider {
                     // SAFETY: `h` is a newly created trackbar control.
                     unsafe { send(h, TBM_SETRANGE, 1, (100 << 16) as isize) };
                 }
                 self.apply_value(h, node);
+                if node.kind == Kind::Custom {
+                    self.custom_nodes.insert(node.id, ());
+                }
             }
             Err(e) => eprintln!("irui-backend-os: create {:?} failed: {e}", node.kind),
         }
@@ -847,13 +1213,16 @@ impl NativeHost for Win32Host {
 
     fn remove(&mut self, id: NodeId) {
         self.origins.remove(&id);
+        self.custom_nodes.remove(&id);
         if let Some(hwnd) = self.map.remove(&id) {
             CANVASES.with(|canvases| canvases.borrow_mut().remove(&(hwnd.0 as usize)));
+            CANVAS_ACCESS.with(|states| states.borrow_mut().remove(&(hwnd.0 as usize)));
             self.with_input_mut(|i| i.remove(hwnd.0 as usize, id));
             // SAFETY: `hwnd` was removed from host map and queues before destruction.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
+            self.control_fonts.remove(&id);
         }
     }
 }
@@ -866,14 +1235,17 @@ impl Drop for Win32Host {
                 canvases.remove(&(hwnd.0 as usize));
             }
         });
+        CANVAS_ACCESS.with(|states| {
+            let mut states = states.borrow_mut();
+            for hwnd in self.map.values() {
+                states.remove(&(hwnd.0 as usize));
+            }
+        });
         INPUT.with(|m| m.borrow_mut().remove(&(self.root.0 as usize)));
         // SAFETY: host owns `root` and removed its input state above; the
         // font is deleted after the controls using it are destroyed.
         unsafe {
             let _ = DestroyWindow(self.root);
-            if let Some(f) = self.font.take() {
-                let _ = DeleteObject(HGDIOBJ(f.0));
-            }
         }
     }
 }
@@ -1059,7 +1431,14 @@ impl<P: Program> Win32App<P> {
             return false;
         }
         let inputs = host
-            .with_input(|input| Some(core::mem::take(&mut input.win32_input)))
+            .with_input(|input| {
+                Some(core::mem::take(
+                    &mut *input
+                        .win32_input
+                        .lock()
+                        .expect("native input queue poisoned"),
+                ))
+            })
             .unwrap_or_default();
         let focus = host.focused_node();
         let focus_changed = core::mem::replace(&mut self.native_focus, focus) != focus;
@@ -1083,12 +1462,38 @@ impl<P: Program> Win32App<P> {
         for event in inputs {
             let mut input = self.pointer_input.clone();
             match event {
+                ControlInput::CanvasAction(request) => {
+                    if request.action == accesskit::Action::Focus {
+                        let id = request.target_node.0;
+                        let host = self.projector.host();
+                        if let Some(hwnd) = host.hwnd_of(id).filter(|&hwnd| canvas_can_focus(hwnd))
+                        {
+                            focus_canvas(hwnd);
+                            let focus = host.focused_node();
+                            self.native_focus = focus;
+                            self.app.queue_native_focus(focus);
+                        }
+                    } else if let Some(value) =
+                        irui_frontends::extend::accesskit_widget_action(&self.app, request)
+                    {
+                        input.access_value = Some(value);
+                    } else {
+                        continue;
+                    }
+                }
                 ControlInput::Click(id) => input.access_click = Some(id),
                 ControlInput::Edit(id, text) => {
                     input.access_value = Some((id, AccessValue::Text(text)))
                 }
                 ControlInput::Slider(id, value) => {
-                    input.access_value = Some((id, AccessValue::Number(value)))
+                    input.access_value = Some((
+                        id,
+                        AccessValue::Number(crate::native_app::numeric_value(
+                            &self.projector,
+                            id,
+                            value,
+                        )),
+                    ))
                 }
                 ControlInput::Pointer(id, position, pressed, down) => {
                     if !pressed && self.pointer_owner != Some(id) {
@@ -1144,34 +1549,18 @@ impl<P: Program> Win32App<P> {
 
     fn project(&mut self) -> Result<(), HostError> {
         let snap = self.app.arena_snapshot();
+        self.projector
+            .apply_accessible_snapshot(&snap, &self.app.accessibility_tree());
         if let Some(id) = self.pointer_owner.filter(|id| {
-            !snap
-                .iter()
-                .any(|node| node.id == *id && node.kind == Kind::Custom)
+            !self
+                .projector
+                .state()
+                .get(id)
+                .is_some_and(|node| node.kind == Kind::Custom)
         }) {
             self.pointer_owner = None;
             self.pointer_input = FrameInput::default();
             self.app.cancel_pointer_capture(id);
-        }
-        self.projector.apply_snapshot(&snap);
-        // The native value may have changed and then been restored by a later
-        // action in the same pump. Compare against the control itself.
-        let host = self.projector.host();
-        for n in snap
-            .iter()
-            .filter(|n| matches!(n.kind, Kind::Checkbox | Kind::Slider))
-        {
-            if let Some(hwnd) = host.hwnd_of(n.id) {
-                let (message, expected) = if n.kind == Kind::Checkbox {
-                    (BM_GETCHECK, n.checked as isize)
-                } else {
-                    (TBM_GETPOS, Win32Host::slider_position(n.value))
-                };
-                // SAFETY: hwnd is a live projected control of the corresponding kind.
-                if unsafe { send(hwnd, message, 0, 0) } != expected {
-                    host.apply_value(hwnd, n);
-                }
-            }
         }
         for n in snap.iter().filter(|n| n.kind == Kind::TextInput) {
             let Some((value, masked)) = self.app.native_text_binding(n.id) else {
@@ -1192,7 +1581,12 @@ impl<P: Program> Win32App<P> {
         }
         for (id, image) in self
             .app
-            .custom_images()
+            .projected_images_where(|id| {
+                self.projector
+                    .state()
+                    .get(&id)
+                    .is_some_and(|node| node.kind == Kind::Custom)
+            })
             .map_err(|error| HostError::Runtime(error.into()))?
         {
             self.projector.host().set_custom_image(id, &image)?;
@@ -1249,7 +1643,7 @@ mod tests {
             Size::new(180.0, 180.0),
         )
         .unwrap();
-        let (id, image) = native.app.custom_images().unwrap().remove(0);
+        let (id, image) = native.app.projected_images().unwrap().remove(0);
         let hwnd = native.host().hwnd_of(id).unwrap();
         // SAFETY: HWND is owned by the live native app; paint and DC use stay on this test's UI thread.
         unsafe {
@@ -1292,6 +1686,108 @@ mod tests {
         native.pump(false);
         assert!(!native.pointer_input.mouse_down);
         assert!(native.error.is_none());
+
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+            COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationRangeValuePattern, UIA_RangeValuePatternId,
+        };
+        let child = hwnd.0 as usize;
+        let reader = std::thread::spawn(move || {
+            // SAFETY: the reader uses its own COM apartment. The UI thread pumps until it
+            // completes, keeping the native child and its UI Automation provider alive.
+            unsafe {
+                CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+                {
+                    let automation: IUIAutomation =
+                        CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap();
+                    let element = automation.ElementFromHandle(HWND(child as *mut _)).unwrap();
+                    assert_eq!(
+                        String::from_utf16_lossy(&element.CurrentName().unwrap()),
+                        "Gain"
+                    );
+                    let range: IUIAutomationRangeValuePattern = element
+                        .GetCurrentPatternAs(UIA_RangeValuePatternId)
+                        .unwrap();
+                    assert_eq!(range.CurrentMinimum().unwrap(), 0.0);
+                    assert_eq!(range.CurrentMaximum().unwrap(), 1.0);
+                    range.SetValue(0.25).unwrap();
+                }
+                CoUninitialize();
+            }
+        });
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while !reader.is_finished() {
+            assert!(Instant::now() < deadline, "UI Automation query stalled");
+            native.pump(false);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        reader.join().unwrap();
+        native.pump(false);
+        assert_eq!(native.app.model.value, 0.25);
+        // SAFETY: the test posts keyboard input to its live canvas and pumps on the UI thread.
+        unsafe {
+            let _ = SetFocus(Some(hwnd));
+            PostMessageW(
+                Some(hwnd),
+                WM_KEYDOWN,
+                WPARAM(
+                    windows::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT
+                        .0
+                        .into(),
+                ),
+                LPARAM(0),
+            )
+            .unwrap();
+        }
+        native.pump(false);
+        assert!((native.app.model.value - 0.26).abs() < 0.000_01);
+    }
+
+    #[test]
+    fn canvas_keys_reach_the_owning_window_and_keep_event_order() {
+        use irui_core::creative_models::KnobState;
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_RIGHT;
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Knob;
+        impl Program for Knob {
+            type Model = KnobState;
+            type Msg = ();
+            fn update(_: &mut KnobState, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(model: &mut KnobState, ui: &mut Ui<'_, ()>) {
+                ui.knob("Gain", model, Style::default().size(64.0, 64.0));
+                if ui.button("Reset") {
+                    model.value = 0.0;
+                }
+            }
+        }
+        let size = Size::new(180.0, 180.0);
+        let initial = KnobState::new(0.0, 1.0, 0.5);
+        let mut first = Win32App::<Knob>::new(initial, "first", size).unwrap();
+        let mut second = Win32App::<Knob>::new(initial, "second", size).unwrap();
+        let tree = second.app.accessibility_tree();
+        let id = |label: &str| tree.iter().find(|node| node.label == label).unwrap().id;
+        let knob = second.host().hwnd_of(id("Gain")).unwrap();
+        let button = second.host().hwnd_of(id("Reset")).unwrap();
+        // SAFETY: both HWNDs are controls owned by the second app on this UI thread.
+        unsafe {
+            PostMessageW(Some(knob), WM_KEYDOWN, WPARAM(VK_RIGHT.0.into()), LPARAM(0)).unwrap();
+        }
+        assert!(first.pump(false));
+        assert_eq!(first.app.model.value, 0.5);
+        assert!(second.pump(false));
+        assert!((second.app.model.value - 0.51).abs() < 0.000_01);
+        // SAFETY: both messages target the second app's live controls.
+        unsafe {
+            PostMessageW(Some(knob), WM_KEYDOWN, WPARAM(VK_RIGHT.0.into()), LPARAM(0)).unwrap();
+            PostMessageW(Some(button), BM_CLICK, WPARAM(0), LPARAM(0)).unwrap();
+        }
+        assert!(second.pump(false));
+        assert_eq!(second.app.model.value, 0.0);
     }
 
     #[test]
@@ -1785,16 +2281,49 @@ mod tests {
         host.set_dpi(192);
         assert_eq!(host.scale(), 2.0);
         let mut p = Projector::new(host, (320.0, 200.0));
-        p.apply_snapshot(&[s(1, None, Kind::Button, "Wide", [10.0, 10.0, 50.0, 20.0])]);
+        let mut button = s(1, None, Kind::Button, "Wide", [10.0, 10.0, 50.0, 20.0]);
+        button.style = button
+            .style
+            .font_size(18.0)
+            .bold()
+            .italic()
+            .underline()
+            .strikethrough();
+        p.apply_snapshot(&[button.clone()]);
         let b = p.host().hwnd_of(1).unwrap();
         let mut r = RECT::default();
         unsafe { GetWindowRect(b, &mut r).unwrap() };
         assert_eq!((r.right - r.left, r.bottom - r.top), (100, 40));
-        // Every control gets the system message font for that DPI.
-        let font = unsafe { send(b, WM_GETFONT, 0, 0) };
-        assert_ne!(font, 0);
+        let font_of = |hwnd| {
+            use windows::Win32::Graphics::Gdi::GetObjectW;
+            let mut spec = LOGFONTW::default();
+            // SAFETY: the control owns the selected font, and spec is writable LOGFONTW storage.
+            unsafe {
+                let handle = HGDIOBJ(send(hwnd, WM_GETFONT, 0, 0) as *mut _);
+                let size = core::mem::size_of::<LOGFONTW>() as i32;
+                assert_eq!(
+                    GetObjectW(handle, size, Some((&mut spec as *mut LOGFONTW).cast())),
+                    size
+                );
+            }
+            spec
+        };
+        let spec = font_of(b);
+        assert_eq!((spec.lfHeight, spec.lfWeight), (-36, 700));
+        assert_eq!(
+            (spec.lfItalic, spec.lfUnderline, spec.lfStrikeOut),
+            (1, 1, 1)
+        );
         p.host().set_dpi(96);
-        assert_ne!(unsafe { send(b, WM_GETFONT, 0, 0) }, font);
+        assert_eq!(font_of(b).lfHeight, -18);
+        button.style = irui_core::core::Style::default().font_size(22.0);
+        p.apply_snapshot(&[button]);
+        let spec = font_of(b);
+        assert_eq!((spec.lfHeight, spec.lfWeight), (-22, 400));
+        assert_eq!(
+            (spec.lfItalic, spec.lfUnderline, spec.lfStrikeOut),
+            (0, 0, 0)
+        );
         p.host().set_client_size(Size::new(200.0, 100.0));
         assert_eq!(p.host().client_size(), (200, 100));
     }

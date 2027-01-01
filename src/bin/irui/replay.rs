@@ -15,6 +15,15 @@ const MAX_EVENTS: usize = 256;
 
 fn event(input: &Value, w: u32, h: u32) -> Option<FrameInput> {
     let obj = input.as_object().filter(|o| o.len() == 1)?;
+    if let Some(frame) = obj.get("frame") {
+        let frame = irui_frontends::recorder::decode_frame(frame).ok()?;
+        if frame.mouse.is_some_and(|point| {
+            point.x < 0.0 || point.y < 0.0 || point.x >= w as f32 || point.y >= h as f32
+        }) {
+            return None;
+        }
+        return Some(frame);
+    }
     if let Some(click) = obj.get("click") {
         let [x, y] = click.as_array()?.as_slice() else {
             return None;
@@ -106,7 +115,7 @@ fn replay(events: &[Value], render: bool) -> Result<App<CounterApp>, (u8, String
     for (i, input) in events.iter().enumerate() {
         let fi = event(input, VIEWPORT.w as u32, VIEWPORT.h as u32).ok_or_else(|| (
             2,
-            format!("invalid replay event {}: expected one click [x,y] inside the 400×300 viewport or one key (Tab, BackTab, Enter, Space, Escape)", i + 1),
+            format!("invalid replay event {}: expected one click [x,y] inside the 400×300 viewport one key (Tab, BackTab, Enter, Space, Escape), or one complete recorder frame", i + 1),
         ))?;
         app.frame(&fi);
     }
@@ -147,6 +156,35 @@ pub(super) fn inspect_events(events: &Value) -> Result<Value, (u8, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_frames_replay_and_validate_bounds() {
+        use irui_frontends::recorder::{RecordedStep, SessionRecorder};
+        let mut recorder = SessionRecorder::new();
+        for (key, repeat) in [
+            (KeyAction::Tab, false),
+            (KeyAction::Enter, true),
+            (KeyAction::Enter, false),
+        ] {
+            recorder.record(RecordedStep::Frame {
+                input: Box::new(FrameInput {
+                    key: Some(key),
+                    key_repeat: repeat,
+                    ..Default::default()
+                }),
+            });
+        }
+        let events: Vec<Value> = serde_json::from_str(&recorder.to_trace_json()).unwrap();
+        let recorded = replay(&events, false).unwrap();
+        let reference = replay(&[json!({"key":"Tab"}), json!({"key":"Enter"})], false).unwrap();
+        assert_eq!(report(&recorded, 0), report(&reference, 0));
+        let mut invalid = events[0].clone();
+        invalid["frame"]["mouse"] = json!([400, 10]);
+        assert!(event(&invalid, 400, 300).is_none());
+        invalid["frame"]["mouse"] = json!([10, 10]);
+        invalid["frame"]["key"] = json!("unknown");
+        assert!(event(&invalid, 400, 300).is_none());
+    }
+
     #[test]
     fn trace_inspection_never_allocates_or_writes_pixels() {
         let evs = [json!({"key": "Tab"}), json!({"key": "Enter"})];

@@ -203,7 +203,6 @@ pub struct DevTools {
     pub(crate) next_reload: std::time::Instant,
     pub(crate) tracker: ReloadTracker,
     pub(crate) reloads: BTreeMap<PathBuf, ReloadCallback>,
-    recorded_press: Option<(Option<irui_core::core::Point>, bool)>,
     omitted_signal_edges: usize,
     versions: BTreeMap<(u64, u64), u64>,
     pub(crate) overlay_was_visible: bool,
@@ -225,7 +224,6 @@ impl Default for DevTools {
             next_reload: std::time::Instant::now(),
             tracker: ReloadTracker::new(),
             reloads: BTreeMap::new(),
-            recorded_press: None,
             omitted_signal_edges: 0,
             versions: BTreeMap::new(),
             overlay_was_visible: false,
@@ -323,159 +321,90 @@ impl DevTools {
         changed
     }
 
-    pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput, inspecting: bool) {
-        if self.is_recording {
-            use crate::recorder::RecordedStep;
-            let application_function_key = input.function_key.filter(|key| !matches!(key, 11 | 12));
-            let scroll = input.scroll_x != 0.0 || input.scroll_y != 0.0;
-            // Wheel position and deltas describe one action, as do a key and its
-            // modifier flags. Never split distinct actions across replay frames.
-            let actions = [
-                application_function_key.is_some(),
-                input.access_click.is_some(),
-                input.access_value.is_some(),
-                input.click_edge,
-                input.right_click,
-                input.middle_click,
-                input.key.is_some() || input.command.is_some() || input.shortcut_key.is_some(),
-                input.backspace,
-                !input.text.is_empty(),
-                input.ime_composition.is_some() && input.ime_commit.is_none(),
-                input.ime_commit.is_some(),
-                input.paste.is_some(),
-                scroll,
-            ];
-            if let Some(key) = application_function_key {
-                self.error(format!(
-                    "session recording omitted application function key F{key}"
-                ));
-            }
-            if actions.into_iter().filter(|&present| present).count() > 1 {
-                self.recorded_press = None;
-                self.error("session recording omitted a frame with combined actions".into());
-                return;
-            }
-            let mut steps = Vec::new();
-            let modified =
-                input.mods != Default::default() || input.shortcut_mods != Default::default();
-            if (modified && (input.key.is_some() || input.backspace || input.click_edge))
-                || input.command.is_some()
-                || input.shortcut_key.is_some()
-            {
-                self.error("session recording omitted modifiers, an edit command, or an application shortcut".into());
-            }
-            if let Some(id) = input.access_click {
-                steps.push(RecordedStep::AccessClick { id });
-            }
-            if let Some((id, value)) = &input.access_value {
-                if matches!(value, crate::ui::AccessValue::Number(v) if !v.is_finite()) {
-                    self.error("session recording omitted a non-finite native value".into());
-                } else {
-                    steps.push(RecordedStep::AccessValue {
-                        id: *id,
-                        value: value.clone(),
-                    });
-                }
-            }
-            if inspecting {
-                self.recorded_press = None;
-            }
-            let multi_click = input.click_edge && input.click_count > 1;
-            let moved = self.recorded_press.is_some_and(|(start, warned)| {
-                !warned && !input.click_edge && input.mouse.is_some() && start != input.mouse
-            });
-            let released_click = input.click_edge && !input.mouse_down;
-            if released_click {
-                self.error(
-                    "session recording omitted a primary click with the button released".into(),
-                );
-            } else if multi_click || moved {
-                self.error("session recording omitted part of a primary pointer gesture".into());
-            }
-            self.recorded_press = if input.mouse_down {
-                let (start, warned) = if input.click_edge {
-                    (input.mouse, false)
-                } else {
-                    self.recorded_press.unwrap_or((input.mouse, false))
-                };
-                Some((start, warned || multi_click || moved))
-            } else {
-                None
-            };
-            if input.right_click || input.middle_click {
-                self.error("session recording omitted a secondary or middle click".into());
-            }
-            if input.key_repeat && (input.key.is_some() || input.backspace) {
-                self.error("session recording omitted a repeated key action".into());
-            }
-            if let Some(mouse) = input
-                .mouse
-                .filter(|_| input.click_edge && input.mouse_down && !modified)
-            {
-                steps.push(RecordedStep::Click {
-                    x: mouse.x,
-                    y: mouse.y,
-                    label: None,
-                });
-            }
-            if let Some(key) = input.key.filter(|_| {
-                !input.key_repeat
-                    && !modified
-                    && input.shortcut_key.is_none()
-                    && input.command.is_none()
-            }) {
-                steps.push(RecordedStep::Key {
-                    key: format!("{key:?}"),
-                });
-            }
-            if input.backspace
-                && !input.key_repeat
-                && !modified
-                && input.command.is_none()
-                && input.shortcut_key.is_none()
-            {
-                steps.push(RecordedStep::Key {
-                    key: "Backspace".into(),
-                });
-            }
-            if !input.text.is_empty() {
-                steps.push(RecordedStep::Type {
-                    text: input.text.clone(),
-                });
-            }
-            if let Some(text) = &input.ime_commit {
-                steps.push(RecordedStep::Type { text: text.clone() });
-            }
-            if let Some(text) = &input.paste {
-                steps.push(RecordedStep::Paste { text: text.clone() });
-            }
-            if scroll {
-                if let Some(mouse) = input.mouse {
-                    steps.push(RecordedStep::Hover {
-                        x: mouse.x,
-                        y: mouse.y,
-                    });
-                    steps.push(RecordedStep::Scroll {
-                        dx: input.scroll_x,
-                        dy: input.scroll_y,
-                    });
-                } else {
-                    self.error(
-                        "session recording omitted scroll without a pointer position".into(),
-                    );
-                }
-            }
-            if self.recorder.len().saturating_add(steps.len()) > 4096 {
-                self.is_recording = false;
-                self.error("session recording reached its 4096 step limit; export or clear it before resuming".into());
-                return;
-            }
-            for step in steps {
-                self.recorder.record(step);
-            }
-        } else {
-            self.recorded_press = None;
+    pub(crate) fn record_input(&mut self, input: &crate::ui::FrameInput, inspector_action: bool) {
+        use crate::recorder::{RecordedStep, MAX_FRAME_STRING_BYTES};
+        use crate::ui::AccessValue;
+
+        if !self.is_recording {
+            return;
         }
+        let function_key = input.function_key.filter(|key| !matches!(key, 11 | 12));
+        let clears_state = matches!(self.recorder.steps().last(), Some(RecordedStep::Frame { input: previous })
+            if (previous.mouse_down && !input.mouse_down)
+                || (previous.mouse.is_some() && input.mouse.is_none())
+                || (previous.ime_composition.is_some() && input.ime_composition.is_none())
+                || (previous.ime_cursor.is_some() && input.ime_cursor.is_none()));
+        // A pure inspector selection should not create a pointer-only step.
+        let has_input = function_key.is_some()
+            || input.access_click.is_some()
+            || input.access_value.is_some()
+            || input.click_edge
+            || input.right_click
+            || input.middle_click
+            || (input.click_count > 1 && !inspector_action)
+            || input.mouse_down
+            || (input.mouse.is_some() && !inspector_action)
+            || input.scroll_x != 0.0
+            || input.scroll_y != 0.0
+            || input.key.is_some()
+            || input.key_repeat
+            || input.command.is_some()
+            || input.shortcut_key.is_some()
+            || input.mods != Default::default()
+            || input.shortcut_mods != Default::default()
+            || input.backspace
+            || !input.text.is_empty()
+            || input.ime_composition.is_some()
+            || input.ime_cursor.is_some()
+            || input.ime_commit.is_some()
+            || input.paste.is_some();
+        if !has_input && !clears_state {
+            return;
+        }
+        if self.recorder.len() >= 4096 {
+            self.is_recording = false;
+            self.error(
+                "session recording reached its 4096 step limit; export or clear it before resuming"
+                    .into(),
+            );
+            return;
+        }
+        let finite = input
+            .mouse
+            .is_none_or(|point| point.x.is_finite() && point.y.is_finite())
+            && input.scroll_x.is_finite()
+            && input.scroll_y.is_finite()
+            && !matches!(input.access_value, Some((_, AccessValue::Number(value))) if !value.is_finite());
+        if !finite {
+            self.error("session recording rejected a non-finite input frame".into());
+            return;
+        }
+        let access_text = match &input.access_value {
+            Some((_, AccessValue::Text(text))) => Some(text.as_str()),
+            _ => None,
+        };
+        if [
+            Some(input.text.as_str()),
+            input.paste.as_deref(),
+            input.ime_composition.as_deref(),
+            input.ime_commit.as_deref(),
+            access_text,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|text| text.len() > MAX_FRAME_STRING_BYTES)
+        {
+            self.error("session recording rejected an input frame with oversized text".into());
+            return;
+        }
+        let mut frame = input.clone();
+        frame.function_key = function_key;
+        if inspector_action {
+            frame.click_count = 0;
+        }
+        self.recorder.record(RecordedStep::Frame {
+            input: Box::new(frame),
+        });
     }
 }
 

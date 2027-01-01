@@ -16,6 +16,9 @@ message font family at the IRUI style's logical font size. Bold, italic,
 underline, and strikethrough apply to the entire native control. The host
 refreshes the selected fonts after style changes and per-monitor DPI
 changes. Rich text spans use their projected native label controls.
+Direct users of `Projector<Win32Host>` should call `Win32Host::set_dpi`
+before projection and after each DPI change to load the system message
+font. `Win32App` handles those calls automatically.
 
 ## Notes
 

@@ -1534,7 +1534,7 @@ mod tests {
                     self.1
                         .lock()
                         .unwrap()
-                        .recv_timeout(Duration::from_secs(3))
+                        .recv_timeout(Duration::from_secs(30))
                         .unwrap();
                 }
                 Ok(None)
@@ -1557,10 +1557,19 @@ mod tests {
             cfg,
             CountFetch(hits.clone(), Mutex::new(wait_for_release)),
         ));
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while handle.status() != UpdateStatus::UpToDate && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let (wake, wakes) = std::sync::mpsc::channel();
+        handle.set_waker(move || {
+            let _ = wake.send(());
+        });
+        let wait_until = |ready: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !ready() {
+                wakes
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .expect("updater did not publish completion before the test deadline");
+            }
+        };
+        wait_until(&|| handle.status() == UpdateStatus::UpToDate);
         assert_eq!(handle.status(), UpdateStatus::UpToDate);
         assert_eq!(hits.load(Ordering::Acquire), 1);
         let schedule = handle.schedule.as_ref().unwrap().clone();
@@ -1572,10 +1581,7 @@ mod tests {
         handle.check(true);
         handle.handle_action(UpdateBannerAction::Dismiss);
         release_check.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while handle.status.lock().unwrap().checking && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(&|| !handle.status.lock().unwrap().checking);
         assert!(!handle.status.lock().unwrap().checking);
         assert_eq!(hits.load(Ordering::Acquire), 2);
         assert_eq!(handle.status(), UpdateStatus::Idle);
@@ -1594,10 +1600,7 @@ mod tests {
         let replacement = ScheduleCheckpoint::new(&UpdateSchedule::new(60), now_secs() + 60);
         replacement.save(&path).unwrap();
         release_check.send(()).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while status.lock().unwrap().checking && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_until(&|| !status.lock().unwrap().checking);
         assert!(!status.lock().unwrap().checking);
         assert_eq!(hits.load(Ordering::Acquire), 3);
         assert_eq!(ScheduleCheckpoint::load(&path).unwrap(), Some(replacement));

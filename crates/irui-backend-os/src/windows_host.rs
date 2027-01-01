@@ -500,6 +500,9 @@ fn kind_class(kind: Kind) -> (&'static str, u32) {
 
 /// Live Win32 widget tree owned by one top-level window.
 pub struct Win32Host {
+    custom_nodes: FastMap<NodeId, ()>,
+    canvas_action_sender: SyncSender<accesskit::ActionRequest>,
+    canvas_actions: Receiver<accesskit::ActionRequest>,
     root: HWND,
     map: FastMap<NodeId, HWND>,
     origins: FastMap<NodeId, (f32, f32)>,
@@ -507,9 +510,6 @@ pub struct Win32Host {
     scale: f32,
     /// The system message font at the window's DPI, set on every control.
     font: Option<HFONT>,
-    custom_nodes: FastMap<NodeId, ()>,
-    canvas_action_sender: SyncSender<accesskit::ActionRequest>,
-    canvas_actions: Receiver<accesskit::ActionRequest>,
 }
 
 impl Win32Host {
@@ -545,14 +545,14 @@ impl Win32Host {
         });
         let (canvas_action_sender, canvas_actions) = mpsc::sync_channel(MAX_PENDING);
         Ok(Self {
+            custom_nodes: FastMap::default(),
+            canvas_action_sender,
+            canvas_actions,
             root,
             map: FastMap::default(),
             origins: FastMap::default(),
             scale: 1.0,
             font: None,
-            custom_nodes: FastMap::default(),
-            canvas_action_sender,
-            canvas_actions,
         })
     }
 
@@ -1036,9 +1036,6 @@ impl NativeHost for Win32Host {
         match hwnd {
             Ok(h) => {
                 self.map.insert(node.id, h);
-                if node.kind == Kind::Custom {
-                    self.custom_nodes.insert(node.id, ());
-                }
                 self.apply_font(h);
                 self.with_input_mut(|i| i.register(h.0 as usize, node.kind, node.id));
                 if node.kind == Kind::Slider {
@@ -1046,6 +1043,9 @@ impl NativeHost for Win32Host {
                     unsafe { send(h, TBM_SETRANGE, 1, (100 << 16) as isize) };
                 }
                 self.apply_value(h, node);
+                if node.kind == Kind::Custom {
+                    self.custom_nodes.insert(node.id, ());
+                }
             }
             Err(e) => eprintln!("irui-backend-os: create {:?} failed: {e}", node.kind),
         }

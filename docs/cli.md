@@ -171,16 +171,20 @@ and schedules one frame to erase any visible overlays.
 Recording is explicitly enabled through `enable_devtools().is_recording = true`
 because it captures typed input. The recorder exports JSON traces and test
 source; it stops at 4096 steps and reports the limit instead of growing forever.
-Inspector selection actions are excluded. Native actions retain node IDs for
-replay in the same application; the built-in counter CLI only accepts its
-documented click and key subset. Wheel steps include the pointer position.
-Modified editing keys and clicks, repeated key actions, editing commands,
-application shortcuts and function keys other than the F11/F12 tool toggles,
-clicks already released when the frame runs, and wheel input without a pointer
-position are omitted and reported in `devtools().errors`. Frames with multiple
-actions are omitted as a unit so replay does not split them across frames. Primary drags are recorded only as the
-initial click and reported once per gesture; secondary, middle, and multi-click
-input is also reported when it cannot be reproduced. Nothing is written or uploaded automatically.
+Inspector selection actions and the F11/F12 tool toggles are excluded. Native
+actions retain node IDs for replay in the same application. Exact `frame`
+events preserve pointer press/move/release, secondary and multi-clicks, wheel
+input, modifiers, repeats, editing commands, shortcuts, IME and simultaneous
+actions. JSON exports use decimal strings for node IDs to avoid precision loss.
+The CLI accepts these frames within its existing event/byte/viewport bounds;
+it still runs the built-in counter, not an arbitrary recorded application.
+Use `decode_frame` (the `automation` feature) and `App::frame` to replay against
+the original application and viewport, or export a Rust harness test. YAML's
+`input_frame` is an IRUI extension for consumers that implement this schema.
+Invalid or oversized frames are rejected instead of partially applied. Recording
+captures effective input, not wall-clock timing, network responses or model
+snapshots; replay asynchronous work with an application-specific deterministic
+clock/task fixture. Nothing is written or uploaded automatically.
 
 Register asset loaders with `enable_devtools().watch_reload(path, loader)`.
 Watched files are checked every 250 ms and loaders run before the next view;

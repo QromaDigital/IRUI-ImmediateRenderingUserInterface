@@ -73,9 +73,9 @@ const PPM_HDR: &[u8] = b"P6\n400 300\n255\n";
 
 #[test]
 fn cli_metadata_render_and_errors() {
-    assert!(String::from_utf8(ok_out(None, &["--help"]))
-        .unwrap()
-        .contains("inspect"));
+    let help = String::from_utf8(ok_out(None, &["--help"])).unwrap();
+    assert!(help.contains("inspect"));
+    assert!(help.contains(r#"{"frame":{...}}"#));
     assert_eq!(
         String::from_utf8(ok_out(None, &["--version"]))
             .unwrap()
@@ -438,6 +438,11 @@ fn mcp_stdio_negotiation_errors_batches_and_replay() {
         let keys = match name {
             "irui_key" => Some(&schema["key"]["enum"]),
             "irui_replay" => {
+                let alternatives = schema["events"]["items"]["oneOf"].as_array().unwrap();
+                assert!(alternatives.iter().any(|event| {
+                    event["required"] == json!(["frame"])
+                        && event["properties"]["frame"]["type"] == "object"
+                }));
                 Some(&schema["events"]["items"]["oneOf"][1]["properties"]["key"]["enum"])
             }
             _ => None,

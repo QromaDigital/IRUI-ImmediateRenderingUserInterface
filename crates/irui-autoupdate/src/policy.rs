@@ -63,6 +63,81 @@ impl UpdateSchedule {
     }
 }
 
+/// Versioned, bounded on-disk scheduling checkpoint. Configuration remains authoritative.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleCheckpoint {
+    version: u8,
+    next_check_at: u64,
+    consecutive_failures: u32,
+    snoozed_until: u64,
+}
+impl ScheduleCheckpoint {
+    /// Capture runtime state without persisting update authority or policy configuration.
+    pub fn new(schedule: &UpdateSchedule, snoozed_until: u64) -> Self {
+        Self {
+            version: 1,
+            next_check_at: schedule.next_check_at,
+            consecutive_failures: schedule.consecutive_failures,
+            snoozed_until,
+        }
+    }
+    /// Read at most 1 KiB. Missing files return None; malformed state is an error.
+    pub fn load(path: &std::path::Path) -> std::io::Result<Option<Self>> {
+        use std::io::Read;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let mut bytes = Vec::new();
+        file.take(1025).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "update schedule exceeds 1 KiB",
+            ));
+        }
+        let value: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+        if value.version != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported update schedule version",
+            ));
+        }
+        // Both restored deadlines can determine the next timer delay.
+        use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let deadline = value.next_check_at.max(value.snoozed_until);
+        let delay = Duration::from_secs(deadline.saturating_sub(now_secs));
+        // Windows condition variables reserve the maximum millisecond timeout for
+        // an infinite wait, even when the Elm timer can represent the deadline.
+        let infinite_wait_on_windows = cfg!(windows) && delay.as_millis() >= u128::from(u32::MAX);
+        if infinite_wait_on_windows || Instant::now().checked_add(delay).is_none() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "update schedule deadline cannot be represented by the timer",
+            ));
+        }
+        Ok(Some(value))
+    }
+    /// Restore deadlines and failure count into the application's current configuration.
+    pub fn restore(&self, schedule: &mut UpdateSchedule) -> u64 {
+        schedule.next_check_at = self.next_check_at.max(self.snoozed_until);
+        schedule.consecutive_failures = self.consecutive_failures;
+        self.snoozed_until
+    }
+    /// Atomically replace only the explicitly configured checkpoint file.
+    pub fn save(&self, path: &std::path::Path) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
+        crate::atomic::write_atomic(path, &bytes)
+    }
+}
+
 /// Policy flags controlling whether an update is mandatory, prerelease-allowed,
 /// or bandwidth-capped.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -142,6 +217,34 @@ pub fn validate_archive_entry_path(rel_path: &str) -> Result<(), UnsafePathReaso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoints_reject_unknown_versions_unknown_fields_and_large_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule");
+        assert!(ScheduleCheckpoint::load(&path).unwrap().is_none());
+        for data in [br#"{"version":2,"next_check_at":0,"consecutive_failures":0,"snoozed_until":0}"#.as_slice(), br#"{"version":1,"next_check_at":0,"consecutive_failures":0,"snoozed_until":0,"extra":true}"#.as_slice(), &[b' ';1025]] {
+            std::fs::write(&path, data).unwrap();
+            assert!(ScheduleCheckpoint::load(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn checkpoints_reject_unrepresentable_check_and_snooze_deadlines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("schedule");
+        for (next_check_at, snoozed_until) in [(u64::MAX, 0), (0, u64::MAX)] {
+            let mut schedule = UpdateSchedule::new(60);
+            schedule.next_check_at = next_check_at;
+            ScheduleCheckpoint::new(&schedule, snoozed_until)
+                .save(&path)
+                .unwrap();
+            assert_eq!(
+                ScheduleCheckpoint::load(&path).unwrap_err().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        }
+    }
 
     #[test]
     fn schedule_backs_off_resets_and_snoozes() {

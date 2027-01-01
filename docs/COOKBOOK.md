@@ -12,6 +12,14 @@ and shows the error.
 Stable TileId values remain application content keys; share pane data explicitly
 between windows using signals or your existing model store.
 
+`NodeGraphState::ports` maps node IDs to `NodePorts { inputs, outputs }` labels.
+Missing entries retain one input/output for compatibility; explicit empty lists
+create source-only or sink-only nodes. Up to 256 sockets per direction are drawn
+and interactive. Click an output socket then an input, or use the corresponding
+focusable named buttons. Escape cancels; Disconnect buttons remove edges.
+Connections validate live port indexes and reject missing nodes/self-links with
+a visible error. Edges retain their actual port indexes and socket positions.
+
 LiveView transports use the `IRUF` semantic envelope around the existing `IRUI`
 arena patch. `BrowserFrame` carries real control roles, checked/mixed states,
 disabled flags, numeric domains and ordinary editor values independently of
@@ -194,3 +202,24 @@ loop. Commands are capped at 64 and windows at 16. Handles are weak references
 and stop accepting commands after the host exits. The existing single-window
 GPU/CPU runners remain available; this multi-window API uses CPU presentation.
 See `examples/multi_window.rs` for dynamic tool windows and close confirmation.
+
+### Custom graphics in LiveView
+
+The WebApp driver sends custom Rust widget paint as bounded opaque RGBA canvases
+inside an IRUG v1 envelope around the existing IRUF semantic frame. QR modules,
+knobs, XY pads and graph geometry therefore use the same CPU paint operations in
+the browser. The driver permits 64 canvases, 1024 pixels per side and 262144 total
+pixels per frame; exceeding a budget reports an error. Raster transport favors
+compatibility over bandwidth, so large/rapid canvases belong in the local GPU
+runner. Images and removals accompany metadata-only updates as well as layout
+changes. Plain IRUI/IRUF frames remain readable. Rust LiveView renders the same
+images as generated BMP data URLs without scripts.
+
+The browser draws canvases, forwards bounded widget-local pointer press/move/
+release frames (IRUP v1), and retains pointer capture on the stable root while
+patches replace canvas elements. One authenticated client owns a pointer gesture;
+disconnecting releases it. Custom numeric controls retain native range inputs for
+keyboard/accessibility and show a focus outline over the visual. Companion graph
+port/coordinate controls remain available. Pixel rendering does not download or
+execute widget code. The WebSocket counter includes real QR/knob graphics and a
+Chromium regression covering pixels, keyboard, dragging and shared updates.

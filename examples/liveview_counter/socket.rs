@@ -49,6 +49,8 @@ struct Model {
     password: String,
     mixed: CheckState,
     number: f64,
+    knob: Option<irui_core::creative_models::KnobState>,
+    code: Option<irui_frontends::qr::QrCode>,
 }
 struct Counter;
 #[derive(Clone, Copy)]
@@ -133,6 +135,12 @@ impl Program for Counter {
                     .on_press(Message::Change(1000)),
             );
             ui.add(Button::new("Increase later").on_press(Message::Later));
+            ui.row(Style::default().gap(12.0), |ui| {
+                let knob = model.knob.get_or_insert_with(|| irui_core::creative_models::KnobState::new(0.0, 1.0, 0.5));
+                ui.knob("Gain", knob, Style::default().size(64.0, 64.0));
+                if let Some(code) = &model.code { ui.qr_code(code, Style::default().size(116.0, 116.0)); }
+            });
+            ui.label(format!("Gain: {:.2}", model.knob.as_ref().map_or(0.5, |knob| knob.value)));
             ui.menu_button("Actions", |ui| {
                 ui.menu_item("Example action");
             });
@@ -146,9 +154,10 @@ fn main() -> io::Result<()> {
             password: "preset-password".into(),
             mixed: CheckState::Indeterminate,
             number: 45.0,
+            code: Some(irui_frontends::qr::QrCode::encode_text("https://irui.dev", "IRUI QR code").map_err(io::Error::other)?),
             ..Model::default()
         },
-        Size::new(480.0, 640.0),
+        Size::new(480.0, 850.0),
         16,
     );
     let (sender, events) = mpsc::sync_channel(64);

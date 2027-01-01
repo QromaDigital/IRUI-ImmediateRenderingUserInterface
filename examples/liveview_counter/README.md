@@ -91,3 +91,10 @@ Run the Rust routing tests:
 ```sh
 cargo test --locked --manifest-path examples/liveview_counter/Cargo.toml
 ```
+
+The WebSocket example also renders a QR symbol and a rotary knob through bounded
+IRUG custom-canvas frames. Use the Gain slider with arrow keys or drag its painted
+knob; both browser sessions receive the result. The Chromium regression reads QR
+canvas pixels and exercises keyboard and pointer paths. Custom images are opaque
+local logical-pixel rasters; they add bandwidth, not a new dependency on a server
+image asset service.

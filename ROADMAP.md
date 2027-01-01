@@ -14,7 +14,7 @@
 ## Available in current source
 
 - Coordinated CPU/GPU windows with lifecycle hooks and per-window CPU recovery.
-- Date and color pickers; docking workspace interactions and OS-window tear-off.
+- Date and color pickers; in-window docking workspace interactions.
 - LiveView WebSocket input, semantic controls, background updates and custom canvases.
 - Native-control platform loops and bounded custom canvases. Apple runtime
   validation remains manual; custom canvases need companion keyboard controls.

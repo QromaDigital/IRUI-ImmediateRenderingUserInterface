@@ -63,14 +63,11 @@ controls, delayed effects, QR pixels and custom pointer drags. Headless codec
 checks do not establish browser behavior.
 
 The `multi_window` example can be driven with
-`python scripts/multi_window_smoke.py <example-executable>`. Set
-`IRUI_MULTI_GPU=1` for the GPU presenter; the smoke checks verify that two GPU
-presenters actually initialize. Recovery tests additionally inject device loss
-using `IRUI_TEST_GPU_LOSS_AFTER`; see the Linux window CI job for
-the exact invocation. Run
-`python scripts/docking_smoke.py <docking_windows-executable>` for OS pane
-tear-off, including failed secondary-window creation. These are real window
-tests; cross-compilation and headless model tests are separate evidence.
+`python scripts/multi_window_smoke.py <example-executable>`. The separate
+`scripts/runtime_fallback_smoke.py` test injects device loss using
+`IRUI_TEST_GPU_LOSS_AFTER`; see the Linux window CI job for its invocation.
+These are real window tests; cross-compilation and headless model tests are
+separate evidence.
 
 Native custom canvas pixel/input coverage runs in the Win32 suite and GTK
 host suite. AppKit and UIKit runtime suites must run on their respective Apple

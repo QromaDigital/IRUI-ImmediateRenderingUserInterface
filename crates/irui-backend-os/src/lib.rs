@@ -52,6 +52,93 @@ pub trait NativeHost {
     }
 }
 
+// The same finite window is used for projection and native input conversion.
+struct NumericRange {
+    min: f64,
+    max: f64,
+}
+
+impl From<(f64, f64, f64)> for NumericRange {
+    fn from((min, max, step): (f64, f64, f64)) -> Self {
+        if min.is_nan() || max.is_nan() || min > max {
+            return Self { min: 0.0, max: 0.0 };
+        }
+        if min == max {
+            let bound = min.clamp(-f64::MAX, f64::MAX);
+            return Self {
+                min: bound,
+                max: bound,
+            };
+        }
+        // Give each open end room for 100 increments from the finite bound
+        // (or zero). At large bounds, use at least 100 relative ULPs.
+        let anchor = if min.is_finite() {
+            min
+        } else if max.is_finite() {
+            max
+        } else {
+            0.0
+        };
+        let step = if step.is_finite() && step > 0.0 {
+            step
+        } else {
+            1.0
+        };
+        let span = (step.max(anchor.abs() * f64::EPSILON) * 100.0).min(f64::MAX);
+        Self {
+            min: if min == f64::NEG_INFINITY {
+                (anchor - span).max(-f64::MAX)
+            } else {
+                min.min(f64::MAX)
+            },
+            max: if max == f64::INFINITY {
+                (anchor + span).min(f64::MAX)
+            } else {
+                max.max(-f64::MAX)
+            },
+        }
+    }
+}
+
+impl NumericRange {
+    fn normalize(&self, value: f64) -> f64 {
+        if self.min == self.max || value.is_nan() || value <= self.min {
+            return 0.0;
+        }
+        if value >= self.max {
+            return 1.0;
+        }
+        let width = self.max - self.min;
+        if width.is_finite() {
+            (value - self.min) / width
+        } else {
+            // An overflowing width straddles zero. Scale before subtracting.
+            (value * 0.5 - self.min * 0.5) / (self.max * 0.5 - self.min * 0.5)
+        }
+    }
+
+    #[cfg(any(
+        test,
+        feature = "windows",
+        feature = "appkit",
+        feature = "gtk",
+        feature = "uikit"
+    ))]
+    fn interpolate(&self, position: f64) -> f64 {
+        if position.is_nan() || position <= 0.0 {
+            return self.min;
+        }
+        if position >= 1.0 {
+            return self.max;
+        }
+        if self.min.is_sign_negative() != self.max.is_sign_negative() {
+            self.min * (1.0 - position) + self.max * position
+        } else {
+            (self.min + (self.max - self.min) * position).clamp(self.min, self.max)
+        }
+    }
+}
+
 /// Snapshot-diffing projector over any [`NativeHost`].
 pub struct Projector<H: NativeHost> {
     host: H,
@@ -82,8 +169,8 @@ impl<H: NativeHost> Projector<H> {
         let mut leaves = BTreeSet::new();
         let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
         let access_by_id: BTreeMap<_, _> = access.iter().map(|node| (node.id, node)).collect();
-        // A single button caption cannot replace extra text, such as a list tile subtitle.
-        let mut extra_text = BTreeSet::new();
+        // Keep distinct descendant text in the caption of promoted buttons.
+        let mut extra_text: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for label in snapshot
             .iter()
             .filter(|node| node.kind == Kind::Label && !node.text.is_empty())
@@ -95,7 +182,7 @@ impl<H: NativeHost> Projector<H> {
                     .get(&id)
                     .is_some_and(|control| control.label != label.text)
                 {
-                    extra_text.insert(id);
+                    extra_text.entry(id).or_default().push(&label.text);
                 }
                 parent = parents.get(&id).copied().flatten();
             }
@@ -111,12 +198,7 @@ impl<H: NativeHost> Projector<H> {
                     Some(Kind::Checkbox)
                 }
                 AccessRole::Slider if node.kind != Kind::Custom => Some(Kind::Slider),
-                role if role.is_clickable()
-                    && node.kind == Kind::Container
-                    && !extra_text.contains(&node.id) =>
-                {
-                    Some(Kind::Button)
-                }
+                role if role.is_clickable() && node.kind == Kind::Container => Some(Kind::Button),
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -126,12 +208,14 @@ impl<H: NativeHost> Projector<H> {
                 node.kind = kind;
                 node.text.clone_from(&control.label);
                 node.checked = control.checked.unwrap_or(false);
-                if let (Some(value), Some((min, max, _))) = (control.value, control.value_range) {
-                    node.value = if max > min {
-                        ((value - min) / (max - min)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                if kind == Kind::Button {
+                    for text in extra_text.get(&node.id).into_iter().flatten() {
+                        node.text.push('\n');
+                        node.text.push_str(text);
+                    }
+                }
+                if let (Some(value), Some(range)) = (control.value, control.value_range) {
+                    node.value = NumericRange::from(range).normalize(value);
                 }
             }
         }
@@ -733,6 +817,38 @@ fn custom_png(image: &irui_core::render::ImageData) -> Result<Vec<u8>, HostError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_slider_maps_extreme_finite_and_open_ranges() {
+        let extreme = NumericRange::from((-f64::MAX, f64::MAX, 1.0));
+        assert_eq!(extreme.normalize(-f64::MAX), 0.0);
+        assert_eq!(extreme.normalize(f64::MAX), 1.0);
+        assert_eq!(extreme.interpolate(0.0), -f64::MAX);
+        assert_eq!(extreme.interpolate(1.0), f64::MAX);
+        assert_eq!(extreme.normalize(0.0), 0.5);
+        assert_eq!(extreme.interpolate(0.5), 0.0);
+        for (position, value) in [(0.25, -f64::MAX * 0.5), (0.75, f64::MAX * 0.5)] {
+            assert_eq!(extreme.normalize(value), position);
+            // Interior interpolation can round by an ULP; compare in slider units.
+            let round_trip = extreme.normalize(extreme.interpolate(position));
+            assert!((round_trip - position).abs() <= f64::EPSILON);
+        }
+        for (range, expected) in [
+            ((10.0, 100.0, 5.0), [10.0, 55.0, 100.0]),
+            (
+                (f64::NEG_INFINITY, f64::INFINITY, 2.0),
+                [-200.0, 0.0, 200.0],
+            ),
+            ((10.0, f64::INFINITY, 2.0), [10.0, 110.0, 210.0]),
+            ((f64::NEG_INFINITY, -10.0, 2.0), [-210.0, -110.0, -10.0]),
+        ] {
+            let domain = NumericRange::from(range);
+            for (position, value) in [0.0, 0.5, 1.0].into_iter().zip(expected) {
+                assert_eq!(domain.interpolate(position), value);
+                assert_eq!(domain.normalize(value), position);
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Rec(Vec<String>);

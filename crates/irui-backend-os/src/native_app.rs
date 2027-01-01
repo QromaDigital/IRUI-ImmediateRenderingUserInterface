@@ -13,15 +13,8 @@ pub(crate) fn numeric_value<P: Program>(app: &App<P>, id: NodeId, normalized: f6
         .iter()
         .find(|node| node.id == id)
         .and_then(|node| node.value_range)
-        .map_or(normalized, |(min, max, _)| {
-            let t = normalized.clamp(0.0, 1.0);
-            if t == 0.0 {
-                min
-            } else if t == 1.0 {
-                max
-            } else {
-                (min * (1.0 - t) + max * t).clamp(min, max)
-            }
+        .map_or(normalized, |range| {
+            crate::NumericRange::from(range).interpolate(normalized)
         })
 }
 

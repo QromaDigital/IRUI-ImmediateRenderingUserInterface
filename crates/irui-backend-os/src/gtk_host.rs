@@ -72,6 +72,8 @@ mod ffi {
         pub fn gtk_label_new(t: *const c_char) -> Widget;
         pub fn gtk_label_set_text(l: Widget, t: *const c_char);
         pub fn gtk_button_new_with_label(t: *const c_char) -> Widget;
+        #[cfg(test)]
+        pub fn gtk_button_get_label(b: Widget) -> *const c_char;
         pub fn gtk_button_set_label(b: Widget, t: *const c_char);
         pub fn gtk_check_button_new_with_label(t: *const c_char) -> Widget;
         pub fn gtk_check_button_set_label(b: Widget, t: *const c_char);
@@ -1130,7 +1132,7 @@ fn test_promoted_controls() {
     }
     struct Demo;
     impl Program for Demo {
-        type Model = (bool, f64, bool);
+        type Model = (bool, f64, bool, bool);
         type Msg = ();
         fn update(_: &mut Self::Model, _: ()) -> Task<()> {
             Task::none()
@@ -1142,7 +1144,9 @@ fn test_promoted_controls() {
             } else {
                 ui.drag_value(&mut model.1, 10.0, 100.0, 5.0, "", Style::default());
             }
-            ui.list_tile("Title", "Subtitle", false);
+            if ui.list_tile("Title", "Subtitle", model.3) {
+                model.3 = true;
+            }
             ui.combo_box(&mut 0, &["Option"]);
             ui.custom(Box::new(CheckCanvas), Style::default());
         }
@@ -1151,7 +1155,7 @@ fn test_promoted_controls() {
     let size = Size::new(320.0, 240.0);
     let host = GtkHost::new("semantic controls", 320, 240);
     let mut app = crate::native_app::NativeApp::<Demo, _>::new(
-        (false, 55.0, true),
+        (false, 55.0, true, false),
         "Fixture",
         size,
         host,
@@ -1180,13 +1184,18 @@ fn test_promoted_controls() {
         .find(|node| node.parent == Some(combo) && node.kind == Kind::Custom)
         .unwrap()
         .id;
-    let subtitle = original
-        .iter()
-        .find(|node| node.text == "Subtitle")
-        .unwrap()
-        .id;
+    let tile = access.iter().find(|node| node.label == "Title").unwrap().id;
     assert!(app.host().widget_of(chevron).is_none());
-    assert!(app.host().widget_of(subtitle).is_some());
+    let tile_button = app.host().widget_of(tile).unwrap();
+    // SAFETY: the promoted tile is a live GtkButton; GTK owns the returned caption.
+    unsafe {
+        let caption = ffi::gtk_button_get_label(tile_button);
+        assert!(!caption.is_null());
+        assert_eq!(std::ffi::CStr::from_ptr(caption), c"Title\nSubtitle");
+        ffi::g_signal_emit_by_name(tile_button.cast(), c"clicked".as_ptr());
+    }
+    assert!(app.pump().unwrap());
+    assert!(app.app.model.3);
     // SAFETY: the retained custom checkable widget must still be a GtkPicture.
     assert!(
         !unsafe { ffi::gtk_picture_get_paintable(app.host().widget_of(canvas).unwrap()) }.is_null()

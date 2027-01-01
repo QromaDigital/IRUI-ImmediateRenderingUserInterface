@@ -62,6 +62,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS_NAME: &str = "IRUIProjectorWindow";
+const BS_MULTILINE: u32 = 0x0000_2000;
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const BS_AUTO3STATE: usize = 6;
 const BS_AUTOCHECKBOX_STYLE: usize = BS_AUTOCHECKBOX as usize;
@@ -398,7 +399,7 @@ fn kind_class(kind: Kind) -> (&'static str, u32) {
     match kind {
         Kind::Container | Kind::Custom => (CLASS_NAME, 0),
         Kind::Label | Kind::Image => ("STATIC", 0),
-        Kind::Button => ("BUTTON", 0),
+        Kind::Button => ("BUTTON", BS_MULTILINE),
         Kind::Checkbox => ("BUTTON", BS_AUTOCHECKBOX),
         Kind::TextInput => ("EDIT", ES_AUTOHSCROLL),
         Kind::Slider => ("msctls_trackbar32", 0),

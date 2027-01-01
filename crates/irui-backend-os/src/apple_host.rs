@@ -264,7 +264,13 @@ impl AppKitHost {
             Kind::Label | Kind::Image => {
                 as_ctrl::<NSTextField>(view).setStringValue(&ns(&node.text))
             }
-            Kind::Button => as_ctrl::<NSButton>(view).setTitle(&ns(&node.text)),
+            Kind::Button => {
+                let button = as_ctrl::<NSButton>(view);
+                if let Some(cell) = button.cell() {
+                    cell.setWraps(node.text.contains('\n'));
+                }
+                button.setTitle(&ns(&node.text));
+            }
             Kind::Checkbox => {
                 let b = as_ctrl::<NSButton>(view);
                 b.setTitle(&ns(&node.text));

@@ -191,6 +191,9 @@ impl UIKitHost {
                 button
                     .setTitleColor_forState(Some(&UIColor::grayColor()), UIControlState::Disabled);
                 button.setTitle_forState(Some(&ns(&node.text)), UIControlState::Normal);
+                if let Some(label) = button.titleLabel() {
+                    label.setNumberOfLines(if node.text.contains('\n') { 0 } else { 1 });
+                }
             }
             Kind::Checkbox => as_ctrl::<UISwitch>(view).setOn(node.checked),
             Kind::TextInput if !bound => {

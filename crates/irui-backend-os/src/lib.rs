@@ -195,6 +195,9 @@ impl<H: NativeHost> Projector<H> {
             }
         }
         for node in &mut projected {
+            if node.kind == Kind::Image {
+                node.kind = Kind::Custom;
+            }
             let Some(control) = access_by_id.get(&node.id) else {
                 continue;
             };

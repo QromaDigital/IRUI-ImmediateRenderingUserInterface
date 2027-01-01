@@ -523,7 +523,7 @@ impl<P: Program> WebApp<P> {
     }
 
     fn collect_images(&self) -> Result<Vec<CanvasImage>, &'static str> {
-        self.app.custom_images().map(|images| {
+        self.app.projected_images().map(|images| {
             images
                 .into_iter()
                 .map(|(id, image)| CanvasImage {

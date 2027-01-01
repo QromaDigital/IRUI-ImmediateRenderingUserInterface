@@ -323,8 +323,8 @@ export class IruiLiveViewClient {
     this.replacingControls = true;
     try { this.root.replaceChildren(template.content); }
     finally { this.replacingControls = false; }
-    for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id]")) {
-      const image = this.nodes.get(canvas.dataset.iruiCanvasId)?.image;
+    for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id],canvas[data-irui-image-id]")) {
+      const image = this.nodes.get(canvas.dataset.iruiCanvasId ?? canvas.dataset.iruiImageId)?.image;
       if (image) canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
     }
     for (const id of this.pendingPasswords.keys()) this.flushPassword(id);

@@ -246,7 +246,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         }
         for (id, image) in self
             .app
-            .custom_images_where(|id| {
+            .projected_images_where(|id| {
                 self.projector
                     .state()
                     .get(&id)
@@ -405,7 +405,7 @@ mod tests {
             || {},
         )
         .unwrap();
-        let id = native.app.custom_images().unwrap()[0].0;
+        let id = native.app.projected_images().unwrap()[0].0;
         native.host().events.register(7, Kind::Custom, id);
         native
             .host()
@@ -460,7 +460,7 @@ mod tests {
         native.app.model.1 = true;
         native.woke.store(true, Ordering::Release);
         native.pump().unwrap();
-        assert_eq!(native.app.custom_images().unwrap()[0].0, id);
+        assert_eq!(native.app.projected_images().unwrap()[0].0, id);
         native
             .host()
             .events

@@ -102,3 +102,41 @@ fn native_semantic_controls_preserve_mixed_disabled_and_numeric_domains() {
     // SAFETY: this button remains installed with its stable application identity.
     assert!(unsafe { IsWindowEnabled(disabled) }.as_bool());
 }
+
+#[test]
+fn registered_images_paint_pixels_on_native_hosts() {
+    struct Picture;
+    impl Program for Picture {
+        type Model = ();
+        type Msg = ();
+        fn update(_: &mut (), _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+            ui.image("logo", Style::default().size(16.0, 16.0));
+        }
+    }
+    let mut native = Win32App::<Picture>::new((), "Native image", Size::new(80.0, 80.0)).unwrap();
+    native.app.register_image(
+        "logo",
+        irui_core::render::ImageData::new(1, 1, vec![20, 180, 40, 255]).unwrap(),
+    );
+    native.app.wake_in(std::time::Duration::ZERO);
+    native.pump(false);
+    let id = native
+        .app
+        .arena_snapshot()
+        .iter()
+        .find(|node| node.kind == irui_core::tree::Kind::Image)
+        .unwrap()
+        .id;
+    let hwnd = native.host().hwnd_of(id).unwrap();
+    // SAFETY: the host owns the live HWND and the DC is released on this thread.
+    unsafe {
+        SendMessageW(hwnd, 0x000F, None, None);
+        let dc = windows::Win32::Graphics::Gdi::GetDC(Some(hwnd));
+        let pixel = windows::Win32::Graphics::Gdi::GetPixel(dc, 4, 4).0;
+        windows::Win32::Graphics::Gdi::ReleaseDC(Some(hwnd), dc);
+        assert_eq!(pixel, 20 | (180 << 8) | (40 << 16));
+    }
+}

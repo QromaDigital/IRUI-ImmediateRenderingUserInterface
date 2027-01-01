@@ -4310,21 +4310,39 @@ impl<P: Program> App<P> {
     }
 
     /// Rasterize only the custom widgets retained by a projection host.
-    /// Omitted widgets do not count toward the frame image budget.
     pub fn custom_images_where(
         &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(false, retain)
+    }
+
+    /// Rasterized custom widgets and registered image widgets for native/browser hosts.
+    /// Image keys remain local to the application's image store.
+    pub fn projected_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projected_images_where(|_| true)
+    }
+
+    /// Rasterize retained custom and image nodes after the host projects the tree.
+    pub fn projected_images_where(
+        &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(true, retain)
+    }
+
+    fn projection_images(
+        &self,
+        include_images: bool,
         mut retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         let mut images = Vec::new();
         let mut pixels = 0usize;
-        for node in self
-            .arena_snapshot()
-            .into_iter()
-            .filter(|node| node.kind == Kind::Custom && retain(node.id))
-        {
-            let Some(widget) = self.inner.customs.get(&node.id) else {
-                continue;
-            };
+        for node in self.arena_snapshot().into_iter().filter(|node| {
+            (node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id)
+                || include_images && node.kind == Kind::Image)
+                && retain(node.id)
+        }) {
             if node.rect.w <= 0.0 || node.rect.h <= 0.0 {
                 continue;
             }
@@ -4342,7 +4360,24 @@ impl<P: Program> App<P> {
             }
             let rect = Rect::new(0.0, 0.0, node.rect.w, node.rect.h);
             let mut items = vec![DisplayItem::PushClip { rect }];
-            widget.paint(rect, &mut items);
+            if node.kind == Kind::Custom {
+                let Some(widget) = self.inner.customs.get(&node.id) else {
+                    continue;
+                };
+                widget.paint(rect, &mut items);
+            } else {
+                let path = self
+                    .inner
+                    .interner
+                    .lookup(&node.text)
+                    .ok_or("image key is absent from the interner")?;
+                items.push(DisplayItem::Image {
+                    rect,
+                    path,
+                    radius: node.style.radius,
+                    opacity: 255,
+                });
+            }
             items.push(DisplayItem::PopClip);
             let renderer = self.rasterize_snapshot(width, height, &items);
             let rgba = renderer

@@ -49,7 +49,8 @@ impl From<DecodeError> for LiveViewError {
 /// Outcome of applying a patch when automatic resync signalling is desired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    /// Patch applied cleanly; holds the change count (removes + upserts).
+    /// Patch applied cleanly; holds the change count, including any change
+    /// to the semantic snapshot for a browser frame.
     Applied(usize),
     /// Sequence gap or replay detected; state was left untouched and the caller
     /// should send a [`ResyncRequest`] to obtain a fresh snapshot.
@@ -196,11 +197,13 @@ impl LiveView {
     /// Decode and apply one wire patch, returning [`ApplyOutcome::NeedsResync`]
     /// on sequence gaps instead of failing.
     pub fn apply_wire_resync(&mut self, bytes: &[u8]) -> Result<ApplyOutcome, DecodeError> {
-        self.apply_patch_resync(&Patch::decode(bytes)?)
-            .map_err(|e| match e {
-                LiveViewError::Decode(d) => d,
-                LiveViewError::SequenceMismatch { .. } => unreachable!(),
-            })
+        match self.apply_wire(bytes) {
+            Ok(n) => Ok(ApplyOutcome::Applied(n)),
+            Err(LiveViewError::SequenceMismatch { expected, got }) => {
+                Ok(ApplyOutcome::NeedsResync { expected, got })
+            }
+            Err(LiveViewError::Decode(error)) => Err(error),
+        }
     }
     /// Apply a decoded patch, returning [`ApplyOutcome::NeedsResync`] on
     /// sequence mismatch without mutating state.

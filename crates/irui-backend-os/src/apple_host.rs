@@ -10,7 +10,7 @@
 //! Runtime behaviour is exercised on macOS; everywhere else this module
 //! is only type-checked (`cargo check --target x86_64-apple-darwin`).
 
-use crate::apple_common::{as_ctrl, key_of, ns, EventSink};
+use crate::apple_common::{as_ctrl, focus_control, key_of, ns, set_focus_eligible, EventSink};
 use crate::{validate_menu, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId, Rect};
 use irui_core::tree::{Kind, NodeSnapshot};
@@ -24,6 +24,10 @@ use objc2_app_kit::{
     NSSlider, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+focus_control!(FocusButton, NSButton, acceptsFirstResponder);
+focus_control!(FocusTextField, NSTextField, acceptsFirstResponder);
+focus_control!(FocusSlider, NSSlider, acceptsFirstResponder);
 
 objc2::define_class!(
     // SAFETY: NSImageView's main-thread view contract is preserved; the sink is retained.
@@ -300,7 +304,7 @@ impl AppKitHost {
                 f.into_super().into_super()
             }
             Kind::Button | Kind::Checkbox => {
-                let b = NSButton::new(mtm);
+                let b = FocusButton::new_control(mtm).into_super();
                 if node.kind == Kind::Checkbox {
                     b.setButtonType(NSButtonType::Switch);
                 }
@@ -312,14 +316,14 @@ impl AppKitHost {
                 b.into_super().into_super()
             }
             Kind::TextInput => {
-                let f = NSTextField::new(mtm);
+                let f = FocusTextField::new_control(mtm).into_super();
                 f.setEditable(true);
                 // SAFETY: the host owns the delegate for the field's lifetime.
                 unsafe { f.setDelegate(Some(ProtocolObject::from_ref(&*self.sink))) };
                 f.into_super().into_super()
             }
             Kind::Slider => {
-                let s = NSSlider::new(mtm);
+                let s = FocusSlider::new_control(mtm).into_super();
                 s.setMinValue(0.0);
                 s.setMaxValue(100.0);
                 // SAFETY: host owns `sink` for as long as controls live.
@@ -341,10 +345,24 @@ impl AppKitHost {
 }
 
 impl NativeHost for AppKitHost {
+    fn reconcile_value(&mut self, node: &NodeSnapshot) {
+        let Some(view) = self.map.get(&node.id) else {
+            return;
+        };
+        if node.kind == Kind::Slider {
+            let slider = as_ctrl::<NSSlider>(view);
+            let expected = node.value.clamp(0.0, 1.0) * 100.0;
+            if slider.doubleValue() != expected {
+                slider.setDoubleValue(expected);
+            }
+        }
+    }
+
     fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
         let Some(view) = self.map.get(&node.id) else {
             return;
         };
+        set_focus_eligible(&**view, node.focusable && !node.disabled);
         // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
         unsafe {
             let supports: bool =
@@ -359,7 +377,9 @@ impl NativeHost for AppKitHost {
                 | irui_core::tree::AccessRole::Switch
                 | irui_core::tree::AccessRole::RadioButton
         ) {
-            let button = as_ctrl::<NSButton>(view);
+            let Ok(button) = view.clone().downcast::<NSButton>() else {
+                return;
+            };
             button.setAllowsMixedState(true);
             button.setState(if node.checked_mixed {
                 -1

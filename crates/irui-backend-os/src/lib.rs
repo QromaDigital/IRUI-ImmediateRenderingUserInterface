@@ -24,7 +24,7 @@ mod apple_loop;
 
 use irui_core::core::{FastMap, NodeId, Rect};
 use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[allow(dead_code)]
 pub(crate) const MAX_PENDING: usize = 64;
@@ -36,6 +36,8 @@ pub trait NativeHost {
     /// Apply enabled, focus and mixed-state semantics after visual projection.
     /// Embedding hosts should override this alongside their native control mapping.
     fn set_control_state(&mut self, _node: &AccessNode) {}
+    /// Restore a native value that may have changed independently of the snapshot.
+    fn reconcile_value(&mut self, _node: &NodeSnapshot) {}
     /// Destroys the native control for `id`.
     fn remove(&mut self, id: NodeId);
     /// Present the custom widget's bounded, opaque local RGBA image.
@@ -77,17 +79,44 @@ impl<H: NativeHost> Projector<H> {
     /// Children represented by the native control are omitted to avoid duplicate labels.
     pub fn apply_accessible_snapshot(&mut self, snapshot: &[NodeSnapshot], access: &[AccessNode]) {
         let mut projected = snapshot.to_vec();
-        let mut leaves = std::collections::BTreeSet::new();
+        let mut leaves = BTreeSet::new();
+        let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
+        let access_by_id: BTreeMap<_, _> = access.iter().map(|node| (node.id, node)).collect();
+        // A single button caption cannot replace extra text, such as a list tile subtitle.
+        let mut extra_text = BTreeSet::new();
+        for label in snapshot
+            .iter()
+            .filter(|node| node.kind == Kind::Label && !node.text.is_empty())
+        {
+            let mut parent = label.parent;
+            for _ in 0..snapshot.len() {
+                let Some(id) = parent else { break };
+                if access_by_id
+                    .get(&id)
+                    .is_some_and(|control| control.label != label.text)
+                {
+                    extra_text.insert(id);
+                }
+                parent = parents.get(&id).copied().flatten();
+            }
+        }
         for node in &mut projected {
-            let Some(control) = access.iter().find(|control| control.id == node.id) else {
+            let Some(control) = access_by_id.get(&node.id) else {
                 continue;
             };
             let kind = match control.role {
-                AccessRole::CheckBox | AccessRole::Switch | AccessRole::RadioButton => {
+                AccessRole::CheckBox | AccessRole::Switch | AccessRole::RadioButton
+                    if node.kind != Kind::Custom =>
+                {
                     Some(Kind::Checkbox)
                 }
                 AccessRole::Slider if node.kind != Kind::Custom => Some(Kind::Slider),
-                role if role.is_clickable() && node.kind == Kind::Container => Some(Kind::Button),
+                role if role.is_clickable()
+                    && node.kind == Kind::Container
+                    && !extra_text.contains(&node.id) =>
+                {
+                    Some(Kind::Button)
+                }
                 _ => None,
             };
             if let Some(kind) = kind {
@@ -106,7 +135,6 @@ impl<H: NativeHost> Projector<H> {
                 }
             }
         }
-        let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
         projected.retain(|node| {
             let mut parent = node.parent;
             for _ in 0..snapshot.len() {
@@ -119,6 +147,12 @@ impl<H: NativeHost> Projector<H> {
             false
         });
         self.apply_snapshot(&projected);
+        for node in projected
+            .iter()
+            .filter(|node| matches!(node.kind, Kind::Checkbox | Kind::Slider))
+        {
+            self.host.reconcile_value(node);
+        }
         for control in access {
             if self.state.contains_key(&control.id) {
                 self.host.set_control_state(control);
@@ -130,13 +164,26 @@ impl<H: NativeHost> Projector<H> {
     /// themselves, so there is no need to build a damage list.
     pub fn apply_snapshot(&mut self, snapshot: &[NodeSnapshot]) {
         let cur: BTreeMap<_, _> = snapshot.iter().map(|n| (n.id, n)).collect();
-        let rem: Vec<_> = self
-            .state
-            .keys()
-            .copied()
-            .filter(|id| !cur.contains_key(id))
-            .collect();
-        for &id in &rem {
+        // Replacing a native parent also invalidates its old child handles.
+        // Detach children first and recreate in snapshot order.
+        let mut removed = Vec::new();
+        for old in self.state.values() {
+            let mut node = Some(old);
+            let mut depth = 0;
+            let mut replace = false;
+            while let Some(ancestor) = node.filter(|_| depth < self.state.len()) {
+                replace |= cur.get(&ancestor.id).is_none_or(|next| {
+                    next.kind != ancestor.kind || next.parent != ancestor.parent
+                });
+                depth += 1;
+                node = ancestor.parent.and_then(|id| self.state.get(&id));
+            }
+            if replace {
+                removed.push((depth, old.id));
+            }
+        }
+        removed.sort_unstable_by_key(|&(depth, _)| std::cmp::Reverse(depth));
+        for (_, id) in removed {
             self.host.remove(id);
             self.state.remove(&id);
         }
@@ -501,6 +548,54 @@ pub(crate) fn test_snap(
     all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
 ))]
 mod apple_common {
+    // Keep the platform's eligibility checks and add IRUI's per-view gate.
+    // The host sets the gate on existing controls without affecting event delivery.
+    macro_rules! focus_control {
+        ($name:ident, $super:ident, $selector:ident) => {
+            objc2::define_class!(
+                // SAFETY: these native controls support main-thread subclassing.
+                #[unsafe(super($super))]
+                #[thread_kind = objc2::MainThreadOnly]
+                #[ivars = std::cell::Cell<bool>]
+                struct $name;
+
+                impl $name {
+                    #[unsafe(method($selector))]
+                    fn focus_eligible(&self) -> bool {
+                        // SAFETY: the selector is the superclass's focus query.
+                        self.ivars().get() && unsafe { objc2::msg_send![super(self), $selector] }
+                    }
+
+                    #[unsafe(method(iruiSetFocusEligible:))]
+                    fn set_focus_eligible(&self, eligible: bool) {
+                        self.ivars().set(eligible);
+                    }
+                }
+            );
+
+            impl $name {
+                fn new_control(mtm: objc2::MainThreadMarker) -> objc2::rc::Retained<Self> {
+                    let allocated = Self::alloc(mtm).set_ivars(std::cell::Cell::new(true));
+                    // SAFETY: the superclass frame initializer receives initialized ivars.
+                    unsafe { objc2::msg_send![super(allocated), initWithFrame: objc2_foundation::NSRect::default()] }
+                }
+            }
+        };
+    }
+    pub(crate) use focus_control;
+
+    pub(crate) fn set_focus_eligible(view: &impl Message, eligible: bool) {
+        // SAFETY: only the focus_control subclasses implement this selector,
+        // with a BOOL parameter and no return value.
+        unsafe {
+            let responds: bool =
+                msg_send![view, respondsToSelector: objc2::sel!(iruiSetFocusEligible:)];
+            if responds {
+                let _: () = msg_send![view, iruiSetFocusEligible: eligible];
+            }
+        }
+    }
+
     use crate::ControlEvents;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};

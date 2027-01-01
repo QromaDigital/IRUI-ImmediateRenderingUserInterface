@@ -165,6 +165,18 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
 }
 
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+const actionRoles = new Set(["button", "link", "tab", "menu", "menuitem", "combobox"]);
+const checkRoles = new Set(["checkbox", "radio", "switch"]);
+const interactive = node => [2, 3, 4, 5].includes(node.kind) ||
+  actionRoles.has(node.control?.role) || checkRoles.has(node.control?.role) ||
+  node.control?.role === "slider" || Boolean(node.control?.flags & 2);
+
+function imageUrl(path) {
+  if (/^[\u0000-\u0020]|[\u0000-\u001f\u007f\\]/.test(path)) return null;
+  if (/^https?:\/\//i.test(path) || /^(?:\/(?!\/)|\.\.?\/)/.test(path)) return path;
+  return null;
+}
+
 const color = (value) => `rgba(${value[0]},${value[1]},${value[2]},${value[3] / 255})`;
 export function sceneHtml(nodes) {
   const children = new Map();
@@ -173,6 +185,15 @@ export function sceneHtml(nodes) {
     list.push(node); children.set(node.parent, list);
   }
   for (const list of children.values()) list.sort((a, b) => a.sibling - b.sibling || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+  const hasInteractiveChildren = new Set();
+  for (const node of nodes.values()) {
+    if (!interactive(node)) continue;
+    let parent = node.parent;
+    while (parent !== null && !hasInteractiveChildren.has(parent)) {
+      hasInteractiveChildren.add(parent);
+      parent = nodes.get(parent)?.parent ?? null;
+    }
+  }
   const render = (node, origin) => {
     const [x, y, width, height] = node.rect;
     const s = node.style, t = s.textFlags;
@@ -190,8 +211,8 @@ export function sceneHtml(nodes) {
     if (s.clip) css.push("overflow:clip");
     const control = node.control;
     const numeric = control?.role === "slider";
-    const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
-    const action = ["button", "link", "tab", "menu", "menuitem", "combobox"].includes(control?.role);
+    const checkable = checkRoles.has(control?.role);
+    const action = actionRoles.has(control?.role);
     let tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
     if (numeric) tag = "input";
     else if ((checkable || action) && tag !== "input") tag = "button";
@@ -218,11 +239,35 @@ export function sceneHtml(nodes) {
       if (control.range) attrs += ` min="${control.range[0]}" max="${control.range[1]}" step="${control.range[2]}" aria-valuemin="${control.range[0]}" aria-valuemax="${control.range[1]}"`;
       else attrs += node.kind === 5 ? ' min="0" max="1" step="any"' : ' step="any"';
     } else if (node.kind === 5) attrs += ` type="range" min="0" max="1" step="any" value="${node.value}" aria-valuenow="${node.value}"`;
-    if (node.kind === 6) attrs += ` role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="${node.value}"`;
+    if (node.kind === 6) attrs += ` aria-valuemin="0" aria-valuemax="1" aria-valuenow="${Math.max(0, Math.min(node.value, 1))}"`;
     if (node.image) {
       const image = node.image;
       const input = numeric ? `<input${attrs.replace(`style="${css.join(";")}"`, 'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"')}>` : "";
       return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
+    }
+    if (node.kind === 7) {
+      const src = imageUrl(node.text);
+      const alt = control?.label && control.label !== node.text ? control.label : "";
+      if (src) return `<img${attrs} src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">`;
+      return `<div${attrs}>${escapeHtml(alt)}</div>`;
+    }
+    if (node.kind === 6) {
+      const value = Math.max(0, Math.min(node.value, 1));
+      return `<progress${attrs} max="1" value="${value}"></progress>`;
+    }
+    const kids = children.get(node.id) ?? [];
+    if (tag === "button" && hasInteractiveChildren.has(node.id)) {
+      // Keep the control and its interactive descendants siblings in the DOM.
+      // A disclosure header's visual subtree remains underneath its hit area.
+      const first = kids[0];
+      const header = first && !interactive(first) && !hasInteractiveChildren.has(first.id) ? first : null;
+      const [hx, hy, hw, hh] = header?.rect ?? [x, y, width, Math.min(height, 44)];
+      const buttonStyle = ["position:absolute", "box-sizing:border-box",
+        `left:${hx - x}px`, `top:${hy - y}px`, `width:${hw}px`, `height:${hh}px`,
+        ...(header ? ["background:transparent", "border:0"] : [])
+      ].join(";");
+      const button = `<button${attrs.replace(`style="${css.join(";")}"`, `style="${buttonStyle}"`)}>${header ? "" : escapeHtml(control?.label ?? node.text)}</button>`;
+      return `<div style="${css.join(";")}">${header ? render(header, [x, y]) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y])).join("")}</div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

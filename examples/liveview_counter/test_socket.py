@@ -39,6 +39,31 @@ class SocketBrowserTest(unittest.TestCase):
                         second.goto(origin)
                         for page in [first, second]:
                             expect(page.locator("#app")).to_contain_text("Count: 0")
+                        projection = first.evaluate("""async () => {
+                            const { sceneHtml } = await import('/irui_wire.js');
+                            const style = {
+                                textFlags: 0, fontSize: 14, foreground: [0, 0, 0, 255],
+                                radius: 0, padding: [0, 0, 0, 0],
+                            };
+                            const node = (id, parent, kind, text, control) => ({
+                                id, parent, kind, text, control,
+                                sibling: 0, rect: [0, 0, 40, 40], style, value: 0.65,
+                            });
+                            const nodes = [
+                                node("1", null, 0, "", { role: "button", label: "Settings", flags: 2 }),
+                                node("2", "1", 2, "Save", null),
+                                node("3", null, 7, "/logo.png", { label: "Logo", flags: 0 }),
+                                node("4", null, 6, "", null),
+                            ];
+                            const template = document.createElement("template");
+                            template.innerHTML = sceneHtml(new Map(nodes.map(node => [node.id, node])));
+                            const [settings, save, logo, progress] = nodes.map(node =>
+                                template.content.querySelector(`[data-irui-id="${node.id}"]`));
+                            return [settings.parentElement === save.parentElement,
+                                logo.tagName, logo.getAttribute("src"), logo.alt,
+                                progress.tagName, progress.position];
+                        }""")
+                        self.assertEqual(projection, [True, "IMG", "/logo.png", "Logo", "PROGRESS", 0.65])
                         first.get_by_role("button", name="Increase", exact=True).click()
                         expect(second.locator("#app")).to_contain_text("Count: 1")
                         count = first.locator("#app span").filter(has_text="Count: 1")

@@ -244,3 +244,30 @@ test("registered image pixels render without enabling custom pointer input", () 
   assert.match(html, /data-irui-image-id=/);
   assert.doesNotMatch(html, /data-irui-canvas-id=/);
 });
+
+test("composite actions do not enclose interactive children in a native button", () => {
+  const nodes = applyPatch(new Map(), decodePatch(fixture()), null, true);
+  const [outer, inner] = nodes.values();
+  outer.kind = 0;
+  outer.control = { role: "button", label: "Settings", flags: 2 };
+  inner.kind = 2;
+  inner.parent = outer.id;
+  inner.text = "Save";
+  const html = sceneHtml(nodes);
+  assert.match(html, /<div[^>]*><button[^>]*>Settings<\/button><button[^>]*>Save<\/button><\/div>/);
+});
+
+test("unregistered image URLs and visible progress use browser elements", () => {
+  const nodes = applyPatch(new Map(), decodePatch(fixture()), null, true);
+  const [picture, progress] = nodes.values();
+  picture.kind = 7;
+  picture.text = "https://example.test/logo.png";
+  picture.control = { label: "Logo", flags: 0 };
+  progress.kind = 6;
+  progress.value = 0.65;
+  const html = sceneHtml(nodes);
+  assert.match(html, /<img[^>]*src="https:\/\/example\.test\/logo\.png" alt="Logo"/);
+  assert.match(html, /<progress[^>]*max="1" value="0\.65"/);
+  picture.text = "javascript:example";
+  assert.doesNotMatch(sceneHtml(nodes), /<img|javascript:/);
+});

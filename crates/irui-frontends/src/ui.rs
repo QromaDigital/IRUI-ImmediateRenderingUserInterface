@@ -4306,23 +4306,42 @@ impl<P: Program> App<P> {
     /// Images are opaque RGBA in widget-local logical pixels. Work is bounded to
     /// 64 widgets, 1024 pixels per side and 262144 pixels per frame.
     pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(false)
+        self.custom_images_where(|_| true)
+    }
+
+    /// Rasterize only the custom widgets retained by a projection host.
+    pub fn custom_images_where(
+        &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(false, retain)
     }
 
     /// Rasterized custom widgets and registered image widgets for native/browser hosts.
     /// Image keys remain local to the application's image store.
     pub fn projected_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(true)
+        self.projected_images_where(|_| true)
+    }
+
+    /// Rasterize retained custom and image nodes after the host projects the tree.
+    pub fn projected_images_where(
+        &self,
+        retain: impl FnMut(NodeId) -> bool,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(true, retain)
     }
 
     fn projection_images(
         &self,
         include_images: bool,
+        mut retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         let mut images = Vec::new();
         let mut pixels = 0usize;
         for node in self.arena_snapshot().into_iter().filter(|node| {
-            node.kind == Kind::Custom || (include_images && node.kind == Kind::Image)
+            (node.kind == Kind::Custom && self.inner.customs.contains_key(&node.id)
+                || include_images && node.kind == Kind::Image)
+                && retain(node.id)
         }) {
             if node.rect.w <= 0.0 || node.rect.h <= 0.0 {
                 continue;

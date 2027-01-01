@@ -24,7 +24,7 @@ mod apple_loop;
 
 use irui_core::core::{FastMap, NodeId, Rect};
 use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[allow(dead_code)]
 pub(crate) const MAX_PENDING: usize = 64;
@@ -36,6 +36,8 @@ pub trait NativeHost {
     /// Apply enabled, focus and mixed-state semantics after visual projection.
     /// Embedding hosts should override this alongside their native control mapping.
     fn set_control_state(&mut self, _node: &AccessNode) {}
+    /// Restore a native value that may have changed independently of the snapshot.
+    fn reconcile_value(&mut self, _node: &NodeSnapshot) {}
     /// Destroys the native control for `id`.
     fn remove(&mut self, id: NodeId);
     /// Present the custom widget's bounded, opaque local RGBA image.
@@ -47,6 +49,93 @@ pub trait NativeHost {
         Err(HostError::Runtime(
             "native host does not support custom graphics".into(),
         ))
+    }
+}
+
+// The same finite window is used for projection and native input conversion.
+struct NumericRange {
+    min: f64,
+    max: f64,
+}
+
+impl From<(f64, f64, f64)> for NumericRange {
+    fn from((min, max, step): (f64, f64, f64)) -> Self {
+        if min.is_nan() || max.is_nan() || min > max {
+            return Self { min: 0.0, max: 0.0 };
+        }
+        if min == max {
+            let bound = min.clamp(-f64::MAX, f64::MAX);
+            return Self {
+                min: bound,
+                max: bound,
+            };
+        }
+        // Give each open end room for 100 increments from the finite bound
+        // (or zero). At large bounds, use at least 100 relative ULPs.
+        let anchor = if min.is_finite() {
+            min
+        } else if max.is_finite() {
+            max
+        } else {
+            0.0
+        };
+        let step = if step.is_finite() && step > 0.0 {
+            step
+        } else {
+            1.0
+        };
+        let span = (step.max(anchor.abs() * f64::EPSILON) * 100.0).min(f64::MAX);
+        Self {
+            min: if min == f64::NEG_INFINITY {
+                (anchor - span).max(-f64::MAX)
+            } else {
+                min.min(f64::MAX)
+            },
+            max: if max == f64::INFINITY {
+                (anchor + span).min(f64::MAX)
+            } else {
+                max.max(-f64::MAX)
+            },
+        }
+    }
+}
+
+impl NumericRange {
+    fn normalize(&self, value: f64) -> f64 {
+        if self.min == self.max || value.is_nan() || value <= self.min {
+            return 0.0;
+        }
+        if value >= self.max {
+            return 1.0;
+        }
+        let width = self.max - self.min;
+        if width.is_finite() {
+            (value - self.min) / width
+        } else {
+            // An overflowing width straddles zero. Scale before subtracting.
+            (value * 0.5 - self.min * 0.5) / (self.max * 0.5 - self.min * 0.5)
+        }
+    }
+
+    #[cfg(any(
+        test,
+        feature = "windows",
+        feature = "appkit",
+        feature = "gtk",
+        feature = "uikit"
+    ))]
+    fn interpolate(&self, position: f64) -> f64 {
+        if position.is_nan() || position <= 0.0 {
+            return self.min;
+        }
+        if position >= 1.0 {
+            return self.max;
+        }
+        if self.min.is_sign_negative() != self.max.is_sign_negative() {
+            self.min * (1.0 - position) + self.max * position
+        } else {
+            (self.min + (self.max - self.min) * position).clamp(self.min, self.max)
+        }
     }
 }
 
@@ -77,16 +166,38 @@ impl<H: NativeHost> Projector<H> {
     /// Children represented by the native control are omitted to avoid duplicate labels.
     pub fn apply_accessible_snapshot(&mut self, snapshot: &[NodeSnapshot], access: &[AccessNode]) {
         let mut projected = snapshot.to_vec();
-        let mut leaves = std::collections::BTreeSet::new();
+        let mut leaves = BTreeSet::new();
+        let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
+        let access_by_id: BTreeMap<_, _> = access.iter().map(|node| (node.id, node)).collect();
+        // Keep distinct descendant text in the caption of promoted buttons.
+        let mut extra_text: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for label in snapshot
+            .iter()
+            .filter(|node| node.kind == Kind::Label && !node.text.is_empty())
+        {
+            let mut parent = label.parent;
+            for _ in 0..snapshot.len() {
+                let Some(id) = parent else { break };
+                if access_by_id
+                    .get(&id)
+                    .is_some_and(|control| control.label != label.text)
+                {
+                    extra_text.entry(id).or_default().push(&label.text);
+                }
+                parent = parents.get(&id).copied().flatten();
+            }
+        }
         for node in &mut projected {
             if node.kind == Kind::Image {
                 node.kind = Kind::Custom;
             }
-            let Some(control) = access.iter().find(|control| control.id == node.id) else {
+            let Some(control) = access_by_id.get(&node.id) else {
                 continue;
             };
             let kind = match control.role {
-                AccessRole::CheckBox | AccessRole::Switch | AccessRole::RadioButton => {
+                AccessRole::CheckBox | AccessRole::Switch | AccessRole::RadioButton
+                    if node.kind != Kind::Custom =>
+                {
                     Some(Kind::Checkbox)
                 }
                 AccessRole::Slider if node.kind != Kind::Custom => Some(Kind::Slider),
@@ -100,16 +211,17 @@ impl<H: NativeHost> Projector<H> {
                 node.kind = kind;
                 node.text.clone_from(&control.label);
                 node.checked = control.checked.unwrap_or(false);
-                if let (Some(value), Some((min, max, _))) = (control.value, control.value_range) {
-                    node.value = if max > min {
-                        ((value - min) / (max - min)).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                if kind == Kind::Button {
+                    for text in extra_text.get(&node.id).into_iter().flatten() {
+                        node.text.push('\n');
+                        node.text.push_str(text);
+                    }
+                }
+                if let (Some(value), Some(range)) = (control.value, control.value_range) {
+                    node.value = NumericRange::from(range).normalize(value);
                 }
             }
         }
-        let parents: BTreeMap<_, _> = snapshot.iter().map(|node| (node.id, node.parent)).collect();
         projected.retain(|node| {
             let mut parent = node.parent;
             for _ in 0..snapshot.len() {
@@ -122,6 +234,12 @@ impl<H: NativeHost> Projector<H> {
             false
         });
         self.apply_snapshot(&projected);
+        for node in projected
+            .iter()
+            .filter(|node| matches!(node.kind, Kind::Checkbox | Kind::Slider))
+        {
+            self.host.reconcile_value(node);
+        }
         for control in access {
             if self.state.contains_key(&control.id) {
                 self.host.set_control_state(control);
@@ -133,13 +251,26 @@ impl<H: NativeHost> Projector<H> {
     /// themselves, so there is no need to build a damage list.
     pub fn apply_snapshot(&mut self, snapshot: &[NodeSnapshot]) {
         let cur: BTreeMap<_, _> = snapshot.iter().map(|n| (n.id, n)).collect();
-        let rem: Vec<_> = self
-            .state
-            .keys()
-            .copied()
-            .filter(|id| !cur.contains_key(id))
-            .collect();
-        for &id in &rem {
+        // Replacing a native parent also invalidates its old child handles.
+        // Detach children first and recreate in snapshot order.
+        let mut removed = Vec::new();
+        for old in self.state.values() {
+            let mut node = Some(old);
+            let mut depth = 0;
+            let mut replace = false;
+            while let Some(ancestor) = node.filter(|_| depth < self.state.len()) {
+                replace |= cur.get(&ancestor.id).is_none_or(|next| {
+                    next.kind != ancestor.kind || next.parent != ancestor.parent
+                });
+                depth += 1;
+                node = ancestor.parent.and_then(|id| self.state.get(&id));
+            }
+            if replace {
+                removed.push((depth, old.id));
+            }
+        }
+        removed.sort_unstable_by_key(|&(depth, _)| std::cmp::Reverse(depth));
+        for (_, id) in removed {
             self.host.remove(id);
             self.state.remove(&id);
         }
@@ -504,6 +635,54 @@ pub(crate) fn test_snap(
     all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
 ))]
 mod apple_common {
+    // Keep the platform's eligibility checks and add IRUI's per-view gate.
+    // The host sets the gate on existing controls without affecting event delivery.
+    macro_rules! focus_control {
+        ($name:ident, $super:ident, $selector:ident) => {
+            objc2::define_class!(
+                // SAFETY: these native controls support main-thread subclassing.
+                #[unsafe(super($super))]
+                #[thread_kind = objc2::MainThreadOnly]
+                #[ivars = std::cell::Cell<bool>]
+                struct $name;
+
+                impl $name {
+                    #[unsafe(method($selector))]
+                    fn focus_eligible(&self) -> bool {
+                        // SAFETY: the selector is the superclass's focus query.
+                        self.ivars().get() && unsafe { objc2::msg_send![super(self), $selector] }
+                    }
+
+                    #[unsafe(method(iruiSetFocusEligible:))]
+                    fn set_focus_eligible(&self, eligible: bool) {
+                        self.ivars().set(eligible);
+                    }
+                }
+            );
+
+            impl $name {
+                fn new_control(mtm: objc2::MainThreadMarker) -> objc2::rc::Retained<Self> {
+                    let allocated = Self::alloc(mtm).set_ivars(std::cell::Cell::new(true));
+                    // SAFETY: the superclass frame initializer receives initialized ivars.
+                    unsafe { objc2::msg_send![super(allocated), initWithFrame: objc2_foundation::NSRect::default()] }
+                }
+            }
+        };
+    }
+    pub(crate) use focus_control;
+
+    pub(crate) fn set_focus_eligible(view: &impl Message, eligible: bool) {
+        // SAFETY: only the focus_control subclasses implement this selector,
+        // with a BOOL parameter and no return value.
+        unsafe {
+            let responds: bool =
+                msg_send![view, respondsToSelector: objc2::sel!(iruiSetFocusEligible:)];
+            if responds {
+                let _: () = msg_send![view, iruiSetFocusEligible: eligible];
+            }
+        }
+    }
+
     use crate::ControlEvents;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, NSObject};
@@ -641,6 +820,38 @@ fn custom_png(image: &irui_core::render::ImageData) -> Result<Vec<u8>, HostError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_slider_maps_extreme_finite_and_open_ranges() {
+        let extreme = NumericRange::from((-f64::MAX, f64::MAX, 1.0));
+        assert_eq!(extreme.normalize(-f64::MAX), 0.0);
+        assert_eq!(extreme.normalize(f64::MAX), 1.0);
+        assert_eq!(extreme.interpolate(0.0), -f64::MAX);
+        assert_eq!(extreme.interpolate(1.0), f64::MAX);
+        assert_eq!(extreme.normalize(0.0), 0.5);
+        assert_eq!(extreme.interpolate(0.5), 0.0);
+        for (position, value) in [(0.25, -f64::MAX * 0.5), (0.75, f64::MAX * 0.5)] {
+            assert_eq!(extreme.normalize(value), position);
+            // Interior interpolation can round by an ULP; compare in slider units.
+            let round_trip = extreme.normalize(extreme.interpolate(position));
+            assert!((round_trip - position).abs() <= f64::EPSILON);
+        }
+        for (range, expected) in [
+            ((10.0, 100.0, 5.0), [10.0, 55.0, 100.0]),
+            (
+                (f64::NEG_INFINITY, f64::INFINITY, 2.0),
+                [-200.0, 0.0, 200.0],
+            ),
+            ((10.0, f64::INFINITY, 2.0), [10.0, 110.0, 210.0]),
+            ((f64::NEG_INFINITY, -10.0, 2.0), [-210.0, -110.0, -10.0]),
+        ] {
+            let domain = NumericRange::from(range);
+            for (position, value) in [0.0, 0.5, 1.0].into_iter().zip(expected) {
+                assert_eq!(domain.interpolate(position), value);
+                assert_eq!(domain.normalize(value), position);
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Rec(Vec<String>);

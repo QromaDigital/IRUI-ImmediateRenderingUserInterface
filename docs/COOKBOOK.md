@@ -209,8 +209,11 @@ See `examples/multi_window.rs` for dynamic tool windows and close confirmation.
 The WebApp driver sends custom Rust widget paint as bounded opaque RGBA canvases
 inside an IRUG v1 envelope around the existing IRUF semantic frame. QR modules,
 knobs, XY pads and graph geometry therefore use the same CPU paint operations in
-the browser. The driver permits 64 canvases, 1024 pixels per side and 262144 total
-pixels per frame; exceeding a budget reports an error. Raster transport favors
+the browser. Up to 4,096 images share 262,144 raster pixels per frame.
+The driver lowers raster resolution when an image exceeds 1,024 pixels per
+side or the frame exceeds the pixel budget. Layout and pointer coordinates
+stay in logical pixels. For frames with more than 64 images, use a client
+that supports the expanded image count. Raster transport favors
 compatibility over bandwidth, so large/rapid canvases belong in the local GPU
 runner. Images and removals accompany metadata-only updates as well as layout
 changes. Plain IRUI/IRUF frames remain readable. Rust LiveView renders the same

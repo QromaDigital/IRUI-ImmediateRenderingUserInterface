@@ -42,8 +42,9 @@ Overview of IRUI's native control projection hosts:
   uses a texture/picture, and AppKit/UIKit decode PNGs into image views. Pointer
   press/move/release or touch/cancel events return to the original Rust custom
   widget. Native pumps preserve held pointer state across background frames.
-  Limits are 64 canvases, 1024 pixels per side and 262144 pixels total; excess
-  produces a host error. These images add CPU/raster work and do not make normal
+  The host shares 262,144 pixels across up to 4,096 images, downsampling
+  as needed with a maximum raster side of 1,024 pixels. Logical geometry
+  and pointer coordinates stay unchanged. These images add CPU raster work and do not make normal
   native-control styling pixel-exact. Custom graphics do not synthesize an OS
   control's accessibility implementation; retain the widget's companion keyboard
   controls and use the regular AccessKit-enabled GPU/CPU runner when custom

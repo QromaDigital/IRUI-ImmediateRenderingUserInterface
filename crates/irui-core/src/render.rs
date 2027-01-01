@@ -669,6 +669,13 @@ pub fn scale_items_into(items: &[DisplayItem], scale: f32, out: &mut Vec<Display
     out.extend(items.iter().map(|it| transform_item(it, scale, 0.0, 0.0)));
 }
 
+/// Maximum number of raster-backed nodes in one projected frame.
+pub const MAX_PROJECTED_IMAGES: usize = 4096;
+/// Maximum pixel width or height of a projected image.
+pub const MAX_PROJECTED_SIDE: u32 = 1024;
+/// Total raster pixels in a projected frame (1 MiB of RGBA).
+pub const MAX_PROJECTED_PIXELS: usize = 262_144;
+
 /// Anything that can turn the batched scene into pixels: wgpu/metal/gl backend
 /// in production, `NullGpu` in tests, `CpuRenderer` without any GPU at all.
 pub trait GpuDevice {

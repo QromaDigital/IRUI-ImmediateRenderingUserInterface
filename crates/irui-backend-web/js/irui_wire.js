@@ -57,7 +57,7 @@ export function decodePatch(bytes) {
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUF") throw new Error("Invalid graphics frame");
     const patch = decodePatch(embedded), ids = new Set();
     let pixels = 0;
-    patch.images = Array.from({ length: reader.count(64) }, () => {
+    patch.images = Array.from({ length: reader.count(LIMIT) }, () => {
       const id = reader.u64().toString(), width = reader.count(1024), height = reader.count(1024);
       pixels += width * height;
       if (!width || !height || pixels > 262144 || ids.has(id)) throw new Error("Invalid canvas budget or identity");

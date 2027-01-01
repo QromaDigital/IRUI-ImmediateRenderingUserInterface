@@ -262,3 +262,54 @@ fn registered_image_widgets_transport_pixels_instead_of_local_asset_keys() {
     view.apply_wire(&bytes[4..]).unwrap();
     assert!(view.html().contains("data:image/bmp"));
 }
+
+#[test]
+fn large_and_numerous_canvases_fit_one_frame_without_changing_logical_geometry() {
+    struct LargeScene;
+    impl Program for LargeScene {
+        type Model = Vec<KnobState>;
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(knobs: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.column(Style::default(), |ui| {
+                for (index, knob) in knobs.iter_mut().enumerate() {
+                    let size = if index == 0 { 1400.0 } else { 24.0 };
+                    ui.knob("Gain", knob, Style::default().size(size, size));
+                }
+            });
+        }
+    }
+    let knobs = vec![KnobState::new(0.0, 1.0, 0.5); 65];
+    let mut app = WebApp::<LargeScene>::new(knobs, Size::new(1450.0, 3100.0), 1);
+    app.connect("one", "token").unwrap();
+    let first = app.take_pending("one", "token").unwrap().unwrap();
+    let frame = GraphicsFrame::decode(&first[4..]).unwrap();
+    assert_eq!(frame.images.len(), 65);
+    let big = &frame.images[0];
+    let logical = frame
+        .frame
+        .patch
+        .upserts
+        .iter()
+        .find(|node| node.id == big.id)
+        .unwrap();
+    assert_eq!(logical.rect.w, 1400.0);
+    assert!(big.width < logical.rect.w as u32);
+    assert!(
+        frame
+            .images
+            .iter()
+            .map(|image| image.rgba.len())
+            .sum::<usize>()
+            <= 4 * 262_144
+    );
+    app.handle("one", "token", &pointer(big.id, 1300.0, 700.0, 3))
+        .unwrap();
+    app.handle("one", "token", &pointer(big.id, 700.0, 1300.0, 1))
+        .unwrap();
+    app.handle("one", "token", &pointer(big.id, 700.0, 1300.0, 0))
+        .unwrap();
+    assert_ne!(app.app().model[0].value, 0.5);
+}

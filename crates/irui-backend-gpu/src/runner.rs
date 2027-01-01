@@ -70,7 +70,6 @@ impl GpuBackend {
                 window,
             )?);
             _app.set_cpu_render(true);
-            _app.resize(_app.viewport);
             self.failures = 0;
             self.retry.after_present(true);
             eprintln!("irui: using CPU presentation on the existing window");
@@ -162,7 +161,7 @@ impl GpuBackend {
             let redraw = !presented || std::mem::take(&mut renderer.surface_lost);
             self.retry.after_present(!redraw);
             if redraw {
-                app.resize(app.viewport);
+                app.request_repaint(irui_frontends::ui::ROOT_ID);
             }
             #[cfg(debug_assertions)]
             if presented
@@ -255,10 +254,11 @@ impl<P: Program> WinitBackend<P, RunnerEvent> for GpuBackend {
         }
     }
     fn on_redraw(&mut self, app: &mut App<P>, input: &mut WinitInput) {
-        let frame = self.extras.take_frame(input, app);
-        if !self.is_minimized() {
-            self.render_effective_frame(app, &frame);
+        if self.is_minimized() || self.error.is_some() {
+            return;
         }
+        let frame = self.extras.take_frame(input, app);
+        self.render_effective_frame(app, &frame);
         self.extras.after_frame(app);
     }
     fn take_error(&mut self) -> Option<Box<dyn std::error::Error>> {

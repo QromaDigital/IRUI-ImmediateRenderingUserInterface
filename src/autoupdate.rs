@@ -29,13 +29,22 @@ pub use irui_autoupdate::policy::{ScheduleCheckpoint, UpdatePolicy, UpdateSchedu
 
 type PolicyError = Arc<Mutex<Option<String>>>;
 
-fn load_schedule(config: &UpdaterConfig) -> (Option<UpdateSchedule>, u64, PolicyError) {
+fn load_schedule(
+    config: &UpdaterConfig,
+    update_required: bool,
+) -> (Option<UpdateSchedule>, u64, PolicyError) {
     let mut schedule = config.check_interval_secs.map(UpdateSchedule::new);
     let error = Arc::new(Mutex::new(None));
     let mut snooze = 0;
     if let (Some(schedule), Some(path)) = (&mut schedule, &config.schedule_state_path) {
         match ScheduleCheckpoint::load(path) {
-            Ok(Some(checkpoint)) => snooze = checkpoint.restore(schedule),
+            Ok(Some(checkpoint)) => {
+                snooze = checkpoint.restore(schedule);
+                if update_required {
+                    schedule.next_check_at = 0;
+                    snooze = 0;
+                }
+            }
             Ok(None) => {}
             Err(failure) => set_policy_error(&error, failure),
         }
@@ -268,7 +277,8 @@ impl<F: Fetch + Send + Sync + 'static> UpdateController<F> {
     pub fn new(updater: Updater<F>) -> (Self, Result<Startup, UpdateError>) {
         let startup = updater.on_startup();
         let status = startup_to_status(&startup);
-        let (schedule, snoozed_until, policy_error) = load_schedule(&updater.config);
+        let (schedule, snoozed_until, policy_error) =
+            load_schedule(&updater.config, updater.update_required());
         let controller = Self {
             updater: Arc::new(updater),
             status,
@@ -695,7 +705,8 @@ impl<F: Fetch + Send + Sync + 'static> ImmediateUpdater<F> {
             startup,
             Ok(Startup::RollbackStarted { .. })
         )));
-        let (restored, snoozed_until, policy_error) = load_schedule(&updater.config);
+        let (restored, snoozed_until, policy_error) =
+            load_schedule(&updater.config, updater.update_required());
         let schedule = restored.map(|schedule| {
             Arc::new((
                 Mutex::new(ScheduledState {
@@ -1273,6 +1284,41 @@ mod tests {
         std::fs::create_dir(&blocked_path).unwrap();
         let _ = unwritable.update(UpdateMsg::Dismiss);
         assert!(unwritable.policy_error().is_some());
+    }
+
+    #[test]
+    fn mandatory_startup_checks_ignore_the_restored_deadline_and_snooze() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = UpdaterConfig::new(
+            vec![],
+            "https://example.com/feed",
+            Channel::Stable,
+            Version::new(1, 0, 0),
+            dir.path().join("app"),
+        );
+        cfg.check_interval_secs = Some(60);
+        cfg.policy = Some(UpdatePolicy {
+            mandatory_below: Some(Version::new(2, 0, 0)),
+            ..Default::default()
+        });
+        let path = dir.path().join("schedule.json");
+        let now = now_secs();
+        let mut saved = UpdateSchedule::new(60);
+        saved.record_failure(now);
+        ScheduleCheckpoint::new(&saved, now + 3600)
+            .save(&path)
+            .unwrap();
+        cfg.schedule_state_path = Some(path);
+
+        let (mut controller, _) =
+            UpdateController::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+        assert!(controller.policy_error().is_none());
+        let schedule = controller.schedule.as_ref().unwrap();
+        assert!(schedule.is_due(now_secs()));
+        assert_eq!(schedule.consecutive_failures, saved.consecutive_failures);
+        assert_eq!(controller.snoozed_until, 0);
+        assert!(!controller.update(UpdateMsg::StartSchedule).is_none());
+        assert_eq!(controller.schedule_timer.as_ref().unwrap().0, 0);
     }
 
     #[test]

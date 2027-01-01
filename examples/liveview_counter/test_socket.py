@@ -16,6 +16,46 @@ from playwright.sync_api import sync_playwright, expect
 
 
 class SocketBrowserTest(unittest.TestCase):
+    def test_live_regions_survive_scene_replacement(self):
+        client_js = Path(__file__).resolve().parents[2] / "crates/irui-backend-web/js"
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route("http://irui.test/", lambda route: route.fulfill(
+                body='<main id="app"></main>', content_type="text/html"))
+            for module in ("irui_liveview.js", "irui_wire.js"):
+                page.route(f"http://irui.test/{module}", lambda route, _request, name=module: route.fulfill(
+                    path=client_js / name, content_type="text/javascript"))
+            page.goto("http://irui.test/")
+            self.assertEqual(page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                const client = new IruiLiveViewClient(root, "");
+                const scene = (message, label) => `
+                    <span data-irui-id="1" aria-live="polite">${message}</span>
+                    <img data-irui-id="2" aria-live="assertive" aria-label="${label}">
+                `;
+                const asserts = [];
+                client.applyHtml(scene("Starting", "Waiting"));
+                const polite = root.querySelector('[aria-live="polite"]');
+                const assertive = root.querySelector('[aria-live="assertive"]');
+                asserts.push(polite.textContent === "" && assertive.textContent === "");
+                await new Promise(resolve => requestAnimationFrame(
+                    () => requestAnimationFrame(resolve)));
+                asserts.push(polite.textContent === "Starting" && assertive.textContent === "Waiting");
+                const text = polite.firstChild;
+                client.applyHtml(scene("Starting", "Ready"));
+                asserts.push(polite.firstChild === text && assertive.textContent === "Ready");
+                client.applyHtml(scene("Finished", "Ready"));
+                asserts.push(root.querySelector('[aria-live="polite"]') === polite &&
+                    root.querySelector('[aria-live="assertive"]') === assertive &&
+                    polite.textContent === "Finished");
+                client.applyHtml('<span data-irui-id="1">Static</span>');
+                asserts.push(!polite.isConnected && !assertive.isConnected);
+                return asserts;
+            }"""), [True] * 5)
+            browser.close()
+
     def test_shared_input_ime_reconnect_and_styles(self):
         with tempfile.TemporaryFile(mode="w+") as errors, subprocess.Popen(
             [sys.executable, "-u", "serve_socket.py"],

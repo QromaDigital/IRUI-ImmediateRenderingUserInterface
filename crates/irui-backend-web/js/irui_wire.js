@@ -195,10 +195,13 @@ export function sceneHtml(nodes) {
     const numeric = control?.role === "slider";
     const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
     const action = ["button", "link", "tab", "menu", "menuitem", "combobox"].includes(control?.role);
+    const rasterControl = node.image && control && !numeric;
+    const canvasStyle = "position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated";
     let tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
-    if (numeric) tag = "input";
+    if (rasterControl) tag = "canvas";
+    else if (numeric) tag = "input";
     else if ((checkable || action) && tag !== "input") tag = "button";
-    let attrs = ` data-irui-id="${node.id}" style="${css.join(";")}"`;
+    let attrs = ` data-irui-id="${node.id}" style="${rasterControl ? canvasStyle : css.join(";")}"`;
     if (control) {
       if (control.role && !numeric) attrs += ` role="${control.role}"`;
       if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
@@ -233,7 +236,11 @@ export function sceneHtml(nodes) {
     if (node.image) {
       const image = node.image;
       const input = numeric ? `<input${attrs.replace(`style="${css.join(";")}"`, 'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"')}>` : "";
-      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
+      const label = ` aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}"`;
+      const canvasAttrs = rasterControl
+        ? attrs + (control.label ? "" : label)
+        : `${label} style="${canvasStyle}"`;
+      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}"${canvasAttrs}></canvas></div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

@@ -260,3 +260,21 @@ test("v3 preserves explicit false states and live form metadata", () => {
     { id: "9007199254740992", role: 4, label: "Options", flags: 32 | 64 },
   ], 3)), /Invalid control flags/);
 });
+
+test("rasterized custom controls retain their semantic attributes", () => {
+  const id = "9007199254740992";
+  const patch = decodePatch(browserFrame([
+    { id, role: 4, label: "A & B", flags: 32 | 256 | 512 | 1024 | 2048 },
+  ], 3));
+  const node = patch.upserts[0];
+  node.kind = 8;
+  patch.images = [{ id, width: 1, height: 1, rgba: new Uint8Array([0, 0, 0, 255]) }];
+  const html = sceneHtml(applyPatch(new Map(), patch, null, true));
+  const canvas = html.match(/<canvas [^>]*>/)?.[0];
+  assert.ok(canvas);
+  for (const attribute of [`data-irui-canvas-id="${id}"`, 'role="combobox"', 'aria-label="A &amp; B"',
+    'aria-expanded="true"', 'aria-selected="false"', 'aria-invalid="true"',
+    'aria-required="true"', 'aria-live="polite"']) {
+    assert.ok(canvas.includes(attribute), attribute);
+  }
+});

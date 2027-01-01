@@ -22,6 +22,8 @@ export class IruiLiveViewClient {
     this.pendingPasswords = new Map();
     this.numberDrafts = new Map();
     this.replacingControls = false;
+    this.liveRegions = new Map();
+    this.liveRegionHost = null;
     this.lastSeq = null;
     this.awaitingSnapshot = true;
     this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
@@ -321,7 +323,18 @@ export class IruiLiveViewClient {
       if (!node?.image || (node.control?.flags & 1)) this.clearCanvasPointer();
     }
     this.replacingControls = true;
-    try { this.root.replaceChildren(template.content); }
+    try {
+      this.updateLiveRegions(template.content);
+      if (this.liveRegionHost) {
+        // Keep the announcement nodes connected while replacing the visible scene.
+        for (const child of Array.from(this.root.childNodes)) {
+          if (child !== this.liveRegionHost) child.remove();
+        }
+        this.root.insertBefore(template.content, this.liveRegionHost);
+      } else {
+        this.root.replaceChildren(template.content);
+      }
+    }
     finally { this.replacingControls = false; }
     for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id],canvas[data-irui-image-id]")) {
       const image = this.nodes.get(canvas.dataset.iruiCanvasId ?? canvas.dataset.iruiImageId)?.image;
@@ -346,6 +359,55 @@ export class IruiLiveViewClient {
           } catch (_) {}
         }
       }
+    }
+  }
+
+  updateLiveRegions(fragment) {
+    const active = new Set();
+    const added = [];
+    for (const source of fragment.querySelectorAll('[data-irui-id][aria-live="polite"],[data-irui-id][aria-live="assertive"]')) {
+      const id = source.dataset.iruiId;
+      const politeness = source.getAttribute("aria-live");
+      source.setAttribute("aria-live", "off");
+      active.add(id);
+      if (!this.liveRegionHost) {
+        this.liveRegionHost = this.root.ownerDocument.createElement("div");
+        this.liveRegionHost.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
+        this.root.append(this.liveRegionHost);
+      }
+      let entry = this.liveRegions.get(id);
+      if (!entry) {
+        const region = this.root.ownerDocument.createElement("div");
+        region.setAttribute("aria-live", politeness);
+        region.setAttribute("aria-atomic", "true");
+        this.liveRegionHost.append(region);
+        entry = { region, ready: false, text: "" };
+        this.liveRegions.set(id, entry);
+        added.push([id, entry]);
+      } else if (entry.region.getAttribute("aria-live") !== politeness) {
+        entry.region.setAttribute("aria-live", politeness);
+      }
+      // Raster and input nodes have no text children. Use their label, never
+      // the value of an editor.
+      entry.text = source.textContent.trim() || source.getAttribute("aria-label") || "";
+      if (entry.ready && entry.region.textContent !== entry.text) entry.region.textContent = entry.text;
+    }
+    for (const [id, entry] of this.liveRegions) {
+      if (!active.has(id)) {
+        entry.region.remove();
+        this.liveRegions.delete(id);
+      }
+    }
+    if (added.length) {
+      // Give the browser a render opportunity with empty regions before
+      // publishing text. Multiple patches before then use the latest text.
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        for (const [id, entry] of added) {
+          if (this.liveRegions.get(id) !== entry) continue;
+          entry.ready = true;
+          if (entry.text) entry.region.textContent = entry.text;
+        }
+      }));
     }
   }
 

@@ -17,7 +17,12 @@ use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
     BrowserFrame, ControlState, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY,
 };
-use irui_backend_web::{diff, liveview::*, session::SessionStore};
+use irui_backend_web::{
+    diff,
+    graphics::{CanvasImage, GraphicsFrame},
+    liveview::*,
+    session::SessionStore,
+};
 use irui_core::{
     core::*,
     tree::{AccessRole, NodeSnapshot},
@@ -73,6 +78,10 @@ pub struct WebApp<P: Program> {
     previous: Vec<NodeSnapshot>,
     viewport: (f32, f32),
     controls: Vec<ControlState>,
+    images: Result<Vec<CanvasImage>, &'static str>,
+    has_graphics: bool,
+    pointer_owner: Option<String>,
+    pointer_position: Option<Point>,
 }
 impl<P: Program> WebApp<P> {
     /// Build the initial scene, with no redundant CPU framebuffer.
@@ -97,8 +106,17 @@ impl<P: Program> WebApp<P> {
             previous,
             viewport: (viewport.w, viewport.h),
             controls: Vec::new(),
+            images: Ok(Vec::new()),
+            has_graphics: false,
+            pointer_owner: None,
+            pointer_position: None,
         };
         driver.controls = driver.collect_controls();
+        driver.images = driver.collect_images();
+        driver.has_graphics = driver
+            .images
+            .as_ref()
+            .is_ok_and(|images| !images.is_empty());
         driver
     }
 
@@ -138,9 +156,9 @@ impl<P: Program> WebApp<P> {
         if !ready && !due {
             return false;
         }
-        self.app.frame(&FrameInput::default());
+        self.app.frame(&self.idle_input());
         if self.app.needs_message_settle() {
-            self.app.frame(&FrameInput::default());
+            self.app.frame(&self.idle_input());
         }
         self.publish();
         true
@@ -150,8 +168,8 @@ impl<P: Program> WebApp<P> {
     pub fn update(&mut self, update: impl FnOnce(&mut App<P>)) {
         self.wake.pending.store(false, Ordering::Release);
         update(&mut self.app);
-        self.app.frame(&FrameInput::default());
-        self.app.frame(&FrameInput::default());
+        self.app.frame(&self.idle_input());
+        self.app.frame(&self.idle_input());
         self.publish();
     }
 
@@ -175,6 +193,12 @@ impl<P: Program> WebApp<P> {
         self.sessions.remove(id);
         self.resync.remove(id);
         self.password_acks.remove(id);
+        if self.pointer_owner.as_deref() == Some(id) {
+            self.pointer_owner = None;
+            self.pointer_position = None;
+            self.app.frame(&self.idle_input());
+            self.publish();
+        }
         Ok(())
     }
 
@@ -195,6 +219,63 @@ impl<P: Program> WebApp<P> {
         if bytes.starts_with(b"IRUR") {
             decode_resync_request(bytes).map_err(|error| WebError::Input(error.to_string()))?;
             self.resync.insert(id.into());
+            return Ok(());
+        }
+        if bytes.starts_with(b"IRUP") {
+            if bytes.len() != 22 || bytes[4] != 1 || bytes[21] & !3 != 0 || bytes[21] == 2 {
+                return Err(WebError::Input("invalid custom pointer frame".into()));
+            }
+            let target = u64::from_le_bytes(bytes[5..13].try_into().unwrap());
+            let x = f32::from_le_bytes(bytes[13..17].try_into().unwrap());
+            let y = f32::from_le_bytes(bytes[17..21].try_into().unwrap());
+            let node = self
+                .previous
+                .iter()
+                .find(|node| node.id == target && node.kind == irui_core::tree::Kind::Custom)
+                .ok_or_else(|| WebError::Input("custom canvas is absent".into()))?;
+            if !x.is_finite()
+                || !y.is_finite()
+                || x < 0.0
+                || y < 0.0
+                || x > node.rect.w
+                || y > node.rect.h
+                || self
+                    .controls
+                    .iter()
+                    .any(|node| node.id == target && node.flags & DISABLED != 0)
+            {
+                return Err(WebError::Input(
+                    "custom pointer is outside an enabled canvas".into(),
+                ));
+            }
+            if bytes[21] & 2 != 0 {
+                if self
+                    .pointer_owner
+                    .as_deref()
+                    .is_some_and(|owner| owner != id)
+                {
+                    return Err(WebError::Input(
+                        "another client owns the pointer gesture".into(),
+                    ));
+                }
+                self.pointer_owner = Some(id.into());
+            } else if self.pointer_owner.as_deref() != Some(id) {
+                return Err(WebError::Input(
+                    "custom pointer gesture has not started".into(),
+                ));
+            }
+            if bytes[21] & 1 == 0 {
+                self.pointer_owner = None;
+            }
+            let position = Point::new(node.rect.x + x, node.rect.y + y);
+            self.pointer_position = Some(position);
+            self.app.frame(&FrameInput {
+                mouse: Some(position),
+                mouse_down: bytes[21] & 1 != 0,
+                click_edge: bytes[21] & 2 != 0,
+                ..Default::default()
+            });
+            self.publish();
             return Ok(());
         }
         let events = if bytes.starts_with(b"IRUE\x02") {
@@ -237,7 +318,7 @@ impl<P: Program> WebApp<P> {
                 self.app.set_focus_by_id(Some(node));
             }
             self.app.frame(&input);
-            self.app.frame(&FrameInput::default());
+            self.app.frame(&self.idle_input());
         }
         self.publish();
         if numeric_commit {
@@ -262,6 +343,14 @@ impl<P: Program> WebApp<P> {
         Ok(())
     }
 
+    fn idle_input(&self) -> FrameInput {
+        FrameInput {
+            mouse: self.pointer_position,
+            mouse_down: self.pointer_owner.is_some(),
+            ..Default::default()
+        }
+    }
+
     fn frame_input(&self, event: &ClientEvent) -> Result<FrameInput, WebError> {
         let nodes = self.app.accessibility_tree();
         let target = event
@@ -270,7 +359,7 @@ impl<P: Program> WebApp<P> {
         if event.node_id().is_some() && target.is_none() {
             return Err(WebError::Input("control is absent or disabled".into()));
         }
-        let mut input = FrameInput::default();
+        let mut input = self.idle_input();
         match event {
             ClientEvent::Click { id } if target.is_some_and(|node| node.role.is_clickable()) => {
                 input.access_click = Some(*id)
@@ -334,6 +423,8 @@ impl<P: Program> WebApp<P> {
     fn publish(&mut self) {
         let next = self.app.arena_snapshot();
         let controls = self.collect_controls();
+        let images = self.collect_images();
+        self.has_graphics |= images.as_ref().is_ok_and(|images| !images.is_empty());
         let patch = diff(
             &self.previous,
             &next,
@@ -341,6 +432,7 @@ impl<P: Program> WebApp<P> {
         );
         if !patch.is_empty()
             || controls != self.controls
+            || images != self.images
             || self.viewport != (self.app.viewport.w, self.app.viewport.h)
         {
             for (id, _) in self.sessions.broadcast(&patch) {
@@ -349,7 +441,22 @@ impl<P: Program> WebApp<P> {
         }
         self.previous = next;
         self.controls = controls;
+        self.images = images;
         self.viewport = (self.app.viewport.w, self.app.viewport.h);
+    }
+
+    fn collect_images(&self) -> Result<Vec<CanvasImage>, &'static str> {
+        self.app.custom_images().map(|images| {
+            images
+                .into_iter()
+                .map(|(id, image)| CanvasImage {
+                    id,
+                    width: image.width(),
+                    height: image.height(),
+                    rgba: image.rgba().to_vec(),
+                })
+                .collect()
+        })
     }
 
     fn collect_controls(&self) -> Vec<ControlState> {
@@ -412,6 +519,21 @@ impl<P: Program> WebApp<P> {
                 "scene exceeds the browser decoding budget".into(),
             ));
         }
+        let images = self
+            .images
+            .as_ref()
+            .map_err(|error| WebError::Input((*error).into()))?;
+        let encode = |frame: BrowserFrame, ack| {
+            if self.has_graphics {
+                GraphicsFrame {
+                    frame,
+                    images: images.clone(),
+                }
+                .encode(ack)
+            } else {
+                frame.encode_with_password_ack(ack)
+            }
+        };
         let session = self
             .sessions
             .get_authorized(id, token)
@@ -428,24 +550,26 @@ impl<P: Program> WebApp<P> {
             )
             .with_seq(seq);
             let mut bytes = b"IRUS".to_vec();
-            bytes.extend(
+            bytes.extend(encode(
                 BrowserFrame {
                     patch,
                     controls: self.controls.clone(),
-                }
-                .encode_with_password_ack(ack),
-            );
+                },
+                ack,
+            ));
             if bytes.len() > 4 * 1024 * 1024 {
                 return Err(WebError::Input("snapshot exceeds 4 MiB".into()));
             }
             Ok(Some(bytes))
         } else {
             let bytes = session.take_pending().map(|patch| {
-                BrowserFrame {
-                    patch,
-                    controls: self.controls.clone(),
-                }
-                .encode_with_password_ack(ack)
+                encode(
+                    BrowserFrame {
+                        patch,
+                        controls: self.controls.clone(),
+                    },
+                    ack,
+                )
             });
             if bytes
                 .as_ref()

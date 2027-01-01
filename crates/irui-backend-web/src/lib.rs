@@ -46,6 +46,7 @@
 extern crate alloc;
 
 pub mod controls;
+pub mod graphics;
 pub mod liveview;
 pub mod session;
 
@@ -226,6 +227,9 @@ impl Patch {
 
     /// Decodes wire formats v1, v2 and v3.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.starts_with(b"IRUG") {
+            return Ok(graphics::GraphicsFrame::decode(bytes)?.frame.patch);
+        }
         if bytes.starts_with(b"IRUF") {
             return Ok(controls::BrowserFrame::decode(bytes)?.patch);
         }

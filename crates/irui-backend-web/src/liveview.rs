@@ -103,10 +103,11 @@ pub fn decode_resync_request(bytes: &[u8]) -> Result<ResyncRequest, DecodeError>
 
 /// Stateful LiveView session: owns the consumer-side node map and the
 /// next expected patch sequence number.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LiveView {
     state: BTreeMap<u64, NodeSnapshot>,
     controls: BTreeMap<u64, crate::controls::ControlState>,
+    images: BTreeMap<u64, crate::graphics::CanvasImage>,
     expected_seq: Option<u64>,
 }
 
@@ -125,6 +126,32 @@ impl LiveView {
     /// Decode and sequence failures leave the
     /// state untouched.
     pub fn apply_wire(&mut self, bytes: &[u8]) -> Result<usize, LiveViewError> {
+        if bytes.starts_with(b"IRUG") {
+            let graphics = crate::graphics::GraphicsFrame::decode(bytes)?;
+            let mut next = self.clone();
+            let changes = next.apply_wire(&graphics.frame.encode())?;
+            for image in &graphics.images {
+                if !next
+                    .state
+                    .get(&image.id)
+                    .is_some_and(|node| node.kind == Kind::Custom)
+                {
+                    return Err(crate::DecodeError::InvalidData(
+                        "canvas node is absent or not custom",
+                    )
+                    .into());
+                }
+            }
+            let images = graphics
+                .images
+                .into_iter()
+                .map(|image| (image.id, image))
+                .collect();
+            let changed = next.images != images;
+            next.images = images;
+            *self = next;
+            return Ok(changes + usize::from(changed));
+        }
         if bytes.starts_with(b"IRUF") {
             let frame = crate::controls::BrowserFrame::decode(bytes)?;
             self.check_sequence(&frame.patch)?;
@@ -196,11 +223,13 @@ impl LiveView {
     /// Decode and apply one wire patch, returning [`ApplyOutcome::NeedsResync`]
     /// on sequence gaps instead of failing.
     pub fn apply_wire_resync(&mut self, bytes: &[u8]) -> Result<ApplyOutcome, DecodeError> {
-        self.apply_patch_resync(&Patch::decode(bytes)?)
-            .map_err(|e| match e {
-                LiveViewError::Decode(d) => d,
-                LiveViewError::SequenceMismatch { .. } => unreachable!(),
-            })
+        match self.apply_wire(bytes) {
+            Ok(changes) => Ok(ApplyOutcome::Applied(changes)),
+            Err(LiveViewError::SequenceMismatch { expected, got }) => {
+                Ok(ApplyOutcome::NeedsResync { expected, got })
+            }
+            Err(LiveViewError::Decode(error)) => Err(error),
+        }
     }
     /// Apply a decoded patch, returning [`ApplyOutcome::NeedsResync`] on
     /// sequence mismatch without mutating state.
@@ -218,6 +247,7 @@ impl LiveView {
     pub fn replace_snapshot(&mut self, snapshot: &[NodeSnapshot], seq: Option<u64>) {
         self.state = crate::to_state(snapshot);
         self.controls.clear();
+        self.images.clear();
         self.expected_seq = seq.map(|s| s.wrapping_add(1));
     }
     /// Build a [`ResyncRequest`] describing the session's last cleanly applied sequence.
@@ -233,7 +263,7 @@ impl LiveView {
     }
     /// Project the current tree to an HTML string.
     pub fn html(&self) -> String {
-        project_with_controls(&self.state, &self.controls)
+        project_with_controls(&self.state, &self.controls, &self.images)
     }
 }
 
@@ -532,12 +562,13 @@ fn write_attrs(
 /// are relative to each parent's arena origin. The decimal `data-irui-id`
 /// attribute carries the node's full 64-bit ID for client events.
 pub fn project(state: &BTreeMap<u64, NodeSnapshot>) -> String {
-    project_with_controls(state, &BTreeMap::new())
+    project_with_controls(state, &BTreeMap::new(), &BTreeMap::new())
 }
 
 fn project_with_controls(
     state: &BTreeMap<u64, NodeSnapshot>,
     controls: &BTreeMap<u64, crate::controls::ControlState>,
+    images: &BTreeMap<u64, crate::graphics::CanvasImage>,
 ) -> String {
     let mut children: BTreeMap<Option<u64>, Vec<&NodeSnapshot>> = BTreeMap::new();
     for node in state.values() {
@@ -556,6 +587,7 @@ fn project_with_controls(
                 root,
                 &children,
                 controls,
+                images,
                 Point::new(0.0, 0.0),
                 0,
                 &mut html,
@@ -591,6 +623,7 @@ fn render_node(
     node: &NodeSnapshot,
     children: &BTreeMap<Option<u64>, Vec<&NodeSnapshot>>,
     controls: &BTreeMap<u64, crate::controls::ControlState>,
+    images: &BTreeMap<u64, crate::graphics::CanvasImage>,
     origin: Point,
     depth: usize,
     html: &mut String,
@@ -599,6 +632,28 @@ fn render_node(
         return;
     }
     let control = controls.get(&node.id);
+    if let Some(image) = images.get(&node.id) {
+        html.push_str("<div");
+        let mut attributes = String::new();
+        write_attrs(&mut attributes, node, origin, None);
+        html.push_str(&attributes.replace(&alloc::format!(" data-irui-id=\"{}\"", node.id), ""));
+        html.push('>');
+        if control.is_some_and(|control| control.role == irui_core::tree::AccessRole::Slider) {
+            let mut local = node.clone();
+            local.rect.x = 0.0;
+            local.rect.y = 0.0;
+            html.push_str("<input");
+            write_attrs(html, &local, Point::new(0.0, 0.0), control);
+            html.push('>');
+        }
+        let _ = write!(html, "<img data-irui-canvas-id=\"{}\" src=\"{}\" style=\"position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated\" alt=\"", node.id, image.bmp_data_url());
+        write_escaped(
+            html,
+            control.map_or("Custom graphic", |control| control.label.as_str()),
+        );
+        html.push_str("\"></div>");
+        return;
+    }
     let tag = semantic_tag(node, control);
     html.push('<');
     html.push_str(tag);
@@ -611,7 +666,7 @@ fn render_node(
     if let Some(kids) = children.get(&Some(node.id)) {
         let origin = Point::new(node.rect.x, node.rect.y);
         for kid in kids {
-            render_node(kid, children, controls, origin, depth + 1, html);
+            render_node(kid, children, controls, images, origin, depth + 1, html);
         }
     }
     let _ = write!(html, "</{tag}>");

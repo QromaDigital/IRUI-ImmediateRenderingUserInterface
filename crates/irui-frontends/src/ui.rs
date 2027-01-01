@@ -4277,6 +4277,52 @@ impl<P: Program> App<P> {
     pub fn interner(&self) -> &Interner {
         &self.inner.interner
     }
+    /// Rasterize custom widgets for projection hosts that cannot execute Rust paint.
+    /// Images are opaque RGBA in widget-local logical pixels. Work is bounded to
+    /// 64 widgets, 1024 pixels per side and 262144 pixels per frame.
+    pub fn custom_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        let mut images = Vec::new();
+        let mut pixels = 0usize;
+        for node in self
+            .arena_snapshot()
+            .into_iter()
+            .filter(|node| node.kind == Kind::Custom)
+        {
+            let Some(widget) = self.inner.customs.get(&node.id) else {
+                continue;
+            };
+            if node.rect.w <= 0.0 || node.rect.h <= 0.0 {
+                continue;
+            }
+            if !node.rect.w.is_finite()
+                || !node.rect.h.is_finite()
+                || node.rect.w > 1024.0
+                || node.rect.h > 1024.0
+            {
+                return Err("custom canvas exceeds 1024-pixel extent");
+            }
+            let (width, height) = (node.rect.w.ceil() as u32, node.rect.h.ceil() as u32);
+            pixels += width as usize * height as usize;
+            if images.len() >= 64 || pixels > 262144 {
+                return Err("custom canvases exceed frame pixel budget");
+            }
+            let rect = Rect::new(0.0, 0.0, node.rect.w, node.rect.h);
+            let mut items = vec![DisplayItem::PushClip { rect }];
+            widget.paint(rect, &mut items);
+            items.push(DisplayItem::PopClip);
+            let renderer = self.rasterize_snapshot(width, height, &items);
+            let rgba = renderer
+                .fb
+                .iter()
+                .flat_map(|pixel| [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255])
+                .collect();
+            images.push((
+                node.id,
+                ImageData::new(width, height, rgba).ok_or("invalid custom canvas image")?,
+            ));
+        }
+        Ok(images)
+    }
     /// Text measurement cache.
     pub fn text_cache(&self) -> &TextCache {
         &self.inner.text_cache

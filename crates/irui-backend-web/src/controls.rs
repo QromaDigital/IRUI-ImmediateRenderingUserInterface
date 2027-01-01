@@ -160,6 +160,9 @@ impl BrowserFrame {
     }
     /// Decode a bounded semantic frame. Legacy raw IRUI patches remain accepted.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.starts_with(b"IRUG") {
+            return Ok(crate::graphics::GraphicsFrame::decode(bytes)?.frame);
+        }
         if !bytes.starts_with(b"IRUF") {
             return Ok(Self {
                 patch: Patch::decode(bytes)?,

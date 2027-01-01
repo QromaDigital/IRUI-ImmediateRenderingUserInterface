@@ -3,7 +3,7 @@
 // while applying HTML snapshots or node-level updates over a reconnecting
 // WebSocket transport. Zero external dependencies.
 
-import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync } from "./irui_wire.js";
+import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer } from "./irui_wire.js";
 
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
@@ -38,6 +38,34 @@ export class IruiLiveViewClient {
       }
       this.sendInput(event.target);
     });
+    this.canvasPointer = null;
+    const pointer = event => {
+      if (this.canvasPointer && this.canvasPointer.pointerId !== event.pointerId) return;
+      const canvas = this.canvasPointer
+        ? Array.from(this.root.querySelectorAll("[data-irui-canvas-id]")).find(canvas => canvas.dataset.iruiCanvasId === this.canvasPointer.id)
+        : event.target.closest?.("[data-irui-canvas-id]");
+      if (!canvas || !this.root.contains(canvas) || event.button > 0 || this.awaitingSnapshot || this.ws?.readyState !== WebSocket.OPEN) return;
+      const down = event.type !== "pointerup" && event.type !== "pointercancel";
+      if (event.type === "pointermove" && !this.canvasPointer) return;
+      const id = canvas.dataset.iruiCanvasId, node = this.nodes.get(id);
+      if (!node || node.control?.flags & 1) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = Math.max(0, Math.min(node.rect[2], (event.clientX - rect.left) / rect.width * node.rect[2]));
+      const y = Math.max(0, Math.min(node.rect[3], (event.clientY - rect.top) / rect.height * node.rect[3]));
+      try { this.ws.send(encodePointer(id, x, y, down, event.type === "pointerdown")); }
+      catch (error) { this.onError(error); }
+      if (event.type === "pointerdown") {
+        this.canvasPointer = { id, pointerId: event.pointerId };
+        this.root.setPointerCapture?.(event.pointerId);
+        canvas.parentElement.querySelector("input")?.focus();
+      } else if (!down) {
+        this.canvasPointer = null;
+        this.root.releasePointerCapture?.(event.pointerId);
+      }
+      event.preventDefault();
+    };
+    for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) this.root.addEventListener(event, pointer);
     this.root.addEventListener("click", event => {
       const control = event.target.closest?.("button[data-irui-id]");
       if (control && this.root.contains(control) && !control.disabled) {
@@ -59,6 +87,10 @@ export class IruiLiveViewClient {
     this.root.addEventListener("change", commitNumber);
     // A patch can replace a focused editor, resetting native change tracking.
     this.root.addEventListener("focusout", commitNumber);
+    for (const name of ["focusin", "focusout"]) this.root.addEventListener(name, event => {
+      const canvas = event.target.parentElement?.querySelector?.("[data-irui-canvas-id]");
+      if (canvas) { canvas.style.outline = name === "focusin" ? "2px solid currentColor" : ""; canvas.style.outlineOffset = "-2px"; }
+    });
     this.root.addEventListener("keydown", event => {
       if (this.composing || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
       const keys = ["ArrowLeft", "ArrowRight", "Home", "End", "Delete", "Backspace", "Enter", "Tab", "BackTab", " ", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "Escape"];
@@ -144,6 +176,7 @@ export class IruiLiveViewClient {
       this.ws = null;
       prev.close();
     }
+    this.canvasPointer = null;
     this.passwordEdit = 0n;
     for (const pending of this.pendingPasswords.values()) pending.edit = null;
     const ws = new WebSocket(this.url);
@@ -253,6 +286,10 @@ export class IruiLiveViewClient {
     this.replacingControls = true;
     try { this.root.replaceChildren(template.content); }
     finally { this.replacingControls = false; }
+    for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id]")) {
+      const image = this.nodes.get(canvas.dataset.iruiCanvasId)?.image;
+      if (image) canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+    }
     for (const id of this.pendingPasswords.keys()) this.flushPassword(id);
 
     for (const [id, [top, left]] of scrolls.entries()) {
@@ -293,6 +330,7 @@ export class IruiLiveViewClient {
             child.removeAttribute(attr.name);
           } else if (
             urlAttrs.has(name) &&
+            !(name === "src" && child.tagName === "IMG" && attr.value.length <= 2 * 1024 * 1024 && /^data:image\/bmp;base64,Qk[A-Za-z0-9+/]*={0,2}$/.test(attr.value)) &&
             /^(javascript|vbscript|data):/i.test(
               attr.value.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "")
             )

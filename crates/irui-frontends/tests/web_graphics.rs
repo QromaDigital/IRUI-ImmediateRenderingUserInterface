@@ -1,0 +1,91 @@
+#![cfg(feature = "web")]
+use irui_backend_web::{
+    controls::BrowserFrame,
+    graphics::GraphicsFrame,
+    liveview::{ApplyOutcome, LiveView},
+    Patch,
+};
+use irui_core::{core::*, creative_models::KnobState};
+use irui_frontends::{effect::Task, ui::*, web::WebApp};
+struct Demo;
+impl Program for Demo {
+    type Model = KnobState;
+    type Msg = ();
+    fn update(_: &mut KnobState, _: ()) -> Task<()> {
+        Task::none()
+    }
+    fn view(model: &mut KnobState, ui: &mut Ui<'_, ()>) {
+        ui.knob("Gain", model, Style::default().size(64.0, 64.0));
+    }
+}
+fn pointer(id: u64, x: f32, y: f32, flags: u8) -> Vec<u8> {
+    let mut bytes = b"IRUP\x01".to_vec();
+    bytes.extend(id.to_le_bytes());
+    bytes.extend(x.to_le_bytes());
+    bytes.extend(y.to_le_bytes());
+    bytes.push(flags);
+    bytes
+}
+#[test]
+fn custom_images_cross_the_wire_and_pointer_frames_change_the_model() {
+    let mut app = WebApp::<Demo>::new(KnobState::new(0.0, 1.0, 0.5), Size::new(200.0, 200.0), 2);
+    app.connect("one", "token").unwrap();
+    let first = app.take_pending("one", "token").unwrap().unwrap();
+    let frame = GraphicsFrame::decode(&first[4..]).unwrap();
+    assert_eq!(frame.images.len(), 1);
+    let image = &frame.images[0];
+    assert_eq!(
+        (image.width, image.height, image.rgba.len()),
+        (64, 64, 16384)
+    );
+    assert!(image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel != &image.rgba[..4]));
+    assert_eq!(BrowserFrame::decode(&first[4..]).unwrap(), frame.frame);
+    assert_eq!(Patch::decode(&first[4..]).unwrap(), frame.frame.patch);
+    let mut view = LiveView::new();
+    assert!(matches!(
+        view.apply_wire_resync(&first[4..]).unwrap(),
+        ApplyOutcome::Applied(_)
+    ));
+    assert!(view.html().contains("data:image/bmp;base64,Qk"));
+    let previous = app.app().model.value;
+    assert!(app
+        .handle("one", "token", &pointer(image.id, f32::NAN, 0.0, 3))
+        .is_err());
+    assert!(app
+        .handle("one", "token", &pointer(image.id, 65.0, 0.0, 3))
+        .is_err());
+    assert_eq!(app.app().model.value, previous);
+    app.handle("one", "token", &pointer(image.id, 60.0, 32.0, 3))
+        .unwrap();
+    app.handle("one", "token", &pointer(image.id, 32.0, 60.0, 1))
+        .unwrap();
+    app.handle("one", "token", &pointer(image.id, 32.0, 60.0, 0))
+        .unwrap();
+    assert_ne!(app.app().model.value, previous);
+    let changed = app.take_pending("one", "token").unwrap().unwrap();
+    assert_ne!(
+        GraphicsFrame::decode(&changed).unwrap().images,
+        frame.images
+    );
+    view.apply_wire(&changed).unwrap();
+    let html = view.html();
+    let mut invalid = GraphicsFrame::decode(&changed).unwrap();
+    invalid.frame.patch.seq = Some(view.expected_sequence().unwrap());
+    invalid.images[0].id = u64::MAX;
+    assert!(view.apply_wire(&invalid.encode(None)).is_err());
+    assert_eq!(view.html(), html);
+    for end in [0, 4, 5, 6, first.len() / 2, first.len() - 5] {
+        assert!(GraphicsFrame::decode(&first[4..][..end.min(first.len() - 4)]).is_err());
+    }
+    let mut oversized = frame.clone();
+    oversized.images[0].width = 1025;
+    assert!(GraphicsFrame::decode(&oversized.encode(None)).is_err());
+    let mut duplicate = frame.clone();
+    duplicate.images.push(duplicate.images[0].clone());
+    assert!(GraphicsFrame::decode(&duplicate.encode(None)).is_err());
+}

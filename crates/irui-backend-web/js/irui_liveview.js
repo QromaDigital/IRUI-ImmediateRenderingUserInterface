@@ -7,7 +7,7 @@ import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePo
 
 function sceneKey(node) {
   if (node.nodeType !== 1) return null;
-  for (const name of ["data-irui-id", "data-irui-canvas-id", "data-irui-image-id"]) {
+  for (const name of ["data-irui-id", "data-irui-image-wrapper-id", "data-irui-canvas-id", "data-irui-image-id"]) {
     const id = node.getAttribute(name);
     if (id !== null) return `${name}=${id}`;
   }
@@ -60,6 +60,14 @@ function reconcileChildren(parent, incoming) {
   for (const node of ordered) {
     if (node !== cursor) parent.insertBefore(node, cursor);
     cursor = node.nextSibling;
+  }
+}
+
+function setCanvasFocusOutline(control, focused) {
+  const canvas = control.parentElement?.querySelector?.("[data-irui-canvas-id]");
+  if (canvas) {
+    canvas.style.outline = focused ? "2px solid currentColor" : "";
+    canvas.style.outlineOffset = "-2px";
   }
 }
 
@@ -147,8 +155,7 @@ export class IruiLiveViewClient {
     // A patch can replace a focused editor, resetting native change tracking.
     this.root.addEventListener("focusout", commitNumber);
     for (const name of ["focusin", "focusout"]) this.root.addEventListener(name, event => {
-      const canvas = event.target.parentElement?.querySelector?.("[data-irui-canvas-id]");
-      if (canvas) { canvas.style.outline = name === "focusin" ? "2px solid currentColor" : ""; canvas.style.outlineOffset = "-2px"; }
+      setCanvasFocusOutline(event.target, name === "focusin");
     });
     if (opts.captureWheel) this.root.addEventListener("wheel", event => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || this.canvasPointer ||
@@ -407,6 +414,8 @@ export class IruiLiveViewClient {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);
       if (el) {
         el.focus({ preventScroll: true });
+        // Reconciliation restores the scene style even if focus never moved.
+        if (document.activeElement === el) setCanvasFocusOutline(el, true);
         if (selStart !== null && typeof el.setSelectionRange === "function") {
           try {
             el.setSelectionRange(selStart, selEnd ?? selStart, selDirection);

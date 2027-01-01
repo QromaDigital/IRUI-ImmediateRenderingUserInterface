@@ -146,7 +146,14 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
   }
   if (patch.images) {
     const images = new Map(patch.images.map(image => [image.id, image]));
-    for (const [id] of images) if (![7, 8].includes(next.get(id)?.kind)) throw new Error("Canvas node is absent or not custom");
+    for (const [id, image] of images) {
+      if (![7, 8].includes(next.get(id)?.kind)) throw new Error("Canvas node is absent or not custom");
+      const previous = nodes.get(id)?.image;
+      // Graphics frames carry the full image list, even when only text changed.
+      if (previous && previous.width === image.width && previous.height === image.height &&
+          previous.rgba.length === image.rgba.length &&
+          image.rgba.every((byte, index) => byte === previous.rgba[index])) images.set(id, previous);
+    }
     for (const node of next.values()) next.set(node.id, { ...node, image: images.get(node.id) ?? null });
   }
   if (next.size > LIMIT) throw new Error("Scene exceeds node budget");
@@ -222,7 +229,7 @@ export function sceneHtml(nodes) {
     if (node.image) {
       const image = node.image;
       const input = numeric ? `<input${attrs.replace(`style="${css.join(";")}"`, 'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"')}>` : "";
-      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
+      return `<div data-irui-image-wrapper-id="${node.id}" style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

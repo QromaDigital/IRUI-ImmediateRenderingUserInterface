@@ -30,6 +30,16 @@ owns its presentation surface and input; one window's GPU recovery does not
 replace the others. The `multi_window` example exercises window lifecycle.
 See [testing](../TESTING.md) for the real-window smoke checks.
 
+Terminal scenes retain real Unicode text and ANSI bold/italic attributes, with
+attribute reset when subsequent cells use normal text. Nested scene clips apply
+to text and geometry. Lines, borders, shadows and registered images are rasterized
+to terminal-cell colors. When rendering through the app, register assets with
+`App::register_image`; the app syncs them to the device each frame. For direct
+device use, pass the image store to `GpuDevice::sync_images`. Cell quantization
+cannot match pixel surfaces or font shaping, and physical terminal support for
+italic/true-color attributes depends on the emulator. This is a terminal mapping,
+not a claim of pixel-identical output.
+
 ## Which graphics API, and which OpenGL version?
 
 wgpu chooses at run time. This is

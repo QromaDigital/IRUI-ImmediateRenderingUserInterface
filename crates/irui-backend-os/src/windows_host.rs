@@ -42,7 +42,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontIndirectW, DeleteObject, EndPaint, InvalidateRect, StretchDIBits,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HFONT, HGDIOBJ, PAINTSTRUCT, SRCCOPY,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT,
+    SRCCOPY,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -402,6 +403,34 @@ fn kind_class(kind: Kind) -> (&'static str, u32) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ControlTypography {
+    size: f32,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    fn new(spec: &LOGFONTW) -> Option<Self> {
+        // SAFETY: spec is initialized and lives through the call.
+        let font = unsafe { CreateFontIndirectW(spec) };
+        (!font.is_invalid()).then_some(Self(font))
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        // SAFETY: each owned font is dropped after it is detached or its HWND is destroyed.
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.0 .0));
+        }
+    }
+}
+
 /// Live Win32 widget tree owned by one top-level window.
 pub struct Win32Host {
     root: HWND,
@@ -409,8 +438,9 @@ pub struct Win32Host {
     origins: FastMap<NodeId, (f32, f32)>,
     /// Physical pixels per logical pixel; node rects are scaled by it.
     scale: f32,
-    /// The system message font at the window's DPI, set on every control.
-    font: Option<HFONT>,
+    font_template: LOGFONTW,
+    font: Option<OwnedFont>,
+    control_fonts: FastMap<NodeId, (ControlTypography, OwnedFont)>,
 }
 
 impl Win32Host {
@@ -449,7 +479,9 @@ impl Win32Host {
             map: FastMap::default(),
             origins: FastMap::default(),
             scale: 1.0,
+            font_template: LOGFONTW::default(),
             font: None,
+            control_fonts: FastMap::default(),
         })
     }
 
@@ -464,7 +496,7 @@ impl Win32Host {
     }
 
     /// Follow the window's DPI: scale node rects by `dpi / 96` and switch
-    /// every control to the system message font at that DPI. Re-project the
+    /// control fonts to the new DPI. Re-project the
     /// tree afterwards (for example by resizing the app) to move controls.
     pub fn set_dpi(&mut self, dpi: u32) {
         let dpi = if dpi == 0 { USER_DEFAULT_DPI } else { dpi };
@@ -474,7 +506,7 @@ impl Win32Host {
             ..Default::default()
         };
         // SAFETY: `m` is a correctly sized NONCLIENTMETRICSW that outlives the call.
-        let font = unsafe {
+        let metrics = unsafe {
             SystemParametersInfoForDpi(
                 SPI_GETNONCLIENTMETRICS.0,
                 m.cbSize,
@@ -482,27 +514,78 @@ impl Win32Host {
                 0,
                 dpi,
             )
+        };
+        if let Err(error) = metrics {
+            eprintln!("irui-backend-os: reading system font failed: {error}");
+        } else {
+            self.font_template = m.lfMessageFont;
         }
-        .ok()
-        // SAFETY: lfMessageFont was filled in by SystemParametersInfoForDpi.
-        .map(|_| unsafe { CreateFontIndirectW(&m.lfMessageFont) })
-        .filter(|f| !f.is_invalid());
-        let old = core::mem::replace(&mut self.font, font);
-        for &h in self.map.values() {
-            self.apply_font(h);
-        }
-        if let Some(f) = old {
-            // SAFETY: no control uses the old font any more; the host owns it.
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(f.0));
+        let font = OwnedFont::new(&self.font_template);
+        let old_default = core::mem::replace(&mut self.font, font);
+        let old_controls = core::mem::take(&mut self.control_fonts);
+        for (&id, &hwnd) in &self.map {
+            Self::send_font(hwnd, self.font.as_ref());
+            if let Some((typography, _)) = old_controls.get(&id) {
+                if let Some(font) = self.make_control_font(*typography) {
+                    Self::send_font(hwnd, Some(&font));
+                    self.control_fonts.insert(id, (*typography, font));
+                }
             }
         }
+        drop((old_default, old_controls));
     }
 
-    fn apply_font(&self, hwnd: HWND) {
-        if let Some(f) = self.font {
-            // SAFETY: `hwnd` is a live child; WM_SETFONT takes the HFONT by value.
-            unsafe { send(hwnd, WM_SETFONT, f.0 as usize, 1) };
+    fn send_font(hwnd: HWND, font: Option<&OwnedFont>) {
+        let handle = font.map_or(0, |font| font.0 .0 as usize);
+        // SAFETY: hwnd is a live child and the caller retains the selected font.
+        unsafe { send(hwnd, WM_SETFONT, handle, 1) };
+    }
+
+    fn make_control_font(&self, typography: ControlTypography) -> Option<OwnedFont> {
+        let mut spec = self.font_template;
+        spec.lfHeight = -(typography.size * self.scale)
+            .round()
+            .clamp(1.0, i16::MAX as f32) as i32;
+        spec.lfWeight = if typography.bold { 700 } else { 400 };
+        spec.lfItalic = typography.italic.into();
+        spec.lfUnderline = typography.underline.into();
+        spec.lfStrikeOut = typography.strike.into();
+        let font = OwnedFont::new(&spec);
+        if font.is_none() {
+            eprintln!("irui-backend-os: creating control font failed");
+        }
+        font
+    }
+
+    fn apply_node_font(&mut self, hwnd: HWND, node: &NodeSnapshot) {
+        if !matches!(
+            node.kind,
+            Kind::Label | Kind::Button | Kind::Checkbox | Kind::TextInput
+        ) {
+            return;
+        }
+        let text = node.style.text;
+        let typography = ControlTypography {
+            size: if node.style.font_size.is_finite() && node.style.font_size > 0.0 {
+                node.style.font_size
+            } else {
+                irui_core::core::Style::default().font_size
+            },
+            bold: text.bold,
+            italic: text.italic,
+            underline: text.underline,
+            strike: text.strikethrough,
+        };
+        if self
+            .control_fonts
+            .get(&node.id)
+            .is_some_and(|(current, _)| *current == typography)
+        {
+            return;
+        }
+        if let Some(font) = self.make_control_font(typography) {
+            Self::send_font(hwnd, Some(&font));
+            self.control_fonts.insert(node.id, (typography, font));
         }
     }
 
@@ -791,6 +874,7 @@ impl NativeHost for Win32Host {
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
         if let Some(hwnd) = self.map.get(&node.id).copied() {
+            self.apply_node_font(hwnd, node);
             self.apply_state(hwnd, node);
             return;
         }
@@ -833,7 +917,8 @@ impl NativeHost for Win32Host {
         match hwnd {
             Ok(h) => {
                 self.map.insert(node.id, h);
-                self.apply_font(h);
+                Self::send_font(h, self.font.as_ref());
+                self.apply_node_font(h, node);
                 self.with_input_mut(|i| i.register(h.0 as usize, node.kind, node.id));
                 if node.kind == Kind::Slider {
                     // SAFETY: `h` is a newly created trackbar control.
@@ -854,6 +939,7 @@ impl NativeHost for Win32Host {
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
+            self.control_fonts.remove(&id);
         }
     }
 }
@@ -871,9 +957,6 @@ impl Drop for Win32Host {
         // font is deleted after the controls using it are destroyed.
         unsafe {
             let _ = DestroyWindow(self.root);
-            if let Some(f) = self.font.take() {
-                let _ = DeleteObject(HGDIOBJ(f.0));
-            }
         }
     }
 }
@@ -1785,16 +1868,49 @@ mod tests {
         host.set_dpi(192);
         assert_eq!(host.scale(), 2.0);
         let mut p = Projector::new(host, (320.0, 200.0));
-        p.apply_snapshot(&[s(1, None, Kind::Button, "Wide", [10.0, 10.0, 50.0, 20.0])]);
+        let mut button = s(1, None, Kind::Button, "Wide", [10.0, 10.0, 50.0, 20.0]);
+        button.style = button
+            .style
+            .font_size(18.0)
+            .bold()
+            .italic()
+            .underline()
+            .strikethrough();
+        p.apply_snapshot(&[button.clone()]);
         let b = p.host().hwnd_of(1).unwrap();
         let mut r = RECT::default();
         unsafe { GetWindowRect(b, &mut r).unwrap() };
         assert_eq!((r.right - r.left, r.bottom - r.top), (100, 40));
-        // Every control gets the system message font for that DPI.
-        let font = unsafe { send(b, WM_GETFONT, 0, 0) };
-        assert_ne!(font, 0);
+        let font_of = |hwnd| {
+            use windows::Win32::Graphics::Gdi::GetObjectW;
+            let mut spec = LOGFONTW::default();
+            // SAFETY: the control owns the selected font, and spec is writable LOGFONTW storage.
+            unsafe {
+                let handle = HGDIOBJ(send(hwnd, WM_GETFONT, 0, 0) as *mut _);
+                let size = core::mem::size_of::<LOGFONTW>() as i32;
+                assert_eq!(
+                    GetObjectW(handle, size, Some((&mut spec as *mut LOGFONTW).cast())),
+                    size
+                );
+            }
+            spec
+        };
+        let spec = font_of(b);
+        assert_eq!((spec.lfHeight, spec.lfWeight), (-36, 700));
+        assert_eq!(
+            (spec.lfItalic, spec.lfUnderline, spec.lfStrikeOut),
+            (1, 1, 1)
+        );
         p.host().set_dpi(96);
-        assert_ne!(unsafe { send(b, WM_GETFONT, 0, 0) }, font);
+        assert_eq!(font_of(b).lfHeight, -18);
+        button.style = irui_core::core::Style::default().font_size(22.0);
+        p.apply_snapshot(&[button]);
+        let spec = font_of(b);
+        assert_eq!((spec.lfHeight, spec.lfWeight), (-22, 400));
+        assert_eq!(
+            (spec.lfItalic, spec.lfUnderline, spec.lfStrikeOut),
+            (0, 0, 0)
+        );
         p.host().set_client_size(Size::new(200.0, 100.0));
         assert_eq!(p.host().client_size(), (200, 100));
     }

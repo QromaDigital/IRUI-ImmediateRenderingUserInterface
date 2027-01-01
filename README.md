@@ -156,15 +156,14 @@ verification remains pending. Date and color pickers are available through
   switch an affected window to CPU when `softbuffer` is enabled. See
   [backend entry points](docs/BACKENDS.md) and the `multi_window` example.
 - **Native OS controls**: Win32, GTK, AppKit and UIKit have platform event-loop
-  runners. Native controls retain platform behavior; custom widgets use bounded
-  raster canvases and pointer input. Custom canvas semantics require companion
-  keyboard controls. Apple runtime validation is manual and has not yet been
-  performed. See [native backends](docs/NATIVE_OS_BACKENDS.md).
+  runners. Native controls retain platform behavior. Custom widgets do not have
+  native canvas rendering or pointer-event support. Apple runtime validation is
+  manual and has not yet been performed. See [native backends](docs/NATIVE_OS_BACKENDS.md).
 - **Browser LiveView (`web`)**: a Rust application sends bounded binary patches,
-  control semantics and custom graphics to a JavaScript client over WebSockets.
-  Input, reconnect/resync and background effects are wired in the
-  [counter application](examples/liveview_counter/README.md). This is a
-  server-driven application, not a standalone browser/Wasm runner.
+  including control semantics, to a JavaScript client over WebSockets. Custom
+  widget graphics are not rendered. Input, reconnect/resync and background
+  effects are wired in the [counter application](examples/liveview_counter/README.md).
+  This is a server-driven application, not a standalone browser/Wasm runner.
 - **Terminal (`tui`)** supports emphasis, clipping and cell-quantized graphics;
   a terminal cannot reproduce desktop pixels. Alternative CPU devices
   (`tiny-skia`, `vello-cpu`) use the reference CPU renderer for unsupported

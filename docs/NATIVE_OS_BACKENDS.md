@@ -39,4 +39,5 @@ Overview of IRUI's native control projection hosts:
   their OS/device behavior is not claimed as runtime verified. macOS CI stays disabled.
 - **Projection scope:** native widgets use platform appearances. Custom drawn
   widgets, paint-flash/inspector overlays and pixel-exact styling need the regular
-  GPU/CPU window runner; native-control canvas fallback remains outside this API.
+  GPU/CPU window runner; native-control canvas rendering and custom-widget
+  pointer input are not supported.

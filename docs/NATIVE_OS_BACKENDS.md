@@ -71,3 +71,16 @@ into the declared numeric domain before reaching the frontend. Direct embedders
 can use `Projector::apply_accessible_snapshot` and implement
 `NativeHost::set_control_state` for their own hosts. Custom canvas accessibility
 and per-control typography are separate projection responsibilities.
+
+
+### Apple numeric canvases
+
+AppKit exposes each numeric canvas as a slider with its label, current
+value, minimum, and maximum. Accessibility increment, decrement, and
+set-value actions use the same model as drag input. Focused canvases
+also accept arrow keys, Home, and End. UIKit exposes numeric canvases
+as adjustable VoiceOver elements with increment and decrement actions.
+
+The AppKit and UIKit runtime test binaries exercise an accessibility
+increment through each native view. Run those binaries on the relevant
+Apple platform to verify native behavior.

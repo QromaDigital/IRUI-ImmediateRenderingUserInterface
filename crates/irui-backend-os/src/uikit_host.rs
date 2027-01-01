@@ -12,7 +12,7 @@
 //! commit, and there is no menu-bar surface to project menus onto.
 //! CI type-checks this module for iOS (`cargo check --target aarch64-apple-ios`).
 
-use crate::apple_common::{as_ctrl, key_of, ns, EventSink};
+use crate::apple_common::{as_ctrl, key_of, ns, CanvasState, EventSink};
 use crate::{relative_rect, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId};
 use irui_core::tree::{Kind, NodeSnapshot};
@@ -30,10 +30,22 @@ objc2::define_class!(
     // SAFETY: UIImageView retains UIKit's main-thread contract and an owning event sink.
     #[unsafe(super(objc2_ui_kit::UIImageView))]
     #[thread_kind = MainThreadOnly]
-    #[ivars = Retained<EventSink>]
+    #[ivars = CanvasState]
     #[derive(Debug)]
     struct CanvasView;
     impl CanvasView {
+        #[unsafe(method(accessibilityIncrement))]
+        fn increase(&self) {
+            self.ivars().adjust(self as *const Self as usize, true);
+        }
+        #[unsafe(method(accessibilityDecrement))]
+        fn decrease(&self) {
+            self.ivars().adjust(self as *const Self as usize, false);
+        }
+        #[unsafe(method_id(accessibilityValue))]
+        fn numeric_value(&self) -> Option<Retained<objc2_foundation::NSString>> {
+            self.ivars().range.get().map(|range| ns(&range.value.to_string()))
+        }
         #[unsafe(method(touchesBegan:withEvent:))]
         fn pressed(&self, touches: &objc2_foundation::NSSet<objc2_ui_kit::UITouch>, _: Option<&objc2_ui_kit::UIEvent>) { self.pointer(touches,true,true); }
         #[unsafe(method(touchesMoved:withEvent:))]
@@ -46,7 +58,7 @@ objc2::define_class!(
 );
 impl CanvasView {
     fn new_canvas(mtm: MainThreadMarker, sink: &Retained<EventSink>) -> Retained<Self> {
-        let allocated = Self::alloc(mtm).set_ivars(sink.clone());
+        let allocated = Self::alloc(mtm).set_ivars(CanvasState::new(sink));
         // SAFETY: designated superclass initializer receives initialized retained Rust ivars.
         let view: Retained<Self> = unsafe {
             msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0.0,0.0),NSSize::new(0.0,0.0))]
@@ -63,7 +75,7 @@ impl CanvasView {
     ) {
         if let Some(touch) = touches.anyObject() {
             let point = touch.locationInView(Some(self));
-            self.ivars().ivars().borrow_mut().pointer(
+            self.ivars().sink.ivars().borrow_mut().pointer(
                 self as *const Self as usize,
                 irui_core::core::Point::new(point.x as f32, point.y as f32),
                 pressed,
@@ -233,6 +245,28 @@ impl NativeHost for UIKitHost {
         let Some(view) = self.map.get(&node.id) else {
             return;
         };
+        if let Some(canvas) = view.downcast_ref::<CanvasView>() {
+            use objc2_ui_kit::{UIAccessibilityTraitAdjustable, UIAccessibilityTraitNotEnabled};
+            let had_range = canvas.ivars().range.get().is_some();
+            if let Some(range) = canvas.ivars().sync(key_of(view), node) {
+                // SAFETY: these are UIKit's declared accessibility traits and UIView selectors.
+                unsafe {
+                    let traits = UIAccessibilityTraitAdjustable
+                        | if range.enabled {
+                            0
+                        } else {
+                            UIAccessibilityTraitNotEnabled
+                        };
+                    let _: () = msg_send![canvas, setAccessibilityTraits: traits];
+                    let _: () = msg_send![canvas, setIsAccessibilityElement: true];
+                }
+            } else if had_range {
+                // SAFETY: this CanvasView inherits UIView's accessibility setter.
+                unsafe {
+                    let _: () = msg_send![canvas, setIsAccessibilityElement: false];
+                }
+            }
+        }
         // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
         unsafe {
             let supports: bool =

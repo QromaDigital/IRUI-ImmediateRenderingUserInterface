@@ -88,7 +88,8 @@ class SocketBrowserTest(unittest.TestCase):
                         gain.press("ArrowRight")
                         expect(second.locator("#app")).to_contain_text("Gain: 0.51")
                         canvas = canvases.first
-                        box = canvas.bounding_box()
+                        # Read geometry atomically while LiveView replaces patched nodes.
+                        box = canvas.evaluate("canvas => { const {x, y, width, height} = canvas.getBoundingClientRect(); return {x, y, width, height}; }")
                         first.mouse.move(box["x"] + box["width"] / 2, box["y"] + 4)
                         first.mouse.down()
                         first.mouse.move(box["x"] + box["width"] - 4, box["y"] + box["height"] / 2, steps=4)

@@ -97,7 +97,7 @@ export function decodePatch(bytes) {
   }
   if (magic !== "IRUI") throw new Error("Invalid patch magic");
   const version = reader.byte();
-  if (![1, 2, 3].includes(version)) throw new Error("Unsupported patch version");
+  if (![1, 2, 3, 4].includes(version)) throw new Error("Unsupported patch version");
   const flags = reader.byte();
   if (flags & ~(version === 1 ? 1 : 3)) throw new Error("Unknown patch flags");
   const seq = flags & 2 ? reader.u64() : null;
@@ -124,8 +124,9 @@ export function decodePatch(bytes) {
     if ((textFlags & 3) === 3) throw new Error("Invalid text alignment");
     const maxLines = version >= 3 ? reader.u16() : 0;
     const lineHeight = version >= 3 ? reader.u16() : 0;
+    const clip = version >= 4 && reader.tag(1) === 1;
     return { id, parent: parentId === NONE ? null : parentId.toString(), sibling, kind, text, rect, value, checked,
-      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight } };
+      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight, clip } };
   });
   if (reader.offset !== reader.bytes.length) throw new Error("Trailing patch bytes");
   return { seq, viewport, damage, removes, upserts };
@@ -186,6 +187,7 @@ export function sceneHtml(nodes) {
     if (t & 12) css.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
     if (t & 16) css.push("text-overflow:ellipsis", "overflow:hidden");
     if (s.maxLines > 1) css.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
+    if (s.clip) css.push("overflow:clip");
     const control = node.control;
     const numeric = control?.role === "slider";
     const checkable = ["checkbox", "radio", "switch"].includes(control?.role);

@@ -96,11 +96,15 @@ export class IruiLiveViewClient {
       const [width, height] = this.viewport;
       const rect = this.root.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const x = (event.clientX - rect.left) / rect.width * width;
-      const y = (event.clientY - rect.top) / rect.height * height;
+      // CSS can resize the root without resizing its absolutely positioned children.
+      const pixelX = this.root.offsetWidth / rect.width;
+      const pixelY = this.root.offsetHeight / rect.height;
+      if (pixelX <= 0 || pixelY <= 0) return;
+      const x = (event.clientX - rect.left) * pixelX - this.root.clientLeft + this.root.scrollLeft;
+      const y = (event.clientY - rect.top) * pixelY - this.root.clientTop + this.root.scrollTop;
       const linePixels = 28;
-      const scaleX = event.deltaMode === 2 ? width : event.deltaMode === 1 ? linePixels : width / rect.width;
-      const scaleY = event.deltaMode === 2 ? height : event.deltaMode === 1 ? linePixels : height / rect.height;
+      const scaleX = event.deltaMode === 2 ? width : event.deltaMode === 1 ? linePixels : pixelX;
+      const scaleY = event.deltaMode === 2 ? height : event.deltaMode === 1 ? linePixels : pixelY;
       if (x >= 0 && x <= width && y >= 0 && y <= height &&
           this.sendFrame(() => encodeWheel(x, y, event.deltaX * scaleX, event.deltaY * scaleY))) {
         event.preventDefault();

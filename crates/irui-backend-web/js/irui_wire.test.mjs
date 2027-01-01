@@ -20,6 +20,7 @@ function fixture(version = 3, seq = 1n) {
     [16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0].forEach(value => float(value, 4));
     bytes.push(0, 0, 255, 255, 255, 255, 0, 0, 0); // no dimensions, white, no background/border/grid
     if (version >= 3) { bytes.push(0xcc); integer(2, 2); integer(150, 2); }
+    if (version >= 4) bytes.push(index === 0 ? 1 : 0);
   }
   return new Uint8Array(bytes);
 }
@@ -72,20 +73,24 @@ test("password projection is empty and disabled metadata updates transactionally
 });
 
 test("all wire versions preserve adjacent u64 IDs and UTF-8", () => {
-  for (const version of [1, 2, 3]) {
+  for (const version of [1, 2, 3, 4]) {
     const patch = decodePatch(fixture(version));
     assert.equal(patch.upserts[0].id, "9007199254740992");
     assert.equal(patch.upserts[1].id, "9007199254740993");
     assert.equal(patch.upserts[1].text, "日本語");
-    assert.equal(patch.upserts[0].style.textFlags, version === 3 ? 0xcc : 0);
+    assert.equal(patch.upserts[0].style.textFlags, version >= 3 ? 0xcc : 0);
+    assert.equal(patch.upserts[0].style.clip, version >= 4);
+    assert.equal(patch.upserts[1].style.clip, false);
     assert.equal(applyPatch(new Map(), patch).size, 2);
   }
 });
 
 test("truncations, trailing bytes and oversized counts fail explicitly", () => {
-  const bytes = fixture();
+  const bytes = fixture(4);
   for (let end = 0; end < bytes.length; end++) assert.throws(() => decodePatch(bytes.subarray(0, end)));
   assert.throws(() => decodePatch(new Uint8Array([...bytes, 0])));
+  bytes[bytes.length - 1] = 2;
+  assert.throws(() => decodePatch(bytes));
   assert.throws(() => decodePatch(new Uint8Array(4 * 1024 * 1024 + 1)));
 });
 
@@ -203,4 +208,29 @@ test("pointer release clears capture even after the canvas disappears", () => {
   pointer("pointerup", second, 2);
   assert.equal(client.canvasPointer, null);
   assert.deepEqual(sent.slice(3).map(frame => frame.at(-1)), [3, 1, 0]);
+});
+
+test("wheel uses layout pixels when the root is narrowed and scaled", () => {
+  const handlers = new Map(), sent = [];
+  const root = {
+    addEventListener: (type, callback) => handlers.set(type, callback),
+    offsetWidth: 300, offsetHeight: 400, clientLeft: 0, clientTop: 0, scrollLeft: 0, scrollTop: 0,
+    getBoundingClientRect: () => ({ left: 10, top: 20, width: 150, height: 200 }),
+  };
+  const client = new IruiLiveViewClient(root, "ws://fixture", { captureWheel: true });
+  client.viewport = [480, 400];
+  client.awaitingSnapshot = false;
+  client.ws = { readyState: 1, send: bytes => sent.push(bytes) };
+  let prevented = 0;
+  for (const deltaMode of [0, 1, 2]) {
+    handlers.get("wheel")({
+      clientX: 110, clientY: 45, deltaX: 3, deltaY: 4, deltaMode, target: {},
+      preventDefault: () => prevented++,
+    });
+  }
+  assert.deepEqual(sent.map(bytes => {
+    const view = new DataView(bytes.buffer);
+    return [5, 9, 13, 17].map(offset => view.getFloat32(offset, true));
+  }), [[200, 50, 6, 8], [200, 50, 84, 112], [200, 50, 1440, 1600]]);
+  assert.equal(prevented, 3);
 });

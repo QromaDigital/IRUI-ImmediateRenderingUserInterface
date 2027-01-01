@@ -12,13 +12,14 @@
 //! default features off).
 //!
 //! [`controls::BrowserFrame`] adds the bounded IRUF semantic envelope used by
-//! WebApp and the browser client. Layout patches remain IRUI v3; the envelope
+//! WebApp and the browser client. Layout patches use IRUI v4 when an upsert
+//! clips its contents, and v3 otherwise. The envelope
 //! carries current control states without changing core snapshots or exposing
 //! raw password values. [`Patch::decode`] accepts both enveloped and plain patches.
 //!
-//! Wire format v3 (all integers little-endian, IEEE floats in little-endian order):
+//! Wire format v4 (all integers little-endian, IEEE floats in little-endian order):
 //! ```text
-//! magic "IRUI" | version u8 = 3 | flags u8 (bit0: viewport present, bit1: sequence present)
+//! magic "IRUI" | version u8 = 4 | flags u8 (bit0: viewport present, bit1: sequence present)
 //! [sequence: u64 LE]
 //! [viewport: w f32, h f32]
 //! damage:  uvarint count, then count × (x, y, w, h) f32
@@ -35,7 +36,8 @@
 //!          grid_cols: tag u8 + uvarint?
 //!          text: flags u8 (align bits0-1, underline2, strike3, ellipsis4, nowrap5, bold6, italic7)
 //!                max_lines u16 | line_height_pct u16
-//! Readers also accept v1/v2 nodes without the text-style suffix.
+//!          clip u8 (0 or 1)
+//! Readers also accept v3 without the clip byte, and v1/v2 without text styles.
 //! ```
 //! Kind map: 0 Container, 1 Label, 2 Button, 3 TextInput, 4 Checkbox,
 //! 5 Slider, 6 Progress, 7 Image, 8 Custom. Unknown bytes are a
@@ -141,9 +143,8 @@ pub fn to_state(snapshot: &[NodeSnapshot]) -> BTreeMap<u64, NodeSnapshot> {
     snapshot.iter().map(|n| (n.id, n.clone())).collect()
 }
 
-/// Wire version emitted by [`Patch::encode`]. Readers also accept version 1
-/// (no sequence field) and version 2 (no text-style suffix).
-pub const WIRE_VERSION: u8 = 3;
+/// Latest patch wire version. [`Patch::encode`] uses v3 for patches with no clipped upserts.
+pub const WIRE_VERSION: u8 = 4;
 const MAGIC: &[u8; 4] = b"IRUI";
 const FLAG_VIEWPORT: u8 = 1 << 0;
 const FLAG_SEQUENCE: u8 = 1 << 1;
@@ -196,11 +197,16 @@ impl fmt::Display for DecodeError {
 }
 
 impl Patch {
-    /// Encodes to wire format v3 (see the crate docs).
+    /// Encodes to v4 when clipping is needed and v3 otherwise.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        out.push(WIRE_VERSION);
+        let version = if self.upserts.iter().any(|node| node.style.clip) {
+            WIRE_VERSION
+        } else {
+            3
+        };
+        out.push(version);
         let flags = (u8::from(self.viewport.is_some()) * FLAG_VIEWPORT)
             | (u8::from(self.seq.is_some()) * FLAG_SEQUENCE);
         out.push(flags);
@@ -221,11 +227,14 @@ impl Patch {
         put_uvarint(&mut out, self.upserts.len() as u64);
         for n in &self.upserts {
             put_node(&mut out, n);
+            if version >= 4 {
+                out.push(u8::from(n.style.clip));
+            }
         }
         out
     }
 
-    /// Decodes wire formats v1, v2 and v3.
+    /// Decodes wire formats v1 through v4.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.starts_with(b"IRUG") {
             return Ok(graphics::GraphicsFrame::decode(bytes)?.frame.patch);
@@ -234,7 +243,7 @@ impl Patch {
             return Ok(controls::BrowserFrame::decode(bytes)?.patch);
         }
         let mut c = Cursor { bytes, pos: 0 };
-        let version = c.header(MAGIC, &[1, 2, WIRE_VERSION])?;
+        let version = c.header(MAGIC, &[1, 2, 3, WIRE_VERSION])?;
         let flags = c.byte()?;
         let allowed = if version == 1 {
             FLAG_VIEWPORT
@@ -539,6 +548,9 @@ impl Cursor<'_> {
             style.text.italic = flags & 128 != 0;
             style.text.max_lines = u16::from_le_bytes(self.bytes(2)?.try_into().unwrap());
             style.text.line_height_pct = u16::from_le_bytes(self.bytes(2)?.try_into().unwrap());
+        }
+        if version >= 4 {
+            style.clip = self.bool("bad clip tag")?;
         }
         Ok(NodeSnapshot {
             id,

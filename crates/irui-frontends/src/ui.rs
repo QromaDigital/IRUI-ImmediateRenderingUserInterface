@@ -4504,7 +4504,8 @@ impl<P: Program> App<P> {
             self.renderer
                 .fb
                 .resize((pw * ph) as usize, self.renderer.clear.to_argb());
-            self.inner.invalidate_layout();
+            // Repaint the new framebuffer while keeping hit targets for the current input.
+            self.request_repaint(ROOT_ID);
         } else {
             self.renderer.fb = Vec::new();
             self.inner.ink_damage = InkDamage::default();
@@ -7261,6 +7262,35 @@ mod tests {
         app.set_cpu_render(true);
         assert_eq!(app.renderer.fb.len(), 320 * 9000);
         app.frame(&FrameInput::default());
+        assert!(app.renderer.pixels_written > 0);
+    }
+
+    #[test]
+    fn enabling_cpu_render_preserves_the_next_coordinate_click() {
+        struct Counter(u32);
+        impl ImmediateApp for Counter {
+            fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+                if ui.button("Increment") {
+                    self.0 += 1;
+                }
+            }
+        }
+        let mut app = App::<Immediate<Counter>>::new(Counter(0), Size::new(200.0, 120.0));
+        app.set_cpu_render(false);
+        app.frame_with(&FrameInput::default(), &mut NullGpu::default());
+        let button = app
+            .accessibility_tree()
+            .into_iter()
+            .find(|node| node.label == "Increment")
+            .unwrap();
+
+        app.set_cpu_render(true);
+        app.frame(&FrameInput {
+            click_edge: true,
+            mouse: Some(rect_center(button.rect)),
+            ..Default::default()
+        });
+        assert_eq!(app.model.0, 1);
         assert!(app.renderer.pixels_written > 0);
     }
 

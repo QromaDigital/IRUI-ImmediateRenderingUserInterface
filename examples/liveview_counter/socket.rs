@@ -129,7 +129,11 @@ impl Program for Counter {
                 "Password length: {}",
                 model.password.chars().count()
             ));
-            ui.add(Button::new("Disabled action").enabled(false).on_press(Message::Change(1000)));
+            ui.add(
+                Button::new("Disabled action")
+                    .enabled(false)
+                    .on_press(Message::Change(1000)),
+            );
             ui.add(Button::new("Increase later").on_press(Message::Later));
             ui.row(Style::default().gap(12.0), |ui| {
                 let knob = model.knob.get_or_insert_with(|| irui_core::creative_models::KnobState::new(0.0, 1.0, 0.5));

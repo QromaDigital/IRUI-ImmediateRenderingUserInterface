@@ -103,3 +103,19 @@ not have that cost. [Method, raw runs and limits](https://github.com/QromaDigita
 
 So the fair claim is "an idle window does no work of its own", not "uses less
 battery than Slint".
+
+### Coordinated GPU windows
+
+With `softbuffer`, `run_multi_window_gpu(application, on_close, policy)` runs the
+same `MultiWindowApp` and `WindowCommands` on independent GPU surfaces. Each
+window retains its App, effects, accessibility, automation and input state.
+`AutoFallbackToCpu` recovers only the affected surface into software presentation;
+other windows keep their own renderer. Retry deadlines join the host's earliest
+application deadline and idle windows sleep. `MultiWindowApp::run` remains the
+explicit CPU path; `run_with_presenter` allows other presentation implementations.
+
+Set `IRUI_MULTI_GPU=1` when running the `multi_window` example. In debug builds,
+`IRUI_TEST_GPU_LOSS_AFTER=1` exercises recovery after successful presentation.
+The smoke script requires two GPU-initialization diagnostics in GPU mode and
+two software-recovery diagnostics when fault injection is requested, so silently
+starting on CPU cannot count as a GPU pass.

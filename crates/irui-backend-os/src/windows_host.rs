@@ -92,6 +92,74 @@ const VK_TAB: usize = 0x09;
 const WM_IRUI_WAKE: u32 = WM_APP + 0x1D1;
 const USER_DEFAULT_DPI: u32 = 96;
 
+/// Trackbar positions are indices into the installed step grid. When the
+/// grid exceeds Win32's integer range, spread positions evenly over the span.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrackbarScale {
+    steps: f64,
+    maximum: isize,
+}
+
+impl Default for TrackbarScale {
+    fn default() -> Self {
+        Self {
+            steps: DEFAULT_TRACKBAR_POSITIONS as f64,
+            maximum: DEFAULT_TRACKBAR_POSITIONS,
+        }
+    }
+}
+
+impl TrackbarScale {
+    fn new(range: crate::NumericRange, step: f64) -> Self {
+        if !step.is_finite() || step <= 0.0 {
+            return Self::default();
+        }
+        let width = range.max - range.min;
+        let steps = if width.is_finite() {
+            width / step
+        } else {
+            (range.max * 0.5 - range.min * 0.5) / (step * 0.5)
+        };
+        let steps = if width == 0.0 {
+            0.0
+        } else {
+            steps.clamp(f64::MIN_POSITIVE, f64::from(i32::MAX))
+        };
+        let whole_steps = steps.floor();
+        // Division can round just above an integer even when that grid
+        // point already reaches the upper bound.
+        let steps = if whole_steps > 0.0 && step.mul_add(whole_steps, range.min) >= range.max {
+            whole_steps
+        } else {
+            steps
+        };
+        Self {
+            steps,
+            maximum: (steps.ceil() as isize).max(1),
+        }
+    }
+
+    fn position(self, normalized: f64) -> isize {
+        if self.steps == 0.0 {
+            return 0;
+        }
+        // The last step can be shorter than half a step. Rounding alone
+        // would project an exact upper bound onto the penultimate position.
+        if normalized >= 1.0 {
+            return self.maximum;
+        }
+        (normalized.max(0.0) * self.steps).round() as isize
+    }
+
+    fn normalize(self, position: isize) -> f64 {
+        if self.steps == 0.0 {
+            return 0.0;
+        }
+        // i / steps is (min + i * step - min) / width without overflow.
+        (position.max(0) as f64 / self.steps).min(1.0)
+    }
+}
+
 struct UnattachedMenu(HMENU);
 impl Drop for UnattachedMenu {
     fn drop(&mut self) {
@@ -554,11 +622,15 @@ unsafe extern "system" fn def_wndproc(
     } else if msg == WM_HSCROLL && lparam.0 != 0 {
         let child = lparam.0 as usize;
         let hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
-        let maximum = send(hwnd, TBM_GETRANGEMAX, 0, 0).max(1);
-        let value = send(hwnd, TBM_GETPOS, 0, 0).clamp(0, maximum) as f64 / maximum as f64;
+        let position = send(hwnd, TBM_GETPOS, 0, 0);
         route(GetAncestor(hwnd, GA_ROOT).0 as usize, &|i| {
             if let Some(&id) = i.sliders.get(&child) {
-                ControlInput::Slider(id, value).queue(i);
+                let scale = i
+                    .win32_slider_scales
+                    .get(&child)
+                    .copied()
+                    .unwrap_or_default();
+                ControlInput::Slider(id, scale.normalize(position)).queue(i);
             }
         });
     }
@@ -980,38 +1052,29 @@ impl Win32Host {
         });
     }
 
-    fn slider_position(hwnd: HWND, value: f64) -> isize {
-        // SAFETY: callers use this only for a live projected trackbar.
-        let maximum = unsafe { send(hwnd, TBM_GETRANGEMAX, 0, 0) }.max(1);
-        (value.clamp(0.0, 1.0) * maximum as f64).round() as isize
+    fn slider_position(&self, hwnd: HWND, value: f64) -> isize {
+        self.with_input(|input| input.win32_slider_scales.get(&(hwnd.0 as usize)).copied())
+            .unwrap_or_default()
+            .position(value)
     }
 
-    fn sync_slider_range(hwnd: HWND, node: &AccessNode) {
-        let (Some(value), Some(bounds)) = (node.value, node.value_range) else {
+    fn sync_slider_range(&self, hwnd: HWND, node: &AccessNode) {
+        let Some((value, bounds)) = node.value.zip(node.value_range) else {
             return;
         };
         let range = crate::NumericRange::from(bounds);
-        let (_, _, step) = bounds;
-        if !step.is_finite() || step <= 0.0 {
-            return;
-        }
-        let width = range.max - range.min;
-        let steps = if width.is_finite() {
-            width / step
-        } else {
-            (range.max * 0.5 - range.min * 0.5) / (step * 0.5)
-        };
-        let maximum = (steps.ceil() as isize).clamp(DEFAULT_TRACKBAR_POSITIONS, i32::MAX as isize);
-        let line = (maximum as f64 / steps).round().clamp(1.0, maximum as f64) as isize;
-        let page = line.saturating_mul(10).min(maximum);
+        let scale = TrackbarScale::new(range, bounds.2);
+        self.with_input_mut(|input| {
+            input.win32_slider_scales.insert(hwnd.0 as usize, scale);
+        });
         // SAFETY: hwnd is a live trackbar. These messages carry only integer parameters.
         unsafe {
-            if send(hwnd, TBM_GETRANGEMAX, 0, 0) != maximum {
-                send(hwnd, TBM_SETRANGEMAX, 1, maximum);
+            if send(hwnd, TBM_GETRANGEMAX, 0, 0) != scale.maximum {
+                send(hwnd, TBM_SETRANGEMAX, 1, scale.maximum);
             }
-            send(hwnd, TBM_SETLINESIZE, 0, line);
-            send(hwnd, TBM_SETPAGESIZE, 0, page);
-            let expected = Self::slider_position(hwnd, range.normalize(value));
+            send(hwnd, TBM_SETLINESIZE, 0, 1);
+            send(hwnd, TBM_SETPAGESIZE, 0, 10.min(scale.maximum));
+            let expected = scale.position(range.normalize(value));
             if send(hwnd, TBM_GETPOS, 0, 0) != expected {
                 send(hwnd, TBM_SETPOS, 1, expected);
             }
@@ -1027,7 +1090,7 @@ impl Win32Host {
                     send(hwnd, BM_SETCHECK, node.checked as usize, 0);
                 }
                 Kind::Slider => {
-                    send(hwnd, TBM_SETPOS, 1, Self::slider_position(hwnd, node.value));
+                    send(hwnd, TBM_SETPOS, 1, self.slider_position(hwnd, node.value));
                 }
                 Kind::Progress => {
                     send(hwnd, PBM_SETPOS, pos, 0);
@@ -1064,7 +1127,7 @@ impl NativeHost for Win32Host {
         };
         let (message, expected) = match node.kind {
             Kind::Checkbox => (BM_GETCHECK, isize::from(node.checked)),
-            Kind::Slider => (TBM_GETPOS, Self::slider_position(hwnd, node.value)),
+            Kind::Slider => (TBM_GETPOS, self.slider_position(hwnd, node.value)),
             _ => return,
         };
         // SAFETY: hwnd is a live projected control of the corresponding kind.
@@ -1080,7 +1143,7 @@ impl NativeHost for Win32Host {
         if self.with_input(|input| Some(input.sliders.contains_key(&(hwnd.0 as usize))))
             == Some(true)
         {
-            Self::sync_slider_range(hwnd, node);
+            self.sync_slider_range(hwnd, node);
         }
         if self.custom_nodes.contains_key(&node.id) {
             let key = hwnd.0 as usize;

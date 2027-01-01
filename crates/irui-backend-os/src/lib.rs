@@ -389,6 +389,8 @@ pub(crate) struct ControlEvents {
     drag_origins: FastMap<usize, (f64, f64)>,
     #[cfg(all(windows, feature = "windows"))]
     win32_input: windows_host::NativeInputQueue,
+    #[cfg(all(windows, feature = "windows"))]
+    win32_slider_scales: FastMap<usize, windows_host::TrackbarScale>,
     pub(crate) menu_ids: Vec<u16>,
     pub(crate) menu_actions: FastMap<usize, u16>,
     pub(crate) menu_pending: VecDeque<u16>,
@@ -425,6 +427,8 @@ impl ControlEvents {
         self.buttons.remove(&key);
         self.edits.remove(&key);
         self.sliders.remove(&key);
+        #[cfg(all(windows, feature = "windows"))]
+        self.win32_slider_scales.remove(&key);
         self.canvases.remove(&key);
         #[cfg(all(target_os = "linux", feature = "gtk"))]
         self.drag_origins.remove(&key);

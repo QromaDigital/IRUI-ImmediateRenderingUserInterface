@@ -11,6 +11,11 @@
 //! embedding app. The `no_std` build stays pure (`irui-core` with
 //! default features off).
 //!
+//! [`controls::BrowserFrame`] adds the bounded IRUF semantic envelope used by
+//! WebApp and the browser client. Layout patches remain IRUI v3; the envelope
+//! carries current control states without changing core snapshots or exposing
+//! raw password values. [`Patch::decode`] accepts both enveloped and plain patches.
+//!
 //! Wire format v3 (all integers little-endian, IEEE floats in little-endian order):
 //! ```text
 //! magic "IRUI" | version u8 = 3 | flags u8 (bit0: viewport present, bit1: sequence present)
@@ -40,6 +45,7 @@
 #![no_std]
 extern crate alloc;
 
+pub mod controls;
 pub mod liveview;
 pub mod session;
 
@@ -220,6 +226,9 @@ impl Patch {
 
     /// Decodes wire formats v1, v2 and v3.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.starts_with(b"IRUF") {
+            return Ok(controls::BrowserFrame::decode(bytes)?.patch);
+        }
         let mut c = Cursor { bytes, pos: 0 };
         let version = c.header(MAGIC, &[1, 2, WIRE_VERSION])?;
         let flags = c.byte()?;

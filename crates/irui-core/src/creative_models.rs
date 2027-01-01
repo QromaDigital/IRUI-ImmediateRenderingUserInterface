@@ -25,9 +25,9 @@ impl KnobState {
     /// Create a knob mapped over `[min, max]`.
     pub fn new(min: f32, max: f32, initial: f32) -> Self {
         let (min, max) = if min <= max { (min, max) } else { (max, min) };
-        let span = (max - min).max(f32::EPSILON);
+        let span = (f64::from(max) - f64::from(min)).max(f64::from(f32::EPSILON));
         let value = if initial.is_finite() {
-            ((initial - min) / span).clamp(0.0, 1.0)
+            ((f64::from(initial) - f64::from(min)) / span).clamp(0.0, 1.0) as f32
         } else {
             0.0
         };
@@ -48,7 +48,8 @@ impl KnobState {
 
     /// Value mapped back into `[min, max]`.
     pub fn scaled(&self) -> f32 {
-        self.min + (self.max - self.min) * self.value
+        let min = f64::from(self.min);
+        (min + (f64::from(self.max) - min) * f64::from(self.value)) as f32
     }
 }
 

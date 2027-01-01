@@ -211,3 +211,7 @@ required-features = ["qr"]
 [[example]]
 name = "multi_window"
 required-features = ["softbuffer", "automation"]
+
+[[example]]
+name = "docking_windows"
+required-features = ["softbuffer", "automation"]

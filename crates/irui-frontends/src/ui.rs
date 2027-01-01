@@ -36,7 +36,8 @@ mod widgets;
 pub use inspect::{AuditIssue, AuditKind, AuditSeverity};
 use irui_core::theme::Theme;
 pub use models::{
-    CalendarState, ColumnTableState, NodeGraphState, NodePorts, TypedDrop, VariableScrollState,
+    CalendarState, ColumnTableState, DockState, NodeGraphState, NodePorts, TypedDrop,
+    VariableScrollState,
 };
 pub use pickers::{Date, Time};
 pub use widgets::{required_error, ButtonVariant, CheckState};

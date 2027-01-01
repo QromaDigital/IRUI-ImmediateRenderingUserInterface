@@ -81,6 +81,116 @@ impl TileTree {
         self.root
     }
 
+    /// Stable identities and nodes, for application docking controls.
+    pub fn nodes(&self) -> impl Iterator<Item = (TileId, &TileNode)> {
+        self.nodes.iter().map(|(id, node)| (*id, node))
+    }
+
+    /// Move a leaf pane before/after a sibling tab or into a tabs group.
+    /// Invalid destinations leave the tree unchanged. Empty groups are removed.
+    pub fn move_pane(&mut self, pane: TileId, target: TileId, after: bool) -> bool {
+        if pane == target || !matches!(self.get(pane), Some(TileNode::Pane { .. })) {
+            return false;
+        }
+        let destination = if matches!(self.get(target), Some(TileNode::Tabs { .. })) {
+            Some((target, None))
+        } else {
+            self.nodes.iter().find_map(|(id, node)| match node {
+                TileNode::Tabs { children, .. } => children
+                    .iter()
+                    .position(|child| *child == target)
+                    .map(|index| (*id, Some(index))),
+                _ => None,
+            })
+        };
+        let Some((group, _)) = destination else {
+            return false;
+        };
+        self.remove_reference(pane);
+        let Some(TileNode::Tabs { children, active }) = self.get_mut(group) else {
+            return false;
+        };
+        let index = children
+            .iter()
+            .position(|child| *child == target)
+            .map_or(children.len(), |index| index + usize::from(after));
+        children.insert(index, pane);
+        *active = index;
+        self.prune_empty();
+        true
+    }
+
+    /// Detach a leaf without destroying its identity/content key. The returned
+    /// independent tree can be hosted in another OS window and restored on failure.
+    pub fn detach_pane(&mut self, pane: TileId) -> Option<Self> {
+        let node = self.get(pane)?.clone();
+        if !matches!(node, TileNode::Pane { .. }) {
+            return None;
+        }
+        self.remove_reference(pane);
+        self.nodes.retain(|(id, _)| *id != pane);
+        self.prune_empty();
+        Some(Self {
+            nodes: alloc::vec![(pane, node)],
+            root: Some(pane),
+            next_id: self.next_id,
+        })
+    }
+
+    fn remove_reference(&mut self, pane: TileId) {
+        if self.root == Some(pane) {
+            self.root = None;
+        }
+        for (_, node) in &mut self.nodes {
+            match node {
+                TileNode::Tabs { children, active } => {
+                    let selected = children.get(*active).copied();
+                    children.retain(|child| *child != pane);
+                    *active = selected
+                        .and_then(|id| children.iter().position(|child| *child == id))
+                        .unwrap_or(0)
+                        .min(children.len().saturating_sub(1));
+                }
+                TileNode::Linear {
+                    children, shares, ..
+                } => {
+                    for index in (0..children.len()).rev() {
+                        if children[index] == pane {
+                            children.remove(index);
+                            if index < shares.len() {
+                                shares.remove(index);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn prune_empty(&mut self) {
+        for _ in 0..64 {
+            let empty: Vec<_> = self
+                .nodes
+                .iter()
+                .filter_map(|(id, node)| match node {
+                    TileNode::Tabs { children, .. } | TileNode::Linear { children, .. }
+                        if children.is_empty() =>
+                    {
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if empty.is_empty() {
+                break;
+            }
+            for id in empty {
+                self.remove_reference(id);
+                self.nodes.retain(|(key, _)| *key != id);
+            }
+        }
+    }
+
     /// Look up a node by ID.
     pub fn get(&self, id: TileId) -> Option<&TileNode> {
         self.nodes.iter().find(|(k, _)| *k == id).map(|(_, v)| v)

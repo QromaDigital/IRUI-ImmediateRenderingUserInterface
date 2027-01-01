@@ -26,6 +26,53 @@ use objc2_ui_kit::{
     UISlider, UISwitch, UITextField, UITextInputTraits, UIView, UIViewController, UIWindow,
 };
 
+objc2::define_class!(
+    // SAFETY: UIImageView retains UIKit's main-thread contract and an owning event sink.
+    #[unsafe(super(objc2_ui_kit::UIImageView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Retained<EventSink>]
+    #[derive(Debug)]
+    struct CanvasView;
+    impl CanvasView {
+        #[unsafe(method(touchesBegan:withEvent:))]
+        fn pressed(&self, touches: &objc2_foundation::NSSet<objc2_ui_kit::UITouch>, _: Option<&objc2_ui_kit::UIEvent>) { self.pointer(touches,true,true); }
+        #[unsafe(method(touchesMoved:withEvent:))]
+        fn moved(&self, touches: &objc2_foundation::NSSet<objc2_ui_kit::UITouch>, _: Option<&objc2_ui_kit::UIEvent>) { self.pointer(touches,false,true); }
+        #[unsafe(method(touchesEnded:withEvent:))]
+        fn released(&self, touches: &objc2_foundation::NSSet<objc2_ui_kit::UITouch>, _: Option<&objc2_ui_kit::UIEvent>) { self.pointer(touches,false,false); }
+        #[unsafe(method(touchesCancelled:withEvent:))]
+        fn cancelled(&self, touches: &objc2_foundation::NSSet<objc2_ui_kit::UITouch>, _: Option<&objc2_ui_kit::UIEvent>) { self.pointer(touches,false,false); }
+    }
+);
+impl CanvasView {
+    fn new_canvas(mtm: MainThreadMarker, sink: &Retained<EventSink>) -> Retained<Self> {
+        let allocated = Self::alloc(mtm).set_ivars(sink.clone());
+        // SAFETY: designated superclass initializer receives initialized retained Rust ivars.
+        let view: Retained<Self> = unsafe {
+            msg_send![super(allocated), initWithFrame: NSRect::new(NSPoint::new(0.0,0.0),NSSize::new(0.0,0.0))]
+        };
+        view.setUserInteractionEnabled(true);
+        view.setMultipleTouchEnabled(false);
+        view
+    }
+    fn pointer(
+        &self,
+        touches: &objc2_foundation::NSSet<objc2_ui_kit::UITouch>,
+        pressed: bool,
+        down: bool,
+    ) {
+        if let Some(touch) = touches.anyObject() {
+            let point = touch.locationInView(Some(self));
+            self.ivars().ivars().borrow_mut().pointer(
+                self as *const Self as usize,
+                irui_core::core::Point::new(point.x as f32, point.y as f32),
+                pressed,
+                down,
+            );
+        }
+    }
+}
+
 fn field_text(f: &UITextField) -> String {
     f.text().map(|t| t.to_string()).unwrap_or_default()
 }
@@ -158,7 +205,10 @@ impl UIKitHost {
             }};
         }
         match node.kind {
-            Kind::Container | Kind::Custom => UIView::new(mtm),
+            Kind::Container => UIView::new(mtm),
+            Kind::Custom => CanvasView::new_canvas(mtm, &self.sink)
+                .into_super()
+                .into_super(),
             Kind::Label | Kind::Image => UILabel::new(mtm).into_super(),
             Kind::Button => wire!(
                 UIButton::buttonWithType(UIButtonType::System, mtm),
@@ -179,6 +229,22 @@ impl UIKitHost {
 }
 
 impl NativeHost for UIKitHost {
+    fn set_custom_image(
+        &mut self,
+        id: NodeId,
+        image: &irui_core::render::ImageData,
+    ) -> Result<(), HostError> {
+        let view = self
+            .map
+            .get(&id)
+            .ok_or(HostError::Runtime("custom view is absent".into()))?;
+        let bytes = crate::custom_png(image)?;
+        let data = objc2_foundation::NSData::with_bytes(&bytes);
+        let image = objc2_ui_kit::UIImage::imageWithData(&data)
+            .ok_or_else(|| HostError::Runtime("UIKit could not decode custom graphic".into()))?;
+        as_ctrl::<objc2_ui_kit::UIImageView>(view).setImage(Some(&image));
+        Ok(())
+    }
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
         if let Some(view) = self.map.get(&node.id).cloned() {

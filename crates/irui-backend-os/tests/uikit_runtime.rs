@@ -35,6 +35,23 @@ mod tests {
             "",
             Rect::new(0.0, 0.0, 300.0, 150.0),
         ));
+        h.upsert(&snap(
+            99,
+            Some(1),
+            Kind::Custom,
+            "Canvas",
+            Rect::new(180.0, 8.0, 32.0, 32.0),
+        ));
+        let image = irui_core::render::ImageData::new(1, 1, vec![20, 180, 40, 255]).unwrap();
+        h.set_custom_image(99, &image).unwrap();
+        let canvas = h
+            .view_of(99)
+            .unwrap()
+            .clone()
+            .downcast::<objc2_ui_kit::UIImageView>()
+            .unwrap();
+        assert!(canvas.image().is_some());
+        assert!(canvas.isUserInteractionEnabled());
         let mut lbl = snap(
             2,
             Some(1),

@@ -35,6 +35,16 @@ pub trait NativeHost {
     fn upsert(&mut self, node: &NodeSnapshot);
     /// Destroys the native control for `id`.
     fn remove(&mut self, id: NodeId);
+    /// Present the custom widget's bounded, opaque local RGBA image.
+    fn set_custom_image(
+        &mut self,
+        _id: NodeId,
+        _image: &irui_core::render::ImageData,
+    ) -> Result<(), HostError> {
+        Err(HostError::Runtime(
+            "native host does not support custom graphics".into(),
+        ))
+    }
 }
 
 /// Snapshot-diffing projector over any [`NativeHost`].
@@ -110,13 +120,27 @@ pub enum ControlInput {
     Edit(NodeId, String),
     /// A slider changed to this normalized value.
     Slider(NodeId, f64),
+    /// Local logical pointer position on a custom canvas; press/move/release stay ordered.
+    Pointer {
+        /// Target custom widget.
+        id: NodeId,
+        /// Pointer relative to the widget in logical pixels.
+        position: irui_core::core::Point,
+        /// Primary press edge in this event.
+        pressed: bool,
+        /// Primary button remains held after this event.
+        down: bool,
+    },
 }
 
 #[allow(dead_code)]
 impl ControlInput {
     fn id(&self) -> NodeId {
         match *self {
-            Self::Click(id) | Self::Edit(id, _) | Self::Slider(id, _) => id,
+            Self::Click(id)
+            | Self::Edit(id, _)
+            | Self::Slider(id, _)
+            | Self::Pointer { id, .. } => id,
         }
     }
 }
@@ -129,6 +153,7 @@ pub(crate) struct ControlEvents {
     input: VecDeque<ControlInput>,
     pub(crate) edits: FastMap<usize, Edit>,
     sliders: FastMap<usize, NodeId>,
+    canvases: FastMap<usize, NodeId>,
     #[cfg(all(windows, feature = "windows"))]
     win32_input: VecDeque<windows_host::ControlInput>,
     pub(crate) menu_ids: Vec<u16>,
@@ -153,6 +178,9 @@ impl ControlEvents {
             Kind::TextInput => {
                 self.edits.insert(key, Edit { id, bound: false });
             }
+            Kind::Custom => {
+                self.canvases.insert(key, id);
+            }
             Kind::Slider => {
                 self.sliders.insert(key, id);
             }
@@ -164,6 +192,7 @@ impl ControlEvents {
         self.buttons.remove(&key);
         self.edits.remove(&key);
         self.sliders.remove(&key);
+        self.canvases.remove(&key);
         self.input.retain(|event| event.id() != id);
         #[cfg(all(windows, feature = "windows"))]
         self.win32_input.retain(|event| event.id() != id);
@@ -180,6 +209,30 @@ impl ControlEvents {
             {
                 self.input.push_back(ControlInput::Click(id));
             }
+        }
+    }
+
+    pub(crate) fn pointer(
+        &mut self,
+        key: usize,
+        position: irui_core::core::Point,
+        pressed: bool,
+        down: bool,
+    ) {
+        let Some(&id) = self.canvases.get(&key) else {
+            return;
+        };
+        if !position.x.is_finite() || !position.y.is_finite() {
+            return;
+        }
+        if !pressed && down && self.input.back().is_some_and(|input| matches!(input, ControlInput::Pointer { id: target, pressed: false, down: true, .. } if *target == id)) { self.input.pop_back(); }
+        if self.input.len() < MAX_PENDING {
+            self.input.push_back(ControlInput::Pointer {
+                id,
+                position,
+                pressed,
+                down,
+            });
         }
     }
 
@@ -491,6 +544,27 @@ pub mod gtk_host;
 pub mod uikit_host;
 #[cfg(all(feature = "windows", target_os = "windows"))]
 pub mod windows_host;
+
+#[cfg(any(
+    all(feature = "appkit", target_os = "macos"),
+    all(feature = "gtk", target_os = "linux"),
+    all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
+))]
+fn custom_png(image: &irui_core::render::ImageData) -> Result<Vec<u8>, HostError> {
+    let mut bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut bytes, image.width(), image.height());
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|error| HostError::Runtime(error.to_string()))?;
+        writer
+            .write_image_data(image.rgba())
+            .map_err(|error| HostError::Runtime(error.to_string()))?;
+    }
+    Ok(bytes)
+}
 
 #[cfg(test)]
 mod tests {

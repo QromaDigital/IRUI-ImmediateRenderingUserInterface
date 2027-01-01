@@ -207,12 +207,15 @@ fn win32_trackbar_arrows_advance_one_numeric_step() {
             ui.drag_value(value, *min, *max, *step, "", Style::default());
         }
     }
-    for (start, min, max, step, position, next) in [
-        (8.0, 0.0, 64.0, 1.0, 8, 9.0),
-        (1.0, 0.0, 70.0, 1.0, 1, 2.0),
-        (50.49, 0.0, 100.0, 0.99, 51, 51.48),
-        (99.99, 0.0, 100.0, 0.99, 101, 100.0),
-        (-0.731, -0.93, -0.73, 0.001, 199, -0.73),
+    for (start, min, max, step, position, next, delta) in [
+        (8.0, 0.0, 64.0, 1.0, 8, 9.0, 1),
+        (1.0, 0.0, 70.0, 1.0, 1, 2.0, 1),
+        (50.49, 0.0, 100.0, 0.99, 51, 51.48, 1),
+        (99.99, 0.0, 100.0, 0.99, 101, 100.0, 1),
+        (-0.731, -0.93, -0.73, 0.001, 199, -0.73, 1),
+        (-13.61, -13.71, -13.61, 0.01, 10, -13.62, -1),
+        (1e15, 1e15, 1e15 + 10.0, 0.01, 0, 1e15 + 0.125, 1),
+        (1e15 + 10.0, 1e15, 1e15 + 10.0, 0.01, 80, 1e15 + 9.875, -1),
     ] {
         let mut app =
             Win32App::<Stepped>::new((start, min, max, step), "Stepped", Size::new(240.0, 100.0))
@@ -235,15 +238,20 @@ fn win32_trackbar_arrows_advance_one_numeric_step() {
         // SAFETY: the app owns the live trackbar throughout the test.
         let thumb = || unsafe { SendMessageW(slider, 0x0400, None, None).0 };
         assert_eq!(thumb(), position);
-        send_key(usize::from(VK_RIGHT.0));
+        let (first, back) = if delta > 0 {
+            (VK_RIGHT, VK_LEFT)
+        } else {
+            (VK_LEFT, VK_RIGHT)
+        };
+        send_key(usize::from(first.0));
         assert!(app.pump(false));
         assert!(
             (app.app.model.0 - next).abs() < 1e-12,
             "{:?}",
             app.app.model
         );
-        assert_eq!(thumb(), position + 1);
-        send_key(usize::from(VK_LEFT.0));
+        assert_eq!(thumb(), position + delta);
+        send_key(usize::from(back.0));
         assert!(app.pump(false));
         assert!(
             (app.app.model.0 - start).abs() < 1e-12,

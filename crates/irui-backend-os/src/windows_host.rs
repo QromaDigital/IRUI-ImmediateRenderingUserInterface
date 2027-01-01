@@ -115,10 +115,21 @@ impl TrackbarScale {
             return Self::default();
         }
         let width = range.max - range.min;
-        let steps = if width.is_finite() {
-            width / step
+        let count = |increment: f64| {
+            if width.is_finite() {
+                width / increment
+            } else {
+                (range.max * 0.5 - range.min * 0.5) / (increment * 0.5)
+            }
+        };
+        let magnitude = range.min.abs().max(range.max.abs());
+        let spacing = magnitude - magnitude.next_down();
+        // If the grid is finer than the spacing between representable
+        // values, spread fewer positions evenly across both endpoints.
+        let steps = if step < spacing {
+            count(spacing).floor().max(1.0)
         } else {
-            (range.max * 0.5 - range.min * 0.5) / (step * 0.5)
+            count(step)
         };
         let steps = if width == 0.0 {
             0.0
@@ -129,7 +140,10 @@ impl TrackbarScale {
         // Cancel rounding noise from the bounds, step, and division before
         // ceil adds an extra position. Also collapse an endpoint that the
         // whole step already reaches at this magnitude.
-        let tolerance = 4.0 * f64::EPSILON * steps;
+        let bounds_error = (4.0 * f64::EPSILON * magnitude) / step;
+        // Measure rounding in step units, but never absorb a meaningful
+        // fraction of a step even when the bounds are far from zero.
+        let tolerance = (4.0 * f64::EPSILON * steps).max(bounds_error).min(1e-5);
         let steps = if whole_steps > 0.0
             && (steps - whole_steps <= tolerance
                 || step.mul_add(whole_steps, range.min) >= range.max)
@@ -160,7 +174,8 @@ impl TrackbarScale {
         if self.steps == 0.0 {
             return 0.0;
         }
-        // i / steps is (min + i * step - min) / width without overflow.
+        // On the declared grid, i / steps is (min + i * step - min) / width.
+        // On a coarser grid, it is the fraction of the span between endpoints.
         (position.max(0) as f64 / self.steps).min(1.0)
     }
 }

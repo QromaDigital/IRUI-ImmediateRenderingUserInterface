@@ -44,10 +44,10 @@ Overview of IRUI's native control projection hosts:
   widget. Native pumps preserve held pointer state across background frames.
   Limits are 64 canvases, 1024 pixels per side and 262144 pixels total; excess
   produces a host error. These images add CPU/raster work and do not make normal
-  native-control styling pixel-exact. Custom graphics do not synthesize an OS
-  control's accessibility implementation; retain the widget's companion keyboard
-  controls and use the regular AccessKit-enabled GPU/CPU runner when custom
-  semantic actions are required. Paint-flash/inspector overlays still belong
+  native-control styling pixel-exact. Win32 numeric canvases such as the
+  knob expose their name, range, and value through UI Automation, and
+  take focus, arrow keys, Home, and End. Other custom graphics use their
+  companion controls for platform keyboard and accessibility actions. Paint-flash/inspector overlays still belong
   to the regular window runner.
 - **Custom graphics validation:** the Win32 regression reads a real canvas DC at
   the window's actual DPI and drives native mouse messages into a knob model.

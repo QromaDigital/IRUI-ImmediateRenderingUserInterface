@@ -15,7 +15,7 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-
 
 [features]
 # Win32 native host (windows-rs). Only builds on Windows targets.
-windows = ["dep:windows", "dep:irui-frontends"]
+windows = ["dep:windows", "dep:irui-frontends", "irui-frontends/accesskit", "dep:accesskit", "dep:accesskit_windows", "dep:windows-accesskit"]
 # Start the irui-frontends automation endpoint (IRUI_AUTOMATION=1) in the
 # Win32 loop, so `irui mcp --attach` can drive native-control apps.
 automation = ["irui-frontends?/automation"]
@@ -56,6 +56,10 @@ objc2-ui-kit = { version = "0.3", optional = true }
 objc2-foundation = { version = "0.3", optional = true }
 
 [target.'cfg(windows)'.dependencies]
+accesskit = { version = "0.25", optional = true }
+accesskit_windows = { version = "0.35", optional = true }
+# Matches the HWND types in the Windows AccessKit adapter.
+windows-accesskit = { package = "windows", version = "0.62", optional = true, features = ["Win32_Foundation"] }
 windows = { version = "0.101", optional = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -64,3 +68,6 @@ windows = { version = "0.101", optional = true, features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows = { version = "0.101", features = ["Win32_System_Com", "Win32_UI_Accessibility"] }

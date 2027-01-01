@@ -126,9 +126,14 @@ impl TrackbarScale {
             steps.clamp(f64::MIN_POSITIVE, f64::from(i32::MAX))
         };
         let whole_steps = steps.floor();
-        // Division can round just above an integer even when that grid
-        // point already reaches the upper bound.
-        let steps = if whole_steps > 0.0 && step.mul_add(whole_steps, range.min) >= range.max {
+        // Cancel rounding noise from the bounds, step, and division before
+        // ceil adds an extra position. Also collapse an endpoint that the
+        // whole step already reaches at this magnitude.
+        let tolerance = 4.0 * f64::EPSILON * steps;
+        let steps = if whole_steps > 0.0
+            && (steps - whole_steps <= tolerance
+                || step.mul_add(whole_steps, range.min) >= range.max)
+        {
             whole_steps
         } else {
             steps

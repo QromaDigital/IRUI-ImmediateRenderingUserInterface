@@ -198,23 +198,24 @@ fn win32_trackbar_can_reach_fine_steps_in_a_wide_range() {
 fn win32_trackbar_arrows_advance_one_numeric_step() {
     struct Stepped;
     impl Program for Stepped {
-        type Model = (f64, f64, f64);
+        type Model = (f64, f64, f64, f64);
         type Msg = ();
         fn update(_: &mut Self::Model, _: ()) -> Task<()> {
             Task::none()
         }
-        fn view((value, max, step): &mut Self::Model, ui: &mut Ui<'_, ()>) {
-            ui.drag_value(value, 0.0, *max, *step, "", Style::default());
+        fn view((value, min, max, step): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.drag_value(value, *min, *max, *step, "", Style::default());
         }
     }
-    for (start, max, step, position, next) in [
-        (8.0, 64.0, 1.0, 8, 9.0),
-        (1.0, 70.0, 1.0, 1, 2.0),
-        (50.49, 100.0, 0.99, 51, 51.48),
-        (99.99, 100.0, 0.99, 101, 100.0),
+    for (start, min, max, step, position, next) in [
+        (8.0, 0.0, 64.0, 1.0, 8, 9.0),
+        (1.0, 0.0, 70.0, 1.0, 1, 2.0),
+        (50.49, 0.0, 100.0, 0.99, 51, 51.48),
+        (99.99, 0.0, 100.0, 0.99, 101, 100.0),
+        (-0.731, -0.93, -0.73, 0.001, 199, -0.73),
     ] {
         let mut app =
-            Win32App::<Stepped>::new((start, max, step), "Stepped", Size::new(240.0, 100.0))
+            Win32App::<Stepped>::new((start, min, max, step), "Stepped", Size::new(240.0, 100.0))
                 .unwrap();
         let id = app
             .app

@@ -727,7 +727,84 @@ mod apple_common {
     use objc2_foundation::{NSNotification, NSObjectProtocol};
     #[cfg(not(target_os = "macos"))]
     use objc2_ui_kit::{UISlider, UITextField};
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct CanvasRange {
+        pub value: f64,
+        pub minimum: f64,
+        pub maximum: f64,
+        step: f64,
+        pub enabled: bool,
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct CanvasState {
+        pub sink: Retained<EventSink>,
+        pub range: Cell<Option<CanvasRange>>,
+    }
+
+    impl CanvasState {
+        pub fn new(sink: &Retained<EventSink>) -> Self {
+            Self {
+                sink: sink.clone(),
+                range: Cell::new(None),
+            }
+        }
+
+        pub fn sync(&self, key: usize, node: &irui_core::tree::AccessNode) -> Option<CanvasRange> {
+            use irui_core::tree::AccessRole;
+            let range = node
+                .value
+                .zip(node.value_range)
+                .filter(|(value, (lo, hi, step))| {
+                    node.role == AccessRole::Slider
+                        && value.is_finite()
+                        && lo.is_finite()
+                        && hi.is_finite()
+                        && step.is_finite()
+                        && *lo <= *hi
+                })
+                .map(|(value, (minimum, maximum, step))| CanvasRange {
+                    value,
+                    minimum,
+                    maximum,
+                    step,
+                    enabled: !node.disabled,
+                });
+            self.range.set(range);
+            let mut events = self.sink.ivars().borrow_mut();
+            if range.is_some_and(|range| range.enabled) {
+                events.sliders.insert(key, node.id);
+            } else {
+                events.sliders.remove(&key);
+            }
+            range
+        }
+
+        pub fn set_value(&self, key: usize, value: f64) -> bool {
+            let Some(mut range) = self.range.get().filter(|range| range.enabled) else {
+                return false;
+            };
+            let span = range.maximum - range.minimum;
+            if !value.is_finite() || !span.is_finite() || span <= 0.0 {
+                return false;
+            }
+            range.value = value.clamp(range.minimum, range.maximum);
+            self.range.set(Some(range));
+            self.sink
+                .ivars()
+                .borrow_mut()
+                .slider_moved(key, (range.value - range.minimum) / span);
+            true
+        }
+
+        pub fn adjust(&self, key: usize, up: bool) -> bool {
+            self.range.get().is_some_and(|range| {
+                self.set_value(key, range.value + if up { range.step } else { -range.step })
+            })
+        }
+    }
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements; EventSink has no Drop.

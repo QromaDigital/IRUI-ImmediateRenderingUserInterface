@@ -53,6 +53,31 @@ mod tests {
             .downcast::<objc2_app_kit::NSImageView>()
             .unwrap();
         assert!(canvas.image().is_some());
+        h.set_control_state(&irui_core::tree::AccessNode {
+            id: 99,
+            parent: Some(1),
+            role: irui_core::tree::AccessRole::Slider,
+            label: "Canvas gain".into(),
+            rect: Rect::new(180.0, 8.0, 32.0, 32.0),
+            focused: false,
+            disabled: false,
+            focusable: true,
+            checked: None,
+            checked_mixed: false,
+            value: Some(50.0),
+            value_range: Some((0.0, 100.0, 25.0)),
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: irui_core::tree::AccessLive::Off,
+        });
+        // SAFETY: the canvas is a live main-thread native view with the projected slider selector.
+        unsafe {
+            let accepted: bool = objc2::msg_send![&*canvas, accessibilityPerformIncrement];
+            assert!(accepted);
+        }
+        assert_eq!(h.next_slider_value(), Some((99, 0.75)));
         let mut lbl = snap(
             2,
             Some(1),

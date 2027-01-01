@@ -72,6 +72,18 @@ font. `Win32App` handles those calls automatically.
   never installed as the editable value. Native focus changes run a frame and
   synchronize App/accessibility focus. Signal callbacks unregister on app drop.
 
+### Apple numeric canvases
+
+AppKit exposes each numeric canvas as a slider with its label, current
+value, minimum, and maximum. Accessibility increment, decrement, and
+set-value actions use the same model as drag input. Focused canvases
+also accept arrow keys, Home, and End. UIKit exposes numeric canvases
+as adjustable VoiceOver elements with increment and decrement actions.
+
+The AppKit and UIKit runtime test binaries exercise an accessibility
+increment through each native view. Run those binaries on the relevant
+Apple platform to verify native behavior.
+
 ## Semantic control projection
 
 Native application runners project the accessibility role alongside arena geometry.

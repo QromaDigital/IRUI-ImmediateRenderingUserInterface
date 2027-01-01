@@ -244,3 +244,28 @@ test("registered image pixels render without enabling custom pointer input", () 
   assert.match(html, /data-irui-image-id=/);
   assert.doesNotMatch(html, /data-irui-canvas-id=/);
 });
+
+test("retained graphics own their pixels and reuse unchanged images", () => {
+  const patch = decodePatch(fixture());
+  const node = { ...patch.upserts[0], kind: 7 };
+  const frame = (red) => {
+    // A decoded raster is a view into a larger packet.
+    const packet = new Uint8Array(1024);
+    packet.set([red, 180, 40, 255], 16);
+    return { id: node.id, width: 1, height: 1, rgba: packet.subarray(16, 20) };
+  };
+  const first = frame(20);
+  const initial = applyPatch(new Map(), { ...patch, upserts: [node], images: [first] });
+  const image = initial.get(node.id).image;
+  assert.equal(image.rgba.buffer.byteLength, 4);
+  first.rgba[0] = 99;
+  assert.deepEqual(Array.from(image.rgba), [20, 180, 40, 255]);
+
+  const update = (nodes, image) => applyPatch(nodes, { ...patch, upserts: [], images: [image] });
+  const unchanged = update(initial, frame(20));
+  assert.equal(unchanged.get(node.id).image, image);
+  const changed = update(unchanged, frame(21)).get(node.id).image;
+  assert.notEqual(changed, image);
+  assert.equal(changed.rgba.buffer.byteLength, 4);
+  assert.deepEqual(Array.from(changed.rgba), [21, 180, 40, 255]);
+});

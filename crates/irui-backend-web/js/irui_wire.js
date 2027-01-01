@@ -152,7 +152,12 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
       // Graphics frames carry the full image list, even when only text changed.
       if (previous && previous.width === image.width && previous.height === image.height &&
           previous.rgba.length === image.rgba.length &&
-          image.rgba.every((byte, index) => byte === previous.rgba[index])) images.set(id, previous);
+          image.rgba.every((byte, index) => byte === previous.rgba[index])) {
+        images.set(id, previous);
+      } else {
+        // Keep just the pixels; the decoded view shares the whole packet buffer.
+        images.set(id, { ...image, rgba: new Uint8Array(image.rgba) });
+      }
     }
     for (const node of next.values()) next.set(node.id, { ...node, image: images.get(node.id) ?? null });
   }

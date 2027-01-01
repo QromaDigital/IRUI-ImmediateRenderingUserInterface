@@ -1,5 +1,6 @@
-//! **Experimental** `vello_cpu` software backend prototype (feature `vello-cpu`).
-//! Prefer [`irui_core::render::CpuRenderer`] + `softbuffer` for production CPU rendering.
+//! vello_cpu software device with complete reference fallback for complex scenes.
+//! Native simple shapes remain in vello; clipping, images, lines, rounded shapes,
+//! shadows and text use the reference rasterizer, with optional shaping.
 
 use irui_core::core::*;
 use irui_core::render::*;
@@ -7,6 +8,7 @@ use vello_cpu::{Pixmap, RenderContext, Resources};
 
 /// CPU device that renders the scene with vello_cpu.
 pub struct VelloCpuDevice {
+    fallback: crate::scene_fallback::SceneFallback,
     /// Width in pixels.
     pub width: u16,
     /// Height in pixels.
@@ -22,6 +24,7 @@ impl VelloCpuDevice {
     /// A device with a `width` × `height` pixmap.
     pub fn new(width: u16, height: u16) -> Self {
         Self {
+            fallback: Default::default(),
             pixmap: Pixmap::new(width, height),
             width,
             height,
@@ -35,8 +38,21 @@ impl VelloCpuDevice {
         self.pixmap
             .data()
             .iter()
-            .map(|p| Color::rgba(p.r, p.g, p.b, p.a).to_argb())
+            .map(|p| {
+                Color::rgba(
+                    crate::scene_fallback::straight(p.r, p.a),
+                    crate::scene_fallback::straight(p.g, p.a),
+                    crate::scene_fallback::straight(p.b, p.a),
+                    p.a,
+                )
+                .to_argb()
+            })
             .collect()
+    }
+
+    /// Install a shaping/rasterization text system; None retains bitmap text.
+    pub fn set_text_system(&mut self, system: Option<std::rc::Rc<dyn TextSystem>>) {
+        self.fallback.text_system = system;
     }
 
     fn fill(ctx: &mut RenderContext, c: Color, r: Rect) {
@@ -52,6 +68,20 @@ impl VelloCpuDevice {
 
 impl GpuDevice for VelloCpuDevice {
     fn draw(&mut self, _: &[Batch], items: &[DisplayItem], inr: &Interner) {
+        if self.fallback.needed(items) {
+            let pixels =
+                self.fallback
+                    .rasterize(u32::from(self.width), u32::from(self.height), items, inr);
+            for (target, &pixel) in self.pixmap.data_mut().iter_mut().zip(pixels) {
+                let color = Color::from_argb(pixel);
+                target.r = crate::scene_fallback::premultiply(color.r, color.a);
+                target.g = crate::scene_fallback::premultiply(color.g, color.a);
+                target.b = crate::scene_fallback::premultiply(color.b, color.a);
+                target.a = color.a;
+            }
+            self.frames += 1;
+            return;
+        }
         let mut ctx = RenderContext::new(self.width, self.height);
         Self::fill(
             &mut ctx,
@@ -104,6 +134,12 @@ impl GpuDevice for VelloCpuDevice {
         }
         self.pixmap = target;
         self.frames += 1;
+    }
+    fn set_clear(&mut self, color: Color) {
+        self.fallback.clear = color;
+    }
+    fn sync_images(&mut self, images: &ImageStore) {
+        self.fallback.images.clone_from(images);
     }
 }
 

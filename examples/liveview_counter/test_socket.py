@@ -37,12 +37,13 @@ class SocketBrowserTest(unittest.TestCase):
                 const root = document.querySelector("#app");
                 const client = new IruiLiveViewClient(root, "");
                 const scene = (status, label, editorValue) => `
-                    <div data-irui-id="1" aria-live="polite" aria-label="Status">
+                    <div data-irui-id="1" aria-live="assertive" aria-label="Status">
+                        <div><span>Re</span><span>ady</span></div><div>Now</div>
                         <canvas aria-label="${status}"></canvas>
+                        <img data-irui-id="2" aria-live="polite" aria-label="${label}">
                         <input type="password" value="${editorValue}">
                         <textarea>${editorValue}</textarea>
                     </div>
-                    <img data-irui-id="2" aria-live="assertive" aria-label="${label}">
                 `;
                 const asserts = [];
                 client.applyHtml(scene("Starting", "Waiting", "first draft"));
@@ -51,21 +52,21 @@ class SocketBrowserTest(unittest.TestCase):
                 asserts.push(polite.textContent === "" && assertive.textContent === "");
                 await new Promise(resolve => requestAnimationFrame(
                     () => requestAnimationFrame(resolve)));
-                asserts.push(polite.textContent === "Starting" && assertive.textContent === "Waiting");
-                const text = polite.firstChild;
+                asserts.push(assertive.textContent === "Ready Now Starting" && polite.textContent === "Waiting");
+                const text = assertive.firstChild;
                 client.applyHtml(scene("Starting", "Ready", "second draft"));
-                asserts.push(polite.firstChild === text && assertive.textContent === "Ready");
+                asserts.push(assertive.firstChild === text && polite.textContent === "Ready");
                 client.applyHtml(scene("Finished", "Ready", "second draft"));
                 asserts.push(root.querySelector('[aria-live="polite"]') === polite &&
                     root.querySelector('[aria-live="assertive"]') === assertive &&
-                    polite.textContent === "Finished");
+                    assertive.textContent === "Ready Now Finished" && polite.textContent === "Ready");
                 client.applyHtml('<span data-irui-id="1">Static</span>');
                 asserts.push(!polite.isConnected && !assertive.isConnected);
                 return asserts;
             }"""), [True] * 5)
             browser.close()
 
-    def test_keyboard_activation_for_raster_and_native_buttons(self):
+    def test_activation_and_focus_for_raster_and_native_buttons(self):
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             page = self.client_page(browser)
@@ -73,27 +74,54 @@ class SocketBrowserTest(unittest.TestCase):
                 const { IruiLiveViewClient } = await import("/irui_liveview.js");
                 const client = new IruiLiveViewClient(document.querySelector("#app"), "");
                 window.sent = [];
+                window.pointerFlags = [];
+                client.ws = { readyState: WebSocket.OPEN, send: frame => window.pointerFlags.push(frame.at(-1)) };
+                client.awaitingSnapshot = false;
+                client.nodes.set("1", {rect: [0, 0, 32, 32]});
                 client.send = event => { window.sent.push(event); return true; };
                 client.applyHtml(`
-                    <canvas role="button" aria-label="Canvas button" data-irui-id="1" tabindex="0"></canvas>
-                    <div role="button" aria-label="Image button" data-irui-id="2" tabindex="0"><img alt=""></div>
+                    <canvas role="button" aria-label="Canvas button" data-irui-id="1" data-irui-canvas-id="1" width="32" height="32" tabindex="0"></canvas>
+                    <div role="button" aria-label="Image button" data-irui-id="2" tabindex="0"><img alt="" data-irui-canvas-id="2"></div>
                     <button type="button" data-irui-id="3">Native button</button>
                     <canvas role="button" aria-label="Disabled button" aria-disabled="true"
                         data-irui-id="4" tabindex="-1"></canvas>
+                    <div><input type="range" data-irui-id="5" aria-label="Raster slider">
+                        <canvas data-irui-canvas-id="5"></canvas></div>
                 `);
             }""")
-            for name in ("Canvas button", "Image button", "Native button"):
+            def outlined_ids():
+                return page.locator("[data-irui-canvas-id]").evaluate_all(
+                    "nodes => nodes.filter(node => node.style.outlineStyle === 'solid').map(node => node.dataset.iruiCanvasId)")
+
+            for name, outline in (("Canvas button", ["1"]), ("Image button", ["2"]), ("Native button", [])):
                 page.keyboard.press("Tab")
                 expect(page.get_by_role("button", name=name, exact=True)).to_be_focused()
+                self.assertEqual(outlined_ids(), outline)
                 page.keyboard.press("Enter")
                 page.keyboard.press("Space")
+            page.keyboard.press("Tab")
+            expect(page.get_by_role("slider", name="Raster slider")).to_be_focused()
+            self.assertEqual(outlined_ids(), ["5"])
             page.get_by_role("button", name="Disabled button").focus()
+            self.assertEqual(outlined_ids(), [])
             page.keyboard.press("Enter")
             page.keyboard.press("Space")
             self.assertEqual(page.evaluate("window.sent"), [
                 {"tag": 0, "id": str(id_)}
                 for id_ in (1, 2, 3) for _ in range(2)
             ])
+            for name in ("Canvas button", "Image button", "Disabled button"):
+                page.get_by_role("button", name=name, exact=True).evaluate("el => el.click()")
+            self.assertEqual(page.evaluate("window.sent.splice(-2)"), [
+                {"tag": 0, "id": "1"}, {"tag": 0, "id": "2"},
+            ])
+            self.assertEqual(page.evaluate("window.sent.length"), 6)
+            self.assertEqual(page.evaluate("window.pointerFlags"), [])
+
+            page.get_by_role("button", name="Canvas button", exact=True).click()
+            self.assertEqual(page.evaluate("window.sent.length"), 6)
+            # One pointer press edge, followed by release. No extra Click event.
+            self.assertEqual(page.evaluate("window.pointerFlags.slice(-2)"), [3, 0])
             browser.close()
 
     def test_shared_input_ime_reconnect_and_styles(self):

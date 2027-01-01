@@ -47,6 +47,9 @@ mod ffi {
         pub fn gtk_window_close(w: Widget);
         pub fn gtk_overlay_new() -> Widget;
         pub fn gtk_overlay_add_overlay(o: Widget, child: Widget);
+        pub fn gtk_overlay_set_child(o: Widget, child: Widget);
+        pub fn gtk_overlay_get_child(o: Widget) -> Widget;
+        pub fn gtk_overlay_remove_overlay(o: Widget, child: Widget);
         pub fn gtk_overlay_set_measure_overlay(o: Widget, child: Widget, measure: c_int);
         pub fn gtk_overlay_set_clip_overlay(o: Widget, child: Widget, clip: c_int);
         pub fn gtk_fixed_new() -> Widget;
@@ -84,6 +87,7 @@ mod ffi {
         pub fn gtk_editable_get_text(e: Widget) -> *const c_char;
         pub fn gtk_scale_new(o: c_int, adj: *mut c_void) -> Widget;
         pub fn gtk_scale_set_draw_value(s: Widget, d: c_int);
+        pub fn gtk_scale_set_digits(s: Widget, digits: c_int);
         pub fn gtk_adjustment_new(
             v: c_double,
             lo: c_double,
@@ -94,6 +98,21 @@ mod ffi {
         ) -> *mut c_void;
         pub fn gtk_range_set_value(r: Widget, v: c_double);
         pub fn gtk_range_get_value(r: Widget) -> c_double;
+        pub fn gtk_range_get_adjustment(r: Widget) -> *mut c_void;
+        pub fn gtk_adjustment_get_lower(adj: *mut c_void) -> c_double;
+        pub fn gtk_adjustment_get_upper(adj: *mut c_void) -> c_double;
+        pub fn gtk_adjustment_configure(
+            adj: *mut c_void,
+            value: c_double,
+            lower: c_double,
+            upper: c_double,
+            step: c_double,
+            page: c_double,
+            page_size: c_double,
+        );
+        pub fn gtk_widget_set_can_target(w: Widget, can_target: c_int);
+        pub fn gtk_widget_set_opacity(w: Widget, opacity: c_double);
+        pub fn gtk_accessible_update_property(w: Widget, first: c_int, ...);
         pub fn gtk_progress_bar_new() -> Widget;
         pub fn gtk_progress_bar_set_fraction(b: Widget, f: c_double);
         pub fn gtk_progress_bar_set_show_text(b: Widget, s: c_int);
@@ -219,7 +238,15 @@ unsafe extern "C" fn on_entry_changed(w: Widget, _: *mut c_void) {
 unsafe extern "C" fn on_value_changed(w: Widget, _: *mut c_void) {
     if SUPPRESS.with(|s| s.get() == 0) {
         // SAFETY: this callback is connected to the value-changed signal on a GtkScale.
-        let value = unsafe { ffi::gtk_range_get_value(w) }.clamp(0.0, 100.0) / 100.0;
+        let value = unsafe {
+            let adjustment = ffi::gtk_range_get_adjustment(w);
+            let minimum = ffi::gtk_adjustment_get_lower(adjustment);
+            let span = ffi::gtk_adjustment_get_upper(adjustment) - minimum;
+            if !span.is_finite() || span <= 0.0 {
+                return;
+            }
+            ((ffi::gtk_range_get_value(w) - minimum) / span).clamp(0.0, 1.0)
+        };
         with_input(w, |i| {
             i.slider_moved(w as usize, value);
             Some(())
@@ -326,6 +353,7 @@ pub struct GtkHost {
     menu_box: Widget,
     map: FastMap<NodeId, Widget>,
     origins: FastMap<NodeId, (f32, f32)>,
+    canvas_ranges: FastMap<NodeId, Option<Widget>>,
 }
 
 impl GtkHost {
@@ -371,12 +399,19 @@ impl GtkHost {
             menu_box,
             map: FastMap::default(),
             origins: FastMap::default(),
+            canvas_ranges: FastMap::default(),
         }
     }
 
-    /// The native widget projected for `id`, if any.
+    /// The native widget projected for `id`, if any. Canvases expose their GtkPicture.
     pub fn widget_of(&self, id: NodeId) -> Option<Widget> {
-        self.map.get(&id).copied()
+        let widget = *self.map.get(&id)?;
+        if self.canvas_ranges.contains_key(&id) {
+            // SAFETY: the overlay owns the picture for the lifetime of this canvas.
+            Some(unsafe { ffi::gtk_overlay_get_child(widget) })
+        } else {
+            Some(widget)
+        }
     }
     /// Take the oldest menu command after a main-loop turn. Only this
     /// host's registered menu item IDs are returned.
@@ -529,6 +564,84 @@ impl GtkHost {
         }
     }
 
+    fn sync_canvas_range(&mut self, overlay: Widget, node: &irui_core::tree::AccessNode) -> bool {
+        use irui_core::tree::AccessRole;
+        let Some(existing) = self.canvas_ranges.get(&node.id).copied() else {
+            return false;
+        };
+        let range = node
+            .value
+            .zip(node.value_range)
+            .filter(|(value, (minimum, maximum, step))| {
+                node.role == AccessRole::Slider
+                    && value.is_finite()
+                    && minimum.is_finite()
+                    && (maximum - minimum).is_finite()
+                    && minimum <= maximum
+                    && step.is_finite()
+            });
+        let Some((value, (minimum, maximum, step))) = range else {
+            if let Some(scale) = existing {
+                self.with_root_mut(|input| {
+                    input.sliders.remove(&(scale as usize));
+                });
+                // SAFETY: scale is the live child of this overlay, which owns it.
+                unsafe { ffi::gtk_overlay_remove_overlay(overlay, scale) };
+                self.canvas_ranges.insert(node.id, None);
+            }
+            return false;
+        };
+        let scale = existing.unwrap_or_else(|| {
+            // SAFETY: this is the GTK owner thread; the overlay owns the new scale.
+            let scale = unsafe {
+                let scale = ffi::gtk_scale_new(0, std::ptr::null_mut());
+                // The picture continues to own the appearance and pointer surface.
+                // GTK's real range supplies the keyboard and assistive actions.
+                ffi::gtk_scale_set_draw_value(scale, 0);
+                ffi::gtk_scale_set_digits(scale, -1);
+                ffi::gtk_widget_set_opacity(scale, 0.0);
+                ffi::gtk_widget_set_can_target(scale, 0);
+                ffi::gtk_overlay_add_overlay(overlay, scale);
+                ffi::gtk_overlay_set_measure_overlay(overlay, scale, 0);
+                ffi::gtk_overlay_set_clip_overlay(overlay, scale, 1);
+                scale
+            };
+            connect(scale, "value-changed", on_value_changed as *mut c_void);
+            self.with_root_mut(|input| input.register(scale as usize, Kind::Slider, node.id));
+            self.canvas_ranges.insert(node.id, Some(scale));
+            scale
+        });
+        let label = cstr(&node.label);
+        let _guard = SuppressGuard::new();
+        // SAFETY: the arguments follow GTK's label-property and GtkAdjustment ABIs.
+        // The varargs are a string pointer followed by the -1 sentinel.
+        unsafe {
+            const GTK_ACCESSIBLE_PROPERTY_LABEL: c_int = 4;
+            ffi::gtk_accessible_update_property(
+                scale,
+                GTK_ACCESSIBLE_PROPERTY_LABEL,
+                label.as_ptr(),
+                -1i32,
+            );
+            ffi::gtk_widget_set_sensitive(scale, (!node.disabled && minimum < maximum) as c_int);
+            ffi::gtk_widget_set_focusable(
+                scale,
+                (node.focusable && !node.disabled && minimum < maximum) as c_int,
+            );
+            let step = step.max(0.0);
+            ffi::gtk_adjustment_configure(
+                ffi::gtk_range_get_adjustment(scale),
+                value.clamp(minimum, maximum),
+                minimum,
+                maximum,
+                step,
+                (step * 10.0).min(maximum - minimum),
+                0.0,
+            );
+        }
+        true
+    }
+
     fn create_widget(&self, node: &NodeSnapshot) -> Widget {
         let t = cstr(&node.text);
         // SAFETY: called on GTK owning thread; `t` is NUL-terminated and outlives calls.
@@ -546,8 +659,10 @@ impl GtkHost {
                         on_canvas_update as *mut c_void,
                     );
                     connect(gesture.cast(), "drag-end", on_canvas_end as *mut c_void);
-                    ffi::gtk_widget_add_controller(picture, gesture);
-                    picture
+                    let overlay = ffi::gtk_overlay_new();
+                    ffi::gtk_overlay_set_child(overlay, picture);
+                    ffi::gtk_widget_add_controller(overlay, gesture);
+                    overlay
                 }
                 Kind::Label | Kind::Image => ffi::gtk_label_new(t.as_ptr()),
                 Kind::Button => {
@@ -613,13 +728,17 @@ impl NativeHost for GtkHost {
     }
 
     fn set_control_state(&mut self, node: &irui_core::tree::AccessNode) {
-        let Some(widget) = self.widget_of(node.id) else {
+        let Some(&widget) = self.map.get(&node.id) else {
             return;
         };
+        let has_range = self.sync_canvas_range(widget, node);
         // SAFETY: the projector has installed this live widget with the matching semantic kind.
         unsafe {
             ffi::gtk_widget_set_sensitive(widget, (!node.disabled) as c_int);
-            ffi::gtk_widget_set_focusable(widget, (node.focusable && !node.disabled) as c_int);
+            ffi::gtk_widget_set_focusable(
+                widget,
+                (node.focusable && !node.disabled && !has_range) as c_int,
+            );
             if ffi::g_type_check_instance_is_a(widget.cast(), ffi::gtk_check_button_get_type()) != 0
             {
                 ffi::gtk_check_button_set_inconsistent(widget, node.checked_mixed as c_int);
@@ -632,6 +751,9 @@ impl NativeHost for GtkHost {
         id: NodeId,
         image: &irui_core::render::ImageData,
     ) -> Result<(), HostError> {
+        if !self.canvas_ranges.contains_key(&id) {
+            return Err(HostError::Runtime("custom view is absent".into()));
+        }
         let widget = *self
             .map
             .get(&id)
@@ -651,7 +773,7 @@ impl NativeHost for GtkHost {
                     "GTK could not decode custom graphic".into(),
                 ));
             }
-            ffi::gtk_picture_set_paintable(widget, texture);
+            ffi::gtk_picture_set_paintable(ffi::gtk_overlay_get_child(widget), texture);
             ffi::g_object_unref(texture);
         }
         Ok(())
@@ -671,11 +793,17 @@ impl NativeHost for GtkHost {
         }
         self.with_root_mut(|i| i.register(w as usize, node.kind, node.id));
         self.map.insert(node.id, w);
+        if node.kind == Kind::Custom {
+            self.canvas_ranges.insert(node.id, None);
+        }
         self.apply_state(w, node, true);
     }
 
     fn remove(&mut self, id: NodeId) {
         self.origins.remove(&id);
+        if let Some(Some(scale)) = self.canvas_ranges.remove(&id) {
+            self.with_root_mut(|input| input.remove(scale as usize, id));
+        }
         if let Some(w) = self.map.remove(&id) {
             self.with_root_mut(|i| i.remove(w as usize, id));
             // SAFETY: `w` is owned by this host; detach from live parent before unreffing once.
@@ -778,11 +906,11 @@ mod tests {
                 (1, 1)
             );
         }
-        // SAFETY: the host owns the GtkPicture and GTK takes ownership of this
+        // SAFETY: the host owns the canvas wrapper and GTK takes ownership of this
         // controller. Direct callbacks simulate cancellation without an active sequence.
         unsafe {
             let gesture = ffi::gtk_gesture_drag_new();
-            ffi::gtk_widget_add_controller(h.widget_of(99).unwrap(), gesture);
+            ffi::gtk_widget_add_controller(h.map[&99], gesture);
             on_canvas_begin(gesture, 3.0, 4.0, std::ptr::null_mut());
             on_canvas_end(gesture, 10.0, 20.0, std::ptr::null_mut());
         }
@@ -797,6 +925,34 @@ mod tests {
         assert!(
             matches!(crate::native_app::ControlHost::next_input(&mut h), Some(crate::ControlInput::Pointer { position, down: false, .. }) if position == irui_core::core::Point::new(13.0, 24.0))
         );
+        h.set_control_state(&irui_core::tree::AccessNode {
+            id: 99,
+            parent: Some(1),
+            role: irui_core::tree::AccessRole::Slider,
+            label: "Canvas gain".into(),
+            rect: irui_core::core::Rect::new(180.0, 8.0, 32.0, 32.0),
+            focused: false,
+            disabled: false,
+            focusable: true,
+            checked: None,
+            checked_mixed: false,
+            value: Some(50.0),
+            value_range: Some((0.0, 100.0, 25.0)),
+            expanded: None,
+            selected: None,
+            invalid: false,
+            required: false,
+            live: irui_core::tree::AccessLive::Off,
+        });
+        let range = h.canvas_ranges[&99].unwrap();
+        assert!(h.next_slider_value().is_none());
+        // SAFETY: the overlay holds this GtkScale, which represents the canvas's domain.
+        unsafe {
+            assert_ne!(ffi::gtk_widget_grab_focus(range), 0);
+            ffi::gtk_range_set_value(range, 75.0);
+        }
+        assert_eq!(h.focused_node(), Some(99));
+        assert_eq!(h.next_slider_value(), Some((99, 0.75)));
         h.upsert(&s(2, Some(1), Kind::TextInput, "", [8.0, 8.0, 100.0, 20.0]));
         let w = h.widget_of(2).unwrap();
         assert!(h.set_text_input_value(1, "nope").is_err());

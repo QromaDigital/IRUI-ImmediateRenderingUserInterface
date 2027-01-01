@@ -422,6 +422,9 @@ fn write_attrs(
     if text.max_lines > 1 {
         let _ = write!(s, ";display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:{};overflow:hidden", text.max_lines);
     }
+    if node.style.clip {
+        s.push_str(";overflow:clip");
+    }
     s.push('"');
     let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
     if let Some(control) = control {

@@ -1,5 +1,5 @@
 //! One app shared by bounded browser sessions. A transport feeds binary IRUE
-//! events or IRUR resync requests into `handle`, then drains `take_pending` for
+//! events, IRUW wheel input, IRUK shortcuts, or IRUR resync requests into `handle`, then drains `take_pending` for
 //! each connection. Full snapshots prefix the normal frame with `IRUS`.
 //! The frame is IRUF (semantics wrapping an IRUI patch) or IRUG (graphics
 //! wrapping IRUF). Hosts pump on wake notifications and actual
@@ -226,6 +226,9 @@ impl<P: Program> WebApp<P> {
             self.resync.insert(id.into());
             return Ok(());
         }
+        if bytes.starts_with(b"IRUW") || bytes.starts_with(b"IRUK") {
+            return self.handle_extended_input(bytes);
+        }
         if bytes.starts_with(b"IRUP") {
             if bytes.len() != 22 || bytes[4] != 1 || bytes[21] & !3 != 0 || bytes[21] == 2 {
                 return Err(WebError::Input("invalid custom pointer frame".into()));
@@ -336,6 +339,55 @@ impl<P: Program> WebApp<P> {
             // scene. Still reply so the originating editor displays that value.
             self.queue_current(id, token)?;
         }
+        Ok(())
+    }
+
+    fn handle_extended_input(&mut self, bytes: &[u8]) -> Result<(), WebError> {
+        let invalid = || WebError::Input("invalid browser wheel or shortcut frame".into());
+        let mut input = self.idle_input();
+        match bytes {
+            [b'I', b'R', b'U', b'W', 1, values @ ..] if values.len() == 16 => {
+                let read =
+                    |offset| f32::from_le_bytes(values[offset..offset + 4].try_into().unwrap());
+                let (x, y, dx, dy) = (read(0), read(4), read(8), read(12));
+                if ![x, y, dx, dy].into_iter().all(f32::is_finite)
+                    || !(0.0..=self.viewport.0).contains(&x)
+                    || !(0.0..=self.viewport.1).contains(&y)
+                    || self.pointer_owner.is_some()
+                {
+                    return Err(invalid());
+                }
+                input.mouse = Some(Point::new(x, y));
+                // Bound a single wheel step to one logical viewport.
+                input.scroll_x = dx.clamp(-self.viewport.0, self.viewport.0);
+                input.scroll_y = dy.clamp(-self.viewport.1, self.viewport.1);
+            }
+            [b'I', b'R', b'U', b'K', 1, kind, flags, a, b, c, d] if flags & !31 == 0 => {
+                let code = u32::from_le_bytes([*a, *b, *c, *d]);
+                input.shortcut_mods = KeyModifiers {
+                    ctrl: flags & 1 != 0,
+                    alt: flags & 2 != 0,
+                    shift: flags & 4 != 0,
+                    meta: flags & 8 != 0,
+                };
+                input.key_repeat = flags & 16 != 0;
+                match kind {
+                    0 if flags & 11 != 0 => {
+                        input.shortcut_key = Some(
+                            char::from_u32(code)
+                                .ok_or_else(invalid)?
+                                .to_ascii_lowercase(),
+                        );
+                    }
+                    1 if (1..=12).contains(&code) => input.function_key = Some(code as u8),
+                    _ => return Err(invalid()),
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        self.app.frame(&input);
+        self.app.frame(&self.idle_input());
+        self.publish();
         Ok(())
     }
 

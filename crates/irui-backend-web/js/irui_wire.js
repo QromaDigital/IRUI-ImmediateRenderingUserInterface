@@ -97,7 +97,7 @@ export function decodePatch(bytes) {
   }
   if (magic !== "IRUI") throw new Error("Invalid patch magic");
   const version = reader.byte();
-  if (![1, 2, 3].includes(version)) throw new Error("Unsupported patch version");
+  if (![1, 2, 3, 4].includes(version)) throw new Error("Unsupported patch version");
   const flags = reader.byte();
   if (flags & ~(version === 1 ? 1 : 3)) throw new Error("Unknown patch flags");
   const seq = flags & 2 ? reader.u64() : null;
@@ -124,8 +124,9 @@ export function decodePatch(bytes) {
     if ((textFlags & 3) === 3) throw new Error("Invalid text alignment");
     const maxLines = version >= 3 ? reader.u16() : 0;
     const lineHeight = version >= 3 ? reader.u16() : 0;
+    const clip = version >= 4 && reader.tag(1) === 1;
     return { id, parent: parentId === NONE ? null : parentId.toString(), sibling, kind, text, rect, value, checked,
-      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight } };
+      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight, clip } };
   });
   if (reader.offset !== reader.bytes.length) throw new Error("Trailing patch bytes");
   return { seq, viewport, damage, removes, upserts };
@@ -186,6 +187,7 @@ export function sceneHtml(nodes) {
     if (t & 12) css.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
     if (t & 16) css.push("text-overflow:ellipsis", "overflow:hidden");
     if (s.maxLines > 1) css.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
+    if (s.clip) css.push("overflow:clip");
     const control = node.control;
     const numeric = control?.role === "slider";
     const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
@@ -265,6 +267,25 @@ export function encodeEvent(event) {
     } else if (event.tag !== 0) throw new Error("Unknown event tag");
   }
   return writer.finish();
+}
+
+export function encodeWheel(x, y, dx, dy) {
+  const bytes = new Uint8Array(21);
+  bytes.set([73, 82, 85, 87, 1]); // IRUW v1
+  const view = new DataView(bytes.buffer);
+  [x, y, dx, dy].forEach((value, index) => view.setFloat32(5 + index * 4, value, true));
+  return bytes;
+}
+
+export function encodeShortcut(event) {
+  const functionKey = /^F([1-9]|1[0-2])$/.exec(event.key);
+  const flags = (event.ctrlKey ? 1 : 0) | (event.altKey ? 2 : 0) |
+    (event.shiftKey ? 4 : 0) | (event.metaKey ? 8 : 0) | (event.repeat ? 16 : 0);
+  if (!functionKey && (!(flags & 11) || Array.from(event.key).length !== 1)) return null;
+  const bytes = new Uint8Array(11);
+  bytes.set([73, 82, 85, 75, 1, functionKey ? 1 : 0, flags]); // IRUK v1
+  new DataView(bytes.buffer).setUint32(7, functionKey ? Number(functionKey[1]) : event.key.codePointAt(0), true);
+  return bytes;
 }
 
 export function encodePointer(id, x, y, down, edge) {

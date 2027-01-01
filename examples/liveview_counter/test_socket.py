@@ -44,6 +44,27 @@ class SocketBrowserTest(unittest.TestCase):
                         count = first.locator("#app span").filter(has_text="Count: 1")
                         expect(count).to_have_css("font-weight", "700")
                         expect(count).to_have_css("text-decoration-line", "underline")
+                        first.get_by_role("button", name="Increase", exact=True).focus()
+                        first.keyboard.press("Control+s")
+                        expect(second.locator("#app")).to_contain_text("Shortcuts: 1")
+                        original_viewport = first.viewport_size
+                        first.set_viewport_size({"width": 332, "height": 1000})
+                        self.assertLess(first.locator("#app").bounding_box()["width"], 480)
+                        first_row = first.get_by_text("Wheel row 1", exact=True)
+                        # An overflowing row still has a layout box, but must not receive hits.
+                        hit_test = """row => {
+                            const {left, top} = row.getBoundingClientRect();
+                            return document.elementFromPoint(left + 10, top + 8) === row;
+                        }"""
+                        self.assertFalse(first.get_by_text("Wheel row 3", exact=True).evaluate(hit_test))
+                        first_row.hover(position={"x": 160, "y": 8})
+                        self.assertTrue(first_row.evaluate(hit_test))
+                        first.mouse.wheel(0, 80)
+                        for page in [first, second]:
+                            expect(page.locator("#app")).to_contain_text("Wheel offset: 80")
+                        self.assertFalse(first_row.evaluate(hit_test))
+                        self.assertTrue(first.get_by_text("Wheel row 5", exact=True).evaluate(hit_test))
+                        first.set_viewport_size(original_viewport)
                         field = first.locator('input[type="text"]')
                         expect(field).to_have_value("")
                         field.fill("shared note")

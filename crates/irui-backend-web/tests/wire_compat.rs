@@ -42,6 +42,7 @@ fn round_trips_every_kind_direction_align_and_justify() {
             width: Some(120.0 + i as f32),
             height: Some(32.0),
             grid_cols: Some(i + 1),
+            clip: i == 0,
             ..Style::default()
         };
         upserts.push(NodeSnapshot {
@@ -65,7 +66,7 @@ fn round_trips_every_kind_direction_align_and_justify() {
     };
     let wire = patch.encode();
     assert_eq!(wire[4], WIRE_VERSION);
-    let decoded = Patch::decode(&wire).expect("valid v2 patch");
+    let decoded = Patch::decode(&wire).expect("valid v4 patch");
     assert_eq!(decoded, patch);
 }
 
@@ -166,6 +167,7 @@ fn v3_preserves_text_styles_and_v2_nodes_remain_readable() {
         upserts: vec![node],
     };
     let wire = patch.encode();
+    assert_eq!(wire[4], 3);
     assert_eq!(Patch::decode(&wire).unwrap(), patch);
     let mut v2 = wire[..wire.len() - 5].to_vec();
     v2[4] = 2;

@@ -204,6 +204,20 @@ and stop accepting commands after the host exits. The existing single-window
 GPU/CPU runners remain available; this multi-window API uses CPU presentation.
 See `examples/multi_window.rs` for dynamic tool windows and close confirmation.
 
+### Wheel input and shortcuts in LiveView
+
+Pass `captureWheel: true` to `IruiLiveViewClient` for a WebSocket surface
+whose scrolling is managed by Rust. The browser sends logical wheel
+coordinates and deltas in an `IRUW` v1 frame. The browser keeps default
+behavior for its form controls and zoom gestures.
+
+Set `captureShortcut: event => ...` to select the app shortcuts that
+should suppress browser defaults. The `IRUK` v1 frame carries modified
+characters or F1–F12, the modifier bits, and the repeat bit. Match these
+in Rust with `ui.shortcut` or `ui.function_key`. Browser editors keep
+their local keyboard behavior. Both options default to browser behavior
+and require a server that handles the corresponding messages.
+
 ### Custom graphics in LiveView
 
 The WebApp driver sends custom Rust widget paint as bounded opaque RGBA canvases

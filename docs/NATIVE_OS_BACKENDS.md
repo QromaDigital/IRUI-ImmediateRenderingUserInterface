@@ -93,7 +93,8 @@ editors retain a separate value-and-unit readout beside the slider. Mixed
 checkbox state, disabled state and focus eligibility update after each projection,
 including changes that do not alter layout. Native slider input is mapped back
 into the numeric domain installed on the control before reaching the frontend.
-Win32 delivers canvas keys and accessibility actions in the native input queue.
+Win32 chooses trackbar resolution and arrow-key increments from the installed
+numeric step, bounded by the platform integer range. Win32 delivers canvas keys and accessibility actions in the native input queue.
 Direct embedders
 can use `Projector::apply_accessible_snapshot` and implement
 `NativeHost::set_control_state` for their own hosts. Custom canvas accessibility

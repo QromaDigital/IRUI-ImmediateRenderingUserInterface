@@ -154,3 +154,40 @@ fn registered_images_paint_pixels_on_native_hosts() {
         assert_eq!(pixel, 20 | (180 << 8) | (40 << 16));
     }
 }
+
+#[test]
+fn win32_trackbar_can_reach_fine_steps_in_a_wide_range() {
+    struct Fine;
+    impl Program for Fine {
+        type Model = f64;
+        type Msg = ();
+        fn update(_: &mut f64, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(value: &mut f64, ui: &mut Ui<'_, ()>) {
+            ui.drag_value(value, 0.0, 1000.0, 0.125, "", Style::default());
+        }
+    }
+    let mut app = Win32App::<Fine>::new(500.0, "Fine adjustment", Size::new(240.0, 100.0)).unwrap();
+    let id = app
+        .app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.role == AccessRole::Slider)
+        .unwrap()
+        .id;
+    let slider = app.host().hwnd_of(id).unwrap();
+    // SAFETY: the test owns the live Win32 trackbar and sends integer-only messages.
+    unsafe {
+        assert_eq!(SendMessageW(slider, 0x0402, None, None).0, 8000);
+        SendMessageW(slider, 0x0405, Some(WPARAM(1)), Some(LPARAM(4001)));
+        SendMessageW(
+            GetAncestor(slider, GA_ROOT),
+            0x0114,
+            Some(WPARAM(0)),
+            Some(LPARAM(slider.0 as isize)),
+        );
+    }
+    assert!(app.pump(false));
+    assert_eq!(app.app.model, 500.125);
+}

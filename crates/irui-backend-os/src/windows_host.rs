@@ -76,7 +76,12 @@ const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 const PASSWORD_CHARACTER: usize = 0x2022;
 const TBM_GETPOS: u32 = 0x0400;
+const TBM_GETRANGEMAX: u32 = 0x0402;
 const TBM_SETRANGE: u32 = 0x0401;
+const TBM_SETRANGEMAX: u32 = 0x0408;
+const TBM_SETLINESIZE: u32 = 0x0417;
+const TBM_SETPAGESIZE: u32 = 0x0415;
+const DEFAULT_TRACKBAR_POSITIONS: isize = 100;
 const TBM_SETPOS: u32 = 0x0405;
 const PBM_SETPOS: u32 = 0x0402;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -549,7 +554,8 @@ unsafe extern "system" fn def_wndproc(
     } else if msg == WM_HSCROLL && lparam.0 != 0 {
         let child = lparam.0 as usize;
         let hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
-        let value = send(hwnd, TBM_GETPOS, 0, 0).clamp(0, 100) as f64 / 100.0;
+        let maximum = send(hwnd, TBM_GETRANGEMAX, 0, 0).max(1);
+        let value = send(hwnd, TBM_GETPOS, 0, 0).clamp(0, maximum) as f64 / maximum as f64;
         route(GetAncestor(hwnd, GA_ROOT).0 as usize, &|i| {
             if let Some(&id) = i.sliders.get(&child) {
                 ControlInput::Slider(id, value).queue(i);
@@ -974,8 +980,42 @@ impl Win32Host {
         });
     }
 
-    fn slider_position(value: f64) -> isize {
-        (value.clamp(0.0, 1.0) * 100.0).round() as isize
+    fn slider_position(hwnd: HWND, value: f64) -> isize {
+        // SAFETY: callers use this only for a live projected trackbar.
+        let maximum = unsafe { send(hwnd, TBM_GETRANGEMAX, 0, 0) }.max(1);
+        (value.clamp(0.0, 1.0) * maximum as f64).round() as isize
+    }
+
+    fn sync_slider_range(hwnd: HWND, node: &AccessNode) {
+        let (Some(value), Some(bounds)) = (node.value, node.value_range) else {
+            return;
+        };
+        let range = crate::NumericRange::from(bounds);
+        let (_, _, step) = bounds;
+        if !step.is_finite() || step <= 0.0 {
+            return;
+        }
+        let width = range.max - range.min;
+        let steps = if width.is_finite() {
+            width / step
+        } else {
+            (range.max * 0.5 - range.min * 0.5) / (step * 0.5)
+        };
+        let maximum = (steps.ceil() as isize).clamp(DEFAULT_TRACKBAR_POSITIONS, i32::MAX as isize);
+        let line = (maximum as f64 / steps).round().clamp(1.0, maximum as f64) as isize;
+        let page = line.saturating_mul(10).min(maximum);
+        // SAFETY: hwnd is a live trackbar. These messages carry only integer parameters.
+        unsafe {
+            if send(hwnd, TBM_GETRANGEMAX, 0, 0) != maximum {
+                send(hwnd, TBM_SETRANGEMAX, 1, maximum);
+            }
+            send(hwnd, TBM_SETLINESIZE, 0, line);
+            send(hwnd, TBM_SETPAGESIZE, 0, page);
+            let expected = Self::slider_position(hwnd, range.normalize(value));
+            if send(hwnd, TBM_GETPOS, 0, 0) != expected {
+                send(hwnd, TBM_SETPOS, 1, expected);
+            }
+        }
     }
 
     fn apply_value(&self, hwnd: HWND, node: &NodeSnapshot) {
@@ -987,7 +1027,7 @@ impl Win32Host {
                     send(hwnd, BM_SETCHECK, node.checked as usize, 0);
                 }
                 Kind::Slider => {
-                    send(hwnd, TBM_SETPOS, 1, Self::slider_position(node.value));
+                    send(hwnd, TBM_SETPOS, 1, Self::slider_position(hwnd, node.value));
                 }
                 Kind::Progress => {
                     send(hwnd, PBM_SETPOS, pos, 0);
@@ -1024,7 +1064,7 @@ impl NativeHost for Win32Host {
         };
         let (message, expected) = match node.kind {
             Kind::Checkbox => (BM_GETCHECK, isize::from(node.checked)),
-            Kind::Slider => (TBM_GETPOS, Self::slider_position(node.value)),
+            Kind::Slider => (TBM_GETPOS, Self::slider_position(hwnd, node.value)),
             _ => return,
         };
         // SAFETY: hwnd is a live projected control of the corresponding kind.
@@ -1037,6 +1077,11 @@ impl NativeHost for Win32Host {
         let Some(hwnd) = self.hwnd_of(node.id) else {
             return;
         };
+        if self.with_input(|input| Some(input.sliders.contains_key(&(hwnd.0 as usize))))
+            == Some(true)
+        {
+            Self::sync_slider_range(hwnd, node);
+        }
         if self.custom_nodes.contains_key(&node.id) {
             let key = hwnd.0 as usize;
             if node.role == AccessRole::Slider && node.value_range.is_some() {
@@ -1200,7 +1245,7 @@ impl NativeHost for Win32Host {
                 self.with_input_mut(|i| i.register(h.0 as usize, node.kind, node.id));
                 if node.kind == Kind::Slider {
                     // SAFETY: `h` is a newly created trackbar control.
-                    unsafe { send(h, TBM_SETRANGE, 1, (100 << 16) as isize) };
+                    unsafe { send(h, TBM_SETRANGE, 1, DEFAULT_TRACKBAR_POSITIONS << 16) };
                 }
                 self.apply_value(h, node);
                 if node.kind == Kind::Custom {

@@ -11,10 +11,21 @@
 - Compact `Node` with `u32` links and interned styles.
 - App builders, desktop panels and split panes, a virtualized sortable `Table`, context menus, and `irui new` and `irui doctor`.
 
+## Available in current source
+
+- Coordinated CPU/GPU windows with lifecycle hooks and per-window CPU recovery.
+- Date and color pickers; in-window docking workspace interactions.
+- LiveView WebSocket input, semantic controls and background updates.
+- Native-control platform loops. Apple runtime validation remains manual;
+  native custom canvas rendering and pointer input are not supported.
+- Exact input-frame recording, named node ports and persisted updater schedules.
+
+These additions are source-level capabilities, not a claim of a registry release.
+See [backend limits](docs/BACKENDS.md) and [verification](TESTING.md).
+
 ## Next priorities
 
-- Multi-window support and window lifecycle hooks.
-- Date and color pickers.
+- Execute the AppKit and UIKit runtime suites on Apple hardware.
 - Real-hardware STM32/ESP32 verification for `irui-backend-baremetal`.
 
 ## Future

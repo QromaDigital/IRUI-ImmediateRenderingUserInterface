@@ -10,8 +10,16 @@ and wgpu talks to the graphics API.
 | CPU window | `softbuffer` | `run_windowed_cpu` | IRUI's own CPU renderer, shown through softbuffer | Primary |
 | Bare metal | `no_std` core, no feature | [`embedded/`](../embedded/README.md) | Strips of pixels sent to the display | Primary; checked in a simulator and QEMU, not yet on a physical board |
 | Native Win32 controls | `win32` | `irui::run_native` | Windows' own controls | Experimental |
+| Native GTK / AppKit / UIKit | `gtk` / `appkit` / `uikit` | `irui::run_native` on the matching target | Platform controls | Experimental; Apple runtime verification is manual |
+| Browser LiveView | `web` | `WebApp`, `examples/liveview_counter` | Binary scene/control patches and browser DOM | Experimental; requires a Rust server |
 | Terminal | `tui` | | ANSI text through crossterm | Experimental |
 | Other CPU renderers | `tiny-skia`, `vello-cpu` | | Those libraries, offscreen | Experimental |
+
+Coordinated windows use `irui::MultiWindowApp::run` (CPU) or
+`irui::run_multi_window_gpu` (GPU with an explicit fallback policy). Each window
+owns its presentation surface and input; one window's GPU recovery does not
+replace the others. The `multi_window` example exercises window lifecycle.
+See [testing](../TESTING.md) for the real-window smoke checks.
 
 ## Which graphics API, and which OpenGL version?
 
@@ -38,8 +46,10 @@ What IRUI has tested of the OpenGL column:
 ## When there is no usable GPU
 
 Build with `softbuffer` and `irui::run` tries to create a GPU device before it
-opens the window. If that fails it uses the CPU window. If the device works but
-the window surface then fails, `run` returns an error instead of switching.
+opens the window. If that fails it uses the CPU window. Supported unrecoverable
+surface/device failures can also replace the presenter with CPU in the same
+window. Recovery preserves application state; ordinary transient surface errors
+are retried according to the recovery policy.
 Without `softbuffer` there is no fallback: with no graphics driver at all, the
 window fails to open with `GpuError::NoGraphicsDriver`, which says what to install.
 

@@ -148,21 +148,29 @@ Experimental backends and optional plugins documented in [Cargo.toml](Cargo.toml
 
 Desktop GPU and CPU rendering, the core, the headless test harness, and the
 embedded simulator and QEMU demo are the primary targets. Physical STM32
-verification, multi-window support, and date and color pickers are planned.
+verification remains pending. Date and color pickers are available through
+`ui.date_picker` and `ui.color_picker`.
 
-Alongside the primary GPU, CPU (`softbuffer`), and bare-metal MCU targets, the
-workspace contains experimental backends whose APIs and platform coverage are
-still evolving:
+- **Coordinated desktop windows**: CPU and GPU runners manage independent
+  window state, shared signals, resize and close requests. GPU recovery can
+  switch an affected window to CPU when `softbuffer` is enabled. See
+  [backend entry points](docs/BACKENDS.md) and the `multi_window` example.
+- **Native OS controls**: Win32, GTK, AppKit and UIKit have platform event-loop
+  runners. Native controls retain platform behavior. Custom widgets do not have
+  native canvas rendering or pointer-event support. Apple runtime validation is
+  manual and has not yet been performed. See [native backends](docs/NATIVE_OS_BACKENDS.md).
+- **Browser LiveView (`web`)**: a Rust application sends bounded binary patches,
+  including control semantics, to a JavaScript client over WebSockets. Custom
+  widget graphics are not rendered. Input, reconnect/resync and background
+  effects are wired in the [counter application](examples/liveview_counter/README.md).
+  This is a server-driven application, not a standalone browser/Wasm runner.
+- **Terminal (`tui`)** supports emphasis, clipping and cell-quantized graphics;
+  a terminal cannot reproduce desktop pixels. Alternative CPU devices
+  (`tiny-skia`, `vello-cpu`) use the reference CPU renderer for unsupported
+  scene content. These backends and the HTML subset remain experimental.
 
-- **Native Windows controls (`win32`)**: `irui::run_native` maps buttons,
-  checkboxes, text fields, sliders, progress bars, and labels onto real Win32
-  controls with per-monitor DPI awareness and UI Automation
-  (`cargo run --features win32 --example win32_native`). Custom widgets and
-  drawn styling are omitted; AppKit, GTK, and UIKit projectors in
-  `irui-backend-os` do not yet have event loops.
-- **Terminal (`tui`)**, **web arena-patch codec (`irui-backend-web`)**,
-  **HTML subset (`irui-frontends/html`)**, and **alternative CPU devices
-  (`tiny-skia`, `vello-cpu`)** remain experimental prototypes.
+These descriptions refer to the repository source; check the version of any
+published crate before depending on newer APIs.
 
 ## Graphics APIs and power use
 

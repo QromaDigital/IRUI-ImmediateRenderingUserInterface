@@ -1019,7 +1019,8 @@ fn tools() -> Value {
             obj(json!({"click": {"type": "array", "minItems": 2, "maxItems": 2,
                 "prefixItems": [{"type": "number", "minimum": 0, "exclusiveMaximum": 400},
                                 {"type": "number", "minimum": 0, "exclusiveMaximum": 300}]}}), &["click"]),
-            obj(json!({"key": {"enum": ["Tab", "BackTab", "Enter", "Space", "Escape"]}}), &["key"])
+            obj(json!({"key": {"enum": ["Tab", "BackTab", "Enter", "Space", "Escape"]}}), &["key"]),
+            obj(json!({"frame": {"type": "object", "description": "Complete input frame from a session recorder JSON trace"}}), &["frame"])
         ]}}}),
         &["events"],
     );

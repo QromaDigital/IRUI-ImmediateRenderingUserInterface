@@ -49,7 +49,8 @@ impl From<DecodeError> for LiveViewError {
 /// Outcome of applying a patch when automatic resync signalling is desired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    /// Patch applied cleanly; holds the change count (removes + upserts).
+    /// Patch applied cleanly; holds the change count, including any change
+    /// to the semantic snapshot for a browser frame.
     Applied(usize),
     /// Sequence gap or replay detected; state was left untouched and the caller
     /// should send a [`ResyncRequest`] to obtain a fresh snapshot.
@@ -103,9 +104,11 @@ pub fn decode_resync_request(bytes: &[u8]) -> Result<ResyncRequest, DecodeError>
 
 /// Stateful LiveView session: owns the consumer-side node map and the
 /// next expected patch sequence number.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LiveView {
     state: BTreeMap<u64, NodeSnapshot>,
+    controls: BTreeMap<u64, crate::controls::ControlState>,
+    images: BTreeMap<u64, crate::graphics::CanvasImage>,
     expected_seq: Option<u64>,
 }
 
@@ -120,21 +123,75 @@ impl LiveView {
         self.expected_seq
     }
     /// Decode one wire patch and apply it; returns the change count
-    /// (removes + upserts). Decode and sequence failures leave the
+    /// (removes + upserts, plus one when the semantic snapshot changes).
+    /// Decode and sequence failures leave the
     /// state untouched.
     pub fn apply_wire(&mut self, bytes: &[u8]) -> Result<usize, LiveViewError> {
-        self.apply_patch(&Patch::decode(bytes)?)
+        if bytes.starts_with(b"IRUG") {
+            let graphics = crate::graphics::GraphicsFrame::decode(bytes)?;
+            let mut next = self.clone();
+            let changes = next.apply_wire(&graphics.frame.encode())?;
+            for image in &graphics.images {
+                if !next
+                    .state
+                    .get(&image.id)
+                    .is_some_and(|node| node.kind == Kind::Custom)
+                {
+                    return Err(crate::DecodeError::InvalidData(
+                        "canvas node is absent or not custom",
+                    )
+                    .into());
+                }
+            }
+            let images = graphics
+                .images
+                .into_iter()
+                .map(|image| (image.id, image))
+                .collect();
+            let changed = next.images != images;
+            next.images = images;
+            *self = next;
+            return Ok(changes + usize::from(changed));
+        }
+        if bytes.starts_with(b"IRUF") {
+            let frame = crate::controls::BrowserFrame::decode(bytes)?;
+            self.check_sequence(&frame.patch)?;
+            for control in &frame.controls {
+                let exists = frame.patch.upserts.iter().any(|node| node.id == control.id)
+                    || self.state.contains_key(&control.id)
+                        && !frame.patch.removes.contains(&control.id);
+                if !exists {
+                    return Err(crate::DecodeError::InvalidData("control node is absent").into());
+                }
+            }
+            let changes = self.apply_patch(&frame.patch)?;
+            let controls = frame
+                .controls
+                .into_iter()
+                .map(|control| (control.id, control))
+                .collect();
+            let semantics_changed = self.controls != controls;
+            self.controls = controls;
+            Ok(changes + usize::from(semantics_changed))
+        } else {
+            self.apply_patch(&Patch::decode(bytes)?)
+        }
     }
+    fn check_sequence(&self, patch: &Patch) -> Result<(), LiveViewError> {
+        if let (Some(got), Some(expected)) = (patch.seq, self.expected_seq) {
+            if got != expected {
+                return Err(LiveViewError::SequenceMismatch { expected, got });
+            }
+        }
+        Ok(())
+    }
+
     /// Apply a decoded patch. Sequenced patches must arrive in order
     /// (first one sets the baseline); unsequenced (v1) patches always
     /// apply and do not affect sequencing. A patch whose nodes would form
     /// a parent cycle, or a tree deeper than 256, is refused.
     pub fn apply_patch(&mut self, patch: &Patch) -> Result<usize, LiveViewError> {
-        if let (Some(seq), Some(expected)) = (patch.seq, self.expected_seq) {
-            if seq != expected {
-                return Err(LiveViewError::SequenceMismatch { expected, got: seq });
-            }
-        }
+        self.check_sequence(patch)?;
         let touched = patch
             .removes
             .iter()
@@ -167,11 +224,13 @@ impl LiveView {
     /// Decode and apply one wire patch, returning [`ApplyOutcome::NeedsResync`]
     /// on sequence gaps instead of failing.
     pub fn apply_wire_resync(&mut self, bytes: &[u8]) -> Result<ApplyOutcome, DecodeError> {
-        self.apply_patch_resync(&Patch::decode(bytes)?)
-            .map_err(|e| match e {
-                LiveViewError::Decode(d) => d,
-                LiveViewError::SequenceMismatch { .. } => unreachable!(),
-            })
+        match self.apply_wire(bytes) {
+            Ok(changes) => Ok(ApplyOutcome::Applied(changes)),
+            Err(LiveViewError::SequenceMismatch { expected, got }) => {
+                Ok(ApplyOutcome::NeedsResync { expected, got })
+            }
+            Err(LiveViewError::Decode(error)) => Err(error),
+        }
     }
     /// Apply a decoded patch, returning [`ApplyOutcome::NeedsResync`] on
     /// sequence mismatch without mutating state.
@@ -188,6 +247,8 @@ impl LiveView {
     /// expected sequence baseline after a reconnect or gap.
     pub fn replace_snapshot(&mut self, snapshot: &[NodeSnapshot], seq: Option<u64>) {
         self.state = crate::to_state(snapshot);
+        self.controls.clear();
+        self.images.clear();
         self.expected_seq = seq.map(|s| s.wrapping_add(1));
     }
     /// Build a [`ResyncRequest`] describing the session's last cleanly applied sequence.
@@ -203,7 +264,7 @@ impl LiveView {
     }
     /// Project the current tree to an HTML string.
     pub fn html(&self) -> String {
-        project(&self.state)
+        project_with_controls(&self.state, &self.controls, &self.images)
     }
 }
 
@@ -275,7 +336,12 @@ fn write_escaped(out: &mut String, text: &str) {
     }
 }
 
-fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
+fn write_attrs(
+    s: &mut String,
+    node: &NodeSnapshot,
+    origin: Point,
+    control: Option<&crate::controls::ControlState>,
+) {
     let r = &node.rect;
     let _ = write!(
         s,
@@ -353,11 +419,106 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
         let _ = write!(s, ";display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:{};overflow:hidden", text.max_lines);
     }
     s.push('"');
+    let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
+    if let Some(control) = control {
+        use crate::controls::{role_name, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY};
+        use irui_core::tree::AccessRole;
+        let tag = semantic_tag(node, Some(control));
+        if let Some(role) = role_name(control.role) {
+            let _ = write!(s, " role=\"{role}\"");
+        }
+        s.push_str(" aria-label=\"");
+        write_escaped(s, &control.label);
+        s.push('"');
+        if control.flags & DISABLED != 0 {
+            s.push_str(" aria-disabled=\"true\"");
+            if matches!(tag, "input" | "button") {
+                s.push_str(" disabled");
+            }
+        }
+        if control.flags & FOCUSABLE != 0 && !matches!(tag, "input" | "button") {
+            let _ = write!(
+                s,
+                " tabindex=\"{}\"",
+                if control.flags & DISABLED != 0 { -1 } else { 0 }
+            );
+        }
+        if tag == "button" {
+            s.push_str(" type=\"button\"");
+        }
+        match control.role {
+            AccessRole::TextInput => {
+                let password = control.flags & PASSWORD != 0;
+                let _ = write!(
+                    s,
+                    " type=\"{}\" value=\"",
+                    if password { "password" } else { "text" }
+                );
+                if !password {
+                    write_escaped(s, control.text.as_deref().unwrap_or(""));
+                }
+                s.push('"');
+                if placeholder {
+                    s.push_str(" placeholder=\"");
+                    write_escaped(s, &node.text);
+                    s.push('"');
+                }
+                if password {
+                    let _ = write!(
+                        s,
+                        " data-irui-password-empty=\"{}\"",
+                        control.flags & PASSWORD_EMPTY != 0
+                    );
+                }
+                return;
+            }
+            AccessRole::CheckBox | AccessRole::RadioButton | AccessRole::Switch => {
+                let _ = write!(
+                    s,
+                    " aria-checked=\"{}\"",
+                    if control.flags & MIXED != 0 {
+                        "mixed"
+                    } else if control.checked == Some(true) {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                );
+                if tag == "input" {
+                    s.push_str(" type=\"checkbox\"");
+                    if control.checked == Some(true) {
+                        s.push_str(" checked");
+                    }
+                }
+                return;
+            }
+            AccessRole::Slider => {
+                let _ = write!(
+                    s,
+                    " type=\"{}\" value=\"{}\"",
+                    if node.kind == Kind::Slider {
+                        "range"
+                    } else {
+                        "number"
+                    },
+                    control.value.unwrap_or(node.value)
+                );
+                if let Some((min, max, step)) = control.range {
+                    let _ = write!(s, " min=\"{min}\" max=\"{max}\" step=\"{step}\"");
+                } else if node.kind == Kind::Slider {
+                    s.push_str(" min=\"0\" max=\"1\" step=\"any\"");
+                } else {
+                    s.push_str(" step=\"any\"");
+                }
+                return;
+            }
+            _ => {}
+        }
+    }
     let pct = (node.value.clamp(0.0, 1.0) * 100.0) as i32;
     match node.kind {
         Kind::TextInput => {
             // Same placeholder-colour snapshot contract used by native hosts.
-            let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
             s.push_str(" type=\"text\" value=\"");
             if !placeholder {
                 write_escaped(s, &node.text);
@@ -402,6 +563,14 @@ fn write_attrs(s: &mut String, node: &NodeSnapshot, origin: Point) {
 /// are relative to each parent's arena origin. The decimal `data-irui-id`
 /// attribute carries the node's full 64-bit ID for client events.
 pub fn project(state: &BTreeMap<u64, NodeSnapshot>) -> String {
+    project_with_controls(state, &BTreeMap::new(), &BTreeMap::new())
+}
+
+fn project_with_controls(
+    state: &BTreeMap<u64, NodeSnapshot>,
+    controls: &BTreeMap<u64, crate::controls::ControlState>,
+    images: &BTreeMap<u64, crate::graphics::CanvasImage>,
+) -> String {
     let mut children: BTreeMap<Option<u64>, Vec<&NodeSnapshot>> = BTreeMap::new();
     for node in state.values() {
         children
@@ -415,15 +584,47 @@ pub fn project(state: &BTreeMap<u64, NodeSnapshot>) -> String {
     let mut html = String::new();
     if let Some(roots) = children.get(&None) {
         for root in roots {
-            render_node(root, &children, Point::new(0.0, 0.0), 0, &mut html);
+            render_node(
+                root,
+                &children,
+                controls,
+                images,
+                Point::new(0.0, 0.0),
+                0,
+                &mut html,
+            );
         }
     }
     html
 }
 
+fn semantic_tag(
+    node: &NodeSnapshot,
+    control: Option<&crate::controls::ControlState>,
+) -> &'static str {
+    use irui_core::tree::AccessRole;
+    match control.map(|control| control.role) {
+        Some(AccessRole::Slider) => "input",
+        Some(
+            AccessRole::CheckBox
+            | AccessRole::RadioButton
+            | AccessRole::Switch
+            | AccessRole::Button
+            | AccessRole::Link
+            | AccessRole::Tab
+            | AccessRole::Menu
+            | AccessRole::MenuItem
+            | AccessRole::ComboBox,
+        ) if node.kind != Kind::Checkbox => "button",
+        _ => tag_for(node.kind),
+    }
+}
+
 fn render_node(
     node: &NodeSnapshot,
     children: &BTreeMap<Option<u64>, Vec<&NodeSnapshot>>,
+    controls: &BTreeMap<u64, crate::controls::ControlState>,
+    images: &BTreeMap<u64, crate::graphics::CanvasImage>,
     origin: Point,
     depth: usize,
     html: &mut String,
@@ -431,10 +632,33 @@ fn render_node(
     if depth > MAX_DEPTH {
         return;
     }
-    let tag = tag_for(node.kind);
+    let control = controls.get(&node.id);
+    if let Some(image) = images.get(&node.id) {
+        html.push_str("<div");
+        let mut attributes = String::new();
+        write_attrs(&mut attributes, node, origin, None);
+        html.push_str(&attributes.replace(&alloc::format!(" data-irui-id=\"{}\"", node.id), ""));
+        html.push('>');
+        if control.is_some_and(|control| control.role == irui_core::tree::AccessRole::Slider) {
+            let mut local = node.clone();
+            local.rect.x = 0.0;
+            local.rect.y = 0.0;
+            html.push_str("<input");
+            write_attrs(html, &local, Point::new(0.0, 0.0), control);
+            html.push('>');
+        }
+        let _ = write!(html, "<img data-irui-canvas-id=\"{}\" src=\"{}\" style=\"position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated\" alt=\"", node.id, image.bmp_data_url());
+        write_escaped(
+            html,
+            control.map_or("Custom graphic", |control| control.label.as_str()),
+        );
+        html.push_str("\"></div>");
+        return;
+    }
+    let tag = semantic_tag(node, control);
     html.push('<');
     html.push_str(tag);
-    write_attrs(html, node, origin);
+    write_attrs(html, node, origin, control);
     html.push('>');
     if matches!(tag, "input" | "img") {
         return;
@@ -443,7 +667,7 @@ fn render_node(
     if let Some(kids) = children.get(&Some(node.id)) {
         let origin = Point::new(node.rect.x, node.rect.y);
         for kid in kids {
-            render_node(kid, children, origin, depth + 1, html);
+            render_node(kid, children, controls, images, origin, depth + 1, html);
         }
     }
     let _ = write!(html, "</{tag}>");
@@ -649,6 +873,24 @@ pub fn decode_events(bytes: &[u8]) -> Result<Vec<ClientEvent>, DecodeError> {
     })?;
     c.eof()?;
     Ok(events)
+}
+
+/// Decode IRUE v2: a password edit number followed by one text event.
+pub fn decode_password_edit(bytes: &[u8]) -> Result<(u64, ClientEvent), DecodeError> {
+    let mut c = crate::Cursor { bytes, pos: 0 };
+    c.header(EVENT_MAGIC, &[2])?;
+    let edit = c.u64()?;
+    if edit == 0 || c.uvarint()? != 1 || c.byte()? != 1 {
+        return Err(DecodeError::InvalidData(
+            "expected one numbered password edit",
+        ));
+    }
+    let event = ClientEvent::Input {
+        id: c.u64()?,
+        value: c.string()?,
+    };
+    c.eof()?;
+    Ok((edit, event))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 // while applying HTML snapshots or node-level updates over a reconnecting
 // WebSocket transport. Zero external dependencies.
 
-import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync } from "./irui_wire.js";
+import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer } from "./irui_wire.js";
 
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
@@ -18,6 +18,10 @@ export class IruiLiveViewClient {
     this.closed = false;
     this.reconnectTimer = null;
     this.nodes = new Map();
+    this.passwordEdit = 0n;
+    this.pendingPasswords = new Map();
+    this.numberDrafts = new Map();
+    this.replacingControls = false;
     this.lastSeq = null;
     this.awaitingSnapshot = true;
     this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
@@ -34,6 +38,34 @@ export class IruiLiveViewClient {
       }
       this.sendInput(event.target);
     });
+    this.canvasPointer = null;
+    const pointer = event => {
+      if (this.canvasPointer && this.canvasPointer.pointerId !== event.pointerId) return;
+      const canvas = this.canvasPointer
+        ? Array.from(this.root.querySelectorAll("[data-irui-canvas-id]")).find(canvas => canvas.dataset.iruiCanvasId === this.canvasPointer.id)
+        : event.target.closest?.("[data-irui-canvas-id]");
+      if (!canvas || !this.root.contains(canvas) || event.button > 0 || this.awaitingSnapshot || this.ws?.readyState !== WebSocket.OPEN) return;
+      const down = event.type !== "pointerup" && event.type !== "pointercancel";
+      if (event.type === "pointermove" && !this.canvasPointer) return;
+      const id = canvas.dataset.iruiCanvasId, node = this.nodes.get(id);
+      if (!node || node.control?.flags & 1) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const x = Math.max(0, Math.min(node.rect[2], (event.clientX - rect.left) / rect.width * node.rect[2]));
+      const y = Math.max(0, Math.min(node.rect[3], (event.clientY - rect.top) / rect.height * node.rect[3]));
+      try { this.ws.send(encodePointer(id, x, y, down, event.type === "pointerdown")); }
+      catch (error) { this.onError(error); }
+      if (event.type === "pointerdown") {
+        this.canvasPointer = { id, pointerId: event.pointerId };
+        this.root.setPointerCapture?.(event.pointerId);
+        canvas.parentElement.querySelector("input")?.focus();
+      } else if (!down) {
+        this.canvasPointer = null;
+        this.root.releasePointerCapture?.(event.pointerId);
+      }
+      event.preventDefault();
+    };
+    for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) this.root.addEventListener(event, pointer);
     this.root.addEventListener("click", event => {
       const control = event.target.closest?.("button[data-irui-id]");
       if (control && this.root.contains(control) && !control.disabled) {
@@ -42,6 +74,22 @@ export class IruiLiveViewClient {
     });
     this.root.addEventListener("input", event => {
       if (!this.composing && !event.isComposing) this.sendInput(event.target);
+    });
+    const commitNumber = ({ target }) => {
+      if (this.replacingControls || target.type !== "number") return;
+      const id = target.getAttribute("data-irui-id");
+      if (!this.numberDrafts.delete(id)) return;
+      if (target.disabled || target.value === "" || !Number.isFinite(target.valueAsNumber) ||
+          !this.send({ tag: 3, id, value: target.valueAsNumber })) {
+        target.value = target.defaultValue;
+      }
+    };
+    this.root.addEventListener("change", commitNumber);
+    // A patch can replace a focused editor, resetting native change tracking.
+    this.root.addEventListener("focusout", commitNumber);
+    for (const name of ["focusin", "focusout"]) this.root.addEventListener(name, event => {
+      const canvas = event.target.parentElement?.querySelector?.("[data-irui-canvas-id]");
+      if (canvas) { canvas.style.outline = name === "focusin" ? "2px solid currentColor" : ""; canvas.style.outlineOffset = "-2px"; }
     });
     this.root.addEventListener("keydown", event => {
       if (this.composing || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
@@ -65,8 +113,24 @@ export class IruiLiveViewClient {
     const id = control?.getAttribute?.("data-irui-id");
     if (id == null || control.disabled) return;
     if (control.type === "checkbox") this.send({ tag: 2, id, checked: control.checked });
-    else if (control.type === "range") this.send({ tag: 3, id, value: Number(control.value) });
-    else if (control.tagName === "TEXTAREA" || (control.tagName === "INPUT" && control.type !== "file")) this.send({ tag: 1, id, value: control.value });
+    else if (control.type === "number") this.numberDrafts.set(id, control.value);
+    else if (control.type === "range") {
+      if (control.value !== "" && Number.isFinite(control.valueAsNumber)) this.send({ tag: 3, id, value: control.valueAsNumber });
+    }
+    else if (control.type === "password") {
+      this.pendingPasswords.set(id, { value: control.value, edit: null });
+      this.flushPassword(id);
+    } else if (control.tagName === "TEXTAREA" || (control.tagName === "INPUT" && control.type !== "file")) this.send({ tag: 1, id, value: control.value });
+  }
+
+  flushPassword(id) {
+    const pending = this.pendingPasswords.get(id);
+    if (pending?.edit !== null) return;
+    const passwordEdit = this.passwordEdit + 1n;
+    if (this.send({ tag: 1, id, value: pending.value, passwordEdit })) {
+      this.passwordEdit = passwordEdit;
+      pending.edit = passwordEdit;
+    }
   }
 
   requestResync() {
@@ -84,6 +148,13 @@ export class IruiLiveViewClient {
     if (this.awaitingSnapshot && !snapshot) return;
     const next = applyPatch(this.nodes, patch, this.lastSeq, snapshot);
     const html = sceneHtml(next);
+    for (const [id, pending] of this.pendingPasswords) {
+      if (pending.edit !== null && patch.passwordAck != null && pending.edit <= patch.passwordAck) {
+        this.pendingPasswords.delete(id);
+      } else if (snapshot) {
+        pending.edit = null;
+      }
+    }
     this.nodes = next;
     this.lastSeq = patch.seq ?? this.lastSeq;
     this.awaitingSnapshot = false;
@@ -105,6 +176,9 @@ export class IruiLiveViewClient {
       this.ws = null;
       prev.close();
     }
+    this.canvasPointer = null;
+    this.passwordEdit = 0n;
+    for (const pending of this.pendingPasswords.values()) pending.edit = null;
     const ws = new WebSocket(this.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
@@ -174,22 +248,49 @@ export class IruiLiveViewClient {
     template.innerHTML = html;
     IruiLiveViewClient.sanitizeFragment(template.content);
 
+    // An empty model is authoritative only after it has seen our latest edit.
+    // Password values themselves never travel from the server.
+
     const escapeId = (val) =>
       typeof CSS !== "undefined" && typeof CSS.escape === "function"
         ? CSS.escape(val)
         : val.replace(/["\\]/g, "\\$&");
 
+    const replacementFor = id => template.content.querySelector(`input[data-irui-id="${escapeId(id)}"]`);
+    for (const input of this.root.querySelectorAll('input[type="password"][data-irui-id]')) {
+      const replacement = replacementFor(input.dataset.iruiId);
+      if (replacement?.type === "password" && !replacement.disabled &&
+          replacement.getAttribute("data-irui-password-empty") === "false") replacement.value = input.value;
+    }
+    for (const [id, pending] of this.pendingPasswords) {
+      const replacement = replacementFor(id);
+      if (replacement?.type === "password" && !replacement.disabled) replacement.value = pending.value;
+      else this.pendingPasswords.delete(id);
+    }
+    for (const [id, value] of this.numberDrafts) {
+      const replacement = replacementFor(id);
+      if (replacement?.type === "number" && !replacement.disabled) replacement.value = value;
+      else this.numberDrafts.delete(id);
+    }
+
     const committedId = committedInput?.getAttribute?.("data-irui-id");
     if (committedId != null && typeof committedInput.value === "string") {
       const replacement = template.content.querySelector(`[data-irui-id="${escapeId(committedId)}"]`);
-      if (replacement?.tagName === committedInput.tagName &&
+      if (replacement?.tagName === committedInput.tagName && !replacement.disabled &&
           (replacement.tagName === "TEXTAREA" ||
            (replacement.tagName === "INPUT" && replacement.type === committedInput.type &&
             replacement.type !== "file"))) {
         replacement.value = committedInput.value;
       }
     }
-    this.root.replaceChildren(template.content);
+    this.replacingControls = true;
+    try { this.root.replaceChildren(template.content); }
+    finally { this.replacingControls = false; }
+    for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id]")) {
+      const image = this.nodes.get(canvas.dataset.iruiCanvasId)?.image;
+      if (image) canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+    }
+    for (const id of this.pendingPasswords.keys()) this.flushPassword(id);
 
     for (const [id, [top, left]] of scrolls.entries()) {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(id)}"]`);
@@ -229,6 +330,7 @@ export class IruiLiveViewClient {
             child.removeAttribute(attr.name);
           } else if (
             urlAttrs.has(name) &&
+            !(name === "src" && child.tagName === "IMG" && attr.value.length <= 2 * 1024 * 1024 && /^data:image\/bmp;base64,Qk[A-Za-z0-9+/]*={0,2}$/.test(attr.value)) &&
             /^(javascript|vbscript|data):/i.test(
               attr.value.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "")
             )

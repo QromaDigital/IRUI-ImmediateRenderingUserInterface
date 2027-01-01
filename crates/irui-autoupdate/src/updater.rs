@@ -70,6 +70,9 @@ pub struct UpdaterConfig {
     pub policy: Option<crate::policy::UpdatePolicy>,
     /// Periodic check interval; None disables automatic scheduling.
     pub check_interval_secs: Option<u64>,
+    /// Optional per-user file preserving scheduled checks, backoff and snooze.
+    /// Use a distinct path for each application/channel. None keeps state in memory.
+    pub schedule_state_path: Option<PathBuf>,
     /// Delay after dismissing an optional update, in seconds.
     pub snooze_secs: u64,
     /// Historical release descriptors used to plan multi-hop delta downloads.
@@ -102,6 +105,7 @@ impl UpdaterConfig {
             revoked_versions: Vec::new(),
             policy: None,
             check_interval_secs: None,
+            schedule_state_path: None,
             snooze_secs: 3600,
             delta_history: Vec::new(),
         }

@@ -60,6 +60,7 @@ pub struct NativeApp<P: Program, H: ControlHost> {
     pub app: App<P>,
     projector: Projector<H>,
     native_focus: Option<NodeId>,
+    pointer_input: FrameInput,
     woke: Arc<AtomicBool>,
     wake: Arc<dyn Fn() + Send + Sync>,
     #[cfg(feature = "automation")]
@@ -94,6 +95,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
             app,
             projector: Projector::new(host, (size.w, size.h)),
             native_focus: None,
+            pointer_input: FrameInput::default(),
             woke,
             wake: callback,
             #[cfg(feature = "automation")]
@@ -129,7 +131,9 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         }
         let focus = host.focused_node();
         let focus_changed = std::mem::replace(&mut self.native_focus, focus) != focus;
-        self.app.set_focus_by_id(focus);
+        if focus_changed {
+            self.app.queue_native_focus(focus);
+        }
         let due = self
             .app
             .wake_deadline()
@@ -139,7 +143,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
         let mut frames = 0;
         for _ in 0..MAX_PENDING {
             let host = self.projector.host();
-            let mut input = FrameInput::default();
+            let mut input = self.pointer_input.clone();
             match host.next_input() {
                 Some(ControlInput::Click(id)) => input.access_click = Some(id),
                 Some(ControlInput::Edit(id, value)) => {
@@ -147,6 +151,32 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                 }
                 Some(ControlInput::Slider(id, value)) => {
                     input.access_value = Some((id, AccessValue::Number(value)))
+                }
+                Some(ControlInput::Pointer {
+                    id,
+                    position,
+                    pressed,
+                    down,
+                }) => {
+                    let Some(node) = self
+                        .app
+                        .arena_snapshot()
+                        .into_iter()
+                        .find(|node| node.id == id)
+                    else {
+                        continue;
+                    };
+                    input.mouse = Some(irui_core::core::Point::new(
+                        node.rect.x + position.x.clamp(0.0, node.rect.w),
+                        node.rect.y + position.y.clamp(0.0, node.rect.h),
+                    ));
+                    input.click_edge = pressed;
+                    input.mouse_down = down;
+                    self.pointer_input = FrameInput {
+                        mouse: input.mouse,
+                        mouse_down: down,
+                        ..Default::default()
+                    };
                 }
                 None => break,
             }
@@ -162,7 +192,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
             });
         }
         if changed && frames == 0 {
-            self.app.frame(&FrameInput::default());
+            self.app.frame(&self.pointer_input);
         }
         if changed {
             self.project()?;
@@ -187,6 +217,13 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                     host.bind_text(node.id, value)?;
                 }
             }
+        }
+        for (id, image) in self
+            .app
+            .custom_images()
+            .map_err(|error| HostError::Runtime(error.into()))?
+        {
+            self.projector.host().set_custom_image(id, &image)?;
         }
         Ok(())
     }
@@ -236,6 +273,13 @@ mod tests {
         focus: Option<NodeId>,
     }
     impl NativeHost for Host {
+        fn set_custom_image(
+            &mut self,
+            _: NodeId,
+            _: &irui_core::render::ImageData,
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
         fn upsert(&mut self, _: &irui_core::tree::NodeSnapshot) {}
         fn remove(&mut self, _: NodeId) {}
     }
@@ -277,6 +321,79 @@ mod tests {
             Ok(())
         }
     }
+    #[test]
+    fn native_canvas_capture_survives_background_frames_and_releases_in_order() {
+        use irui_core::{
+            core::{Point, Rect},
+            render::DisplayItem,
+            tree::{CustomWidget, WidgetEvent},
+        };
+        use std::{cell::RefCell, rc::Rc};
+        type Events = Rc<RefCell<Vec<WidgetEvent>>>;
+        struct Canvas(Events);
+        impl CustomWidget for Canvas {
+            fn measure(&self, _: Size) -> Size {
+                Size::new(64.0, 64.0)
+            }
+            fn paint(&self, _: Rect, _: &mut Vec<DisplayItem>) {}
+            fn on_event(&self, _: Rect, event: &WidgetEvent) -> bool {
+                self.0.borrow_mut().push(*event);
+                true
+            }
+        }
+        struct Capture;
+        impl Program for Capture {
+            type Model = Events;
+            type Msg = ();
+            fn update(_: &mut Events, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(events: &mut Events, ui: &mut Ui<'_, ()>) {
+                ui.custom(Box::new(Canvas(events.clone())), Default::default());
+            }
+        }
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let host = Host {
+            size: Size::new(100.0, 100.0),
+            events: Default::default(),
+            masked: Default::default(),
+            values: Default::default(),
+            is_open: true,
+            focus: None,
+        };
+        let mut native = NativeApp::<Capture, _>::new(
+            events.clone(),
+            "capture",
+            Size::new(100.0, 100.0),
+            host,
+            || {},
+        )
+        .unwrap();
+        let id = native.app.custom_images().unwrap()[0].0;
+        native.host().events.register(7, Kind::Custom, id);
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(10.0, 10.0), true, true);
+        native.pump().unwrap();
+        native.woke.store(true, Ordering::Release);
+        native.pump().unwrap();
+        assert!(!events.borrow().iter().any(|event| event.released));
+        for x in 11..100 {
+            native
+                .host()
+                .events
+                .pointer(7, Point::new(x as f32, 20.0), false, true);
+        }
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(30.0, 20.0), false, false);
+        native.pump().unwrap();
+        assert!(events.borrow().iter().any(|event| event.dragging));
+        assert!(events.borrow().iter().any(|event| event.released));
+    }
+
     #[test]
     fn native_app_drains_controls_preserves_raw_text_resizes_and_sleeps() {
         let size = Size::new(400.0, 240.0);

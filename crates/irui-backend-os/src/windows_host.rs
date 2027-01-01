@@ -30,7 +30,7 @@
 use crate::{
     relative_rect, validate_menu, ControlEvents, HostError, NativeHost, Projector, MAX_PENDING,
 };
-use irui_core::core::{Color, FastMap, NodeId, Size};
+use irui_core::core::{register_wakeup_guard, Color, FastMap, NodeId, Size, WakeupGuard};
 use irui_core::tree::{Kind, NodeSnapshot};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
 use std::cell::RefCell;
@@ -60,6 +60,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const CLASS_NAME: &str = "IRUIProjectorWindow";
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const ES_AUTOHSCROLL: u32 = 0x0080;
+const EM_SETPASSWORDCHAR: u32 = 0x00CC;
+const EM_GETPASSWORDCHAR: u32 = 0x00D2;
+const PASSWORD_CHARACTER: usize = 0x2022;
 const TBM_GETPOS: u32 = 0x0400;
 const TBM_SETRANGE: u32 = 0x0401;
 const TBM_SETPOS: u32 = 0x0405;
@@ -423,8 +426,7 @@ impl Win32Host {
     }
 
     /// Report this host's focused projected control on the owning UI thread.
-    /// Call after a native focus change and pass the result to the app's
-    /// `set_focus_by_id`. No focus, foreign windows, and unmapped HWNDs return `None`.
+    /// No focus, foreign windows, and unmapped HWNDs return `None`.
     pub fn focused_node(&self) -> Option<NodeId> {
         // SAFETY: GetFocus queries the calling thread's focused window.
         let h = unsafe { GetFocus() };
@@ -734,9 +736,11 @@ fn waker(root: HWND) -> impl Fn() + Copy + Send + Sync + 'static {
 /// counterpart and are not shown; use the `window` runner (`irui::run`) for
 /// pixel-exact rendering.
 pub struct Win32App<P: Program> {
+    _wakeup_guard: WakeupGuard,
     /// The running app; its model and stats are public.
     pub app: App<P>,
     projector: Projector<Win32Host>,
+    native_focus: Option<NodeId>,
     /// Loopback endpoint for tests and AI agents (`IRUI_AUTOMATION=1`).
     #[cfg(feature = "automation")]
     automation: Option<irui_frontends::automation::Automation>,
@@ -751,10 +755,12 @@ impl<P: Program> Win32App<P> {
         host.set_dpi(unsafe { GetDpiForWindow(host.root) });
         host.set_client_size(size);
         let wake = waker(host.root);
-        irui_core::core::register_wakeup(wake);
+        let wakeup_guard = register_wakeup_guard(wake);
         let mut me = Self {
+            _wakeup_guard: wakeup_guard,
             app: App::new(model, size),
             projector: Projector::new(host, (size.w, size.h)),
+            native_focus: None,
             #[cfg(feature = "automation")]
             automation: match irui_frontends::automation::Automation::from_env(wake) {
                 Some(Ok(a)) => Some(a),
@@ -766,6 +772,7 @@ impl<P: Program> Win32App<P> {
             },
         };
         me.app.set_cpu_render(false);
+        me.app.collect_native_text_bindings();
         me.app.set_waker(wake);
         me.sync_size();
         me.app.frame(&FrameInput::default());
@@ -852,6 +859,11 @@ impl<P: Program> Win32App<P> {
         let inputs = host
             .with_input(|input| Some(core::mem::take(&mut input.win32_input)))
             .unwrap_or_default();
+        let focus = host.focused_node();
+        let focus_changed = core::mem::replace(&mut self.native_focus, focus) != focus;
+        if focus_changed {
+            self.app.queue_native_focus(focus);
+        }
         if resized {
             self.sync_size();
         }
@@ -859,9 +871,12 @@ impl<P: Program> Win32App<P> {
             .app
             .wake_deadline()
             .is_some_and(|t| t <= Instant::now());
-        let mut painted = resized;
-        if inputs.is_empty() && (resized || woke || due) {
-            painted |= !self.app.frame(&FrameInput::default()).skipped;
+        // A frame can change a raw binding without changing the displayed
+        // snapshot (for example, two passwords with the same length).
+        let mut framed = false;
+        if inputs.is_empty() && (resized || focus_changed || woke || due) {
+            self.app.frame(&FrameInput::default());
+            framed = true;
         }
         for event in inputs {
             let mut input = FrameInput::default();
@@ -874,15 +889,17 @@ impl<P: Program> Win32App<P> {
                     input.access_value = Some((id, AccessValue::Number(value)))
                 }
             }
-            painted |= !self.app.frame(&input).skipped;
+            self.app.frame(&input);
+            framed = true;
         }
         #[cfg(feature = "automation")]
         if let Some(automation) = &self.automation {
             automation.poll_with(&mut self.app, |app, input| {
-                painted |= !app.frame(input).skipped;
+                app.frame(input);
+                framed = true;
             });
         }
-        if painted {
+        if framed {
             self.project();
         }
         !self.app.exit_requested()
@@ -928,11 +945,19 @@ impl<P: Program> Win32App<P> {
             }
         }
         for n in snap.iter().filter(|n| n.kind == Kind::TextInput) {
-            if let Err(error) = self
-                .projector
-                .host()
-                .set_text_input_value(n.id, text_value(n))
-            {
+            let Some((value, masked)) = self.app.native_text_binding(n.id) else {
+                continue;
+            };
+            if let Some(hwnd) = self.projector.host().hwnd_of(n.id) {
+                let character = if masked { PASSWORD_CHARACTER } else { 0 };
+                // SAFETY: hwnd is this host's EDIT; these messages use integer values.
+                unsafe {
+                    if send(hwnd, EM_GETPASSWORDCHAR, 0, 0) as usize != character {
+                        send(hwnd, EM_SETPASSWORDCHAR, character, 0);
+                    }
+                }
+            }
+            if let Err(error) = self.projector.host().set_text_input_value(n.id, value) {
                 eprintln!("Win32 could not synchronize text input {}: {error}", n.id);
             }
         }
@@ -959,8 +984,13 @@ mod tests {
         WM_GETFONT,
     };
 
+    // Showing another test window can deactivate the window whose focus is
+    // being checked. Keep every native window alive under the same lock.
+    static WINDOW_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn native_checkbox_edit_and_slider_bridge() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct BoolForm;
         impl Program for BoolForm {
             type Model = bool;
@@ -1109,6 +1139,7 @@ mod tests {
 
     #[test]
     fn win32_app_loop_drives_the_program_from_native_controls() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[derive(Default)]
         struct M {
             count: i32,
@@ -1264,10 +1295,133 @@ mod tests {
         assert!(unsafe { IsWindow(Some(w.host().root)) }.as_bool());
     }
 
+    struct TextFields;
+    impl Program for TextFields {
+        type Model = (String, String);
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.text_input(&mut model.0, "First", Style::default());
+            ui.password_input(&mut model.1, "Second", Style::default());
+            ui.button("Done");
+        }
+    }
+
+    #[test]
+    fn native_focus_outside_app_ring_leaves_both_text_fields_unfocused() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Win32App::<TextFields>::new(
+            (String::new(), String::new()),
+            "focus",
+            Size::new(240.0, 120.0),
+        )
+        .unwrap();
+        let fields = w.app.accessibility_tree();
+        let second = fields.iter().find(|n| n.label == "Second").unwrap();
+        let button = fields.iter().find(|n| n.label == "Done").unwrap();
+        assert!(!button.focusable);
+        let edit = w.host().hwnd_of(second.id).unwrap();
+        let done = w.host().hwnd_of(button.id).unwrap();
+
+        for (target, expected) in [(Some(done), Some(button.id)), (None, None)] {
+            let _ = unsafe { SetFocus(Some(edit)) };
+            assert_eq!(w.host().focused_node(), Some(second.id));
+            assert!(w.pump(false));
+            assert!(w
+                .app
+                .accessibility_tree()
+                .iter()
+                .any(|n| n.id == second.id && n.focused));
+
+            let _ = unsafe { SetFocus(target) };
+            assert!(w.pump(false));
+            assert_eq!(w.host().focused_node(), expected);
+            assert!(!w.app.accessibility_tree().iter().any(|n| n.focused));
+        }
+    }
+
+    #[test]
+    fn skipped_wake_frame_synchronizes_the_raw_password() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Win32App::<TextFields>::new(
+            (String::new(), "abc".into()),
+            "password",
+            Size::new(240.0, 120.0),
+        )
+        .unwrap();
+        let second = w
+            .app
+            .accessibility_tree()
+            .into_iter()
+            .find(|n| n.role == irui_core::tree::AccessRole::TextInput && n.label == "•••")
+            .unwrap();
+        let edit = w.host().hwnd_of(second.id).unwrap();
+        assert!(w.pump(false));
+        assert_eq!(read_edit(edit).as_deref(), Some("abc"));
+
+        let skipped = w.app.stats.skipped_frames;
+        w.app.model.1 = "xyz".into();
+        w.app.wake_in(std::time::Duration::ZERO);
+        assert!(w.pump(false));
+        assert_eq!(w.app.stats.skipped_frames, skipped + 1);
+        assert_eq!(read_edit(edit).as_deref(), Some("xyz"));
+    }
+
+    #[cfg(feature = "automation")]
+    #[test]
+    fn automation_focus_survives_until_a_separate_typing_pump() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::time::Duration;
+
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut w = Win32App::<TextFields>::new(
+            (String::new(), String::new()),
+            "automation focus",
+            Size::new(240.0, 120.0),
+        )
+        .unwrap();
+        let fields = w.app.accessibility_tree();
+        let id = |name| fields.iter().find(|n| n.label == name).unwrap().id;
+        let first = w.host().hwnd_of(id("First")).unwrap();
+        let second = w.host().hwnd_of(id("Second")).unwrap();
+        let _ = unsafe { SetFocus(Some(first)) };
+        assert!(w.pump(false));
+        assert_eq!(w.host().focused_node(), Some(id("First")));
+
+        let addr = w.enable_automation("127.0.0.1:0").unwrap();
+        let request = |w: &mut Win32App<TextFields>, command: String| {
+            let client = std::thread::spawn(move || -> std::io::Result<String> {
+                let mut stream = std::net::TcpStream::connect(addr)?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                stream.write_all(command.as_bytes())?;
+                let mut reply = String::new();
+                BufReader::new(stream).read_line(&mut reply)?;
+                Ok(reply)
+            });
+            while !client.is_finished() {
+                assert!(w.pump(false));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let reply = client.join().unwrap().unwrap();
+            assert!(reply.contains("\"ok\":true"), "{reply}");
+        };
+
+        request(
+            &mut w,
+            format!("{{\"cmd\":\"focus\",\"node\":\"{}\"}}\n", id("Second")),
+        );
+        request(&mut w, "{\"cmd\":\"type\",\"text\":\"abc\"}\n".into());
+        assert_eq!(read_edit(first).as_deref(), Some(""));
+        assert_eq!(read_edit(second).as_deref(), Some("abc"));
+    }
+
     #[cfg(feature = "automation")]
     #[test]
     fn automation_endpoint_drives_the_native_window() {
         use std::io::{BufRead, BufReader, Write};
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         struct Count;
         impl Program for Count {
             type Model = i32;
@@ -1320,6 +1474,7 @@ mod tests {
 
     #[test]
     fn dpi_scales_native_controls_and_fonts() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = Win32Host::new("dpi", 320, 200).unwrap();
         host.set_dpi(192);
         assert_eq!(host.scale(), 2.0);
@@ -1340,6 +1495,7 @@ mod tests {
 
     #[test]
     fn menu_tab_progress_and_scaling() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = Win32Host::new("menu", 320, 200).unwrap();
         let mut other = Win32Host::new("other", 320, 200).unwrap();
         assert!(host.install_menu("F", &[(7, "A"), (7, "B")]).is_err());

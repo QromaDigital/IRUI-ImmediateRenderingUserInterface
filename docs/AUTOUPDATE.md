@@ -124,7 +124,23 @@ Elm applications send `UpdateMsg::StartSchedule` once and forward its returned
 `Task` through the normal update loop. Only one deadline is outstanding; success
 resets the interval and failure backs off. Dismiss snoozes optional checks for
 `UpdaterConfig::snooze_secs`, including a check already in flight. Scheduling is
-in-memory and must be re-enabled after restart. `None` preserves manual checks.
+in-memory by default. Set `schedule_state_path` to an application-owned per-user
+file to restore deadlines, failure backoff and snooze after restart. The versioned
+checkpoint is bounded to 1 KiB and replaced atomically; interval, signing keys and
+mandatory policy always come from current configuration. Use a separate file per
+application/channel and a single updater owner. Checkpoint failures are logged and
+retained in `policy_error()` without hiding an available update or rollback error.
+Automatic scheduling must still be enabled with `check_interval_secs` (and
+`StartSchedule` for Elm). `None` preserves manual checks.
+
+Both controllers provide `guard(ui, |ui| { ... })`: the normal application view
+runs only when `update_required()` is false, so pointer, keyboard, accessibility
+and automation actions cannot reach gated controls. Keep the update banner,
+check/install actions and exit controls outside the closure. The guard displays
+an explanation while blocked and never installs automatically. Also enforce the
+same policy in non-UI commands/background jobs with `update_required()`; a UI
+closure does not intercept application business logic. The demo wires the guard,
+checkpoint path and checkpoint-error display.
 
 `bandwidth_limit_bps` is consumed by both full and delta artifact downloads.
 The HTTPS transport limits streaming chunks against elapsed time, excluding a

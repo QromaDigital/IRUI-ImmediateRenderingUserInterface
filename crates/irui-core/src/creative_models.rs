@@ -224,3 +224,19 @@ mod tests {
         assert_eq!(story.component, "Button");
     }
 }
+
+#[cfg(test)]
+mod range_regressions {
+    use super::*;
+    #[test]
+    fn knob_preserves_exact_asymmetric_endpoints() {
+        let mut knob = KnobState::new(-1_000_000.0, 1e-10, 1e-10);
+        assert_eq!(knob.scaled(), knob.max);
+        for value in [0.0, 0.1, 0.5, 0.99999, 1.0] {
+            knob.value = value;
+            assert!(knob.scaled() >= knob.min && knob.scaled() <= knob.max);
+        }
+        knob.value = 0.0;
+        assert_eq!(knob.scaled(), knob.min);
+    }
+}

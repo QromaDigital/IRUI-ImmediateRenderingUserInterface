@@ -415,11 +415,21 @@ mod tests {
     #[test]
     fn recording_includes_modifier_release_without_pointer_input() {
         use crate::{recorder::RecordedStep, ui::FrameInput};
-        let mut tools = super::DevTools::default();
-        tools.is_recording = true;
-        let mut held = FrameInput::default();
-        held.mods.shift = true;
-        held.shortcut_mods.shift = true;
+        let mut tools = super::DevTools {
+            is_recording: true,
+            ..Default::default()
+        };
+        let held = FrameInput {
+            mods: irui_core::text_edit::KeyMods {
+                shift: true,
+                ..Default::default()
+            },
+            shortcut_mods: irui_core::core::KeyModifiers {
+                shift: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         tools.record_input(&held, false);
         tools.record_input(&FrameInput::default(), false);
         let [_, RecordedStep::Frame { input }] = tools.recorder.steps() else {

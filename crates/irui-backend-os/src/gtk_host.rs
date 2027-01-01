@@ -729,6 +729,25 @@ mod tests {
                 (1, 1)
             );
         }
+        // SAFETY: the host owns the GtkPicture and GTK takes ownership of this
+        // controller. Direct callbacks simulate cancellation without an active sequence.
+        unsafe {
+            let gesture = ffi::gtk_gesture_drag_new();
+            ffi::gtk_widget_add_controller(h.widget_of(99).unwrap(), gesture);
+            on_canvas_begin(gesture, 3.0, 4.0, std::ptr::null_mut());
+            on_canvas_end(gesture, 10.0, 20.0, std::ptr::null_mut());
+        }
+        assert!(matches!(
+            crate::native_app::ControlHost::next_input(&mut h),
+            Some(crate::ControlInput::Pointer {
+                pressed: true,
+                down: true,
+                ..
+            })
+        ));
+        assert!(
+            matches!(crate::native_app::ControlHost::next_input(&mut h), Some(crate::ControlInput::Pointer { position, down: false, .. }) if position == irui_core::core::Point::new(13.0, 24.0))
+        );
         h.upsert(&s(2, Some(1), Kind::TextInput, "", [8.0, 8.0, 100.0, 20.0]));
         let w = h.widget_of(2).unwrap();
         assert!(h.set_text_input_value(1, "nope").is_err());

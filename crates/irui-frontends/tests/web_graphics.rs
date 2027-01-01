@@ -132,3 +132,63 @@ fn removing_captured_canvas_releases_ownership_to_another_client() {
         .unwrap();
     assert_ne!(app.app().model.2.value, before);
 }
+
+#[test]
+fn oversized_semantic_label_is_rejected_before_delivery_is_consumed() {
+    struct LongLabel;
+    impl Program for LongLabel {
+        type Model = (String, KnobState);
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.knob(&model.0, &mut model.1, Style::default().size(64.0, 64.0));
+        }
+    }
+    let mut app = WebApp::<LongLabel>::new(
+        ("x".repeat(1024 * 1024 + 1), KnobState::new(0.0, 1.0, 0.5)),
+        Size::new(100.0, 100.0),
+        1,
+    );
+    app.connect("one", "token").unwrap();
+    assert!(app.drain_pending("one", "token").is_err());
+    app.update(|app| app.model.0 = "Valid".into());
+    let bytes = app.drain_pending("one", "token").unwrap().unwrap();
+    assert!(bytes.starts_with(b"IRUS"));
+}
+
+#[test]
+fn plain_patch_removal_clears_semantics_and_canvas_images_before_identity_reuse() {
+    let mut app = WebApp::<Demo>::new(KnobState::new(0.0, 1.0, 0.5), Size::new(100.0, 100.0), 1);
+    app.connect("one", "token").unwrap();
+    let bytes = app.take_pending("one", "token").unwrap().unwrap();
+    let mut frame = GraphicsFrame::decode(&bytes[4..]).unwrap();
+    let id = frame.images[0].id;
+    frame
+        .frame
+        .controls
+        .iter_mut()
+        .find(|control| control.id == id)
+        .unwrap()
+        .flags |= irui_backend_web::controls::DISABLED;
+    let node = frame
+        .frame
+        .patch
+        .upserts
+        .iter()
+        .find(|node| node.id == id)
+        .unwrap()
+        .clone();
+    let mut view = LiveView::new();
+    view.apply_wire(&frame.encode(None)).unwrap();
+    let mut remove = irui_backend_web::diff(&[], &[], (100.0, 100.0));
+    remove.removes.push(id);
+    view.apply_patch(&remove).unwrap();
+    let mut add = irui_backend_web::diff(&[], &[], (100.0, 100.0));
+    add.upserts.push(node);
+    view.apply_patch(&add).unwrap();
+    let html = view.html();
+    assert!(!html.contains("data:image/bmp"));
+    assert!(!html.contains("disabled"));
+}

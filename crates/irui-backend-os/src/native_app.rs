@@ -379,6 +379,22 @@ mod tests {
         native.woke.store(true, Ordering::Release);
         native.pump().unwrap();
         assert!(!events.borrow().iter().any(|event| event.released));
+        let rect = native
+            .app
+            .arena_snapshot()
+            .into_iter()
+            .find(|node| node.id == id)
+            .unwrap()
+            .rect;
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(100.0, -20.0), false, true);
+        native.pump().unwrap();
+        assert!(events
+            .borrow()
+            .iter()
+            .any(|event| event.mouse == Some(Point::new(rect.x + 100.0, rect.y - 20.0))));
         for x in 11..100 {
             native
                 .host()

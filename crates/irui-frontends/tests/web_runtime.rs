@@ -96,3 +96,17 @@ fn signals_wake_the_host_coalesce_and_unregister_on_drop() {
     signal.set(3);
     assert_eq!(wakes.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn draining_a_new_connection_does_not_silently_pump_existing_peers() {
+    let mut app = WebApp::<Timer>::new(0, Size::new(200.0, 100.0), 2);
+    app.connect("one", "token").unwrap();
+    app.drain_pending("one", "token").unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    app.connect("two", "token").unwrap();
+    app.drain_pending("two", "token").unwrap();
+    assert_eq!(app.app().model, 1);
+    assert!(app.pump());
+    assert_eq!(app.app().model, 2);
+    assert!(app.drain_pending("one", "token").unwrap().is_some());
+}

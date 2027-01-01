@@ -1264,6 +1264,18 @@ mod tests {
         }
         assert!(native.pump(false));
         assert_ne!(native.app.model.value, 0.5);
+        // SAFETY: the test owns this live custom child on the UI thread.
+        unsafe {
+            send(hwnd, 0x0201, 1, (32 << 16) | 32);
+        }
+        native.pump(false);
+        assert!(native.pointer_input.mouse_down);
+        // SAFETY: simulate capture transfer before the button-up reaches this child.
+        unsafe {
+            send(hwnd, 0x0215, 0, 0);
+        }
+        native.pump(false);
+        assert!(!native.pointer_input.mouse_down);
         assert!(native.error.is_none());
     }
 

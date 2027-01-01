@@ -567,3 +567,84 @@ fn resizing_a_nested_dock_split_preserves_preceding_sibling_proportions() {
     assert!((shares[0] / total - 1.0 / 3.0).abs() < 0.001);
     assert!((shares[1] / (shares[1] + shares[2]) - 0.75).abs() < 0.001);
 }
+
+#[test]
+fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
+    #[derive(Default)]
+    struct Model {
+        drag: DragSession,
+        scroll: ScrollAreaState,
+        floating: bool,
+        delivered: Option<&'static str>,
+    }
+    struct Targets;
+    impl Program for Targets {
+        type Model = Model;
+        type Msg = ();
+        fn update(_: &mut Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Model, ui: &mut Ui<'_, ()>) {
+            ui.typed_drag_source(
+                &mut model.drag,
+                DragPayload::new("item", "1"),
+                Style::default().height(44.0),
+                |ui| ui.label("Source"),
+            );
+            let mut target = |ui: &mut Ui<'_, ()>, label: &'static str| {
+                if ui
+                    .typed_drop_target(&mut model.drag, &["item"], label, Style::default(), |_| {})
+                    .is_some()
+                {
+                    model.delivered = Some(label);
+                }
+            };
+            if model.floating {
+                ui.scroll_area(&mut model.scroll, Style::default().height(24.0), |ui| {
+                    ui.floating(
+                        Point::new(160.0, 140.0),
+                        Style::default().size(140.0, 70.0),
+                        |ui| target(ui, "Front"),
+                    );
+                });
+            } else {
+                for label in ["Back", "Front"] {
+                    ui.column(Style::default().height(0.0), |ui| target(ui, label));
+                }
+            }
+        }
+    }
+    for floating in [false, true] {
+        let mut app = App::<Targets>::new(
+            Model {
+                floating,
+                ..Default::default()
+            },
+            Size::new(400.0, 300.0),
+        );
+        app.frame(&Default::default());
+        app.frame(&Default::default());
+        let center = |r: Rect| Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let source = center(app.find_rect("Source").unwrap());
+        let destination = center(app.find_rect("Drop on Front").unwrap());
+        if !floating {
+            assert!(app.find_rect("Drop on Back").unwrap().contains(destination));
+        }
+        app.frame(&FrameInput {
+            mouse: Some(source),
+            mouse_down: true,
+            click_edge: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            mouse_down: true,
+            ..Default::default()
+        });
+        app.frame(&FrameInput {
+            mouse: Some(destination),
+            ..Default::default()
+        });
+        assert_eq!(app.model.delivered, Some("Front"), "floating={floating}");
+    }
+}

@@ -249,10 +249,16 @@ impl<H: NativeHost> Projector<H> {
                         node.text.push_str(text);
                     }
                 }
+            }
+            if node.kind == Kind::Slider
+                || (node.kind == Kind::Custom && control.role == AccessRole::Slider)
+            {
                 if let (Some(value), Some(range)) = (control.value, control.value_range) {
                     let range = NumericRange::from(range);
                     self.numeric_ranges.insert(node.id, range);
-                    node.value = range.normalize(value);
+                    if node.kind == Kind::Slider {
+                        node.value = range.normalize(value);
+                    }
                 }
             }
         }

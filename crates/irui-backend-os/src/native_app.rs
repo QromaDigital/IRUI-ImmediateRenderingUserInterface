@@ -356,6 +356,40 @@ mod tests {
         }
     }
     #[test]
+    fn normalized_canvas_input_uses_the_installed_numeric_domain() {
+        use irui_core::creative_models::KnobState;
+        struct Knob;
+        impl Program for Knob {
+            type Model = KnobState;
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(model: &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.knob("Level", model, Default::default());
+            }
+        }
+
+        let size = Size::new(100.0, 100.0);
+        let host = Host {
+            size,
+            events: Default::default(),
+            masked: Default::default(),
+            values: Default::default(),
+            is_open: true,
+            focus: None,
+        };
+        let mut native =
+            NativeApp::<Knob, _>::new(KnobState::new(10.0, 100.0, 0.5), "knob", size, host, || {})
+                .unwrap();
+        let id = native.app.projected_images().unwrap()[0].0;
+        native.host().events.register(7, Kind::Slider, id);
+        native.host().events.slider_moved(7, 0.75);
+        native.pump().unwrap();
+        assert_eq!(native.app.model.value, 0.75);
+    }
+
+    #[test]
     fn native_canvas_capture_survives_background_frames_and_releases_in_order() {
         use irui_core::{
             core::{Point, Rect},

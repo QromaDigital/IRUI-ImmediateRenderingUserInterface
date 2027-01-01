@@ -1264,9 +1264,13 @@ mod tests {
         let (broken, _) =
             UpdateController::new(Updater::new(cfg.clone(), StaticFetch(HashMap::new())));
         assert!(broken.policy_error().unwrap().contains("schedule"));
-        cfg.schedule_state_path = Some(dir.path().to_owned());
+        let blocked_path = dir.path().join("blocked-schedule.json");
+        cfg.schedule_state_path = Some(blocked_path.clone());
         let (mut unwritable, _) =
             UpdateController::new(Updater::new(cfg, StaticFetch(HashMap::new())));
+        assert!(unwritable.policy_error().is_none());
+        // Loading the missing path succeeds; saving cannot replace a directory.
+        std::fs::create_dir(&blocked_path).unwrap();
         let _ = unwritable.update(UpdateMsg::Dismiss);
         assert!(unwritable.policy_error().is_some());
     }

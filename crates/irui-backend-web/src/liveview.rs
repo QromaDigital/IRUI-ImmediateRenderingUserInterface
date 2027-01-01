@@ -49,7 +49,8 @@ impl From<DecodeError> for LiveViewError {
 /// Outcome of applying a patch when automatic resync signalling is desired.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApplyOutcome {
-    /// Patch applied cleanly; holds the change count (removes + upserts).
+    /// Patch applied cleanly; holds the change count, including any change
+    /// to the semantic snapshot for a browser frame.
     Applied(usize),
     /// Sequence gap or replay detected; state was left untouched and the caller
     /// should send a [`ResyncRequest`] to obtain a fresh snapshot.

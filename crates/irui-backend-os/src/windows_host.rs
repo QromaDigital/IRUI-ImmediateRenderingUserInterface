@@ -932,6 +932,7 @@ pub struct Win32App<P: Program> {
     projector: Projector<Win32Host>,
     native_focus: Option<NodeId>,
     pointer_input: FrameInput,
+    pointer_owner: Option<NodeId>,
     error: Option<HostError>,
     /// Loopback endpoint for tests and AI agents (`IRUI_AUTOMATION=1`).
     #[cfg(feature = "automation")]
@@ -954,6 +955,7 @@ impl<P: Program> Win32App<P> {
             projector: Projector::new(host, (size.w, size.h)),
             native_focus: None,
             pointer_input: FrameInput::default(),
+            pointer_owner: None,
             error: None,
             #[cfg(feature = "automation")]
             automation: match irui_frontends::automation::Automation::from_env(wake) {
@@ -1088,7 +1090,11 @@ impl<P: Program> Win32App<P> {
                 ControlInput::Slider(id, value) => {
                     input.access_value = Some((id, AccessValue::Number(value)))
                 }
-                ControlInput::Pointer(_, position, pressed, down) => {
+                ControlInput::Pointer(id, position, pressed, down) => {
+                    if !pressed && self.pointer_owner != Some(id) {
+                        continue;
+                    }
+                    self.pointer_owner = down.then_some(id);
                     input.mouse = Some(position);
                     input.click_edge = pressed;
                     input.mouse_down = down;
@@ -1138,6 +1144,15 @@ impl<P: Program> Win32App<P> {
 
     fn project(&mut self) -> Result<(), HostError> {
         let snap = self.app.arena_snapshot();
+        if let Some(id) = self.pointer_owner.filter(|id| {
+            !snap
+                .iter()
+                .any(|node| node.id == *id && node.kind == Kind::Custom)
+        }) {
+            self.pointer_owner = None;
+            self.pointer_input = FrameInput::default();
+            self.app.cancel_pointer_capture(id);
+        }
         self.projector.apply_snapshot(&snap);
         // The native value may have changed and then been restored by a later
         // action in the same pump. Compare against the control itself.

@@ -192,3 +192,32 @@ fn plain_patch_removal_clears_semantics_and_canvas_images_before_identity_reuse(
     assert!(!html.contains("data:image/bmp"));
     assert!(!html.contains("disabled"));
 }
+
+#[test]
+fn owner_can_release_at_stale_coordinates_after_canvas_shrinks() {
+    struct Resizable;
+    impl Program for Resizable {
+        type Model = (KnobState, f32);
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view((knob, size): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            ui.knob("Gain", knob, Style::default().size(*size, *size));
+        }
+    }
+    let mut app = WebApp::<Resizable>::new(
+        (KnobState::new(0.0, 1.0, 0.5), 64.0),
+        Size::new(200.0, 200.0),
+        2,
+    );
+    app.connect("one", "").unwrap();
+    app.connect("two", "").unwrap();
+    let id = app.app().custom_images().unwrap()[0].0;
+    app.handle("one", "", &pointer(id, 60.0, 32.0, 3)).unwrap();
+    app.update(|app| app.model.1 = 32.0);
+    assert!(app.handle("two", "", &pointer(id, 60.0, 32.0, 0)).is_err());
+    assert!(app.handle("one", "", &pointer(id, 60.0, 32.0, 1)).is_err());
+    app.handle("one", "", &pointer(id, 60.0, 32.0, 0)).unwrap();
+    app.handle("two", "", &pointer(id, 20.0, 16.0, 3)).unwrap();
+}

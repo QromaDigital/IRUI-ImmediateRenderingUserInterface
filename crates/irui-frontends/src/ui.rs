@@ -2478,7 +2478,7 @@ impl<'a, M> Ui<'a, M> {
                 return (false, cur_epoch);
             }
         }
-        if inp.has_pointer_edge() || inp.mouse_down {
+        if inp.has_pointer_edge() || inp.mouse_down || self.ext.prev_mouse_down {
             if let Some(m) = inp.mouse {
                 if has_prev_capture {
                     if c_idx + c_len > self.prev_arena_rects.len() {
@@ -3995,6 +3995,14 @@ impl<P: Program> App<P> {
         &self.inner.title
     }
 
+    /// Forget capture for a native control that disappeared before release.
+    #[doc(hidden)]
+    pub fn cancel_pointer_capture(&mut self, id: NodeId) {
+        if self.inner.capture == Some(id) {
+            self.inner.capture = None;
+        }
+    }
+
     /// Schedule a wakeup after `dur` (animation/timer): the platform loop
     /// sleeps until then (`WaitUntil`) instead of spinning. The frame at or
     /// after the deadline clears it.
@@ -4802,7 +4810,10 @@ impl<P: Program> App<P> {
 
         d.memo.begin_frame();
         d.lazy_prev_rects.clear();
-        if !d.prev_lazy.is_empty() && (input.needs_region_hit_test() || d.capture.is_some()) {
+        let pointer_released = d.ext.prev_mouse_down && !input.mouse_down;
+        if !d.prev_lazy.is_empty()
+            && (input.needs_region_hit_test() || pointer_released || d.capture.is_some())
+        {
             let m = input.mouse;
             let cap = d.capture;
             let ac = input.access_click;
@@ -4846,7 +4857,7 @@ impl<P: Program> App<P> {
         }
         let click_winner = input
             .mouse
-            .filter(|_| input.click_edge || (d.ext.prev_mouse_down && !input.mouse_down))
+            .filter(|_| input.click_edge || pointer_released)
             .and_then(|pt| {
                 (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
             });
@@ -4901,6 +4912,7 @@ impl<P: Program> App<P> {
             ui.viewport = Some(self.viewport);
             ui.scale_factor = d.scale;
             ui.ext = std::mem::take(&mut d.ext);
+            ui.needs_region_hit_test |= pointer_released;
             if let Some(target) = native_focus {
                 // Ui has already captured the previous focus for widget responses.
                 *ui.focus = target;

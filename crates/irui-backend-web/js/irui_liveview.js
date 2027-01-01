@@ -40,24 +40,24 @@ export class IruiLiveViewClient {
     });
     this.canvasPointer = null;
     const pointer = event => {
-      if (event.button > 0 || (this.canvasPointer && this.canvasPointer.pointerId !== event.pointerId)) return;
-      const canvas = this.canvasPointer
+      const active = this.canvasPointer;
+      const start = !active && event.type === "pointerdown" && event.button === 0;
+      if (active ? active.pointerId !== event.pointerId : !start) return;
+      const canvas = active
         ? Array.from(this.root.querySelectorAll("[data-irui-canvas-id]")).find(canvas => canvas.dataset.iruiCanvasId === this.canvasPointer.id)
         : event.target.closest?.("[data-irui-canvas-id]");
-      const down = event.type !== "pointerup" && event.type !== "pointercancel";
-      const active = this.canvasPointer;
+      const down = start || (event.type !== "pointerup" && event.type !== "pointercancel" && (event.buttons & 1) !== 0);
       if (!down && active) this.clearCanvasPointer();
       if (!canvas || !this.root.contains(canvas) || this.awaitingSnapshot || this.ws?.readyState !== WebSocket.OPEN) return;
-      if (event.type !== "pointerdown" && !active) return;
       const id = canvas.dataset.iruiCanvasId, node = this.nodes.get(id);
       if (!node || node.control?.flags & 1) return;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
       const x = Math.max(0, Math.min(node.rect[2], (event.clientX - rect.left) / rect.width * node.rect[2]));
       const y = Math.max(0, Math.min(node.rect[3], (event.clientY - rect.top) / rect.height * node.rect[3]));
-      try { this.ws.send(encodePointer(id, x, y, down, event.type === "pointerdown")); }
+      try { this.ws.send(encodePointer(id, x, y, down, start)); }
       catch (error) { this.onError(error); }
-      if (event.type === "pointerdown") {
+      if (start) {
         this.canvasPointer = { id, pointerId: event.pointerId };
         this.root.setPointerCapture?.(event.pointerId);
         canvas.parentElement.querySelector("input")?.focus();

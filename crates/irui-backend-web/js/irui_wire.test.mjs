@@ -177,8 +177,8 @@ test("pointer release clears capture even after the canvas disappears", () => {
   client.awaitingSnapshot = false;
   client.ws = { readyState: WebSocket.OPEN, send: bytes => sent.push(bytes) };
   for (const id of ["1", "2"]) client.nodes.set(id, { rect: [0, 0, 64, 64] });
-  const pointer = (type, target) => handlers.get(type)({
-    type, target, pointerId: 1, button: 0, clientX: 16, clientY: 16, preventDefault() {}
+  const pointer = (type, target, button = 0, buttons = 0) => handlers.get(type)({
+    type, target, pointerId: 1, button, buttons, clientX: 16, clientY: 16, preventDefault() {}
   });
   pointer("pointerdown", first);
   assert.equal(captured, true);
@@ -189,4 +189,18 @@ test("pointer release clears capture even after the canvas disappears", () => {
   pointer("pointerdown", second);
   assert.equal(client.canvasPointer.id, "2");
   assert.equal(sent.length, 2);
+
+  // A chord can report its final up with the secondary button.
+  pointer("pointerup", second, 2);
+  assert.equal(client.canvasPointer, null);
+  assert.equal(captured, false);
+  pointer("pointerdown", second, 2, 2); // Secondary-only cannot start a gesture.
+  assert.deepEqual(sent.map(frame => frame.at(-1)), [3, 3, 0]);
+
+  pointer("pointerdown", second, 0, 1);
+  pointer("pointermove", second, 2, 3); // Both buttons held.
+  pointer("pointermove", second, 0, 2); // Primary released while secondary is held.
+  pointer("pointerup", second, 2);
+  assert.equal(client.canvasPointer, null);
+  assert.deepEqual(sent.slice(3).map(frame => frame.at(-1)), [3, 1, 0]);
 });

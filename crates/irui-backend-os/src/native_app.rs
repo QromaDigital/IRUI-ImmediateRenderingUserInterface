@@ -1,6 +1,7 @@
 //! Shared app lifecycle used by native-control event-loop hosts.
 use crate::{ControlInput, HostError, NativeHost, Projector, MAX_PENDING};
 use irui_core::core::{register_wakeup_guard, NodeId, Size, WakeupGuard};
+use irui_core::tree::Kind;
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -61,6 +62,7 @@ pub struct NativeApp<P: Program, H: ControlHost> {
     projector: Projector<H>,
     native_focus: Option<NodeId>,
     pointer_input: FrameInput,
+    pointer_owner: Option<NodeId>,
     woke: Arc<AtomicBool>,
     wake: Arc<dyn Fn() + Send + Sync>,
     #[cfg(feature = "automation")]
@@ -96,6 +98,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
             projector: Projector::new(host, (size.w, size.h)),
             native_focus: None,
             pointer_input: FrameInput::default(),
+            pointer_owner: None,
             woke,
             wake: callback,
             #[cfg(feature = "automation")]
@@ -166,6 +169,10 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
                     else {
                         continue;
                     };
+                    if !pressed && self.pointer_owner != Some(id) {
+                        continue;
+                    }
+                    self.pointer_owner = down.then_some(id);
                     input.mouse = Some(irui_core::core::Point::new(
                         node.rect.x + position.x,
                         node.rect.y + position.y,
@@ -209,6 +216,15 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
 
     fn project(&mut self) -> Result<(), HostError> {
         let snapshot = self.app.arena_snapshot();
+        if let Some(id) = self.pointer_owner.filter(|id| {
+            !snapshot
+                .iter()
+                .any(|node| node.id == *id && node.kind == Kind::Custom)
+        }) {
+            self.pointer_owner = None;
+            self.pointer_input = FrameInput::default();
+            self.app.cancel_pointer_capture(id);
+        }
         self.projector.apply_snapshot(&snapshot);
         for node in &snapshot {
             if let Some((value, masked)) = self.app.native_text_binding(node.id) {
@@ -343,13 +359,15 @@ mod tests {
         }
         struct Capture;
         impl Program for Capture {
-            type Model = Events;
+            type Model = (Events, bool);
             type Msg = ();
-            fn update(_: &mut Events, _: ()) -> Task<()> {
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
                 Task::none()
             }
-            fn view(events: &mut Events, ui: &mut Ui<'_, ()>) {
-                ui.custom(Box::new(Canvas(events.clone())), Default::default());
+            fn view((events, visible): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                if *visible {
+                    ui.custom(Box::new(Canvas(events.clone())), Default::default());
+                }
             }
         }
         let events = Rc::new(RefCell::new(Vec::new()));
@@ -362,7 +380,7 @@ mod tests {
             focus: None,
         };
         let mut native = NativeApp::<Capture, _>::new(
-            events.clone(),
+            (events.clone(), true),
             "capture",
             Size::new(100.0, 100.0),
             host,
@@ -408,6 +426,30 @@ mod tests {
         native.pump().unwrap();
         assert!(events.borrow().iter().any(|event| event.dragging));
         assert!(events.borrow().iter().any(|event| event.released));
+
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(10.0, 10.0), true, true);
+        native.pump().unwrap();
+        native.app.model.1 = false;
+        native.woke.store(true, Ordering::Release);
+        native.pump().unwrap();
+        assert!(native.pointer_owner.is_none());
+        assert!(!native.pointer_input.mouse_down);
+
+        events.borrow_mut().clear();
+        native.app.model.1 = true;
+        native.woke.store(true, Ordering::Release);
+        native.pump().unwrap();
+        assert_eq!(native.app.custom_images().unwrap()[0].0, id);
+        native
+            .host()
+            .events
+            .pointer(7, Point::new(20.0, 20.0), false, true);
+        native.pump().unwrap();
+        assert!(events.borrow().is_empty());
+        assert!(!native.pointer_input.mouse_down);
     }
 
     #[test]

@@ -231,6 +231,7 @@ impl<P: Program> WebApp<P> {
                 return Err(WebError::Input("invalid custom pointer frame".into()));
             }
             let target = u64::from_le_bytes(bytes[5..13].try_into().unwrap());
+            let released = bytes[21] == 0;
             let x = f32::from_le_bytes(bytes[13..17].try_into().unwrap());
             let y = f32::from_le_bytes(bytes[17..21].try_into().unwrap());
             let node = self
@@ -240,10 +241,7 @@ impl<P: Program> WebApp<P> {
                 .ok_or_else(|| WebError::Input("custom canvas is absent".into()))?;
             if !x.is_finite()
                 || !y.is_finite()
-                || x < 0.0
-                || y < 0.0
-                || x > node.rect.w
-                || y > node.rect.h
+                || (!released && (x < 0.0 || y < 0.0 || x > node.rect.w || y > node.rect.h))
                 || self
                     .controls
                     .iter()
@@ -273,9 +271,12 @@ impl<P: Program> WebApp<P> {
                     "custom pointer gesture has not started".into(),
                 ));
             }
-            if bytes[21] & 1 == 0 {
+            let (x, y) = if released {
                 self.pointer_owner = None;
-            }
+                (x.clamp(0.0, node.rect.w), y.clamp(0.0, node.rect.h))
+            } else {
+                (x, y)
+            };
             let position = Point::new(node.rect.x + x, node.rect.y + y);
             self.pointer_position = Some(position);
             self.app.frame(&FrameInput {

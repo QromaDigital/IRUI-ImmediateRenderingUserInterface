@@ -575,6 +575,7 @@ fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
         drag: DragSession,
         scroll: ScrollAreaState,
         floating: bool,
+        memoized: bool,
         delivered: Option<&'static str>,
     }
     struct Targets;
@@ -591,6 +592,7 @@ fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
                 Style::default().height(44.0),
                 |ui| ui.label("Source"),
             );
+            let active = u64::from(model.drag.is_active());
             let mut target = |ui: &mut Ui<'_, ()>, label: &'static str| {
                 if ui
                     .typed_drop_target(&mut model.drag, &["item"], label, Style::default(), |_| {})
@@ -607,6 +609,8 @@ fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
                         |ui| target(ui, "Front"),
                     );
                 });
+            } else if model.memoized {
+                ui.memo(1, active, |ui| target(ui, "Front"));
             } else {
                 for label in ["Back", "Front"] {
                     ui.column(Style::default().height(0.0), |ui| target(ui, label));
@@ -614,10 +618,11 @@ fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
             }
         }
     }
-    for floating in [false, true] {
+    for (floating, memoized) in [(false, false), (true, false), (false, true)] {
         let mut app = App::<Targets>::new(
             Model {
                 floating,
+                memoized,
                 ..Default::default()
             },
             Size::new(400.0, 300.0),
@@ -627,7 +632,7 @@ fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
         let center = |r: Rect| Point::new(r.x + r.w / 2.0, r.y + r.h / 2.0);
         let source = center(app.find_rect("Source").unwrap());
         let destination = center(app.find_rect("Drop on Front").unwrap());
-        if !floating {
+        if !floating && !memoized {
             assert!(app.find_rect("Drop on Back").unwrap().contains(destination));
         }
         app.frame(&FrameInput {
@@ -645,6 +650,10 @@ fn typed_drop_release_respects_sibling_paint_order_and_floating_clip_escape() {
             mouse: Some(destination),
             ..Default::default()
         });
-        assert_eq!(app.model.delivered, Some("Front"), "floating={floating}");
+        assert_eq!(
+            app.model.delivered,
+            Some("Front"),
+            "floating={floating}, memoized={memoized}"
+        );
     }
 }

@@ -13,14 +13,19 @@ pub(super) struct SignalColumn {
 }
 
 impl SignalColumn {
+    #[inline]
+    pub(super) fn is_active(&self) -> bool {
+        self.site.is_some()
+    }
+
     pub(super) fn last_id(&self, previous: &[Node]) -> Option<NodeId> {
         (self.matched != 0).then(|| previous[self.matched].id)
     }
 
-    pub(super) fn commit(&mut self, measurements: &[MeasuredSlot]) {
+    pub(super) fn commit(&mut self, prev_nodes: &[Node]) {
         if self.site.is_some() {
             self.hashes
-                .extend(measurements[1..].iter().map(|slot| slot.hash));
+                .extend(prev_nodes[1..].iter().map(|node| node.hash));
         }
     }
 
@@ -94,7 +99,7 @@ impl<Msg> Ui<'_, Msg> {
             let index = column.matched + 1;
             let mut label = self.prev_arena_nodes[index].clone();
             label.text = self.interner.get_or_intern(&signal.peek_ref());
-            *hash = label.refresh_leaf_hash(self.styles);
+            *hash = label.refresh_leaf_hash(self.styles, self.interner);
             column.edit = Some((index, label));
         }
         column.root_hash = mix_u64(column.root_hash, *hash);
@@ -186,8 +191,9 @@ impl AppInner {
         self.layout_cache.misses += 1;
         std::mem::swap(&mut self.arena, &mut self.prev_arena);
         self.swap_layout_buffers();
-        self.cur_measured[index].hash = label.hash;
-        self.cur_measured[index].size = size;
+        if index < self.measured.len() {
+            self.measured[index] = MeasuredSlot::new(label.hash, rect.w.to_bits(), 0, size);
+        }
         *self.arena.get_mut(index) = label;
         let root = self.arena.get_mut(0);
         root.hash = self.signal_column.root_hash;

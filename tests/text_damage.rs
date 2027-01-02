@@ -1,6 +1,6 @@
 //! Compare retained editing against a rebuilt scene and full CPU redraw.
 mod common;
-use common::{fi_key, fi_text};
+use common::{fi_click, fi_key, fi_text};
 use irui::*;
 use std::rc::Rc;
 
@@ -277,4 +277,54 @@ fn text_damage_timings() {
             );
         }
     }
+}
+
+struct StyledMetrics;
+impl TextSystem for StyledMetrics {
+    fn measure(&self, text: &str, size: f32) -> Size {
+        self.measure_styled(text, size, false, false)
+    }
+    fn has_styled_shaping(&self) -> bool {
+        true
+    }
+    fn measure_styled(&self, text: &str, size: f32, bold: bool, _: bool) -> Size {
+        Size::new(
+            text.chars().count() as f32 * if bold { 20.0 } else { 10.0 },
+            size * 1.25,
+        )
+    }
+}
+
+#[test]
+fn label_wrap_and_ellipsis_use_styled_advances() {
+    view_app!(StyledLabels, (), |_m, ui| {
+        let style = Style::default().width(20.0);
+        ui.label_styled("AB", style.clone());
+        ui.label_styled("AB", style.clone().bold());
+        ui.label_styled("AB", style.clone().ellipsis());
+        ui.label_styled("AB", style.bold().ellipsis());
+    });
+    let mut app = App::<StyledLabels>::new((), Size::new(120.0, 200.0));
+    app.set_text_system(Rc::new(StyledMetrics));
+    app.frame(&FrameInput::default());
+    assert_eq!(app.scene_texts(), ["AB", "A", "B", "AB", "."]);
+}
+
+#[test]
+fn bold_input_hit_testing_and_ime_use_styled_advances() {
+    view_app!(BoldField, String, |value, ui| {
+        ui.text_input(value, "", Style::default().size(150.0, 30.0).bold());
+    });
+    let mut app = App::<BoldField>::new("AB".into(), Size::new(180.0, 50.0));
+    app.set_text_system(Rc::new(StyledMetrics));
+    app.frame(&FrameInput::default());
+    let field = app.find_rect("AB").unwrap();
+    let one_character = field.x + 8.0 + 20.0;
+    app.frame(&fi_click(Point::new(
+        one_character,
+        field.y + field.h / 2.0,
+    )));
+    assert_eq!(app.ime_cursor_area().unwrap().x, one_character);
+    app.frame(&fi_text("X"));
+    assert_eq!(app.model, "AXB");
 }

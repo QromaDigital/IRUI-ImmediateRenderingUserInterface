@@ -14,188 +14,9 @@ use core::cell::{Ref, RefCell};
 use core::hash::{BuildHasher, Hasher};
 
 pub use crate::geom::*;
-
-/// Precomputed style property flags stored in [`StyleTable`] for O(1) hot-path checks.
-#[doc(hidden)]
-pub mod style_flags {
-    pub const HAS_VISUAL: u8 = 1 << 0;
-    pub const HAS_CLIP: u8 = 1 << 1;
-    pub const HAS_OPACITY: u8 = 1 << 2;
-    pub const HAS_GROW: u8 = 1 << 3;
-    pub const HAS_MARGIN: u8 = 1 << 4;
-    pub const HAS_CLAMP: u8 = 1 << 5;
-    pub const HAS_FIXED_SIZE: u8 = 1 << 6;
-}
-
-#[inline]
-fn compute_style_flags(s: &Style) -> u8 {
-    let mut f = 0u8;
-    if s.bg.is_some() || s.border.is_some() || s.shadow.is_some() {
-        f |= style_flags::HAS_VISUAL;
-    }
-    if s.clip {
-        f |= style_flags::HAS_CLIP;
-    }
-    if s.opacity < 1.0 {
-        f |= style_flags::HAS_OPACITY;
-    }
-    if s.grow > 0.0 {
-        f |= style_flags::HAS_GROW;
-    }
-    if s.margin != Edges::ZERO {
-        f |= style_flags::HAS_MARGIN;
-    }
-    if s.min_width.is_some()
-        || s.max_width.is_some()
-        || s.min_height.is_some()
-        || s.max_height.is_some()
-    {
-        f |= style_flags::HAS_CLAMP;
-    }
-    if s.width.is_some() && s.height.is_some() {
-        f |= style_flags::HAS_FIXED_SIZE;
-    }
-    f
-}
-
-/// Deduplicating table of [`Style`] values addressed by compact [`StyleId`]s.
-///
-/// Slot `0` ([`StyleId::DEFAULT`]) is always [`Style::default()`]. Every
-/// distinct style is hashed once on insertion so per-frame node hashing reads
-/// a precomputed `u64` in O(1) without touching the style fields.
-#[derive(Debug, Clone)]
-pub struct StyleTable {
-    styles: Vec<Style>,
-    hashes: Vec<u64>,
-    flags: Vec<u8>,
-    recent: [(u64, u32); 8],
-    by_hash: FastMap<u64, u32>,
-    /// Styles whose hash another style already holds in `by_hash`.
-    collided: Vec<u32>,
-}
-
-/// Equality for two styles whose hashes already match. NaN never equals
-/// itself, and would otherwise add a new entry every frame.
-#[allow(clippy::eq_op)]
-fn same_style(a: &Style, b: &Style) -> bool {
-    a == b || (b != b && a.without_nan() == b.without_nan())
-}
-
-impl Default for StyleTable {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StyleTable {
-    /// Creates a table pre-populated with [`StyleId::DEFAULT`].
-    pub fn new() -> Self {
-        let def = Style::default();
-        let h = def.hash();
-        let f = compute_style_flags(&def);
-        let mut by_hash = FastMap::default();
-        by_hash.insert(h, 0);
-        let mut recent = [(0u64, u32::MAX); 8];
-        recent[(h as usize) & 7] = (h, 0);
-        Self {
-            styles: alloc::vec![def],
-            hashes: alloc::vec![h],
-            flags: alloc::vec![f],
-            recent,
-            by_hash,
-            collided: Vec::new(),
-        }
-    }
-
-    /// Interns `style`, returning a compact [`StyleId`]. Equal styles reuse the
-    /// same handle, including ones that hold NaN.
-    #[inline]
-    #[allow(clippy::eq_op)]
-    pub fn intern(&mut self, style: Style) -> StyleId {
-        let h = if style != style {
-            style.without_nan().hash() ^ 0x9e37_79b9_7f4a_7c15
-        } else {
-            style.hash()
-        };
-        let slot = (h as usize) & 7;
-        let (rh, ridx) = self.recent[slot];
-        if rh == h && ridx != u32::MAX && same_style(&self.styles[ridx as usize], &style) {
-            return StyleId(ridx);
-        }
-        if let Some(&idx) = self.by_hash.get(&h) {
-            let found = if same_style(&self.styles[idx as usize], &style) {
-                Some(idx)
-            } else {
-                self.collided
-                    .iter()
-                    .copied()
-                    .find(|&i| same_style(&self.styles[i as usize], &style))
-            };
-            if let Some(idx) = found {
-                self.recent[slot] = (h, idx);
-                return StyleId(idx);
-            }
-            self.collided.push(self.styles.len() as u32);
-        }
-        let idx = self.styles.len() as u32;
-        let f = compute_style_flags(&style);
-        self.styles.push(style);
-        self.hashes.push(h);
-        self.flags.push(f);
-        self.by_hash.entry(h).or_insert(idx);
-        self.recent[slot] = (h, idx);
-        StyleId(idx)
-    }
-
-    /// Resolves `id` to its [`Style`]. Falls back to [`StyleId::DEFAULT`] if out of bounds.
-    #[inline(always)]
-    pub fn get(&self, id: StyleId) -> &Style {
-        self.styles.get(id.0 as usize).unwrap_or(&self.styles[0])
-    }
-
-    /// Returns the precomputed [`Style::hash`] for `id` in O(1).
-    #[inline(always)]
-    pub fn hash_of(&self, id: StyleId) -> u64 {
-        self.hashes
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or(self.hashes[0])
-    }
-
-    /// Returns the precomputed [`style_flags`] bitmask for `id` in O(1).
-    #[doc(hidden)]
-    #[inline(always)]
-    pub fn flags_of(&self, id: StyleId) -> u8 {
-        self.flags
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or(self.flags[0])
-    }
-
-    /// Number of unique styles currently interned (at least 1 for [`StyleId::DEFAULT`]).
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.styles.len()
-    }
-
-    /// Returns `true` only if the table has no styles (never true after construction).
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.styles.is_empty()
-    }
-
-    /// Resets the table back to just [`StyleId::DEFAULT`], keeping allocated capacity.
-    pub fn clear(&mut self) {
-        self.styles.truncate(1);
-        self.hashes.truncate(1);
-        self.flags.truncate(1);
-        self.collided.clear();
-        self.by_hash.clear();
-        self.by_hash.insert(self.hashes[0], 0);
-        self.recent = [(0u64, u32::MAX); 8];
-        self.recent[(self.hashes[0] as usize) & 7] = (self.hashes[0], 0);
-    }
-}
+pub use crate::interner::{InternId, Interner};
+pub use crate::style_table::{style_flags, StyleTable};
+pub use crate::text_cache::TextCache;
 
 /// FxHash-style hasher: std SipHash is needlessly slow for our integer-keyed
 /// per-frame maps (node ids, layout keys). Not DoS-resistant; internal only.
@@ -353,202 +174,12 @@ impl<T> Arena<T> {
         self.slots.clear();
         self.generation = self.generation.wrapping_add(1);
     }
-}
-
-/// Handle to a string stored in an [`Interner`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct InternId(pub u32);
-
-#[inline(always)]
-fn hash_str(s: &str) -> u64 {
-    let b = s.as_bytes();
-    let len = b.len();
-    if len <= 8 {
-        let mut buf = [0u8; 8];
-        buf[..len].copy_from_slice(b);
-        let w = u64::from_le_bytes(buf);
-        let h = w.wrapping_mul(0x517c_c1b7_2722_0a95);
-        return (h.rotate_left(5) ^ len as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    let mut h = FastHasher::default();
-    h.write(b);
-    h.write_usize(len);
-    h.finish()
-}
-
-#[derive(Clone, Copy)]
-struct InternEntry {
-    hash: u64,
-    start: u32,
-    end: u32,
-    next_pred: u32,
-}
-
-/// Flat-buffer string interner with open-addressing hash table and sequential/
-/// transition hit predictors: zero per-string heap allocations, O(1) empty-string
-/// fast path, and zero-hash hits when views emit strings in stable order.
-pub struct Interner {
-    buf: String,
-    entries: Vec<InternEntry>,
-    /// Power-of-2 open-addressing table storing `id + 1` (0 = empty).
-    table: Vec<u32>,
-    /// Last returned id for transition prediction (`entries[last_hit].next_pred`).
-    last_hit: u32,
-    /// Last monotonically advancing id for sequential unique string prediction.
-    last_seq: u32,
-}
-impl Default for Interner {
-    fn default() -> Self {
-        Self {
-            buf: String::new(),
-            entries: Vec::new(),
-            table: vec![0; 64],
-            last_hit: 0,
-            last_seq: 0,
+    /// Shrinks excess backing storage when capacity significantly exceeds live length.
+    #[doc(hidden)]
+    pub fn shrink_excess(&mut self) {
+        if self.slots.capacity() > self.slots.len() + self.slots.len() / 4 + 16 {
+            self.slots.shrink_to_fit();
         }
-    }
-}
-impl Interner {
-    /// Bytes of interned text held. Every distinct string ever interned
-    /// stays until the owner rebuilds the interner.
-    pub fn byte_len(&self) -> usize {
-        self.buf.len()
-    }
-    /// An empty interner.
-    pub fn new() -> Self {
-        let mut s = Self::default();
-        s.get_or_intern("");
-        s
-    }
-    #[inline(always)]
-    fn eq_entry(&self, e: InternEntry, sb: &[u8]) -> bool {
-        (e.end - e.start) as usize == sb.len()
-            && &self.buf.as_bytes()[e.start as usize..e.end as usize] == sb
-    }
-    #[inline]
-    fn probe(&self, sb: &[u8], h: u64) -> Result<u32, usize> {
-        let mask = self.table.len() - 1;
-        let mut slot = (h as usize) & mask;
-        loop {
-            let entry = self.table[slot];
-            if entry == 0 {
-                return Err(slot);
-            }
-            let id = (entry - 1) as usize;
-            let e = self.entries[id];
-            if e.hash == h && self.eq_entry(e, sb) {
-                return Ok(id as u32);
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-    #[inline]
-    fn rehash(&mut self) {
-        let cap = (self.table.len() * 2).max(64);
-        let (mask, mut tbl) = (cap - 1, vec![0u32; cap]);
-        for (id, e) in self.entries.iter().enumerate() {
-            let mut slot = (e.hash as usize) & mask;
-            while tbl[slot] != 0 {
-                slot = (slot + 1) & mask;
-            }
-            tbl[slot] = id as u32 + 1;
-        }
-        self.table = tbl;
-    }
-    /// Find an existing string without changing insertion or prediction state.
-    pub fn lookup(&self, text: &str) -> Option<InternId> {
-        self.probe(text.as_bytes(), hash_str(text))
-            .ok()
-            .map(InternId)
-    }
-
-    /// The ID for `s`, storing it first if it is new.
-    #[inline]
-    pub fn get_or_intern(&mut self, s: &str) -> InternId {
-        if s.is_empty() && self.entries.first().is_some_and(|e| e.start == e.end) {
-            return InternId(0);
-        }
-        let sb = s.as_bytes();
-        let prev = self.last_hit as usize;
-        if prev < self.entries.len() {
-            let pred = self.entries[prev].next_pred as usize;
-            if pred < self.entries.len() && self.eq_entry(self.entries[pred], sb) {
-                self.last_hit = pred as u32;
-                return InternId(pred as u32);
-            }
-        }
-        let seq_next = self.last_seq as usize + 1;
-        if seq_next < self.entries.len() && self.eq_entry(self.entries[seq_next], sb) {
-            let id = seq_next as u32;
-            if prev < self.entries.len() {
-                self.entries[prev].next_pred = id;
-            }
-            self.last_hit = id;
-            self.last_seq = id;
-            return InternId(id);
-        }
-        let h = hash_str(s);
-        let slot = match self.probe(sb, h) {
-            Ok(id) => {
-                if prev < self.entries.len() {
-                    self.entries[prev].next_pred = id;
-                }
-                self.last_hit = id;
-                if id != 0 && (id > self.last_seq || id + 8 < self.last_seq) {
-                    self.last_seq = id;
-                }
-                return InternId(id);
-            }
-            Err(slot) => slot,
-        };
-        let (id, start) = (self.entries.len() as u32, self.buf.len() as u32);
-        self.buf.push_str(s);
-        self.entries.push(InternEntry {
-            hash: h,
-            start,
-            end: self.buf.len() as u32,
-            next_pred: id.saturating_add(1),
-        });
-        if prev < self.entries.len() {
-            self.entries[prev].next_pred = id;
-        }
-        if self.entries.len() * 2 >= self.table.len() {
-            self.rehash();
-        } else {
-            self.table[slot] = id + 1;
-        }
-        self.last_hit = id;
-        self.last_seq = id;
-        InternId(id)
-    }
-    /// The string for `id`. Panics if `id` came from another interner.
-    #[inline(always)]
-    pub fn resolve(&self, id: InternId) -> &str {
-        let e = self.entries[id.0 as usize];
-        &self.buf[e.start as usize..e.end as usize]
-    }
-    /// The ID for `s` if it has been interned.
-    #[inline]
-    pub fn find(&self, s: &str) -> Option<InternId> {
-        if s.is_empty() && self.entries.first().is_some_and(|e| e.start == e.end) {
-            return Some(InternId(0));
-        }
-        self.probe(s.as_bytes(), hash_str(s)).ok().map(InternId)
-    }
-    /// The ID `s` has, or would get if interned next.
-    #[inline]
-    pub fn peek_id(&self, s: &str) -> InternId {
-        self.find(s).unwrap_or(InternId(self.entries.len() as u32))
-    }
-    /// Number of interned strings.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-    /// Whether nothing has been interned.
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -810,6 +441,32 @@ pub trait TextSystem {
             .fold(0.0f32, f32::max);
         Size::new(w, font_size * 1.25 * lines.len().max(1) as f32)
     }
+    /// Measure using the same font attributes as styled glyph iteration.
+    #[doc(hidden)]
+    fn measure_styled(&self, text: &str, font_size: f32, _bold: bool, _italic: bool) -> Size {
+        self.measure(text, font_size)
+    }
+    /// Measure the lines produced by greedy wrapping with styled advances.
+    #[doc(hidden)]
+    fn measure_wrapped_styled(
+        &self,
+        text: &str,
+        font_size: f32,
+        max_w: f32,
+        bold: bool,
+        italic: bool,
+    ) -> Size {
+        if max_w <= 0.0 {
+            return self.measure_styled(text, font_size, bold, italic);
+        }
+        let measure = |s: &str| self.measure_styled(s, font_size, bold, italic).w;
+        let lines = wrap_lines(text, max_w, measure);
+        let width = lines
+            .iter()
+            .map(|line| measure(line))
+            .fold(0.0f32, f32::max);
+        Size::new(width, font_size * 1.25 * lines.len().max(1) as f32)
+    }
     /// Rasterize one glyph at `px` font size (coverage alpha, row-major).
     /// `None` falls back to the built-in bitmap font.
     fn glyph(&self, _ch: char, _px: f32) -> Option<GlyphImage> {
@@ -887,6 +544,45 @@ pub trait TextSystem {
     ) -> bool {
         false
     }
+    /// Whether this backend selects real bold/italic font faces and can yield
+    /// full-color RGBA8 glyphs (e.g. color emoji) via
+    /// [`for_each_shaped_glyph_styled`](Self::for_each_shaped_glyph_styled).
+    /// When `false`, renderers fall back to synthetic bold/oblique transforms.
+    #[doc(hidden)]
+    fn has_styled_shaping(&self) -> bool {
+        false
+    }
+    /// Styled shaped glyph iteration over `text` at `px` with explicit `bold`
+    /// and `italic` attributes, yielding [`ShapedGlyph::Alpha`] masks or
+    /// [`ShapedGlyph::Rgba`] full-color glyphs. Default delegates to
+    /// [`for_each_shaped_glyph`](Self::for_each_shaped_glyph).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    fn for_each_shaped_glyph_styled(
+        &self,
+        text: &str,
+        px: f32,
+        _bold: bool,
+        _italic: bool,
+        f: &mut dyn FnMut(f32, f32, u64, Option<ShapedGlyph<'_>>, char),
+    ) {
+        self.for_each_shaped_glyph(text, px, &mut |x, y, key, g, ch| {
+            f(x, y, key, g.map(ShapedGlyph::Alpha), ch);
+        });
+    }
+    /// Key-only styled shaped glyph iteration without rasterizing. Default
+    /// delegates to [`for_each_shaped_glyph_keys`](Self::for_each_shaped_glyph_keys).
+    #[doc(hidden)]
+    fn for_each_shaped_glyph_styled_keys(
+        &self,
+        text: &str,
+        px: f32,
+        _bold: bool,
+        _italic: bool,
+        f: &mut dyn FnMut(f32, f32, u64, char) -> bool,
+    ) -> bool {
+        self.for_each_shaped_glyph_keys(text, px, f)
+    }
     /// Vector outline of one glyph at `px` size `(advance, commands)`,
     /// pixel space relative to the glyph origin, y down from the baseline.
     /// `None` = bitmap-only backend (vector-text devices like vello skip
@@ -951,6 +647,31 @@ pub struct GlyphRef<'a> {
     pub alpha: &'a [u8],
 }
 
+/// Borrowed view of a rasterized glyph for shaped/styled rendering: either a
+/// single-channel alpha mask (tinted by text color) or a straight-alpha RGBA8
+/// color glyph (such as color emoji, rendered untinted).
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum ShapedGlyph<'a> {
+    /// Coverage mask, one byte per pixel, row-major.
+    Alpha(GlyphRef<'a>),
+    /// Straight-alpha RGBA8 bitmap, `width * height * 4` bytes, row-major.
+    Rgba {
+        /// Bitmap width in pixels.
+        width: u32,
+        /// Bitmap height in pixels.
+        height: u32,
+        /// Horizontal offset from the glyph origin to the bitmap's left edge.
+        left: i32,
+        /// Pixels from the baseline up to the bitmap's top edge.
+        top: i32,
+        /// Horizontal advance to the next glyph.
+        advance: f32,
+        /// Tightly packed straight-alpha RGBA8 pixels.
+        rgba: &'a [u8],
+    },
+}
+
 /// A rasterized glyph: coverage `alpha` is `width*height` bytes, `left` is the
 /// bearing from the glyph origin, `top` is pixels above the baseline.
 #[derive(Debug, Clone)]
@@ -975,349 +696,6 @@ pub struct DefaultTextSystem;
 impl TextSystem for DefaultTextSystem {
     fn measure(&self, text: &str, font_size: f32) -> Size {
         measure_text_size(text, font_size)
-    }
-}
-
-/// Soft cap on dynamic `TextCache` maps so long-running apps with ticking
-/// clocks or live logs never grow memory without bound.
-const MAX_TEXT_CACHE_ENTRIES: usize = 65_536;
-const MAX_WRAPPED_CACHE_ENTRIES: usize = 4096;
-
-/// Two-generation bounded cache: hits in `cur` are a single lookup with zero
-/// bookkeeping; when `cur` fills, it rotates into `prev` so hot entries survive
-/// and promote back without wiping the whole cache.
-pub(crate) struct BoundedCache<K, V> {
-    cur: FastMap<K, V>,
-    prev: FastMap<K, V>,
-    gen_cap: usize,
-}
-
-impl<K: Eq + Ord + core::hash::Hash + Copy, V> BoundedCache<K, V> {
-    pub(crate) fn new(max_entries: usize) -> Self {
-        Self {
-            cur: FastMap::default(),
-            prev: FastMap::default(),
-            gen_cap: (max_entries / 2).max(1),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
-        if self.cur.contains_key(key) {
-            return self.cur.get(key);
-        }
-        if let Some(val) = self.prev.remove(key) {
-            self.rotate_if_full();
-            self.cur.insert(*key, val);
-            return self.cur.get(key);
-        }
-        None
-    }
-
-    #[inline]
-    pub(crate) fn insert(&mut self, key: K, value: V) {
-        if !self.cur.contains_key(&key) {
-            self.rotate_if_full();
-        }
-        self.cur.insert(key, value);
-    }
-
-    #[inline]
-    fn rotate_if_full(&mut self) {
-        if self.cur.len() >= self.gen_cap {
-            self.prev = core::mem::take(&mut self.cur);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.cur.len() + self.prev.len()
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.cur.is_empty() && self.prev.is_empty()
-    }
-
-    #[inline]
-    pub(crate) fn clear(&mut self) {
-        self.cur.clear();
-        self.prev.clear();
-    }
-}
-
-#[derive(Default)]
-struct EditorMetrics {
-    font_bits: u32,
-    bytes: usize,
-    fragments: FastMap<String, Size>,
-}
-
-/// `(text, font_size)` -> measured/shaped text. This is the cache that makes
-/// repeated frames measure text in O(1) regardless of string length growth.
-pub struct TextCache {
-    editor: RefCell<EditorMetrics>,
-    map: BoundedCache<(InternId, u32, u32), Rc<ShapedText>>,
-    sizes: BoundedCache<(InternId, u32, u32), Size>,
-    wrapped: BoundedCache<(InternId, u32, u32), Vec<InternId>>,
-    ellipsized: FastMap<(InternId, u32, u32), InternId>,
-    /// Direct-indexed fast table for the primary font size (unwrapped).
-    fast_fs: u32,
-    fast_sizes: Vec<Size>,
-    fast_len: usize,
-    /// Lookups answered from the cache.
-    pub hits: u64,
-    /// Lookups that had to measure.
-    pub misses: u64,
-    sys: Option<Rc<dyn TextSystem>>,
-}
-impl Default for TextCache {
-    fn default() -> Self {
-        Self {
-            editor: RefCell::default(),
-            map: BoundedCache::new(MAX_TEXT_CACHE_ENTRIES),
-            sizes: BoundedCache::new(MAX_TEXT_CACHE_ENTRIES),
-            wrapped: BoundedCache::new(MAX_WRAPPED_CACHE_ENTRIES),
-            ellipsized: FastMap::default(),
-            fast_fs: 14.0f32.to_bits(),
-            fast_sizes: Vec::new(),
-            fast_len: 0,
-            hits: 0,
-            misses: 0,
-            sys: None,
-        }
-    }
-}
-impl TextCache {
-    #[inline]
-    pub(crate) fn active_system(&self) -> &dyn TextSystem {
-        self.sys.as_deref().unwrap_or(&DefaultTextSystem)
-    }
-    /// The installed text system, if any.
-    pub fn system(&self) -> Option<&dyn TextSystem> {
-        self.sys.as_deref()
-    }
-    /// Width of `s` at size `fs`, measured directly (not cached).
-    #[inline]
-    pub fn measure_any(&self, s: &str, fs: f32) -> f32 {
-        self.active_system().measure(s, fs).w
-    }
-    /// Exact unwrapped editor measurements, without interning transient line prefixes.
-    #[doc(hidden)]
-    pub fn measure_editor(&self, text: &str, font_size: f32) -> Size {
-        const MAX_BYTES: usize = 2 * 1024 * 1024;
-        const MAX_FRAGMENTS: usize = 2048;
-        let system = self.active_system();
-        if !system.stable_glyphs() || text.len() > MAX_BYTES {
-            return system.measure(text, font_size);
-        }
-        let font_bits = font_size.to_bits();
-        {
-            let editor = self.editor.borrow();
-            if editor.font_bits == font_bits {
-                if let Some(&size) = editor.fragments.get(text) {
-                    return size;
-                }
-            }
-        }
-        let size = system.measure(text, font_size);
-        let mut editor = self.editor.borrow_mut();
-        if editor.font_bits != font_bits
-            || editor.bytes + text.len() > MAX_BYTES
-            || editor.fragments.len() >= MAX_FRAGMENTS
-        {
-            editor.fragments.clear();
-            editor.font_bits = font_bits;
-            editor.bytes = 0;
-        }
-        editor.bytes += text.len();
-        editor.fragments.insert(text.to_owned(), size);
-        size
-    }
-    /// Number of cached entries.
-    pub fn len(&self) -> usize {
-        (self.sizes.len() + self.fast_len).max(self.map.len())
-            + self.editor.borrow().fragments.len()
-    }
-    /// Whether the cache is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-    /// Use a custom shaping backend for measurement (and glyph rasterization
-    /// where the backend provides it). Clears cached measurements.
-    pub fn set_system(&mut self, sys: Rc<dyn TextSystem>) {
-        self.sys = Some(sys);
-        self.clear();
-    }
-    /// Drops every cached measurement.
-    pub fn clear(&mut self) {
-        *self.editor.get_mut() = EditorMetrics::default();
-        self.map.clear();
-        self.sizes.clear();
-        self.wrapped.clear();
-        self.ellipsized.clear();
-        self.fast_sizes.clear();
-        self.fast_len = 0;
-    }
-    /// Cached greedy word-wrapping into interned line IDs for scene building.
-    #[doc(hidden)]
-    pub fn wrap_lines_cached(
-        &mut self,
-        inr: &mut Interner,
-        text: InternId,
-        fs: f32,
-        max_w: f32,
-    ) -> &[InternId] {
-        let key = (text, fs.to_bits(), max_w.to_bits());
-        if self.wrapped.get(&key).is_none() {
-            let lines = wrap_lines(inr.resolve(text), max_w, |s| self.measure_any(s, fs));
-            let ids: Vec<InternId> = if lines.len() <= 1 {
-                vec![text]
-            } else {
-                lines.iter().map(|line| inr.get_or_intern(line)).collect()
-            };
-            self.wrapped.insert(key, ids);
-        }
-        self.wrapped
-            .get(&key)
-            .expect("wrapped entry was just ensured")
-            .as_slice()
-    }
-    /// The first line of `text` cut to fit `max_w`, ending in up to three dots;
-    /// `text` itself when it already fits.
-    pub(crate) fn ellipsize_cached(
-        &mut self,
-        inr: &mut Interner,
-        text: InternId,
-        fs: f32,
-        max_w: f32,
-    ) -> InternId {
-        let key = (text, fs.to_bits(), max_w.to_bits());
-        if let Some(&id) = self.ellipsized.get(&key) {
-            return id;
-        }
-        let full = inr.resolve(text);
-        let line = full.split('\n').next().unwrap_or("");
-        let id = if line.len() == full.len() && self.measure_any(line, fs) <= max_w {
-            text
-        } else {
-            // Three dots: the built-in font has no ellipsis glyph.
-            let suffix = ["...", "..", "."]
-                .into_iter()
-                .find(|suffix| self.measure_any(suffix, fs) <= max_w)
-                .unwrap_or("");
-            let ends: Vec<usize> = line
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain([line.len()])
-                .collect();
-            let keep = ends.partition_point(|&end| {
-                self.measure_any(&alloc::format!("{}{suffix}", line[..end].trim_end()), fs) <= max_w
-            });
-            let end = ends[keep.saturating_sub(1)];
-            let short = alloc::format!("{}{suffix}", line[..end].trim_end());
-            inr.get_or_intern(&short)
-        };
-        if self.ellipsized.len() >= 4096 {
-            self.ellipsized.clear();
-        }
-        self.ellipsized.insert(key, id);
-        id
-    }
-    #[inline]
-    fn cached(
-        &mut self,
-        key: (InternId, u32, u32),
-        f: impl FnOnce(&dyn TextSystem) -> Size,
-    ) -> Size {
-        if let Some(&sz) = self.sizes.get(&key) {
-            self.hits += 1;
-            return sz;
-        }
-        self.misses += 1;
-        let sz = f(self.active_system());
-        self.sizes.insert(key, sz);
-        sz
-    }
-    /// Fast zero-allocation size measurement, cached by `(InternId, font_size)`.
-    #[inline]
-    pub fn measure_size(&mut self, inr: &Interner, text: InternId, fs: f32) -> Size {
-        let fs_bits = fs.to_bits();
-        if fs_bits == self.fast_fs {
-            let idx = text.0 as usize;
-            if let Some(&sz) = self.fast_sizes.get(idx) {
-                if !sz.w.is_nan() {
-                    self.hits += 1;
-                    return sz;
-                }
-            }
-            self.misses += 1;
-            let sz = self.active_system().measure(inr.resolve(text), fs);
-            if idx >= self.fast_sizes.len() {
-                self.fast_sizes.resize(idx + 1, Size::new(f32::NAN, 0.0));
-            }
-            self.fast_sizes[idx] = sz;
-            self.fast_len += 1;
-            return sz;
-        }
-        self.cached((text, fs_bits, 0), |sys| sys.measure(inr.resolve(text), fs))
-    }
-    /// Shapes interned `text` at size `fs`, from the cache when possible.
-    pub fn measure_str(&mut self, inr: &Interner, text: InternId, fs: f32) -> Rc<ShapedText> {
-        let key = (text, fs.to_bits(), 0);
-        if let Some(v) = self.map.get(&key) {
-            self.hits += 1;
-            return Rc::clone(v);
-        }
-        self.misses += 1;
-        let s = inr.resolve(text);
-        let sh = Rc::new(match &self.sys {
-            Some(sys) => ShapedText {
-                glyphs: Vec::new(),
-                size: sys.measure(s, fs),
-            },
-            None => shape_text(s, fs),
-        });
-        if key.1 == self.fast_fs {
-            let idx = text.0 as usize;
-            if idx >= self.fast_sizes.len() {
-                self.fast_sizes.resize(idx + 1, Size::new(f32::NAN, 0.0));
-            }
-            if self.fast_sizes[idx].w.is_nan() {
-                self.fast_len += 1;
-            }
-            self.fast_sizes[idx] = sh.size;
-        } else {
-            self.sizes.insert(key, sh.size);
-        }
-        self.map.insert(key, Rc::clone(&sh));
-        sh
-    }
-    /// Measure through a custom `TextSystem`, caching by the same key as
-    /// `measure_str` (use one system per cache).
-    pub fn measure_with(
-        &mut self,
-        sys: &dyn TextSystem,
-        inr: &Interner,
-        text: InternId,
-        fs: f32,
-    ) -> Size {
-        self.cached((text, fs.to_bits(), 0), |_| {
-            sys.measure(inr.resolve(text), fs)
-        })
-    }
-    /// Wrapped measurement (word-wrap at `max_w`), cached by width bits.
-    /// Uses the installed system if any, else the built-in model.
-    pub fn measure_wrapped_str(
-        &mut self,
-        inr: &Interner,
-        text: InternId,
-        fs: f32,
-        max_w: f32,
-    ) -> Size {
-        self.cached((text, fs.to_bits(), max_w.to_bits()), |sys| {
-            sys.measure_wrapped(inr.resolve(text), fs, max_w)
-        })
     }
 }
 
@@ -2456,6 +1834,7 @@ mod tests {
 
     #[test]
     fn bounded_cache_rotates_and_promotes_hot_entries() {
+        use crate::text_cache::BoundedCache;
         let mut cache = BoundedCache::new(4);
         cache.insert(1u32, "one");
         cache.insert(2u32, "two");

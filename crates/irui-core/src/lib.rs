@@ -40,6 +40,7 @@ pub mod geom;
 pub mod history;
 pub mod i18n;
 pub mod input_filter;
+mod interner;
 pub mod key;
 pub mod keymap;
 pub mod kit_models;
@@ -54,7 +55,9 @@ pub mod schedule_models;
 #[cfg(feature = "std")]
 pub mod shared_signal;
 pub mod state_machine;
+mod style_table;
 pub mod table_tree;
+mod text_cache;
 pub mod text_doc;
 pub mod text_edit;
 pub mod theme;

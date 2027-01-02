@@ -285,10 +285,14 @@ struct InkMetrics {
     rows: Option<(i32, i32, u32)>,
 }
 impl InkMetrics {
-    fn y_span(self, t: &TextItem) -> Option<(f32, f32)> {
+    fn y_span(self, t: &TextItem, styled: bool) -> Option<(f32, f32)> {
         let (y, line) = (t.origin.y, t.size * 1.25);
         let mut top = y;
         let mut bot = bitmap_text_bottom(y, line, line / 7.0);
+        if styled && !self.rect.is_empty() {
+            top = top.min(floorf(y + self.rect.y));
+            bot = bot.max(ceilf(y + self.rect.y + self.rect.h));
+        }
         if let Some((lo, hi, last)) = self.rows {
             let base = y + t.size * 0.9;
             top = top.min(base - hi as f32);
@@ -299,6 +303,23 @@ impl InkMetrics {
 }
 
 impl InkDamage {
+    /// Remap retained text runs after [`Interner::compact_with_remap`], dropping
+    /// cached metrics and any dead run.
+    #[doc(hidden)]
+    pub fn remap_intern_ids(&mut self, remap: &[u32]) {
+        self.runs.clear();
+        self.previous.retain_mut(|run| {
+            let Some(&new_id) = remap.get(run.item.text.0 as usize) else {
+                return false;
+            };
+            if new_id == u32::MAX {
+                return false;
+            }
+            run.item.text = InternId(new_id);
+            true
+        });
+    }
+
     #[doc(hidden)]
     pub fn update(
         &mut self,
@@ -331,7 +352,9 @@ impl InkDamage {
                     self.runs.insert(key, v);
                     v
                 };
-                let y = stable.then(|| ink.y_span(text)).flatten();
+                let y = stable
+                    .then(|| ink.y_span(text, sys.has_styled_shaping()))
+                    .flatten();
                 let rect = if ink.rect.is_empty() {
                     Rect::EMPTY
                 } else {
@@ -416,6 +439,44 @@ fn emphasis_extension(size: f32, height: u32, bold: bool, italic: bool) -> (u32,
 fn shaped_ink(text: &str, t: &TextItem, sys: &dyn TextSystem, stable: bool) -> InkMetrics {
     let size = t.size;
     let (mut bounds, mut rows, base) = (Rect::EMPTY, None::<(i32, i32, u32)>, size * 0.9);
+    if sys.has_styled_shaping() {
+        sys.for_each_shaped_glyph_styled(
+            text,
+            size,
+            t.bold,
+            t.italic,
+            &mut |x, y, _, glyph, ch| {
+                let (width, height, left, top) = match glyph {
+                    Some(ShapedGlyph::Alpha(g)) => (g.width, g.height, g.left, g.top),
+                    Some(ShapedGlyph::Rgba {
+                        width,
+                        height,
+                        left,
+                        top,
+                        ..
+                    }) => (width, height, left, top),
+                    None => {
+                        let (weight, shear) =
+                            emphasis_extension(size, ceilf(size * 1.25) as u32, t.bold, t.italic);
+                        bounds = bounds.union(Rect::new(
+                            x,
+                            y,
+                            char_advance(ch, size) + weight as f32 + shear as f32,
+                            size * 1.25 + 1.0,
+                        ));
+                        return;
+                    }
+                };
+                bounds = bounds.union(Rect::new(
+                    x + left as f32,
+                    base + y - top as f32,
+                    width as f32,
+                    height as f32,
+                ));
+            },
+        );
+        return InkMetrics { rect: bounds, rows };
+    }
     sys.for_each_shaped_glyph(text, size, &mut |x, y_off, _key, g, ch| {
         if let Some(g) = g {
             let (weight, shear) = emphasis_extension(size, g.height, t.bold, t.italic);
@@ -735,6 +796,24 @@ impl CpuRenderer {
     pub fn new(w: u32, h: u32, clear: Color) -> Self {
         Self::with_fb(w, h, clear, vec![clear.to_argb(); (w * h) as usize])
     }
+    /// Constructs a renderer with no allocated framebuffer yet. Call
+    /// [`ensure_fb`](Self::ensure_fb) right before the first CPU paint.
+    #[doc(hidden)]
+    pub fn new_deferred(w: u32, h: u32, clear: Color) -> Self {
+        Self::with_fb(w, h, clear, Vec::new())
+    }
+    /// Ensures `fb` is sized to `w * h`, filling with `clear` when allocated.
+    /// Returns `true` if the buffer was newly allocated/cleared.
+    #[doc(hidden)]
+    pub fn ensure_fb(&mut self) -> bool {
+        let needed = (self.w as usize).saturating_mul(self.h as usize);
+        if self.fb.len() == needed {
+            return false;
+        }
+        self.fb.clear();
+        self.fb.resize(needed, self.clear.to_argb());
+        true
+    }
     /// Render a fresh frame into a reusable, tightly packed ARGB strip.
     ///
     /// Scratch must hold an integral, nonzero number of rows of `w` pixels.
@@ -781,6 +860,22 @@ impl CpuRenderer {
         inr: &Interner,
         sys: Option<&dyn TextSystem>,
         scratch: &mut [u32],
+        emit: impl FnMut(u32, &[u32]),
+    ) -> bool {
+        Self::render_strips_in_with_assets(w, h, area, clear, items, inr, sys, None, scratch, emit)
+    }
+    /// Like [`Self::render_strips_in_with_sys`], also consulting `images` for raster items.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_strips_in_with_assets(
+        w: u32,
+        h: u32,
+        area: (u32, u32, u32, u32),
+        clear: Color,
+        items: &[DisplayItem],
+        inr: &Interner,
+        sys: Option<&dyn TextSystem>,
+        images: Option<&ImageStore>,
+        scratch: &mut [u32],
         mut emit: impl FnMut(u32, &[u32]),
     ) -> bool {
         if w == 0 || h == 0 || w > (1 << 24) || h > (1 << 24) || w.checked_mul(h).is_none() {
@@ -798,6 +893,13 @@ impl CpuRenderer {
             ay.saturating_add(area.3).min(h),
         );
         let (max_rows, mut first) = ((scratch.len() / stride).min(height) as u32, ay);
+        let mut strip_y_spans = sys.map(|_| {
+            let text_count = items
+                .iter()
+                .filter(|item| matches!(item, DisplayItem::Text(_)))
+                .count();
+            vec![(f32::NAN, f32::NAN); text_count]
+        });
         while first < ay1 && ax < ax1 {
             let rows = max_rows.min(ay1 - first);
             let px = &mut scratch[..rows as usize * stride];
@@ -806,7 +908,16 @@ impl CpuRenderer {
             }
             let mut strip = CpuRenderer::with_fb(w, h, clear, px);
             let clip = Rect::new(ax as f32, first as f32, (ax1 - ax) as f32, rows as f32);
-            strip.render_rects_at::<true>(items, inr, &[clip], sys, None, None, first);
+            strip.render_rects_at::<true>(
+                items,
+                inr,
+                &[clip],
+                sys,
+                None,
+                images,
+                first,
+                strip_y_spans.as_deref_mut(),
+            );
             emit(first, strip.fb);
             first += rows;
         }
@@ -1551,7 +1662,7 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
         damage: &Damage,
         sys: Option<&dyn TextSystem>,
     ) {
-        self.render_rects_at::<false>(items, inr, &damage.rects, sys, None, None, 0);
+        self.render_rects_at::<false>(items, inr, &damage.rects, sys, None, None, 0, None);
     }
     /// Like [`render_with_sys`](Self::render_with_sys), also resolving [`DisplayItem::Image`] paths through `images`.
     pub fn render_with_assets(
@@ -1562,7 +1673,7 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
         sys: Option<&dyn TextSystem>,
         images: Option<&ImageStore>,
     ) {
-        self.render_rects_at::<false>(items, inr, &damage.rects, sys, None, images, 0);
+        self.render_rects_at::<false>(items, inr, &damage.rects, sys, None, images, 0, None);
     }
     #[doc(hidden)]
     pub fn render_with_ink(
@@ -1581,6 +1692,7 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
             Some(&ink.previous),
             None,
             0,
+            None,
         );
     }
     #[doc(hidden)]
@@ -1601,6 +1713,7 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
             Some(&ink.previous),
             images,
             0,
+            None,
         );
     }
 
@@ -1614,6 +1727,7 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
         runs_in: Option<&[InkRun]>,
         images: Option<&ImageStore>,
         first: u32,
+        mut strip_y_spans: Option<&mut [(f32, f32)]>,
     ) {
         if damage.is_empty() {
             return;
@@ -1698,7 +1812,15 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
             clip_stack.clear();
             let mut clip = base_clip;
             let mut runs = runs_in.map(|r| r.iter());
+            let mut text_idx = 0usize;
             for item in items {
+                let cur_text_idx = if matches!(item, DisplayItem::Text(_)) {
+                    let i = text_idx;
+                    text_idx += 1;
+                    i
+                } else {
+                    0
+                };
                 if let (DisplayItem::Text(t), Some(it)) = (item, runs.as_mut()) {
                     if it.next().is_some_and(|r| {
                         r.item == *t
@@ -1776,8 +1898,21 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                         self.draw_line_at::<STRIP>(*a, *b, *width, *color, clip, first);
                     }
                     DisplayItem::Text(t) if !text_out(t, clip) => {
+                        let span_out = if let Some(spans) = strip_y_spans.as_deref_mut() {
+                            let slot = &mut spans[cur_text_idx];
+                            if !slot.0.is_nan() {
+                                if slot.0 > slot.1 || slot.0 >= clip.bottom() || slot.1 <= clip.y {
+                                    continue;
+                                }
+                                None
+                            } else {
+                                Some(slot)
+                            }
+                        } else {
+                            None
+                        };
                         self.items_painted += 1;
-                        self.draw_text::<STRIP>(t, inr, clip, sys, first);
+                        self.draw_text::<STRIP>(t, inr, clip, sys, first, span_out);
                     }
                     DisplayItem::Image {
                         rect,
@@ -1876,10 +2011,14 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
         clip: Rect,
         sys: Option<&dyn TextSystem>,
         first: u32,
+        span_out: Option<&mut (f32, f32)>,
     ) {
         let (lh, rh) = (t.size * 1.25, t.size * 1.25 / 7.0);
         let text = inr.resolve(t.text);
         if text.is_empty() {
+            if let Some(slot) = span_out {
+                *slot = (1.0, -1.0);
+            }
             return;
         }
         if let Some(sys) = sys {
@@ -1891,6 +2030,188 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
             let src_g = t.color.g as u32;
             let color_a = t.color.a;
             let opaque_color = color_a == 255;
+            let record_span = span_out.is_some();
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            if sys.has_styled_shaping() {
+                sys.for_each_shaped_glyph_styled(
+                    text,
+                    t.size,
+                    t.bold,
+                    t.italic,
+                    &mut |pen_x, pen_y, _key, sg, ch| {
+                        let x = origin_x + pen_x;
+                        match sg {
+                            Some(ShapedGlyph::Rgba {
+                                width,
+                                height,
+                                left,
+                                top,
+                                rgba,
+                                ..
+                            }) => {
+                                let (gx, gy) = (x + left as f32, base + pen_y - top as f32);
+                                if record_span && height > 0 {
+                                    min_y = min_y.min(floorf(gy));
+                                    max_y = max_y.max(ceilf(gy + height as f32));
+                                }
+                                if width == 0
+                                    || height == 0
+                                    || rgba.len() != (width as usize) * (height as usize) * 4
+                                    || gx >= clip_r
+                                    || gy >= clip_b
+                                    || gx + ((width - 1) as f32) < clip_l
+                                    || gy + ((height - 1) as f32) < clip_t
+                                {
+                                    return;
+                                }
+                                let mut written = 0u64;
+                                let fb = self.fb.as_mut();
+                                for row in 0..height {
+                                    let sample_y = gy + row as f32;
+                                    let iy = sample_y as i32;
+                                    if iy < 0
+                                        || iy >= fb_h
+                                        || sample_y < clip_t
+                                        || sample_y >= clip_b
+                                    {
+                                        continue;
+                                    }
+                                    let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
+                                    let src_row = (row as usize) * (width as usize) * 4;
+                                    for col in 0..width {
+                                        let sample_x = gx + col as f32;
+                                        let ix = sample_x as i32;
+                                        if ix < 0
+                                            || ix >= fb_w
+                                            || sample_x < clip_l
+                                            || sample_x >= clip_r
+                                        {
+                                            continue;
+                                        }
+                                        let off = src_row + col as usize * 4;
+                                        let a = rgba[off + 3];
+                                        if a == 0 {
+                                            continue;
+                                        }
+                                        let ma = if opaque_color {
+                                            a
+                                        } else {
+                                            ((u16::from(a) * u16::from(color_a) + 127) / 255) as u8
+                                        };
+                                        if ma == 0 {
+                                            continue;
+                                        }
+                                        let p = &mut fb[dst_row + ix as usize];
+                                        *p = Self::blend(
+                                            *p,
+                                            Color::rgba(
+                                                rgba[off],
+                                                rgba[off + 1],
+                                                rgba[off + 2],
+                                                ma,
+                                            ),
+                                        );
+                                        written += 1;
+                                    }
+                                }
+                                self.pixels_written += written;
+                            }
+                            Some(ShapedGlyph::Alpha(g)) => {
+                                let (gx, gy) = (x + g.left as f32, base + pen_y - g.top as f32);
+                                if record_span && g.height > 0 {
+                                    min_y = min_y.min(floorf(gy));
+                                    max_y = max_y.max(ceilf(gy + g.height as f32));
+                                }
+                                if g.width == 0
+                                    || g.height == 0
+                                    || gx >= clip_r
+                                    || gy >= clip_b
+                                    || gx + ((g.width - 1) as f32) < clip_l
+                                    || gy + ((g.height - 1) as f32) < clip_t
+                                {
+                                    return;
+                                }
+                                let mut written = 0u64;
+                                let fb = self.fb.as_mut();
+                                let gw = g.width as usize;
+                                for row in 0..g.height {
+                                    let sample_y = gy + row as f32;
+                                    let iy = sample_y as i32;
+                                    if iy < 0
+                                        || iy >= fb_h
+                                        || sample_y < clip_t
+                                        || sample_y >= clip_b
+                                    {
+                                        continue;
+                                    }
+                                    let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
+                                    let src_row = row as usize * gw;
+                                    for col in 0..g.width {
+                                        let sample_x = gx + col as f32;
+                                        let ix = sample_x as i32;
+                                        if ix < 0
+                                            || ix >= fb_w
+                                            || sample_x < clip_l
+                                            || sample_x >= clip_r
+                                        {
+                                            continue;
+                                        }
+                                        let a = g.alpha[src_row + col as usize];
+                                        if a == 0 {
+                                            continue;
+                                        }
+                                        let ma = if opaque_color {
+                                            a
+                                        } else {
+                                            ((u16::from(a) * u16::from(color_a) + 127) / 255) as u8
+                                        };
+                                        let p = &mut fb[dst_row + ix as usize];
+                                        *p = Self::blend(*p, Color { a: ma, ..t.color });
+                                        written += 1;
+                                    }
+                                }
+                                self.pixels_written += written;
+                            }
+                            None => {
+                                let y = t.origin.y + pen_y;
+                                if record_span {
+                                    min_y = min_y.min(floorf(y));
+                                    max_y = max_y.max(ceilf(y + lh + 1.0));
+                                }
+                                if !t.bold && !t.italic && ch != ' ' && glyph_rows(ch).is_none() {
+                                    let adv = char_advance(ch, t.size);
+                                    let r = Rect::new(x, y + rh, adv * 0.8, lh - 2.0 * rh);
+                                    self.fill_at::<STRIP>(
+                                        r,
+                                        t.color,
+                                        0.0,
+                                        Some(t.color),
+                                        clip,
+                                        first,
+                                    );
+                                } else {
+                                    self.draw_bitmap_glyph::<STRIP>(
+                                        t,
+                                        ch,
+                                        Point::new(x, y),
+                                        clip,
+                                        first,
+                                    );
+                                }
+                            }
+                        }
+                    },
+                );
+                if let Some(slot) = span_out {
+                    *slot = if min_y <= max_y {
+                        (min_y, max_y)
+                    } else {
+                        (1.0, -1.0)
+                    };
+                }
+                return;
+            }
             sys.for_each_shaped_glyph(text, t.size, &mut |pen_x, pen_y, _key, g, ch| {
                 let styled = g
                     .filter(|_| t.bold || t.italic)
@@ -1909,6 +2230,10 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                 let x = origin_x + pen_x;
                 if let Some(g) = g {
                     let (gx, gy) = (x + g.left as f32, base + pen_y - g.top as f32);
+                    if record_span && g.height > 0 {
+                        min_y = min_y.min(floorf(gy));
+                        max_y = max_y.max(ceilf(gy + g.height as f32));
+                    }
                     if g.width == 0
                         || g.height == 0
                         || gx >= clip_r
@@ -2041,6 +2366,10 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                     return;
                 }
                 let y = t.origin.y + pen_y;
+                if record_span {
+                    min_y = min_y.min(floorf(y));
+                    max_y = max_y.max(ceilf(y + lh + 1.0));
+                }
                 if !t.bold && !t.italic && ch != ' ' && glyph_rows(ch).is_none() {
                     let adv = char_advance(ch, t.size);
                     let r = Rect::new(x, y + rh, adv * 0.8, lh - 2.0 * rh);
@@ -2049,6 +2378,13 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                     self.draw_bitmap_glyph::<STRIP>(t, ch, Point::new(x, y), clip, first);
                 }
             });
+            if let Some(slot) = span_out {
+                *slot = if min_y <= max_y {
+                    (min_y, max_y)
+                } else {
+                    (1.0, -1.0)
+                };
+            }
             return;
         }
 
@@ -2597,6 +2933,86 @@ mod tests {
     }
 
     #[test]
+    fn styled_alpha_and_color_glyphs_respect_fractional_clips_and_removal_damage() {
+        struct StyledGlyphs;
+        impl TextSystem for StyledGlyphs {
+            fn measure(&self, _: &str, _: f32) -> Size {
+                Size::new(2.0, 10.0)
+            }
+            fn stable_glyphs(&self) -> bool {
+                true
+            }
+            fn has_styled_shaping(&self) -> bool {
+                true
+            }
+            #[allow(clippy::type_complexity)]
+            fn for_each_shaped_glyph_styled(
+                &self,
+                _: &str,
+                _: f32,
+                bold: bool,
+                _: bool,
+                f: &mut dyn FnMut(f32, f32, u64, Option<ShapedGlyph<'_>>, char),
+            ) {
+                f(
+                    0.0,
+                    0.0,
+                    0,
+                    Some(ShapedGlyph::Alpha(GlyphRef {
+                        width: 1,
+                        height: 1,
+                        left: 0,
+                        top: 0,
+                        advance: 1.0,
+                        alpha: &[255],
+                    })),
+                    'A',
+                );
+                f(
+                    if bold { 12.0 } else { 1.0 },
+                    0.0,
+                    1,
+                    Some(ShapedGlyph::Rgba {
+                        width: 1,
+                        height: 1,
+                        left: 0,
+                        top: 0,
+                        advance: 1.0,
+                        rgba: &[255; 4],
+                    }),
+                    'B',
+                );
+            }
+        }
+        let mut inr = Interner::new();
+        let DisplayItem::Text(mut text) =
+            ti(6.75, 4.25, inr.get_or_intern("AB"), 10.0, Color::WHITE)
+        else {
+            unreachable!()
+        };
+        text.bold = true;
+        let items = [DisplayItem::Text(text)];
+        let mut renderer = CpuRenderer::new(24, 24, Color::BLACK);
+        for x in [6.75, 18.75] {
+            renderer.render_with_sys(
+                &items,
+                &inr,
+                &dmg(Rect::new(x, 13.25, 1.0, 1.0)),
+                Some(&StyledGlyphs),
+            );
+            assert_eq!(renderer.pixel(x as u32, 13), Color::WHITE);
+        }
+        let mut ink = InkDamage::default();
+        ink.update(&items, &inr, &StyledGlyphs, &mut Damage::default());
+        let mut removal = Damage::default();
+        ink.update(&[], &inr, &StyledGlyphs, &mut removal);
+        renderer.render_with_ink(&[], &inr, &removal, &StyledGlyphs, &ink);
+        for x in [6, 18] {
+            assert_eq!(renderer.pixel(x, 13), Color::BLACK);
+        }
+    }
+
+    #[test]
     fn shaped_ink_damage_tracks_tall_glyph_emphasis() {
         struct TallGlyph;
         impl TextSystem for TallGlyph {
@@ -3138,8 +3554,8 @@ mod tests {
             CpuRenderer::new(650, 35, Color::BLACK),
             CpuRenderer::new(650, 35, Color::BLACK),
         );
-        full.draw_text::<false>(&txt, &inr, rr(0.0, 0.0, 650.0, 35.0), None, 0);
-        cr.draw_text::<false>(&txt, &inr, rr(585.0, 22.0, 20.0, 2.0), None, 0);
+        full.draw_text::<false>(&txt, &inr, rr(0.0, 0.0, 650.0, 35.0), None, 0, None);
+        cr.draw_text::<false>(&txt, &inr, rr(585.0, 22.0, 20.0, 2.0), None, 0, None);
         assert!(cr.pixels_written > 0);
         for y in 22..24 {
             for x in 585..605 {
@@ -3147,7 +3563,7 @@ mod tests {
             }
         }
         let n = cr.pixels_written;
-        cr.draw_text::<false>(&txt, &inr, rr(585.0, 25.0, 20.0, 2.0), None, 0);
+        cr.draw_text::<false>(&txt, &inr, rr(585.0, 25.0, 20.0, 2.0), None, 0, None);
         assert_eq!(cr.pixels_written, n);
     }
 
@@ -3427,6 +3843,7 @@ mod tests {
                     None
                 },
                 0,
+                None,
             );
             renderer.fb
         };

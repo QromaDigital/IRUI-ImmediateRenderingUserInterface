@@ -5,7 +5,7 @@ use std::fmt::Write;
 enum TreeSource<'a> {
     Frame(&'a AppInner),
     CurrentFrame(&'a AppInner),
-    Region(&'a RegionEntry, Option<Rect>),
+    Region(&'a AppInner, &'a RegionEntry, Option<Rect>),
 }
 
 impl TreeSource<'_> {
@@ -27,14 +27,14 @@ impl TreeSource<'_> {
                     frame.rect_of_id(nodes[index].id)
                 };
                 if let Some(slot) = frame.arena_lazy_slot(index) {
-                    return Self::Region(&frame.memo.entries[slot], rect)
+                    return Self::Region(frame, &frame.memo.entries[slot], rect)
                         .walk(0, parent, sibling, visit);
                 }
                 (nodes, rect)
             }
-            Self::Region(entry, origin) => {
+            Self::Region(frame, entry, origin) => {
                 let rect = origin.and_then(|origin| {
-                    let local = entry.cached_local_rects().get(index)?;
+                    let local = entry.cached_local_rects(&frame.memo.rect_pool).get(index)?;
                     Some(Rect::new(
                         origin.x + local.x,
                         origin.y + local.y,
@@ -42,7 +42,7 @@ impl TreeSource<'_> {
                         local.h,
                     ))
                 });
-                (entry.cached_nodes(), rect)
+                (entry.cached_nodes(&frame.memo.node_pool), rect)
             }
         };
         let node = &nodes[index];
@@ -90,6 +90,21 @@ impl AppInner {
         selected
     }
 
+    #[inline]
+    fn has_access_node(&self, node: &Node) -> bool {
+        self.access_info.contains_key(&node.id)
+            || (!node.is_inline_link()
+                && matches!(
+                    node.kind,
+                    Kind::Button
+                        | Kind::Checkbox
+                        | Kind::Slider
+                        | Kind::Progress
+                        | Kind::TextInput
+                        | Kind::Label
+                ))
+    }
+
     fn accessible_label(&self, node: &Node) -> Option<(AccessRole, String)> {
         if let Some(info) = self.access_info.get(&node.id) {
             return Some((info.role, info.label.clone()));
@@ -121,7 +136,7 @@ impl AppInner {
     }
 
     fn visit_access(&self, mut emit: impl FnMut(AccessNode, usize)) {
-        const LINEAR_FOCUS_LIMIT: usize = 24;
+        const LINEAR_FOCUS_LIMIT: usize = 128;
         let mut focus_index: Option<HashSet<NodeId, BuildFastHasher>> = None;
         let mut in_focus_ring = |id| {
             if self.focusables.len() <= LINEAR_FOCUS_LIMIT {
@@ -152,6 +167,7 @@ impl AppInner {
                     .get(&id)
                     .is_some_and(|widget| widget.focusable());
             let st = self.access_state.get(&id).copied().unwrap_or_default();
+            let numeric = self.access_numeric.get(&id).copied();
             emit(
                 AccessNode {
                     id,
@@ -163,11 +179,11 @@ impl AppInner {
                     disabled: node.is_disabled(),
                     focusable,
                     checked: st
-                        .checked
+                        .checked()
                         .or_else(|| (node.kind == Kind::Checkbox).then_some(node.checked)),
-                    checked_mixed: st.checked_mixed,
-                    value_range: st.numeric.map(|(_, min, max, step)| (min, max, step)),
-                    value: st.numeric.map(|(value, _, _, _)| value).or_else(|| {
+                    checked_mixed: st.checked_mixed(),
+                    value_range: numeric.map(|(_, min, max, step)| (min, max, step)),
+                    value: numeric.map(|(value, _, _, _)| value).or_else(|| {
                         matches!(node.kind, Kind::Slider | Kind::Progress).then(|| {
                             if node.value.is_finite() {
                                 node.value.clamp(0.0, 1.0)
@@ -176,11 +192,11 @@ impl AppInner {
                             }
                         })
                     }),
-                    expanded: st.expanded,
-                    selected: st.selected,
-                    invalid: st.invalid,
-                    required: st.required,
-                    live: st.live,
+                    expanded: st.expanded(),
+                    selected: st.selected(),
+                    invalid: st.invalid(),
+                    required: st.required(),
+                    live: st.live(),
                 },
                 depth,
             );
@@ -195,7 +211,13 @@ impl<P: Program> App<P> {
     /// `CustomWidget::accessibility`. Platform adapters (e.g.
     /// `to_accesskit_node`, feature `accesskit`) consume this list.
     pub fn accessibility_tree(&self) -> Vec<AccessNode> {
-        let mut nodes = Vec::new();
+        let mut count = 0usize;
+        self.inner.visit_tree((), |n, r, (), _| {
+            if r.is_some() && self.inner.has_access_node(n) {
+                count += 1;
+            }
+        });
+        let mut nodes = Vec::with_capacity(count);
         self.inner.visit_access(|node, _| nodes.push(node));
         nodes
     }
@@ -205,7 +227,7 @@ impl<P: Program> App<P> {
         self.inner
             .access_state
             .get(&id)
-            .is_some_and(|state| state.radio_group)
+            .is_some_and(|state| state.radio_group())
     }
 
     #[cfg(feature = "accesskit")]
@@ -213,7 +235,7 @@ impl<P: Program> App<P> {
         self.inner
             .access_state
             .get(&id)
-            .is_some_and(|state| state.scrollable)
+            .is_some_and(|state| state.scrollable())
     }
 
     /// Wire-ready snapshot of the whole arena tree for the patch protocol: every node with parent link, kind, resolved
@@ -395,24 +417,70 @@ impl<P: Program> TestHarness<P> {
     /// Deterministic indented rendering of the accessibility tree
     /// (parent-link depth), suitable for snapshot assertions.
     pub fn a11y_snapshot(&self) -> String {
+        use std::borrow::Cow;
+        let inner = &self.app.inner;
         let mut output = String::new();
-        self.app.inner.visit_access(|node, depth| {
+        inner.visit_tree((None::<NodeId>, 0usize), |node, rect, ancestry, _| {
+            let Some(_rect) = rect else { return ancestry };
+            let (role, label): (AccessRole, Cow<'_, str>) =
+                if let Some(info) = inner.access_info.get(&node.id) {
+                    (info.role, Cow::Borrowed(info.label.as_str()))
+                } else if node.is_inline_link() {
+                    return ancestry;
+                } else {
+                    match node.kind {
+                        Kind::Button => (
+                            AccessRole::Button,
+                            Cow::Borrowed(inner.interner.resolve(node.text)),
+                        ),
+                        Kind::Checkbox => (
+                            AccessRole::CheckBox,
+                            Cow::Borrowed(inner.interner.resolve(node.text)),
+                        ),
+                        Kind::Slider => (
+                            AccessRole::Slider,
+                            Cow::Borrowed(inner.interner.resolve(node.text)),
+                        ),
+                        Kind::Progress => (
+                            AccessRole::ProgressBar,
+                            Cow::Owned(format!(
+                                "{:.0}%",
+                                if node.value.is_finite() {
+                                    node.value.clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                } * 100.0
+                            )),
+                        ),
+                        Kind::TextInput => (
+                            AccessRole::TextInput,
+                            Cow::Borrowed(inner.interner.resolve(node.text)),
+                        ),
+                        Kind::Label => (
+                            AccessRole::Text,
+                            Cow::Borrowed(inner.interner.resolve(node.text)),
+                        ),
+                        _ => return ancestry,
+                    }
+                };
+            let (_parent, depth) = ancestry;
             write!(
                 output,
                 "{:indent$}{:?} {:?}",
                 "",
-                node.role,
-                node.label,
+                role,
+                label,
                 indent = depth * 2
             )
             .unwrap();
-            if node.focused {
+            if inner.focus == Some(node.id) {
                 output.push_str(" [focused]");
             }
-            if node.disabled {
+            if node.is_disabled() {
                 output.push_str(" [disabled]");
             }
             output.push('\n');
+            (Some(node.id), depth + 1)
         });
         output
     }

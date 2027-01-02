@@ -603,6 +603,7 @@ impl Drop for OwnedFont {
 pub struct Win32Host {
     custom_nodes: FastMap<NodeId, ()>,
     root: HWND,
+    menu: Option<HMENU>,
     map: FastMap<NodeId, HWND>,
     origins: FastMap<NodeId, (f32, f32)>,
     /// Physical pixels per logical pixel; node rects are scaled by it.
@@ -646,6 +647,7 @@ impl Win32Host {
         Ok(Self {
             custom_nodes: FastMap::default(),
             root,
+            menu: None,
             map: FastMap::default(),
             origins: FastMap::default(),
             scale: 1.0,
@@ -864,7 +866,7 @@ impl Win32Host {
 
     /// Install one native menu group. The labels must be nonempty and NUL-free,
     /// and the 1–64 command IDs must be distinct and nonzero. Call before laying
-    /// out controls: the menu changes the client area. Replacement is not supported.
+    /// out controls: the menu changes the client area.
     pub fn install_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         if self.with_input(|i| Some(!i.menu_installed)) != Some(true)
             // SAFETY: The host owns root and GetMenu only reads its menu handle.
@@ -872,6 +874,20 @@ impl Win32Host {
         {
             return Err(HostError::MenuAlreadyInstalled);
         }
+        self.update_menu(title, commands)
+    }
+
+    /// Replace the host's menu group. Queued commands from the previous group
+    /// are dropped after a successful replacement.
+    pub fn replace_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
+        // SAFETY: the root is this host's top-level window.
+        if self.menu != Some(unsafe { GetMenu(self.root) }) {
+            return Err(HostError::Runtime("no host-owned menu to replace".into()));
+        }
+        self.update_menu(title, commands)
+    }
+
+    fn update_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         validate_menu(title, commands)?;
         // SAFETY: UnattachedMenu owns handles until Win32 takes ownership via AppendMenuW/SetMenu.
         let bar = UnattachedMenu(unsafe { CreateMenu() }?);
@@ -888,8 +904,15 @@ impl Win32Host {
         core::mem::forget(popup);
         // SAFETY: root is owned by the host and bar is live. On success, root owns bar.
         unsafe { SetMenu(self.root, Some(bar.0)) }?;
+        if let Some(old) = self.menu.replace(bar.0) {
+            // SAFETY: SetMenu detached our previous menu without destroying it.
+            if let Err(error) = unsafe { DestroyMenu(old) } {
+                eprintln!("irui-backend-os: releasing the replaced menu failed: {error}");
+            }
+        }
         core::mem::forget(bar);
         self.with_input_mut(|i| {
+            i.menu_pending.clear();
             i.menu_installed = true;
             i.menu_ids = commands.iter().map(|&(id, _)| id).collect();
         });
@@ -2369,6 +2392,22 @@ mod tests {
         for _ in 1..MAX_PENDING {
             assert_eq!(host.next_menu_command(), Some(7));
         }
+        assert_eq!(host.next_menu_command(), None);
+
+        host.with_input_mut(|input| input.push_menu_id(9));
+        assert!(host
+            .replace_menu("File", &[(22, "New"), (22, "Duplicate")])
+            .is_err());
+        assert_eq!(host.next_menu_command(), Some(9));
+
+        host.with_input_mut(|input| input.push_menu_id(9));
+        host.replace_menu("File", &[(22, "New")]).unwrap();
+        assert_eq!(host.next_menu_command(), None);
+        host.with_input_mut(|input| {
+            input.push_menu_id(9);
+            input.push_menu_id(22);
+        });
+        assert_eq!(host.next_menu_command(), Some(22));
         assert_eq!(host.next_menu_command(), None);
 
         let r = [8.0, 8.0, 100.0, 20.0];

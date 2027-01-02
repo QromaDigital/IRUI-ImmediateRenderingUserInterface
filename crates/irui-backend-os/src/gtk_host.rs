@@ -130,6 +130,7 @@ mod ffi {
         pub fn gtk_box_append(b: Widget, c: Widget);
         pub fn gtk_box_prepend(b: Widget, c: Widget);
         pub fn gtk_popover_menu_bar_new_from_model(m: *mut c_void) -> Widget;
+        pub fn gtk_popover_menu_bar_set_menu_model(bar: Widget, model: *mut c_void);
         pub fn gtk_widget_insert_action_group(w: Widget, p: *const c_char, g: *mut c_void);
         pub fn gtk_widget_get_parent(w: Widget) -> Widget;
         pub fn gtk_widget_get_root(w: Widget) -> Widget;
@@ -351,6 +352,7 @@ pub struct GtkHost {
     root_fixed: Widget,
     viewport: Widget,
     menu_box: Widget,
+    menu_bar: Option<Widget>,
     map: FastMap<NodeId, Widget>,
     origins: FastMap<NodeId, (f32, f32)>,
     canvas_ranges: FastMap<NodeId, Option<Widget>>,
@@ -397,6 +399,7 @@ impl GtkHost {
             root_fixed,
             viewport,
             menu_box,
+            menu_bar: None,
             map: FastMap::default(),
             origins: FastMap::default(),
             canvas_ranges: FastMap::default(),
@@ -441,12 +444,27 @@ impl GtkHost {
 
     /// Install one menu, mirroring the Win32 host: labels must be nonempty
     /// and NUL-free, and the 1–64 command IDs distinct and nonzero.
-    /// Replacement is not supported.
     pub fn install_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         if self.with_root(|i| Some(i.menu_installed)) == Some(true) {
             return Err(HostError::MenuAlreadyInstalled);
         }
+        self.update_menu(title, commands)
+    }
+
+    /// Replace the host's menu group and discard queued commands from the old group.
+    pub fn replace_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
+        if self.menu_bar.is_none() {
+            return Err(HostError::Runtime("no host-owned menu to replace".into()));
+        }
+        self.update_menu(title, commands)
+    }
+
+    fn update_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         validate_menu(title, commands)?;
+        self.with_root_mut(|input| {
+            input.menu_actions.clear();
+            input.menu_pending.clear();
+        });
         // SAFETY: GLib/GTK constructors on the GTK owning thread; references transferred before unref.
         unsafe {
             let (group, sub) = (ffi::g_simple_action_group_new(), ffi::g_menu_new());
@@ -470,9 +488,14 @@ impl GtkHost {
             ffi::g_object_unref(sub);
             ffi::gtk_widget_insert_action_group(self.window, cstr("app").as_ptr(), group);
             ffi::g_object_unref(group);
-            let bar = ffi::gtk_popover_menu_bar_new_from_model(bar_model);
+            if let Some(bar) = self.menu_bar {
+                ffi::gtk_popover_menu_bar_set_menu_model(bar, bar_model);
+            } else {
+                let bar = ffi::gtk_popover_menu_bar_new_from_model(bar_model);
+                ffi::gtk_box_prepend(self.menu_box, bar);
+                self.menu_bar = Some(bar);
+            }
             ffi::g_object_unref(bar_model);
-            ffi::gtk_box_prepend(self.menu_box, bar);
         }
         self.with_root_mut(|i| i.menu_installed = true);
         Ok(())

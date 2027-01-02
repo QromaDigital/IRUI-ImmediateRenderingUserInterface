@@ -106,3 +106,8 @@ A numeric canvas uses a GTK range to expose its label and numeric
 domain to keyboard and assistive technology. The canvas retains
 its picture and pointer gestures. The same widget receives focus and
 updates the Rust value through native range signals.
+
+On Win32, GTK and AppKit, use `install_menu` for the first application
+menu group and `replace_menu` when its command list changes. Invalid
+replacements leave the installed group and pending commands intact. A
+successful replacement discards pending commands from the previous group.

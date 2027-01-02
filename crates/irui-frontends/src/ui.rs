@@ -3773,6 +3773,7 @@ struct AppInner {
     hit_index: FlatSpatialIndex,
     hit_index_valid: bool,
     cpu_render: bool,
+    cpu_present_direct: bool,
     clipboard: Option<Box<dyn Clipboard>>,
     edit_states: irui_core::HiddenEditCache<EditState>,
     copied: Option<String>,
@@ -4037,6 +4038,7 @@ impl<P: Program> App<P> {
             ui_stack: UiFrameStack::with_capacity(4),
             scale: 1.0,
             cpu_render: true,
+            cpu_present_direct: false,
             title: String::from("IRUI"),
             #[cfg(debug_assertions)]
             devtools: (std::env::var("IRUI_DEVTOOLS").as_deref() == Ok("1")).then(Default::default),
@@ -4806,6 +4808,14 @@ impl<P: Program> App<P> {
         self.inner.cpu_render
     }
 
+    /// Use CPU damage tracking with a framebuffer supplied by the window host.
+    #[doc(hidden)]
+    pub fn enable_direct_cpu_present(&mut self) {
+        self.set_cpu_render(false);
+        self.inner.cpu_present_direct = true;
+        self.request_repaint(ROOT_ID);
+    }
+
     /// Writes the current scene as a binary PPM image. With CPU rendering
     /// disabled (or before the CPU framebuffer is allocated), streams strips
     /// directly to disk with minimal RAM instead of allocating a full buffer.
@@ -5531,7 +5541,8 @@ impl<P: Program> App<P> {
         } else {
             scene_damage
         };
-        if d.cpu_render && !identical && d.scene_has_clips {
+        let cpu_damage = d.cpu_render || d.cpu_present_direct;
+        if cpu_damage && !identical && d.scene_has_clips {
             std::mem::swap(&mut d.scene, &mut d.previous_scene);
         }
         d.scene.clear();
@@ -5647,7 +5658,7 @@ impl<P: Program> App<P> {
                 }
             },
         );
-        if d.cpu_render {
+        if cpu_damage {
             if !identical {
                 let previous = if d.scene_has_clips {
                     &d.previous_scene[..]
@@ -5690,7 +5701,7 @@ impl<P: Program> App<P> {
         if let Some(sys) = d.text_cache.system().filter(|_| track_ink) {
             d.ink_damage.update(&d.scene, &d.interner, sys, damage);
             snap(&mut damage.rects, 1.0, vp_rect);
-        } else if d.cpu_render && !has_shaped_text {
+        } else if cpu_damage && !has_shaped_text {
             d.ink_damage.update_bitmap(&d.scene, &d.interner, damage);
         }
         let selection = d.devtools.as_ref().and_then(|tools| {
@@ -5954,7 +5965,7 @@ impl<P: Program> App<P> {
 
         let d = &mut self.inner;
         let has_shaped_text = d.text_cache.system().is_some();
-        let track_ink = d.cpu_render && has_shaped_text;
+        let track_ink = (d.cpu_render || d.cpu_present_direct) && has_shaped_text;
         // Shaped ink can extend outside an empty layout rectangle. An external
         // renderer still needs the changed scene even when CPU ink tracking is off.
         let debug_paint = d.devtools.as_ref().is_some_and(|tools| {
@@ -7382,6 +7393,20 @@ mod tests {
         let expected = app.rasterize_snapshot(100, 75, app.scene());
         assert_ne!(with_shadow, expected.fb);
         assert_eq!(app.renderer.fb, expected.fb);
+
+        let mut direct =
+            App::<Immediate<ShadowedBox>>::new(ShadowedBox(true), Size::new(100.0, 75.0));
+        direct.enable_direct_cpu_present();
+        let mut pixels = vec![0; 100 * 75];
+        direct.frame(&FrameInput::default());
+        assert!(direct.render_into_pixels(&mut pixels, 100, 75, true));
+        assert_eq!(pixels, with_shadow);
+        direct.model.0 = false;
+        direct.frame(&FrameInput::default());
+        assert!(!direct.last_damage_rects().is_empty());
+        assert!(direct.render_into_pixels(&mut pixels, 100, 75, false));
+        assert_eq!(pixels, expected.fb);
+        assert!(direct.renderer.fb.is_empty());
     }
 
     #[test]

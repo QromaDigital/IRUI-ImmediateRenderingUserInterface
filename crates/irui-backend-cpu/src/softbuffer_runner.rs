@@ -72,11 +72,8 @@ fn prepare_cpu_direct(
     damage: &[Rect],
     rects: &mut Vec<softbuffer::Rect>,
 ) {
-    if age == 1 && !force_full && damage.is_empty() {
-        rects.clear();
-        return;
-    }
-    let full = force_full || age != 1;
+    // The direct renderer repaints the entire buffer when damage is empty.
+    let full = force_full || age != 1 || damage.is_empty();
     collect_damage_rects((w, h), full, damage, rects);
     if !full && !rects.is_empty() {
         let stride = w as usize;
@@ -244,10 +241,7 @@ impl CpuPresenter {
             return Ok(false);
         }
         let age = buf.age();
-        // Without the owned CPU renderer, scene damage omits clip, shadow,
-        // and glyph overhang expansion. Repaint direct frames conservatively.
-        let force_full = was_forced || !app.cpu_render();
-        let full = force_full || age != 1;
+        let full = was_forced || age != 1;
         if !app.render_into_pixels(&mut buf, sz.0, sz.1, full) {
             return Ok(false);
         }
@@ -255,7 +249,7 @@ impl CpuPresenter {
             &mut buf,
             sz,
             age,
-            force_full,
+            was_forced,
             app.last_damage_rects(),
             &mut self.damage_rects,
         );
@@ -302,7 +296,7 @@ pub fn run_windowed_cpu<P: Program>(
             _: bool,
         ) -> Result<(), Box<dyn std::error::Error>> {
             self.presenter = Some(CpuPresenter::new(window.clone())?);
-            _app.set_cpu_render(false);
+            _app.enable_direct_cpu_present();
             #[cfg(feature = "shaped-text")]
             _app.set_text_system(std::rc::Rc::new(
                 irui_layout::shaping::CosmicTextSystem::new(),
@@ -383,6 +377,15 @@ pub fn run_windowed_cpu<P: Program>(
 #[cfg(test)]
 mod cpu_present_tests {
     use super::*;
+
+    #[test]
+    fn direct_present_masks_full_repaint_on_a_reused_buffer_without_damage() {
+        let mut target = [0xff12_3456, 0xff65_4321];
+        let mut rects = Vec::new();
+        prepare_cpu_direct(&mut target, (2, 1), 1, false, &[], &mut rects);
+        assert_eq!(target, [0x0012_3456, 0x0065_4321]);
+        assert!(rects.is_empty());
+    }
 
     #[cfg(feature = "accesskit-winit")]
     #[test]

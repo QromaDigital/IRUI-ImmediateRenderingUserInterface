@@ -1769,6 +1769,7 @@ dependencies = [
  "irui-core",
  "ropey",
  "str_indices",
+ "swash",
  "sys-locale",
  "taffy",
  "unicode-bidi",

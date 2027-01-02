@@ -5,6 +5,8 @@
 //! into a reusable 8-row strip buffer, hashing every rendered pixel, scene
 //! item (with resolved text rather than raw `InternId`) and the
 //! full accessibility tree.
+//! Each output digest covers the frame sequence. Allocation totals exclude
+//! the temporary scene and accessibility data collected just for the digest.
 //!
 //! Run:
 //!   cargo +stable-x86_64-pc-windows-msvc build --locked --release --no-default-features --example bench_ram

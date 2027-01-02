@@ -667,6 +667,7 @@ impl TextSystem for CosmicTextSystem {
             ..
         } = &mut *inner;
         let slots = &run_cache.entries[run_idx].slots;
+        let mut straight_rgba = Vec::new();
         for slot in slots {
             let key_u64 = hash_cache_key(&slot.key);
             if cache.image_cache.len() >= MAX_RASTER_KEYS
@@ -695,7 +696,23 @@ impl TextSystem for CosmicTextSystem {
                     })),
                     slot.ch,
                 );
-            } else if img.data.len() == n * 4 {
+            } else if img.content == cosmic_text::SwashContent::Color && img.data.len() == n * 4 {
+                let rgba = if matches!(img.source, swash::scale::Source::ColorOutline(_)) {
+                    straight_rgba.clear();
+                    straight_rgba.extend_from_slice(&img.data);
+                    for pixel in straight_rgba.as_chunks_mut::<4>().0 {
+                        let alpha = u32::from(pixel[3]);
+                        if alpha > 0 && alpha < 255 {
+                            for component in &mut pixel[..3] {
+                                *component = ((u32::from(*component) * 255 + alpha / 2) / alpha)
+                                    .min(255) as u8;
+                            }
+                        }
+                    }
+                    straight_rgba.as_slice()
+                } else {
+                    img.data.as_slice()
+                };
                 f(
                     slot.x,
                     slot.y,
@@ -706,7 +723,7 @@ impl TextSystem for CosmicTextSystem {
                         left: img.placement.left,
                         top: img.placement.top,
                         advance: 0.0,
-                        rgba: &img.data,
+                        rgba,
                     }),
                     slot.ch,
                 );
@@ -982,8 +999,8 @@ impl TextSystem for CosmicTextSystem {
             Wrap::None,
             1_000_000.0,
         );
-        let (w, h) = Self::measure_buf(&inner.scratch_buf, font_size);
-        Size::new(w, h)
+        let (width, height) = Self::measure_buf(&inner.scratch_buf, font_size);
+        Size::new(width, height)
     }
 
     fn measure_wrapped(&self, text: &str, font_size: f32, max_w: f32) -> Size {

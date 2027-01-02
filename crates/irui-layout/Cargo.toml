@@ -14,7 +14,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 # cosmic-text shaping/rasterization plugin.
-shaped-text = ["dep:cosmic-text", "dep:unicode-linebreak", "dep:unicode-bidi", "dep:sys-locale"]
+shaped-text = ["dep:cosmic-text", "dep:swash", "dep:unicode-linebreak", "dep:unicode-bidi", "dep:sys-locale"]
 # ropey-backed editor buffer plugin.
 rope = ["dep:ropey", "dep:str_indices"]
 # Taffy whole-tree flex/grid/block solver plugin.
@@ -25,6 +25,7 @@ grapheme = ["dep:unicode-segmentation"]
 [dependencies]
 irui-core = { path = "../irui-core", version = "1.0.0" }
 cosmic-text = { version = "0.19", optional = true }
+swash = { version = "0.2", optional = true, default-features = false }
 ropey = { version = "1.6", optional = true }
 str_indices = { version = "0.4", optional = true }
 taffy = { version = "0.16", optional = true }

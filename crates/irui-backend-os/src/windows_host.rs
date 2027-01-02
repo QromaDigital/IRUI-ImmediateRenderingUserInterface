@@ -30,9 +30,11 @@
 use crate::{
     relative_rect, validate_menu, ControlEvents, HostError, NativeHost, Projector, MAX_PENDING,
 };
-use irui_core::core::{register_wakeup_guard, Color, FastMap, NodeId, Size, WakeupGuard};
+use irui_core::core::{
+    register_wakeup_guard, Color, FastMap, NodeId, Point, Rect, Size, WakeupGuard,
+};
+use irui_core::render::ImageData;
 use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
-use irui_core::{core::Point, render::ImageData};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -703,6 +705,8 @@ pub struct Win32Host {
     root: HWND,
     map: FastMap<NodeId, HWND>,
     origins: FastMap<NodeId, (f32, f32)>,
+    /// Last projected bounds in parent-relative logical coordinates.
+    logical_bounds: FastMap<NodeId, Rect>,
     /// Physical pixels per logical pixel; node rects are scaled by it.
     scale: f32,
     font_template: LOGFONTW,
@@ -746,6 +750,7 @@ impl Win32Host {
             root,
             map: FastMap::default(),
             origins: FastMap::default(),
+            logical_bounds: FastMap::default(),
             scale: 1.0,
             font_template: LOGFONTW::default(),
             font: None,
@@ -763,12 +768,13 @@ impl Win32Host {
         self.scale
     }
 
-    /// Follow the window's DPI: scale node rects by `dpi / 96` and switch
-    /// control fonts to the new DPI. Re-project the
-    /// tree afterwards (for example by resizing the app) to move controls.
+    /// Rescale existing controls and refresh their fonts for the window's DPI.
+    /// If the logical viewport changed, reproject to apply the new layout.
     pub fn set_dpi(&mut self, dpi: u32) {
         let dpi = if dpi == 0 { USER_DEFAULT_DPI } else { dpi };
-        self.scale = dpi as f32 / USER_DEFAULT_DPI as f32;
+        let scale = dpi as f32 / USER_DEFAULT_DPI as f32;
+        let scale_changed = self.scale != scale;
+        self.scale = scale;
         let mut m = NONCLIENTMETRICSW {
             cbSize: core::mem::size_of::<NONCLIENTMETRICSW>() as u32,
             ..Default::default()
@@ -792,6 +798,18 @@ impl Win32Host {
         let old_default = core::mem::replace(&mut self.font, font);
         let old_controls = core::mem::take(&mut self.control_fonts);
         for (&id, &hwnd) in &self.map {
+            if scale_changed {
+                let [x, y, w, h] = Self::physical_rect(self.logical_bounds[&id], scale);
+                // SAFETY: hwnd is a live child owned by the host. MoveWindow can paint
+                // synchronously, so the canvas map must not be borrowed here.
+                if unsafe { MoveWindow(hwnd, x, y, w, h, true) }.is_ok() {
+                    CANVASES.with(|canvases| {
+                        if let Some(canvas) = canvases.borrow_mut().get_mut(&(hwnd.0 as usize)) {
+                            canvas.scale = scale;
+                        }
+                    });
+                }
+            }
             Self::send_font(hwnd, self.font.as_ref());
             if let Some((typography, _)) = old_controls.get(&id) {
                 if let Some(font) = self.make_control_font(*typography) {
@@ -900,9 +918,7 @@ impl Win32Host {
         }
     }
 
-    fn physical_rect(&self, node: &NodeSnapshot) -> [i32; 4] {
-        let r = relative_rect(&self.origins, node);
-        let s = self.scale;
+    fn physical_rect(r: Rect, s: f32) -> [i32; 4] {
         let (x, y) = ((r.x * s).round(), (r.y * s).round());
         [
             x as i32,
@@ -1120,8 +1136,8 @@ impl Win32Host {
         }
     }
 
-    fn apply_state(&self, hwnd: HWND, node: &NodeSnapshot) {
-        let [x, y, w, h] = self.physical_rect(node);
+    fn apply_state(&self, hwnd: HWND, node: &NodeSnapshot, bounds: Rect) {
+        let [x, y, w, h] = Self::physical_rect(bounds, self.scale);
         let bound = node.kind == Kind::TextInput
             && self.with_input(|i| Some(i.is_bound_edit(hwnd.0 as usize))) == Some(true);
         // SAFETY: `hwnd` is a projected child; UTF-16 buffers outlive calls.
@@ -1279,9 +1295,18 @@ impl NativeHost for Win32Host {
     }
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
+        let bounds = relative_rect(&self.origins, node);
         if let Some(hwnd) = self.map.get(&node.id).copied() {
+            if node.kind == Kind::Custom {
+                CANVASES.with(|canvases| {
+                    if let Some(canvas) = canvases.borrow_mut().get_mut(&(hwnd.0 as usize)) {
+                        canvas.origin = Point::new(node.rect.x, node.rect.y);
+                    }
+                });
+            }
             self.apply_node_font(hwnd, node);
-            self.apply_state(hwnd, node);
+            self.logical_bounds.insert(node.id, bounds);
+            self.apply_state(hwnd, node, bounds);
             return;
         }
         let parent = node
@@ -1302,7 +1327,7 @@ impl NativeHost for Win32Host {
         } else {
             Default::default()
         };
-        let [x, y, w, h] = self.physical_rect(node);
+        let [x, y, w, h] = Self::physical_rect(bounds, self.scale);
         // SAFETY: NUL-terminated UTF-16 buffers outlive CreateWindowExW; `parent` is live.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1323,6 +1348,7 @@ impl NativeHost for Win32Host {
         match hwnd {
             Ok(h) => {
                 self.map.insert(node.id, h);
+                self.logical_bounds.insert(node.id, bounds);
                 Self::send_font(h, self.font.as_ref());
                 self.apply_node_font(h, node);
                 self.with_input_mut(|i| i.register(h.0 as usize, node.kind, node.id));
@@ -1341,6 +1367,7 @@ impl NativeHost for Win32Host {
 
     fn remove(&mut self, id: NodeId) {
         self.origins.remove(&id);
+        self.logical_bounds.remove(&id);
         self.custom_nodes.remove(&id);
         if let Some(hwnd) = self.map.remove(&id) {
             CANVASES.with(|canvases| canvases.borrow_mut().remove(&(hwnd.0 as usize)));
@@ -1717,7 +1744,7 @@ impl<P: Program> Win32App<P> {
             })
             .map_err(|error| HostError::Runtime(error.into()))?
         {
-            self.projector.host().set_custom_image(id, &image)?;
+            self.projector.install_image(id, image)?;
         }
         Ok(())
     }
@@ -1872,6 +1899,23 @@ mod tests {
         }
         native.pump(false);
         assert!((native.app.model.value - 0.26).abs() < 0.000_01);
+
+        let mut moved = native
+            .app
+            .arena_snapshot()
+            .into_iter()
+            .find(|node| node.id == id)
+            .unwrap();
+        moved.rect.x += 13.0;
+        moved.rect.y += 17.0;
+        native.host().upsert(&moved);
+        native.host().set_dpi(144);
+        CANVASES.with(|canvases| {
+            let canvases = canvases.borrow();
+            let canvas = &canvases[&(hwnd.0 as usize)];
+            assert_eq!(canvas.origin, Point::new(moved.rect.x, moved.rect.y));
+            assert_eq!(canvas.scale, 1.5);
+        });
     }
 
     #[test]
@@ -2400,6 +2444,69 @@ mod tests {
         assert_eq!(read_edit(lh).unwrap_or_default(), "Count 1");
         drop(w);
         assert!(irui_frontends::automation::Automation::bind(addr, || {}).is_ok());
+    }
+
+    #[test]
+    fn dpi_resizes_unchanged_canvas_and_preserves_pointer_mapping() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Win32Host::new("canvas DPI", 400, 400).unwrap();
+        let mut p = Projector::new(host, (400.0, 400.0));
+        let snapshot = [
+            s(1, None, Kind::Container, "", [10.0, 20.0, 100.0, 100.0]),
+            s(2, Some(1), Kind::Custom, "", [15.0, 30.0, 64.0, 64.0]),
+        ];
+        p.apply_snapshot(&snapshot);
+        let image = ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap();
+        p.install_image(2, image.clone()).unwrap();
+        let parent = p.host().hwnd_of(1).unwrap();
+        let canvas = p.host().hwnd_of(2).unwrap();
+        let window_rect = |hwnd| {
+            let mut rect = RECT::default();
+            // SAFETY: both HWNDs belong to the live projector.
+            unsafe { GetWindowRect(hwnd, &mut rect).unwrap() };
+            rect
+        };
+        let before = window_rect(canvas);
+        assert_eq!(
+            (before.right - before.left, before.bottom - before.top),
+            (64, 64)
+        );
+
+        p.host().set_dpi(192);
+        p.apply_snapshot(&snapshot);
+        assert_eq!(p.host().hwnd_of(2), Some(canvas));
+        let after = window_rect(canvas);
+        let parent_rect = window_rect(parent);
+        assert_eq!(parent_rect.right - parent_rect.left, 200);
+        assert_eq!(
+            (after.right - after.left, after.bottom - after.top),
+            (128, 128)
+        );
+        assert_eq!(
+            (after.left - parent_rect.left, after.top - parent_rect.top),
+            (10, 20)
+        );
+        CANVASES.with(|canvases| {
+            assert!(canvases.borrow()[&(canvas.0 as usize)]
+                .image
+                .shares_pixels(&image));
+        });
+
+        let x = (after.right - after.left) / 2;
+        let y = (after.bottom - after.top) / 2;
+        let center = (y << 16) | x;
+        // SAFETY: canvas is a live HWND owned by this UI thread; messages carry client coordinates.
+        unsafe {
+            send(canvas, 0x0201, 1, center as isize);
+            send(canvas, 0x0202, 0, center as isize);
+        }
+        let press = p
+            .host()
+            .take_control_input(|event| matches!(event, ControlInput::Pointer(2, _, true, true)));
+        assert!(
+            matches!(press, Some(ControlInput::Pointer(2, position, true, true))
+            if position == Point::new(47.0, 62.0))
+        );
     }
 
     #[test]

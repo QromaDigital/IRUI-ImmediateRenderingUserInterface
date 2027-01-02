@@ -145,6 +145,13 @@ pub struct Projector<H: NativeHost> {
     host: H,
     state: BTreeMap<NodeId, NodeSnapshot>,
     numeric_ranges: BTreeMap<NodeId, NumericRange>,
+    #[cfg(any(
+        feature = "windows",
+        feature = "appkit",
+        feature = "gtk",
+        feature = "uikit"
+    ))]
+    installed_images: BTreeMap<NodeId, irui_core::render::ImageData>,
 }
 
 impl<H: NativeHost> Projector<H> {
@@ -154,6 +161,13 @@ impl<H: NativeHost> Projector<H> {
             host,
             state: BTreeMap::new(),
             numeric_ranges: BTreeMap::new(),
+            #[cfg(any(
+                feature = "windows",
+                feature = "appkit",
+                feature = "gtk",
+                feature = "uikit"
+            ))]
+            installed_images: BTreeMap::new(),
         }
     }
     /// The native host, for draining events or host-specific calls.
@@ -163,6 +177,24 @@ impl<H: NativeHost> Projector<H> {
     /// The snapshot last applied to the host, by node.
     pub fn state(&self) -> &BTreeMap<NodeId, NodeSnapshot> {
         &self.state
+    }
+
+    #[cfg(any(
+        feature = "windows",
+        feature = "appkit",
+        feature = "gtk",
+        feature = "uikit"
+    ))]
+    pub(crate) fn install_image(
+        &mut self,
+        id: NodeId,
+        image: irui_core::render::ImageData,
+    ) -> Result<(), HostError> {
+        if self.installed_images.get(&id) != Some(&image) {
+            self.host.set_custom_image(id, &image)?;
+            self.installed_images.insert(id, image);
+        }
+        Ok(())
     }
 
     /// Project semantic controls even when their visual implementation uses containers.
@@ -313,6 +345,13 @@ impl<H: NativeHost> Projector<H> {
         removed.sort_unstable_by_key(|&(depth, _)| std::cmp::Reverse(depth));
         for (_, id) in removed {
             self.host.remove(id);
+            #[cfg(any(
+                feature = "windows",
+                feature = "appkit",
+                feature = "gtk",
+                feature = "uikit"
+            ))]
+            self.installed_images.remove(&id);
             self.state.remove(&id);
         }
         let parent_geometry = |n: &NodeSnapshot| (n.rect.x, n.rect.y, n.rect.h);

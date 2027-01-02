@@ -113,3 +113,6 @@ underline and strikethrough through Pango. AppKit and UIKit apply these
 styles to labels and button titles. Apple text editors apply size, weight
 and italic while retaining native selection and input behavior. UIKit
 switches have no visible title. Native toolkits lay out and wrap their text.
+
+Unchanged projected image pixels reuse their native image. Recreating a native
+view invalidates its installed image.

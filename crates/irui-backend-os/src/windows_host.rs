@@ -671,6 +671,14 @@ impl Win32Host {
     pub fn set_dpi(&mut self, dpi: u32) {
         let dpi = if dpi == 0 { USER_DEFAULT_DPI } else { dpi };
         self.scale = dpi as f32 / USER_DEFAULT_DPI as f32;
+        CANVASES.with(|canvases| {
+            let mut canvases = canvases.borrow_mut();
+            for hwnd in self.map.values() {
+                if let Some(canvas) = canvases.get_mut(&(hwnd.0 as usize)) {
+                    canvas.scale = self.scale;
+                }
+            }
+        });
         let mut m = NONCLIENTMETRICSW {
             cbSize: core::mem::size_of::<NONCLIENTMETRICSW>() as u32,
             ..Default::default()
@@ -1152,6 +1160,13 @@ impl NativeHost for Win32Host {
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
         if let Some(hwnd) = self.map.get(&node.id).copied() {
+            if node.kind == Kind::Custom {
+                CANVASES.with(|canvases| {
+                    if let Some(canvas) = canvases.borrow_mut().get_mut(&(hwnd.0 as usize)) {
+                        canvas.origin = Point::new(node.rect.x, node.rect.y);
+                    }
+                });
+            }
             self.apply_node_font(hwnd, node);
             self.apply_state(hwnd, node);
             return;
@@ -1589,7 +1604,7 @@ impl<P: Program> Win32App<P> {
             })
             .map_err(|error| HostError::Runtime(error.into()))?
         {
-            self.projector.host().set_custom_image(id, &image)?;
+            self.projector.install_image(id, image)?;
         }
         Ok(())
     }
@@ -1744,6 +1759,23 @@ mod tests {
         }
         native.pump(false);
         assert!((native.app.model.value - 0.26).abs() < 0.000_01);
+
+        let mut moved = native
+            .app
+            .arena_snapshot()
+            .into_iter()
+            .find(|node| node.id == id)
+            .unwrap();
+        moved.rect.x += 13.0;
+        moved.rect.y += 17.0;
+        native.host().upsert(&moved);
+        native.host().set_dpi(144);
+        CANVASES.with(|canvases| {
+            let canvases = canvases.borrow();
+            let canvas = &canvases[&(hwnd.0 as usize)];
+            assert_eq!(canvas.origin, Point::new(moved.rect.x, moved.rect.y));
+            assert_eq!(canvas.scale, 1.5);
+        });
     }
 
     #[test]

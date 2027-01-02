@@ -249,6 +249,20 @@ fn shaped_editor_matches_fresh_measurements_during_selection_and_undo() {
         fn has_shaped_runs(&self) -> bool {
             true
         }
+        fn has_styled_shaping(&self) -> bool {
+            self.0.has_styled_shaping()
+        }
+        fn for_each_shaped_glyph_styled(
+            &self,
+            text: &str,
+            size: f32,
+            bold: bool,
+            italic: bool,
+            emit: &mut dyn FnMut(f32, f32, u64, Option<core::ShapedGlyph<'_>>, char),
+        ) {
+            self.0
+                .for_each_shaped_glyph_styled(text, size, bold, italic, emit);
+        }
         fn for_each_shaped_glyph(
             &self,
             text: &str,

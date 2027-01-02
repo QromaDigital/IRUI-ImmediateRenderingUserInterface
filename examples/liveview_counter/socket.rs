@@ -119,8 +119,13 @@ impl Program for Counter {
             ));
             ui.tri_checkbox(&mut model.mixed, "Mixed checkbox");
             ui.row(Style::default().gap(8.0), |ui| {
-                ui.radio_value(&mut model.alternate, false, "Primary");
-                ui.radio_value(&mut model.alternate, true, "Alternate");
+                ui.radio_group("Mode", Style::default().row().gap(8.0), |ui| {
+                    ui.radio_value(&mut model.alternate, false, "Primary");
+                    ui.radio_value(&mut model.alternate, true, "Alternate");
+                });
+                ui.radio_group("Preview", Style::default().row(), |ui| {
+                    ui.radio("Preview enabled", true);
+                });
             });
             ui.drag_value(
                 &mut model.number,

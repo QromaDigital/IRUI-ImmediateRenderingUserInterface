@@ -16,7 +16,7 @@ use std::time::Instant;
 use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
     BrowserFrame, ControlState, DISABLED, FOCUSABLE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD,
-    PASSWORD_EMPTY,
+    PASSWORD_EMPTY, RADIO_GROUP,
 };
 use irui_backend_web::{
     diff,
@@ -550,7 +550,8 @@ impl<P: Program> WebApp<P> {
             .map(|node| {
                 let mut flags = (u16::from(node.disabled) * DISABLED)
                     | (u16::from(node.focusable) * FOCUSABLE)
-                    | (u16::from(node.checked_mixed) * MIXED);
+                    | (u16::from(node.checked_mixed) * MIXED)
+                    | (u16::from(self.app.access_radio_group(node.id)) * RADIO_GROUP);
                 let text = self
                     .app
                     .native_text_binding(node.id)

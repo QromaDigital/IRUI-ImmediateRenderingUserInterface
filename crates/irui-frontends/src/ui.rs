@@ -816,6 +816,7 @@ struct AccessState {
     checked_mixed: bool,
     numeric: Option<(f64, f64, f64, f64)>,
     scrollable: bool,
+    radio_group: bool,
     expanded: Option<bool>,
     selected: Option<bool>,
     invalid: bool,
@@ -1497,6 +1498,27 @@ impl<'a, M> Ui<'a, M> {
         f(self);
         self.stack.pop();
     }
+    /// A labeled group of radio options bound to the same model selection.
+    ///
+    /// LiveView enables native arrow key navigation within this group. Put
+    /// options for independent selections in separate groups. The model remains
+    /// responsible for ensuring exactly one option is checked. Use matching
+    /// LiveView server and client versions when projecting groups.
+    #[track_caller]
+    pub fn radio_group(
+        &mut self,
+        label: impl Into<String>,
+        style: Style,
+        f: impl FnOnce(&mut Self),
+    ) {
+        let id = self.node_id_peek(Kind::Container);
+        self.container(style, |ui| {
+            ui.set_access(id, AccessRole::Generic, label);
+            ui.access_state.entry(id).or_default().radio_group = true;
+            f(ui);
+        });
+    }
+
     /// A container laying out its children top to bottom.
     #[track_caller]
     pub fn column(&mut self, s: Style, f: impl FnOnce(&mut Self)) {

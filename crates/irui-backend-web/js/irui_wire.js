@@ -83,7 +83,7 @@ export function decodePatch(bytes) {
       const role = ROLES[reader.tag(18)];
       const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
       const flags = reader.u16();
-      if (flags & ~31) throw new Error("Unknown control flags");
+      if (flags & ~63) throw new Error("Unknown control flags");
       const checked = reader.optional(() => reader.tag(1) === 1);
       const value = reader.optional(() => reader.float(8));
       const range = reader.optional(() => [reader.float(8), reader.float(8), reader.float(8)]);
@@ -166,14 +166,14 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
 
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
 const color = (value) => `rgba(${value[0]},${value[1]},${value[2]},${value[3] / 255})`;
-export function sceneHtml(nodes) {
+export function sceneHtml(nodes, radioNamespace = "irui") {
   const children = new Map();
   for (const node of nodes.values()) {
     const list = children.get(node.parent) ?? [];
     list.push(node); children.set(node.parent, list);
   }
   for (const list of children.values()) list.sort((a, b) => a.sibling - b.sibling || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
-  const render = (node, origin) => {
+  const render = (node, origin, group = null) => {
     const [x, y, width, height] = node.rect;
     const s = node.style, t = s.textFlags;
     const css = [`position:absolute`, `box-sizing:border-box`, `left:${x - origin[0]}px`, `top:${y - origin[1]}px`, `width:${width}px`, `height:${height}px`,
@@ -189,6 +189,7 @@ export function sceneHtml(nodes) {
     if (s.maxLines > 1) css.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
     if (s.clip) css.push("overflow:clip");
     const control = node.control;
+    const isGroup = Boolean(control?.flags & 32);
     const numeric = control?.role === "slider";
     const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
     const action = ["button", "link", "tab", "menu", "menuitem", "combobox"].includes(control?.role);
@@ -197,7 +198,8 @@ export function sceneHtml(nodes) {
     else if ((checkable || action) && tag !== "input") tag = "button";
     let attrs = ` data-irui-id="${node.id}" style="${css.join(";")}"`;
     if (control) {
-      if (control.role && !numeric) attrs += ` role="${control.role}"`;
+      if (isGroup) attrs += ' role="radiogroup"';
+      else if (control.role && !numeric) attrs += ` role="${control.role}"`;
       if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
       if (control.flags & 1) attrs += ` aria-disabled="true"${tag === "button" || tag === "input" ? " disabled" : ""}`;
       if (control.flags & 2 && !["button", "input"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
@@ -212,6 +214,7 @@ export function sceneHtml(nodes) {
       attrs += ` type="${password ? "password" : "text"}" value="${escapeHtml(value)}"${password ? ` data-irui-password-empty="${Boolean(control.flags & 16)}"` : ""}${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
     }
     if (node.kind === 4) attrs += ` type="${control?.role === "radio" ? "radio" : "checkbox"}"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
+    if (node.kind === 4 && control?.role === "radio" && group !== null) attrs += ` name="${escapeHtml(radioNamespace)}-radio-${group}"`;
     if (numeric) {
       const value = control.value ?? node.value;
       attrs += ` type="${node.kind === 5 || node.image ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;
@@ -226,7 +229,7 @@ export function sceneHtml(nodes) {
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);
-    return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y])).join("")}</${tag}>`;
+    return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y], isGroup ? node.id : group)).join("")}</${tag}>`;
   };
   return (children.get(null) ?? []).map(node => render(node, [0, 0])).join("");
 }

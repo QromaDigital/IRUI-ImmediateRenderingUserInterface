@@ -5,9 +5,12 @@
 
 import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
 
+let radioNamespace = 0;
+
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
+    this.radioNamespace = `irui-${++radioNamespace}`;
     this.url = url;
     this.maxBackoffMs = opts.maxBackoffMs ?? 15000;
     this.initialBackoffMs = opts.initialBackoffMs ?? 250;
@@ -179,7 +182,7 @@ export class IruiLiveViewClient {
     const patch = decodePatch(snapshot ? wire.subarray(4) : wire);
     if (this.awaitingSnapshot && !snapshot) return;
     const next = applyPatch(this.nodes, patch, this.lastSeq, snapshot);
-    const html = sceneHtml(next);
+    const html = sceneHtml(next, this.radioNamespace);
     for (const [id, pending] of this.pendingPasswords) {
       if (pending.edit !== null && patch.passwordAck != null && pending.edit <= patch.passwordAck) {
         this.pendingPasswords.delete(id);

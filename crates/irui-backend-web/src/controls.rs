@@ -13,6 +13,8 @@ pub const MIXED: u16 = 4;
 pub const PASSWORD: u16 = 8;
 /// The password model is empty.
 pub const PASSWORD_EMPTY: u16 = 16;
+/// A container explicitly groups descendant radio buttons for LiveView.
+pub const RADIO_GROUP: u16 = 32;
 
 /// Maximum UTF-8 byte length of a semantic label or text value, shared with the browser.
 pub const MAX_CONTROL_STRING_BYTES: usize = 1024 * 1024;
@@ -200,7 +202,9 @@ impl BrowserFrame {
             let role = c.tag(&ROLES, "control role")?;
             let label = c.bounded_string(MAX_CONTROL_STRING_BYTES)?;
             let flags = u16::from_le_bytes(c.bytes(2)?.try_into().unwrap());
-            if flags & !31 != 0 {
+            if flags & !(DISABLED | FOCUSABLE | MIXED | PASSWORD | PASSWORD_EMPTY | RADIO_GROUP)
+                != 0
+            {
                 return Err(DecodeError::InvalidData("control flags"));
             }
             let checked = c.opt("checked option", |c| c.bool("checked"))?;

@@ -223,9 +223,15 @@ impl AppKitHost {
     }
 
     /// Replace the installed menu group in place, leaving other application
-    /// menus in the menu bar. Queued commands from the old group are discarded.
+    /// menus in the menu bar. Queued commands from the old group are discarded
+    /// on success. Returns an error if the group is no longer installed.
     pub fn replace_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
-        if self.menu.is_none() {
+        let app = NSApplication::sharedApplication(self.mtm);
+        if !self.menu.as_ref().is_some_and(|(bar, item)| {
+            app.mainMenu()
+                .is_some_and(|current| Retained::as_ptr(&current) == Retained::as_ptr(bar))
+                && bar.indexOfItem(item) >= 0
+        }) {
             return Err(HostError::Runtime("no host-owned menu to replace".into()));
         }
         self.update_menu(title, commands)

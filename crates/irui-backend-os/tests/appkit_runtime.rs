@@ -7,11 +7,11 @@ fn main() {}
 
 #[cfg(target_os = "macos")]
 mod tests {
-    use irui_backend_os::{apple_host::AppKitHost, native_app::ControlHost, NativeHost};
+    use irui_backend_os::{apple_host::AppKitHost, native_app::ControlHost, HostError, NativeHost};
     use irui_core::core::{Rect, Style};
     use irui_core::tree::{Kind, NodeSnapshot};
     use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSButton, NSSlider, NSTextField, NSTextView};
+    use objc2_app_kit::{NSApplication, NSButton, NSMenu, NSSlider, NSTextField, NSTextView};
     use objc2_foundation::NSString;
 
     fn snap(id: u64, parent: Option<u64>, kind: Kind, text: &str, rect: Rect) -> NodeSnapshot {
@@ -173,7 +173,8 @@ mod tests {
             (Some((2, 0.8)), None)
         );
 
-        let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+        let mtm = MainThreadMarker::new().unwrap();
+        let app = NSApplication::sharedApplication(mtm);
         let mut mh = AppKitHost::new("Menu", 320, 200);
         assert!(mh.install_menu("F", &[(7, "A"), (7, "B")]).is_err());
         mh.install_menu("IRUI Test", &[(7, "Open"), (9, "Exit")])
@@ -181,12 +182,33 @@ mod tests {
         assert!(mh.install_menu("Dup", &[(1, "X")]).is_err());
         let bar = app.mainMenu().unwrap();
         let title = NSString::from_str("IRUI Test");
-        let menu = bar.itemWithTitle(&title).unwrap().submenu().unwrap();
+        let item = bar.itemWithTitle(&title).unwrap();
+        let menu = item.submenu().unwrap();
         menu.performActionForItemAtIndex(menu.indexOfItemWithTag(9));
         assert_eq!(
             (mh.next_menu_command(), mh.next_menu_command()),
             (Some(9), None)
         );
+
+        let other_bar = NSMenu::new(mtm);
+        menu.performActionForItemAtIndex(menu.indexOfItemWithTag(9));
+        app.setMainMenu(Some(&other_bar));
+        assert!(matches!(
+            mh.replace_menu("Replacement", &[(12, "Save")]),
+            Err(HostError::Runtime(message)) if message == "no host-owned menu to replace"
+        ));
+        assert_eq!(mh.next_menu_command(), Some(9));
+        app.setMainMenu(Some(&bar));
+
+        menu.performActionForItemAtIndex(menu.indexOfItemWithTag(7));
+        bar.removeItem(&item);
+        assert!(matches!(
+            mh.replace_menu("Replacement", &[(12, "Save")]),
+            Err(HostError::Runtime(message)) if message == "no host-owned menu to replace"
+        ));
+        assert_eq!(mh.next_menu_command(), Some(7));
+        assert_eq!(item.title(), title);
+        bar.addItem(&item);
         drop(mh);
         assert!(bar.itemWithTitle(&title).is_none());
         drop(ah);

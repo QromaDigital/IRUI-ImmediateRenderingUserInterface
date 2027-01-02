@@ -70,6 +70,7 @@ const CLASS_NAME: &str = "IRUIProjectorWindow";
 const BS_MULTILINE: u32 = 0x0000_2000;
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const BS_AUTO3STATE: usize = 6;
+const BS_RADIOBUTTON: usize = 4;
 const BS_AUTOCHECKBOX_STYLE: usize = BS_AUTOCHECKBOX as usize;
 const BM_SETSTYLE: u32 = 0x00F4;
 const BST_INDETERMINATE: usize = 2;
@@ -1266,19 +1267,26 @@ impl NativeHost for Win32Host {
             } else {
                 style &= !(WS_TABSTOP.0 as isize);
             }
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                style,
-            );
-            // The low four bits encode the style of a BUTTON. The host only
-            // uses these two styles for its native checkboxes.
-            if matches!(style as usize & 0xF, BS_AUTOCHECKBOX_STYLE | BS_AUTO3STATE) {
-                send(hwnd, BM_SETSTYLE, BS_AUTO3STATE, 1); // BM_SETSTYLE / BS_AUTO3STATE; App owns transitions.
+            // Radio selection is driven by the model. BS_RADIOBUTTON also
+            // avoids native auto-grouping across distinct IRUI groups.
+            let current = style as usize & 0xF;
+            if matches!(
+                current,
+                BS_AUTOCHECKBOX_STYLE | BS_AUTO3STATE | BS_RADIOBUTTON
+            ) {
+                let button_style = if node.role == AccessRole::RadioButton {
+                    BS_RADIOBUTTON
+                } else {
+                    BS_AUTO3STATE
+                };
+                if current != button_style {
+                    send(hwnd, BM_SETSTYLE, button_style, 1);
+                    style = (style & !0xF) | button_style as isize;
+                }
                 send(
                     hwnd,
                     BM_SETCHECK,
-                    if node.checked_mixed {
+                    if node.checked_mixed && button_style != BS_RADIOBUTTON {
                         BST_INDETERMINATE
                     } else {
                         usize::from(node.checked.unwrap_or(false))
@@ -1286,6 +1294,11 @@ impl NativeHost for Win32Host {
                     0,
                 );
             }
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                style,
+            );
         }
     }
 

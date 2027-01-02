@@ -302,7 +302,7 @@ export class IruiLiveViewClient {
   sendInput(control) {
     const id = control?.getAttribute?.("data-irui-id");
     if (id == null || control.disabled) return;
-    if (control.type === "checkbox") this.send({ tag: 2, id, checked: control.checked });
+    if (control.type === "checkbox" || control.type === "radio") this.send({ tag: 2, id, checked: control.checked });
     else if (control.type === "number") this.numberDrafts.set(id, control.value);
     else if (control.type === "range") {
       if (control.value !== "" && Number.isFinite(control.valueAsNumber)) this.send({ tag: 3, id, value: control.valueAsNumber });

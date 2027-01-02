@@ -18,6 +18,11 @@ from playwright.sync_api import sync_playwright, expect
 
 
 class SocketBrowserTest(unittest.TestCase):
+    def launch_browser(self, playwright):
+        engine = os.environ.get("IRUI_BROWSER", "chromium")
+        self.assertIn(engine, ("chromium", "firefox", "webkit"))
+        return getattr(playwright, engine).launch(headless=True)
+
     @staticmethod
     def client_page(browser):
         client_js = Path(__file__).resolve().parents[2] / "crates/irui-backend-web/js"
@@ -32,7 +37,7 @@ class SocketBrowserTest(unittest.TestCase):
 
     def test_live_regions_survive_scene_replacement(self):
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = self.launch_browser(playwright)
             page = self.client_page(browser)
             self.assertEqual(page.evaluate("""async () => {
                 const { IruiLiveViewClient } = await import("/irui_liveview.js");
@@ -70,7 +75,7 @@ class SocketBrowserTest(unittest.TestCase):
 
     def test_activation_and_focus_for_raster_and_native_buttons(self):
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
+            browser = self.launch_browser(playwright)
             page = self.client_page(browser)
             page.evaluate("""async () => {
                 const { IruiLiveViewClient } = await import("/irui_liveview.js");
@@ -128,7 +133,7 @@ class SocketBrowserTest(unittest.TestCase):
 
     def test_composite_activation_and_style(self):
         client = Path(__file__).resolve().parents[2] / "crates" / "irui-backend-web" / "js"
-        with sync_playwright() as playwright, playwright.chromium.launch() as browser:
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
             page = browser.new_page()
             page.route("http://liveview.test/", lambda route: route.fulfill(
                 content_type="text/html", body='<main id="fixture" style="position:relative"></main>',
@@ -203,9 +208,7 @@ class SocketBrowserTest(unittest.TestCase):
                 origin = urls.get(timeout=180).strip()
                 self.assertTrue(origin.startswith("http://127.0.0.1:"), origin)
                 with sync_playwright() as playwright:
-                    engine = os.environ.get("IRUI_BROWSER", "chromium")
-                    self.assertIn(engine, ("chromium", "firefox", "webkit"))
-                    browser = getattr(playwright, engine).launch(headless=True)
+                    browser = self.launch_browser(playwright)
                     try:
                         context = browser.new_context()
                         first, second = context.new_page(), context.new_page()

@@ -7,7 +7,8 @@ use windows::Win32::{
     UI::{
         Input::KeyboardAndMouse::{IsWindowEnabled, VK_LEFT, VK_RIGHT},
         WindowsAndMessaging::{
-            GetAncestor, GetClassNameW, GetWindowTextW, SendMessageW, GA_ROOT, WM_KEYDOWN, WM_KEYUP,
+            GetAncestor, GetClassNameW, GetWindowLongPtrW, GetWindowTextW, SendMessageW, GA_ROOT,
+            GWL_STYLE, WM_KEYDOWN, WM_KEYUP,
         },
     },
 };
@@ -117,6 +118,53 @@ fn native_semantic_controls_preserve_mixed_disabled_and_numeric_domains() {
     app.pump(false);
     assert_eq!(app.app.model.3, 200.0);
     assert_eq!(app.app.model.2, 55.0);
+}
+
+#[test]
+fn native_radios_announce_the_role_and_follow_model_selection() {
+    struct Choices;
+    impl Program for Choices {
+        type Model = bool;
+        type Msg = bool;
+        fn update(selected: &mut bool, choice: bool) -> Task<bool> {
+            *selected = choice;
+            Task::none()
+        }
+        fn view(selected: &mut bool, ui: &mut Ui<'_, bool>) {
+            if ui.radio("First", !*selected) {
+                ui.pending.push(false);
+            }
+            if ui.radio("Second", *selected) {
+                ui.pending.push(true);
+            }
+        }
+    }
+
+    let mut app =
+        Win32App::<Choices>::new(false, "Radio choices", Size::new(240.0, 160.0)).unwrap();
+    let tree = app.app.accessibility_tree();
+    let [first, second] = ["First", "Second"].map(|label| {
+        let node = tree
+            .iter()
+            .find(|node| node.label == label && node.role == AccessRole::RadioButton)
+            .unwrap();
+        app.host().hwnd_of(node.id).unwrap()
+    });
+    // SAFETY: the HWNDs are live on this test thread and the messages have no pointers.
+    unsafe {
+        assert_eq!(GetWindowLongPtrW(second, GWL_STYLE) & 0xF, 4);
+        assert_eq!(SendMessageW(first, 0x00F0, None, None).0, 1);
+        SendMessageW(second, 0x00F5, None, None);
+    }
+    app.pump(false);
+    assert!(app.app.model);
+    // The runner settles message-driven changes on the next loop turn.
+    assert!(app.pump(false));
+    // SAFETY: both controls remain live across the model-driven update.
+    unsafe {
+        assert_eq!(SendMessageW(first, 0x00F0, None, None).0, 0);
+        assert_eq!(SendMessageW(second, 0x00F0, None, None).0, 1);
+    }
 }
 
 #[test]

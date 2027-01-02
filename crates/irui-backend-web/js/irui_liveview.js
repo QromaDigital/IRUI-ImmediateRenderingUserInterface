@@ -191,7 +191,10 @@ export class IruiLiveViewClient {
           control.getAttribute("aria-disabled") !== "true" &&
           (control.tagName === "BUTTON" || control.type === "radio" || event.detail === 0)) {
         // The model owns radio selection, including activations it declines.
-        if (control.type === "radio") event.preventDefault();
+        if (control.type === "radio") {
+          event.preventDefault();
+          control.focus({ preventScroll: true });
+        }
         this.send({ tag: 0, id: control.dataset.iruiId });
       }
     });
@@ -249,6 +252,23 @@ export class IruiLiveViewClient {
     root.addEventListener("keydown", event => {
       if (this.composing || event.isComposing || event.defaultPrevented ||
           event.ctrlKey || event.metaKey || event.altKey) return;
+      const radio = event.target.closest?.('input[type="radio"][data-irui-id]');
+      const arrows = ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
+      const arrow = arrows.indexOf(event.key);
+      if (radio?.name && arrow >= 0) {
+        const direction = arrow < 2 ? -1 : 1;
+        // WebKit can skip moving focus when the radio's click is canceled.
+        // Move focus explicitly while the model remains in charge of selection.
+        const group = Array.from(this.root.querySelectorAll('input[type="radio"][data-irui-id]'))
+          .filter(item => item.name === radio.name && item.form === radio.form && !item.disabled);
+        const index = group.indexOf(radio);
+        if (index >= 0) {
+          event.preventDefault();
+          const next = group[(index + direction + group.length) % group.length];
+          next.click();
+        }
+        return;
+      }
       const keys = ["ArrowLeft", "ArrowRight", "Home", "End", "Delete", "Backspace", "Enter", "Tab", "BackTab", " ", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "Escape"];
       const key = keys.indexOf(event.key === "Tab" && event.shiftKey ? "BackTab" : event.key);
       const control = event.target.closest?.("[data-irui-id]");

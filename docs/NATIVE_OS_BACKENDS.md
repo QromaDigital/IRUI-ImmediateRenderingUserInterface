@@ -106,3 +106,6 @@ A numeric canvas uses a GTK range to expose its label and numeric
 domain to keyboard and assistive technology. The canvas retains
 its picture and pointer gestures. The same widget receives focus and
 updates the Rust value through native range signals.
+
+Unchanged projected image pixels reuse their native image. Recreating a native
+view invalidates its installed image.

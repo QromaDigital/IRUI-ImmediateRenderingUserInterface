@@ -542,6 +542,7 @@ export class IruiLiveViewClient {
     // Snapshot the sources before setting aria-live to off on the visible nodes.
     const liveSources = new Set(fragment.querySelectorAll(liveSourceSelector));
     for (const source of liveSources) {
+      if (source.closest('[hidden],[aria-hidden="true"]')) continue;
       const id = source.dataset.iruiId;
       const politeness = source.getAttribute("aria-live");
       source.setAttribute("aria-live", "off");

@@ -73,6 +73,34 @@ class SocketBrowserTest(unittest.TestCase):
             }"""), [True] * 5)
             browser.close()
 
+    def test_html_live_regions_ignore_hidden_ancestors(self):
+        with sync_playwright() as playwright:
+            browser = self.launch_browser(playwright)
+            page = self.client_page(browser)
+            self.assertEqual(page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                const client = new IruiLiveViewClient(root, "");
+                const scene = hidden => `
+                    <section ${hidden}><div><span data-irui-id="1" aria-live="polite">
+                        Status
+                    </span></div></section>
+                `;
+                const waitForPaint = () => new Promise(resolve =>
+                    requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                const results = [];
+                for (const hidden of ["hidden", 'aria-hidden="true"']) {
+                    client.applyHtml(scene(""));
+                    await waitForPaint();
+                    const announcement = client.liveRegions.get("1")?.region;
+                    results.push(announcement?.textContent === "Status");
+                    client.applyHtml(scene(hidden));
+                    results.push(!announcement?.isConnected && !client.liveRegions.has("1"));
+                }
+                return results;
+            }"""), [True] * 4)
+            browser.close()
+
     def test_activation_and_focus_for_raster_and_native_buttons(self):
         with sync_playwright() as playwright:
             browser = self.launch_browser(playwright)

@@ -96,7 +96,7 @@ const WM_IRUI_WAKE: u32 = WM_APP + 0x1D1;
 const USER_DEFAULT_DPI: u32 = 96;
 
 /// Trackbar positions are indices into the installed step grid. When the
-/// grid exceeds Win32's integer range, spread positions evenly over the span.
+/// grid exceeds Win32's integer range, coarsen it in whole numeric steps.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TrackbarScale {
     steps: f64,
@@ -129,27 +129,40 @@ impl TrackbarScale {
         let spacing = magnitude - magnitude.next_down();
         // If the grid is finer than the spacing between representable
         // values, spread fewer positions evenly across both endpoints.
-        let steps = if step < spacing {
+        let mut steps = if step < spacing {
             count(spacing).floor().max(1.0)
         } else {
             count(step)
         };
+        let limit = f64::from(i32::MAX);
+        let mut increment = step;
+        if steps > limit {
+            // Divide by a scaled step first: the original step count can overflow.
+            let stride = count(step * limit).ceil().max((spacing / step).ceil());
+            let coarse = step * stride;
+            // If the stride itself is not representable, fall back to evenly
+            // spaced positions as for a grid finer than floating-point spacing.
+            if coarse.is_finite() {
+                increment = coarse;
+                steps = count(increment);
+            }
+        }
         let steps = if width == 0.0 {
             0.0
         } else {
-            steps.clamp(f64::MIN_POSITIVE, f64::from(i32::MAX))
+            steps.clamp(f64::MIN_POSITIVE, limit)
         };
         let whole_steps = steps.floor();
         // Cancel rounding noise from the bounds, step, and division before
         // ceil adds an extra position. Also collapse an endpoint that the
         // whole step already reaches at this magnitude.
-        let bounds_error = (4.0 * f64::EPSILON * magnitude) / step;
+        let bounds_error = (4.0 * f64::EPSILON * magnitude) / increment;
         // Measure rounding in step units, but never absorb a meaningful
         // fraction of a step even when the bounds are far from zero.
         let tolerance = (4.0 * f64::EPSILON * steps).max(bounds_error).min(1e-5);
         let steps = if whole_steps > 0.0
             && (steps - whole_steps <= tolerance
-                || step.mul_add(whole_steps, range.min) >= range.max)
+                || increment.mul_add(whole_steps, range.min) >= range.max)
         {
             whole_steps
         } else {
@@ -177,9 +190,33 @@ impl TrackbarScale {
         if self.steps == 0.0 {
             return 0.0;
         }
-        // On the declared grid, i / steps is (min + i * step - min) / width.
-        // On a coarser grid, it is the fraction of the span between endpoints.
+        // Convert the grid index to a fraction of the span, clamping the
+        // final position to the upper endpoint even when its step is shorter.
         (position.max(0) as f64 / self.steps).min(1.0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capped_trackbar_uses_whole_numeric_steps_and_keeps_the_endpoint() {
+    for width in [2_147_483_648.0, 2_147_483_649.0] {
+        let scale = TrackbarScale::new(
+            crate::NumericRange {
+                min: 0.0,
+                max: width,
+            },
+            1.0,
+        );
+        let midpoint = 1_073_741_824.0;
+        let position = scale.position(midpoint / width);
+        let previous = scale.normalize(position - 1) * width;
+        assert_eq!(previous, midpoint - 2.0);
+        assert_eq!(scale.position(previous.round() / width), position - 1);
+        assert_eq!(
+            scale.normalize(scale.maximum - 1) * width,
+            width - if width % 2.0 == 0.0 { 2.0 } else { 1.0 }
+        );
+        assert_eq!(scale.normalize(scale.position(1.0)), 1.0);
     }
 }
 

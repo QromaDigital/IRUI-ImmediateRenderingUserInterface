@@ -190,6 +190,8 @@ export class IruiLiveViewClient {
       if (control && this.root.contains(control) && !control.disabled &&
           control.getAttribute("aria-disabled") !== "true" &&
           (control.tagName === "BUTTON" || control.type === "radio" || event.detail === 0)) {
+        // The model owns radio selection, including activations it declines.
+        if (control.type === "radio") event.preventDefault();
         this.send({ tag: 0, id: control.dataset.iruiId });
       }
     });

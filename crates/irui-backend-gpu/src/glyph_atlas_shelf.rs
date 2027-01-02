@@ -28,7 +28,12 @@ impl Shelf {
         (self.y + self.height).saturating_sub(RESERVED_ROWS)
     }
 
-    pub(super) fn allocate(&mut self, atlas_size: [u32; 2], width: u32, height: u32) -> Option<[u32; 2]> {
+    pub(super) fn allocate(
+        &mut self,
+        atlas_size: [u32; 2],
+        width: u32,
+        height: u32,
+    ) -> Option<[u32; 2]> {
         // A trailing row and column keep neighbouring masks independent.
         let (w, h) = (width + 1, height + 1);
         let [tw, th] = atlas_size;

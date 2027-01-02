@@ -40,15 +40,48 @@ impl AtlasStats {
 const COLOR_ATLAS_INITIAL: [u32; 2] = [512, 512];
 const COLOR_ATLAS_MAX_DIM: u32 = 2048;
 
+struct PendingUpload {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    data: Vec<u8>,
+}
+
+fn gpu_copy_texture_region(dev: &Device, q: &Queue, src: &Texture, dst: &Texture, size: [u32; 2]) {
+    let mut encoder = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("irui-atlas-grow"),
+    });
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: src,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyTextureInfo {
+            texture: dst,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    q.submit(std::iter::once(encoder.finish()));
+}
+
 pub(super) struct ColorAtlas {
     pub(super) texture: Texture,
     pub(super) bind_group: BindGroup,
     size: [u32; 2],
     max_dim: u32,
-    pixels: Vec<u8>,
+    pending: Vec<PendingUpload>,
     entries: FastMap<u64, Slot>,
     shelf: Shelf,
-    dirty: Option<[u32; 4]>,
     format: TextureFormat,
 }
 
@@ -74,19 +107,17 @@ impl ColorAtlas {
             Some("irui-color-glyph-atlas"),
             size,
             format,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
         );
         let bind_group = WgpuRenderer::make_bind_group(dev, layout, uniform, &texture, sampler);
-        let pixels = vec![0u8; (size[0] as usize) * (size[1] as usize) * 4];
         Self {
             texture,
             bind_group,
             size,
             max_dim,
-            pixels,
+            pending: Vec::new(),
             entries: FastMap::default(),
             shelf: Shelf::default(),
-            dirty: None,
             format,
         }
     }
@@ -107,13 +138,8 @@ impl ColorAtlas {
         } else {
             return false;
         };
-        let mut new_pixels = vec![0u8; (new_w as usize) * (new_h as usize) * 4];
-        for row in 0..old_h as usize {
-            let src = row * old_w as usize * 4;
-            let dst = row * new_w as usize * 4;
-            new_pixels[dst..dst + old_w as usize * 4]
-                .copy_from_slice(&self.pixels[src..src + old_w as usize * 4]);
-        }
+        // Flush glyphs placed before grow() into the old texture first.
+        self.upload(q);
         let sx = old_w as f32 / new_w as f32;
         let sy = old_h as f32 / new_h as f32;
         self.entries.retain(|_, s| !matches!(s, Slot::Full));
@@ -130,14 +156,12 @@ impl ColorAtlas {
             Some("irui-color-glyph-atlas"),
             [new_w, new_h],
             self.format,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
         );
-        upload_rgba_region(q, &new_tex, [0, 0], [old_w, old_h], new_w, &new_pixels);
+        gpu_copy_texture_region(dev, q, &self.texture, &new_tex, [old_w, old_h]);
         self.bind_group = WgpuRenderer::make_bind_group(dev, layout, uniform, &new_tex, sampler);
         self.texture = new_tex;
-        self.pixels = new_pixels;
         self.size = [new_w, new_h];
-        self.dirty = None;
         true
     }
 
@@ -183,14 +207,13 @@ impl ColorAtlas {
         let Some([x, y]) = self.shelf.allocate(self.size, width, height) else {
             return Slot::Full;
         };
-        for row in 0..height as usize {
-            let src = row * width as usize * 4;
-            let dst = ((y as usize + row) * self.size[0] as usize + x as usize) * 4;
-            self.pixels[dst..dst + width as usize * 4]
-                .copy_from_slice(&rgba[src..src + width as usize * 4]);
-        }
-        let [a, d, c, e] = self.dirty.unwrap_or([x, y, x + width, y + height]);
-        self.dirty = Some([a.min(x), d.min(y), c.max(x + width), e.max(y + height)]);
+        self.pending.push(PendingUpload {
+            x,
+            y,
+            w: width,
+            h: height,
+            data: rgba.to_vec(),
+        });
         let [tw, th] = [self.size[0] as f32, self.size[1] as f32];
         let s = Slot::Placed(AtlasGlyph {
             u0: x as f32 / tw,
@@ -208,8 +231,8 @@ impl ColorAtlas {
     }
 
     fn upload(&mut self, q: &Queue) {
-        if let Some([x, y, r, b]) = self.dirty.take() {
-            upload_rgba_region(q, &self.texture, [x, y], [r - x, b - y], self.size[0], &self.pixels);
+        for p in self.pending.drain(..) {
+            upload_rgba_region(q, &self.texture, [p.x, p.y], [p.w, p.h], p.w, &p.data);
         }
     }
 }
@@ -222,7 +245,6 @@ fn upload_rgba_region(
     stride_px: u32,
     pixels: &[u8],
 ) {
-    let start = ((origin[1] * stride_px + origin[0]) * 4) as usize;
     q.write_texture(
         wgpu::TexelCopyTextureInfo {
             texture: tex,
@@ -234,7 +256,7 @@ fn upload_rgba_region(
             },
             aspect: wgpu::TextureAspect::All,
         },
-        &pixels[start..],
+        pixels,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(stride_px * 4),
@@ -255,12 +277,10 @@ pub(super) struct DynamicAtlas {
     system: Rc<dyn TextSystem>,
     size: [u32; 2],
     max_dim: u32,
-    pixels: Vec<u8>,
+    pending: Vec<PendingUpload>,
     entries: FastMap<(char, u32), Slot>,
     shaped_entries: FastMap<u64, Slot>,
     shelf: Shelf,
-    /// Min x/y, max x/y of the new masks. One copy per dirty frame.
-    dirty: Option<[u32; 4]>,
     pressure: bool,
     needs_rebind: bool,
     evictions: u64,
@@ -278,8 +298,8 @@ impl DynamicAtlas {
             .max(w)
             .max(h);
         let texture = create_mask_texture(dev, ATLAS_SIZE);
-        let pixels = bitmap_mask(w, h);
-        upload_mask(q, &texture, [0, 0], [ATLAS_W, ATLAS_H], w, &pixels);
+        let bitmap = bitmap_mask(w, shelf::RESERVED_ROWS);
+        upload_mask(q, &texture, [0, 0], [ATLAS_W, ATLAS_H], w, &bitmap);
         Self {
             texture,
             color: None,
@@ -287,11 +307,10 @@ impl DynamicAtlas {
             system,
             size: ATLAS_SIZE,
             max_dim,
-            pixels,
+            pending: Vec::new(),
             entries: FastMap::default(),
             shaped_entries: FastMap::default(),
             shelf: Shelf::default(),
-            dirty: None,
             pressure: false,
             needs_rebind: false,
             evictions: 0,
@@ -322,20 +341,15 @@ impl DynamicAtlas {
         }
     }
 
-    /// Grows the atlas texture while keeping all cached glyphs and shelf state
-    /// intact (only rescaling UVs). Returns `false` if already at `max_dim`.
+    /// Grows the atlas texture on the GPU while keeping all cached glyphs and
+    /// shelf state intact (only rescaling UVs). Zero persistent CPU shadow RAM.
     fn grow(&mut self, dev: &Device, q: &Queue) -> bool {
         let Some([new_w, new_h]) = self.next_size() else {
             return false;
         };
         let [old_w, old_h] = self.size;
-        let mut new_pixels = vec![0u8; (new_w as usize) * (new_h as usize)];
-        for row in 0..old_h as usize {
-            let src = row * old_w as usize;
-            let dst = row * new_w as usize;
-            new_pixels[dst..dst + old_w as usize]
-                .copy_from_slice(&self.pixels[src..src + old_w as usize]);
-        }
+        // Flush pending glyphs into the old texture before GPU-copying it.
+        self.flush_pending(q);
         let sx = old_w as f32 / new_w as f32;
         let sy = old_h as f32 / new_h as f32;
         let rescale = |slot: &mut Slot| {
@@ -355,17 +369,21 @@ impl DynamicAtlas {
             rescale(slot);
         }
         let new_tex = create_mask_texture(dev, [new_w, new_h]);
-        upload_mask(q, &new_tex, [0, 0], [old_w, old_h], new_w, &new_pixels);
+        gpu_copy_texture_region(dev, q, &self.texture, &new_tex, [old_w, old_h]);
         self.texture = new_tex;
-        self.pixels = new_pixels;
         self.size = [new_w, new_h];
-        self.dirty = None;
         self.needs_rebind = true;
         #[cfg(test)]
         {
             self.growths += 1;
         }
         true
+    }
+
+    fn flush_pending(&mut self, q: &Queue) {
+        for p in self.pending.drain(..) {
+            upload_mask(q, &self.texture, [p.x, p.y], [p.w, p.h], p.w, &p.data);
+        }
     }
 
     pub(super) fn stats(&self) -> AtlasStats {
@@ -392,13 +410,16 @@ impl DynamicAtlas {
                             Slot::Missing
                         } else if m.width == 0 || m.height == 0 {
                             Slot::Placed(glyph_placement_ref(self.size, 0, 0, &m))
-                        } else if let Some([x, y]) = self.shelf.allocate(self.size, m.width, m.height)
+                        } else if let Some([x, y]) =
+                            self.shelf.allocate(self.size, m.width, m.height)
                         {
-                            write_mask_ref(&mut self.pixels, self.size[0], x, y, &m);
-                            let [a, d, c, e] =
-                                self.dirty.unwrap_or([x, y, x + m.width, y + m.height]);
-                            self.dirty =
-                                Some([a.min(x), d.min(y), c.max(x + m.width), e.max(y + m.height)]);
+                            self.pending.push(PendingUpload {
+                                x,
+                                y,
+                                w: m.width,
+                                h: m.height,
+                                data: m.alpha.to_vec(),
+                            });
                             Slot::Placed(glyph_placement_ref(self.size, x, y, &m))
                         } else {
                             return Slot::Full;
@@ -424,10 +445,15 @@ impl DynamicAtlas {
         let Some([x, y]) = self.shelf.allocate(self.size, m.width, m.height) else {
             return Slot::Full;
         };
-        write_mask(&mut self.pixels, self.size[0], x, y, &m);
-        let [a, d, c, e] = self.dirty.unwrap_or([x, y, x + m.width, y + m.height]);
-        self.dirty = Some([a.min(x), d.min(y), c.max(x + m.width), e.max(y + m.height)]);
-        Slot::Placed(glyph_placement(self.size, x, y, &m))
+        let slot = Slot::Placed(glyph_placement(self.size, x, y, &m));
+        self.pending.push(PendingUpload {
+            x,
+            y,
+            w: m.width,
+            h: m.height,
+            data: m.alpha,
+        });
+        slot
     }
 
     fn glyph(&mut self, ch: char, px: f32) -> Option<AtlasGlyph> {
@@ -506,40 +532,42 @@ impl DynamicAtlas {
                             emit_char_text(insts, t, raw, lin, atlas_size, true, |_, _| None);
                             return;
                         }
-                        let emit_alpha = |insts: &mut Vec<InstanceData>,
-                                          pen_x: f32,
-                                          base_dy: f32,
-                                          slot,
-                                          ch,
-                                          pressure: &mut bool| {
-                            if let Slot::Placed(ag) = slot {
-                                if ag.w > 0.0 && ag.h > 0.0 {
-                                    let gx = (t.origin.x + pen_x + ag.left).floor();
-                                    let gy = (t.origin.y + base_dy + t.size * 0.9 - ag.top).floor();
-                                    push_quad_rgba(
+                        let emit_alpha =
+                            |insts: &mut Vec<InstanceData>,
+                             pen_x: f32,
+                             base_dy: f32,
+                             slot,
+                             ch,
+                             pressure: &mut bool| {
+                                if let Slot::Placed(ag) = slot {
+                                    if ag.w > 0.0 && ag.h > 0.0 {
+                                        let gx = (t.origin.x + pen_x + ag.left).floor();
+                                        let gy =
+                                            (t.origin.y + base_dy + t.size * 0.9 - ag.top).floor();
+                                        push_quad_rgba(
+                                            insts,
+                                            Rect::new(gx, gy, ag.w, ag.h),
+                                            [ag.u0, ag.v0],
+                                            [ag.u1 - ag.u0, ag.v1 - ag.v0],
+                                            text_rgba,
+                                            0.0,
+                                            1.0,
+                                        );
+                                    }
+                                } else {
+                                    *pressure |= matches!(slot, Slot::Full);
+                                    emit_bitmap_fallback(
                                         insts,
-                                        Rect::new(gx, gy, ag.w, ag.h),
-                                        [ag.u0, ag.v0],
-                                        [ag.u1 - ag.u0, ag.v1 - ag.v0],
+                                        ch,
+                                        t.origin.x + pen_x,
+                                        t.origin.y + base_dy,
+                                        t,
+                                        lh,
                                         text_rgba,
-                                        0.0,
-                                        1.0,
+                                        atlas_size,
                                     );
                                 }
-                            } else {
-                                *pressure |= matches!(slot, Slot::Full);
-                                emit_bitmap_fallback(
-                                    insts,
-                                    ch,
-                                    t.origin.x + pen_x,
-                                    t.origin.y + base_dy,
-                                    t,
-                                    lh,
-                                    text_rgba,
-                                    atlas_size,
-                                );
-                            }
-                        };
+                            };
                         let emit_color = |insts: &mut Vec<InstanceData>,
                                           color_ranges: &mut Vec<(usize, usize)>,
                                           pen_x: f32,
@@ -758,8 +786,7 @@ impl DynamicAtlas {
                 self.entries.clear();
                 self.shaped_entries.clear();
                 self.shelf = Shelf::default();
-                self.pixels[(self.size[0] * shelf::RESERVED_ROWS) as usize..].fill(0);
-                self.dirty = None;
+                self.pending.clear();
                 self.evictions += 1;
                 evicted = true;
             }
@@ -767,8 +794,7 @@ impl DynamicAtlas {
                 if let Some(ca) = self.color.as_mut() {
                     ca.entries.clear();
                     ca.shelf = Shelf::default();
-                    ca.pixels.fill(0);
-                    ca.dirty = None;
+                    ca.pending.clear();
                 }
                 self.color_keys.clear();
                 color_evicted = true;
@@ -779,19 +805,12 @@ impl DynamicAtlas {
     }
 
     pub(super) fn upload(&mut self, q: &Queue) {
-        if let Some([x, y, r, b]) = self.dirty.take() {
+        if !self.pending.is_empty() {
             #[cfg(test)]
             {
                 self.uploads += 1;
             }
-            upload_mask(
-                q,
-                &self.texture,
-                [x, y],
-                [r - x, b - y],
-                self.size[0],
-                &self.pixels,
-            );
+            self.flush_pending(q);
         }
         if let Some(ca) = &mut self.color {
             ca.upload(q);
@@ -918,7 +937,9 @@ mod tests {
         let mut insts = Vec::new();
         let mut cmds = Vec::new();
         let one = [mk(&mut inr, &full.to_string(), Point::new(0.0, 0.0), 128.0)];
-        let sampler = gpu.device().create_sampler(&wgpu::SamplerDescriptor::default());
+        let sampler = gpu
+            .device()
+            .create_sampler(&wgpu::SamplerDescriptor::default());
         atlas.build(
             gpu.device(),
             gpu.queue(),

@@ -1200,7 +1200,10 @@ impl<M> Ui<'_, M> {
         let idx = self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, selected);
         self.arena.get_mut(idx).set_disabled(!enabled);
         self.set_access(id, AccessRole::RadioButton, text.as_ref().to_owned());
-        self.access_state.entry(id).or_default().checked = Some(selected);
+        self.access_state
+            .entry(id)
+            .or_default()
+            .set_checked(selected);
         if enabled && *self.focus == Some(id) {
             self.focused_control = Some(idx);
         }
@@ -1296,7 +1299,7 @@ impl<M> Ui<'_, M> {
             AccessRole::Switch,
             format!("{text}: {}", if state { "on" } else { "off" }),
         );
-        self.access_state.entry(id).or_default().checked = Some(state);
+        self.access_state.entry(id).or_default().set_checked(state);
         hit
     }
 
@@ -2064,8 +2067,8 @@ impl<M> Ui<'_, M> {
             );
         });
         self.set_access(id, AccessRole::Slider, text);
-        self.access_state.entry(id).or_default().numeric =
-            Some((snap_number(*value, lo, hi, step), lo, hi, step));
+        self.access_numeric
+            .insert(id, (snap_number(*value, lo, hi, step), lo, hi, step));
         changed
     }
 
@@ -3607,8 +3610,8 @@ impl<M> Ui<'_, M> {
         });
         self.set_access(id, AccessRole::CheckBox, label);
         let access = self.access_state.entry(id).or_default();
-        access.checked = Some(*state == CheckState::Checked);
-        access.checked_mixed = *state == CheckState::Indeterminate;
+        access.set_checked(*state == CheckState::Checked);
+        access.set_checked_mixed(*state == CheckState::Indeterminate);
         hit
     }
 

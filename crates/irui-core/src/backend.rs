@@ -63,7 +63,7 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> IRUIBackend for CpuRenderer<B> {
         } else {
             f.damage_rects
         };
-        self.render_rects_at::<false>(f.items, f.interner, dmg, None, None, None, 0);
+        self.render_rects_at::<false>(f.items, f.interner, dmg, None, None, None, 0, None);
         Ok(())
     }
     fn poll_events(&mut self, _: &mut Vec<Self::Input>) -> Result<(), Self::Error> {

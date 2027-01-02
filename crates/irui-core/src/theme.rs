@@ -271,6 +271,49 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Content hash covering every theme token (for compact memo keying).
+    #[doc(hidden)]
+    pub fn hash(&self) -> u64 {
+        let mut h = crate::core::mix_u64(0x9e37_79b9_7f4a_7c15, self.mode as u64);
+        for c in [
+            self.background,
+            self.surface,
+            self.surface_raised,
+            self.field,
+            self.control,
+            self.border,
+            self.border_strong,
+            self.text,
+            self.text_muted,
+            self.accent,
+            self.on_accent,
+            self.track,
+            self.focus,
+            self.disabled,
+            self.danger,
+            self.success,
+            self.warning,
+            self.scrim,
+        ] {
+            h = crate::core::mix_u64(h, c.to_argb() as u64);
+        }
+        for v in [
+            self.radius_sm,
+            self.radius_md,
+            self.radius_lg,
+            self.space_sm,
+            self.space_md,
+            self.space_lg,
+            self.font_size_sm,
+            self.font_size,
+            self.font_size_lg,
+        ] {
+            let bits = if v == 0.0 { 0 } else { v.to_bits() };
+            h = crate::core::mix_u64(h, bits as u64);
+        }
+        h
+    }
+
     /// The dark theme, and the default. Its colors match what IRUI drew
     /// before themes existed, apart from a darker accent and a brighter
     /// input outline that now pass WCAG AA.

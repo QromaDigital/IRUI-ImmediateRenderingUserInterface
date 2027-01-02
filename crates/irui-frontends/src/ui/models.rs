@@ -986,14 +986,16 @@ impl<M> Ui<'_, M> {
         );
         *state = value.get();
         self.set_access(id, AccessRole::Slider, label);
-        let access = self.access_state.entry(id).or_default();
         if state.min.is_finite() && state.max.is_finite() && state.max >= state.min {
-            access.numeric = Some((
-                f64::from(state.scaled()),
-                f64::from(state.min),
-                f64::from(state.max),
-                (f64::from(state.max) - f64::from(state.min)) / 100.0,
-            ));
+            self.access_numeric.insert(
+                id,
+                (
+                    f64::from(state.scaled()),
+                    f64::from(state.min),
+                    f64::from(state.max),
+                    (f64::from(state.max) - f64::from(state.min)) / 100.0,
+                ),
+            );
         }
         before != *state
     }
@@ -1071,7 +1073,10 @@ impl<M> Ui<'_, M> {
         let focused = self.focus_register_passive(id);
         self.set_access(id, AccessRole::List, "Variable height list");
         if max > 0.0 {
-            self.access_state.entry(id).or_default().scrollable = true;
+            self.access_state
+                .entry(id)
+                .or_default()
+                .set_scrollable(true);
         }
         let delta = match self.input.access_value {
             Some((target, AccessValue::Scroll { forward, page }))

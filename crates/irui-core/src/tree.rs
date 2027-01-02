@@ -285,6 +285,155 @@ pub struct Node {
 
 const _: () = assert!(core::mem::size_of::<Node>() <= 88);
 
+/// Compact retained snapshot of a [`Node`] used for previous-frame diffing,
+/// layout reuse, and hit testing when no full `Node` slice is needed.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct PrevNode {
+    pub id: NodeId,
+    pub hash: u64,
+    pub own_hash: u64,
+    pub subtree_size: u32,
+    first_child_raw: u32,
+    next_sibling_raw: u32,
+    /// Packed: bits 0..23 = StyleId.0, bits 23..27 = Kind as u8, bits 27..32 = flags
+    meta: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<PrevNode>() == 40);
+
+impl PrevNode {
+    #[inline(always)]
+    pub fn from_node(n: &Node) -> Self {
+        debug_assert!(n.style.0 < (1 << 23));
+        debug_assert!((n.kind as u32) < 16);
+        debug_assert!((n.flags as u32) < 32);
+        Self {
+            id: n.id,
+            hash: n.hash,
+            own_hash: n.own_hash,
+            subtree_size: n.subtree_size,
+            first_child_raw: n.first_child_raw,
+            next_sibling_raw: n.next_sibling_raw,
+            meta: (n.style.0 & 0x007f_ffff) | ((n.kind as u32) << 23) | ((n.flags as u32) << 27),
+        }
+    }
+
+    #[inline(always)]
+    pub fn style(&self) -> StyleId {
+        StyleId(self.meta & 0x007f_ffff)
+    }
+
+    #[inline(always)]
+    pub fn kind(&self) -> Kind {
+        match (self.meta >> 23) & 0x0f {
+            0 => Kind::Container,
+            1 => Kind::Label,
+            2 => Kind::Button,
+            3 => Kind::TextInput,
+            4 => Kind::Checkbox,
+            5 => Kind::Slider,
+            6 => Kind::Progress,
+            7 => Kind::Image,
+            _ => Kind::Custom,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_disabled(&self) -> bool {
+        ((self.meta >> 27) as u8) & FLAG_DISABLED != 0
+    }
+
+    #[inline(always)]
+    pub fn is_inline_link(&self) -> bool {
+        ((self.meta >> 27) as u8) & FLAG_INLINE_LINK != 0
+    }
+
+    #[inline(always)]
+    pub fn first_child(&self) -> Option<usize> {
+        opt_idx(self.first_child_raw)
+    }
+
+    #[inline(always)]
+    pub fn next_sibling(&self) -> Option<usize> {
+        opt_idx(self.next_sibling_raw)
+    }
+}
+
+/// Read-only view over either a full [`Node`] or a compact [`PrevNode`].
+#[doc(hidden)]
+pub trait PrevNodeView {
+    fn prev_id(&self) -> NodeId;
+    fn prev_hash(&self) -> u64;
+    fn prev_own_hash(&self) -> u64;
+    fn prev_subtree_size(&self) -> u32;
+    fn prev_first_child(&self) -> Option<usize>;
+    fn prev_next_sibling(&self) -> Option<usize>;
+    fn prev_child_count(&self) -> Option<u32>;
+}
+
+impl PrevNodeView for Node {
+    #[inline(always)]
+    fn prev_id(&self) -> NodeId {
+        self.id
+    }
+    #[inline(always)]
+    fn prev_hash(&self) -> u64 {
+        self.hash
+    }
+    #[inline(always)]
+    fn prev_own_hash(&self) -> u64 {
+        self.own_hash
+    }
+    #[inline(always)]
+    fn prev_subtree_size(&self) -> u32 {
+        self.subtree_size
+    }
+    #[inline(always)]
+    fn prev_first_child(&self) -> Option<usize> {
+        self.first_child()
+    }
+    #[inline(always)]
+    fn prev_next_sibling(&self) -> Option<usize> {
+        self.next_sibling()
+    }
+    #[inline(always)]
+    fn prev_child_count(&self) -> Option<u32> {
+        Some(self.child_count)
+    }
+}
+
+impl PrevNodeView for PrevNode {
+    #[inline(always)]
+    fn prev_id(&self) -> NodeId {
+        self.id
+    }
+    #[inline(always)]
+    fn prev_hash(&self) -> u64 {
+        self.hash
+    }
+    #[inline(always)]
+    fn prev_own_hash(&self) -> u64 {
+        self.own_hash
+    }
+    #[inline(always)]
+    fn prev_subtree_size(&self) -> u32 {
+        self.subtree_size
+    }
+    #[inline(always)]
+    fn prev_first_child(&self) -> Option<usize> {
+        self.first_child()
+    }
+    #[inline(always)]
+    fn prev_next_sibling(&self) -> Option<usize> {
+        self.next_sibling()
+    }
+    #[inline(always)]
+    fn prev_child_count(&self) -> Option<u32> {
+        None
+    }
+}
+
 impl Node {
     #[doc(hidden)]
     pub fn mark_ordered_labels(&mut self) {
@@ -302,8 +451,8 @@ impl Node {
     }
 
     #[doc(hidden)]
-    pub fn refresh_leaf_hash(&mut self, styles: &StyleTable) -> u64 {
-        self.own_hash = node_own_hash(self, styles, None);
+    pub fn refresh_leaf_hash(&mut self, styles: &StyleTable, interner: &Interner) -> u64 {
+        self.own_hash = node_own_hash_content(self, styles, interner, None);
         self.hash = self.own_hash;
         self.hash
     }
@@ -524,10 +673,30 @@ pub fn link_child(arena: &mut Arena<Node>, styles: &StyleTable, parent: usize, c
     }
 }
 
+#[derive(Clone, Copy)]
+struct NodeSlice<'a>(&'a [Node]);
+
+impl<'a> NodeSlice<'a> {
+    #[inline(always)]
+    fn get(self, idx: usize) -> &'a Node {
+        &self.0[idx]
+    }
+}
+
 fn child_iter(arena: &Arena<Node>, idx: usize) -> impl Iterator<Item = usize> + '_ {
     core::iter::successors(arena.get(idx).first_child(), |&c| {
         arena.get(c).next_sibling()
     })
+}
+
+fn child_iter_slice(nodes: NodeSlice<'_>, idx: usize) -> impl Iterator<Item = usize> + '_ {
+    core::iter::successors(nodes.get(idx).first_child(), move |&c| {
+        nodes.get(c).next_sibling()
+    })
+}
+
+fn children_slice(nodes: NodeSlice<'_>, idx: usize) -> Vec<usize> {
+    child_iter_slice(nodes, idx).collect()
 }
 
 #[derive(Clone, Copy)]
@@ -602,6 +771,33 @@ pub fn capture_subtree_into(arena: &Arena<Node>, root: usize, template: &mut Are
     visit(arena, root, template);
 }
 
+/// Append a standalone remapped copy of the subtree at `root` into `out`,
+/// returning the number of nodes appended.
+#[doc(hidden)]
+pub fn capture_subtree_into_vec(arena: &Arena<Node>, root: usize, out: &mut Vec<Node>) -> usize {
+    fn visit(source: &Arena<Node>, idx: usize, base: usize, out: &mut Vec<Node>) -> usize {
+        let mut node = source.get(idx).clone();
+        node.set_next_sibling(None);
+        let parent = out.len() - base;
+        out.push(node);
+        let mut last: Option<usize> = None;
+        for child in child_iter(source, idx) {
+            let new = visit(source, child, base, out);
+            if let Some(previous) = last {
+                out[base + previous].set_next_sibling(Some(new));
+            } else {
+                out[base + parent].set_first_child(Some(new));
+            }
+            last = Some(new);
+        }
+        out[base + parent].set_last_child(last);
+        parent
+    }
+    let base = out.len();
+    visit(arena, root, base, out);
+    out.len() - base
+}
+
 /// Children of `idx` in order, without mutating the arena.
 pub fn children(arena: &Arena<Node>, idx: usize) -> Vec<usize> {
     child_iter(arena, idx).collect()
@@ -615,6 +811,31 @@ fn node_own_hash(n: &Node, styles: &StyleTable, carets: Option<&CaretTable>) -> 
         | ((n.is_disabled() as u64) << 41)
         | ((n.child_count as u64) << 42);
     let mut h = mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, n.id), flags);
+    if n.value != 0.0 {
+        h = mix_u64(h, n.value.to_bits());
+    }
+    if n.custom_hash != 0 {
+        h = mix_u64(h, n.custom_hash);
+    }
+    if let Some(c) = carets.and_then(|m| (!m.is_empty()).then(|| m.get(&n.id)).flatten()) {
+        h = mix_u64(h, c.hash() | 1);
+    }
+    mix_u64(h, styles.hash_of(n.style))
+}
+
+#[inline(always)]
+fn node_own_hash_content(
+    n: &Node,
+    styles: &StyleTable,
+    interner: &Interner,
+    carets: Option<&CaretTable>,
+) -> u64 {
+    let flags = (n.kind as u64)
+        | ((n.checked as u64) << 40)
+        | ((n.is_disabled() as u64) << 41)
+        | ((n.child_count as u64) << 42);
+    let mut h = mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, n.id), flags);
+    h = mix_u64(h, interner.hash_of(n.text));
     if n.value != 0.0 {
         h = mix_u64(h, n.value.to_bits());
     }
@@ -664,11 +885,13 @@ pub fn hash_subtree(arena: &mut Arena<Node>, styles: &StyleTable, idx: usize) ->
 
 /// Like [`hash_subtree`], also recording for each arena slot whether its
 /// subtree occupies the exact contiguous range `idx..idx + subtree_size`
-/// in DFS pre-order.
+/// in DFS pre-order. Uses content hashes for text so `own_hash`/`hash` remain
+/// invariant across [`Interner`] and [`StyleTable`] compaction.
 #[doc(hidden)]
 pub fn hash_subtree_tracked(
     arena: &mut Arena<Node>,
     styles: &StyleTable,
+    interner: &Interner,
     carets: &CaretTable,
     idx: usize,
     contiguous: &mut Vec<u8>,
@@ -676,6 +899,7 @@ pub fn hash_subtree_tracked(
     fn rec(
         nodes: &mut [Node],
         styles: &StyleTable,
+        interner: &Interner,
         carets: Option<&CaretTable>,
         contiguous: &mut [u8],
         idx: usize,
@@ -688,12 +912,15 @@ pub fn hash_subtree_tracked(
                     contiguous[idx] = u8::from(n.subtree_size == 1);
                     return (n.hash, n.subtree_size, n.subtree_size == 1);
                 }
-                let own = node_own_hash(n, styles, carets);
+                let own = node_own_hash_content(n, styles, interner, carets);
                 (n.hash, n.own_hash, n.subtree_size) = (own, own, 1);
                 contiguous[idx] = 1;
                 return (own, 1, true);
             }
-            (node_own_hash(n, styles, carets), n.first_child())
+            (
+                node_own_hash_content(n, styles, interner, carets),
+                n.first_child(),
+            )
         };
         let (mut h, mut size, mut cur, mut contig) = (own, 1u32, first, true);
         while let Some(c) = cur {
@@ -712,7 +939,7 @@ pub fn hash_subtree_tracked(
                     let ch = if cn.own_hash != 0 {
                         cn.own_hash
                     } else {
-                        node_own_hash(cn, styles, carets)
+                        node_own_hash_content(cn, styles, interner, carets)
                     };
                     (cn.hash, cn.own_hash, cn.subtree_size) = (ch, ch, 1);
                     contiguous[c] = 1;
@@ -723,7 +950,7 @@ pub fn hash_subtree_tracked(
                     h = mix_u64(h, ch);
                 }
             } else {
-                let (ch, cs, cc) = rec(nodes, styles, carets, contiguous, c);
+                let (ch, cs, cc) = rec(nodes, styles, interner, carets, contiguous, c);
                 if c != expected || !cc {
                     contig = false;
                 }
@@ -743,6 +970,7 @@ pub fn hash_subtree_tracked(
     rec(
         arena.as_mut_slice(),
         styles,
+        interner,
         carets_opt,
         contiguous.as_mut_slice(),
         idx,
@@ -750,13 +978,45 @@ pub fn hash_subtree_tracked(
     .0
 }
 
-/// Soft cap on `LayoutCache::map` so long-running apps with changing labels or
+/// Soft cap on `LayoutCache` slots so long-running apps with changing labels or
 /// animations never grow layout cache memory without bound.
-const MAX_LAYOUT_CACHE_ENTRIES: usize = 65_536;
+const MAX_LAYOUT_CACHE_ENTRIES: usize = 16_384;
 
-/// Measured sizes keyed by subtree hash and available size, so unchanged subtrees skip measuring.
+#[derive(Clone, Copy)]
+struct LayoutEntry {
+    key: u64,
+    size: Size,
+}
+
+impl LayoutEntry {
+    const EMPTY: Self = Self {
+        key: 0,
+        size: Size {
+            w: f32::NAN,
+            h: 0.0,
+        },
+    };
+
+    #[inline(always)]
+    fn is_valid(self) -> bool {
+        !self.size.w.is_nan()
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<LayoutEntry>() == 16);
+
+#[inline(always)]
+fn layout_key(hash: u64, kw: u32, kh: u32) -> u64 {
+    mix_u64(hash, ((kw as u64) << 32) | kh as u64)
+}
+
+/// Measured sizes keyed by subtree hash and available size, stored in a compact
+/// 2-way set-associative flat table so unchanged subtrees skip measuring.
 pub struct LayoutCache {
-    map: crate::core::BoundedCache<(u64, u32, u32), Size>,
+    entries: Vec<LayoutEntry>,
+    count: usize,
+    target_slots: usize,
+    evict_toggle: usize,
     /// Lookups answered from the cache.
     pub hits: u64,
     /// Lookups that had to measure.
@@ -765,29 +1025,107 @@ pub struct LayoutCache {
 impl Default for LayoutCache {
     fn default() -> Self {
         Self {
-            map: crate::core::BoundedCache::new(MAX_LAYOUT_CACHE_ENTRIES),
+            entries: Vec::new(),
+            count: 0,
+            target_slots: 128,
+            evict_toggle: 0,
             hits: 0,
             misses: 0,
         }
     }
 }
 impl LayoutCache {
+    /// Adapt cache capacity to the live container count.
+    #[doc(hidden)]
+    pub fn set_working_set_hint(&mut self, live_containers: usize) {
+        let target = live_containers
+            .next_power_of_two()
+            .clamp(64, MAX_LAYOUT_CACHE_ENTRIES);
+        self.target_slots = target;
+        if !self.entries.is_empty() && self.entries.len() != target {
+            let old = core::mem::replace(&mut self.entries, vec![LayoutEntry::EMPTY; target]);
+            self.count = 0;
+            let mask = target - 2;
+            for entry in old {
+                if !entry.is_valid() {
+                    continue;
+                }
+                let bucket = (entry.key as usize) & mask;
+                if self.entries[bucket].is_valid() {
+                    if self.entries[bucket | 1].is_valid() {
+                        continue;
+                    }
+                    self.entries[bucket | 1] = entry;
+                } else {
+                    self.entries[bucket] = entry;
+                }
+                self.count += 1;
+            }
+        }
+    }
+    #[inline]
+    fn get(&self, (hash, kw, kh): (u64, u32, u32)) -> Option<Size> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        let k = layout_key(hash, kw, kh);
+        let bucket = (k as usize) & (self.entries.len() - 2);
+        let e0 = self.entries[bucket];
+        if e0.is_valid() && e0.key == k {
+            return Some(e0.size);
+        }
+        let e1 = self.entries[bucket | 1];
+        if e1.is_valid() && e1.key == k {
+            return Some(e1.size);
+        }
+        None
+    }
+    #[inline]
+    fn insert(&mut self, (hash, kw, kh): (u64, u32, u32), size: Size) {
+        if self.entries.is_empty() {
+            self.entries = vec![LayoutEntry::EMPTY; self.target_slots];
+        }
+        let k = layout_key(hash, kw, kh);
+        let bucket = (k as usize) & (self.entries.len() - 2);
+        if self.entries[bucket].is_valid() && self.entries[bucket].key == k {
+            self.entries[bucket].size = size;
+            return;
+        }
+        if self.entries[bucket | 1].is_valid() && self.entries[bucket | 1].key == k {
+            self.entries[bucket | 1].size = size;
+            return;
+        }
+        if !self.entries[bucket].is_valid() {
+            self.entries[bucket] = LayoutEntry { key: k, size };
+            self.count += 1;
+            return;
+        }
+        if !self.entries[bucket | 1].is_valid() {
+            self.entries[bucket | 1] = LayoutEntry { key: k, size };
+            self.count += 1;
+            return;
+        }
+        let slot = bucket | (self.evict_toggle & 1);
+        self.evict_toggle = self.evict_toggle.wrapping_add(1);
+        self.entries[slot] = LayoutEntry { key: k, size };
+    }
     /// Forgets every measurement.
     pub fn clear(&mut self) {
-        self.map.clear();
+        self.entries = Vec::new();
+        self.count = 0;
     }
     /// Number of cached measurements.
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.count
     }
     /// Whether the cache is empty.
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.count == 0
     }
 }
 
 struct LayoutCtx<'a> {
-    arena: &'a Arena<Node>,
+    arena: NodeSlice<'a>,
     styles: &'a StyleTable,
     interner: &'a Interner,
     text: &'a mut TextCache,
@@ -877,7 +1215,7 @@ impl LayoutCtx<'_> {
             Kind::Label => (node.hash, avail.w.to_bits(), 0),
             _ => (node.hash, 0, 0),
         };
-        if let Some(&s) = self.cache.map.get(&key) {
+        if let Some(s) = self.cache.get(key) {
             self.cache.hits += 1;
             return s;
         }
@@ -892,7 +1230,7 @@ impl LayoutCtx<'_> {
             let col_w = ((inner_w - cols.saturating_sub(1) as f32 * gap) / cols as f32).max(0.0);
             let inner_h = (nst.height.unwrap_or(avail.h) - pad.vertical()).max(0.0);
             let (mut cw, mut rh) = (0.0f32, vec![0.0f32; rows]);
-            for (i, c) in child_iter(self.arena, idx).enumerate() {
+            for (i, c) in child_iter_slice(self.arena, idx).enumerate() {
                 let m = self.styles.get(self.arena.get(c).style).margin;
                 let ca = Size::new(
                     (col_w - m.horizontal()).max(0.0),
@@ -912,7 +1250,7 @@ impl LayoutCtx<'_> {
             let inner_w = (nst.width.unwrap_or(avail.w) - pad.horizontal()).max(0.0);
             let inner_h = (nst.height.unwrap_or(avail.h) - pad.vertical()).max(0.0);
             let (mut main, mut cross) = (0.0f32, 0.0f32);
-            for c in child_iter(self.arena, idx) {
+            for c in child_iter_slice(self.arena, idx) {
                 let ch = self.arena.get(c);
                 let cst = self.styles.get(ch.style);
                 let known = (!ax.0 && nst.width.is_some())
@@ -934,7 +1272,7 @@ impl LayoutCtx<'_> {
                 nst.height.unwrap_or(inner.h + pad.vertical()),
             ))
         };
-        self.cache.map.insert(key, size);
+        self.cache.insert(key, size);
         size
     }
 
@@ -968,7 +1306,7 @@ impl LayoutCtx<'_> {
         if let Some(cols) = nst.grid_cols.filter(|&c| c > 0) {
             let gap = nst.gap;
             let cw = ((ct.w - (cols - 1) as f32 * gap) / cols as f32).max(0.0);
-            let kids = children(self.arena, idx);
+            let kids = children_slice(self.arena, idx);
             for &c in &kids {
                 let m = self.styles.get(self.arena.get(c).style).margin;
                 sc.push(self.measure(c, Size::new((cw - m.horizontal()).max(0.0), ct.h)));
@@ -1003,7 +1341,7 @@ impl LayoutCtx<'_> {
         let (cm, cc) = (ax.main(avail), ax.cross(avail));
         let gap_t = n_kids.saturating_sub(1) as f32 * nst.gap;
         let (mut fixed, mut grow) = (0.0f32, 0.0f32);
-        for c in child_iter(self.arena, idx) {
+        for c in child_iter_slice(self.arena, idx) {
             let ch = self.arena.get(c);
             let cst = self.styles.get(ch.style);
             let known = (!ax.0 && nst.align == Align::Stretch)
@@ -1017,7 +1355,7 @@ impl LayoutCtx<'_> {
         let leftover = (cm - fixed - gap_t).max(0.0);
         let mut used = fixed + gap_t;
         if grow > 0.0 {
-            for (i, c) in child_iter(self.arena, idx).enumerate() {
+            for (i, c) in child_iter_slice(self.arena, idx).enumerate() {
                 let cst = self.styles.get(self.arena.get(c).style);
                 let g = cst.grow.max(0.0);
                 if g > 0.0 {
@@ -1046,7 +1384,7 @@ impl LayoutCtx<'_> {
                 },
             ),
         };
-        for (i, c) in child_iter(self.arena, idx).enumerate() {
+        for (i, c) in child_iter_slice(self.arena, idx).enumerate() {
             let ch = self.arena.get(c);
             let cst = self.styles.get(ch.style);
             let (ms, mcs, mm, mc) = ax.margin(cst.margin);
@@ -1091,6 +1429,29 @@ pub fn measure(
 ) -> Size {
     measure_ex(arena, styles, interner, text, cache, idx, avail, None)
 }
+/// `measure` over a contiguous slice of nodes (used by pooled memo regions).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn measure_slice(
+    nodes: &[Node],
+    styles: &StyleTable,
+    interner: &Interner,
+    text: &mut TextCache,
+    cache: &mut LayoutCache,
+    idx: usize,
+    avail: Size,
+) -> Size {
+    LayoutCtx {
+        arena: NodeSlice(nodes),
+        styles,
+        interner,
+        text,
+        cache,
+        customs: None,
+        scroll_offsets: None,
+    }
+    .measure(idx, avail)
+}
 /// `measure` with a custom-widget registry (for `Kind::Custom` subtrees).
 #[allow(clippy::too_many_arguments)]
 pub fn measure_ex(
@@ -1104,7 +1465,7 @@ pub fn measure_ex(
     customs: Option<&WidgetRegistry>,
 ) -> Size {
     LayoutCtx {
-        arena,
+        arena: NodeSlice(arena.as_slice()),
         styles,
         interner,
         text,
@@ -1133,27 +1494,67 @@ pub fn arrange(
     );
 }
 /// Cached previous-frame measurement entry indexed by arena slot.
+/// Uses `size.w.is_nan()` as the invalid sentinel (24 bytes per slot).
 #[doc(hidden)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 pub struct MeasuredSlot {
-    pub hash: u64,
-    pub kw: u32,
-    pub kh: u32,
+    pub key: u64,
     pub size: Size,
-    pub valid: bool,
 }
 
-struct FlatLayoutCtx<'a, F> {
-    arena: &'a Arena<Node>,
+impl MeasuredSlot {
+    /// Invalid/empty sentinel slot.
+    pub const EMPTY: Self = Self {
+        key: 0,
+        size: Size {
+            w: f32::NAN,
+            h: 0.0,
+        },
+    };
+
+    #[inline(always)]
+    pub fn make_key(hash: u64, kw: u32, kh: u32) -> u64 {
+        mix_u64(hash, ((kw as u64) << 32) | kh as u64)
+    }
+
+    #[inline(always)]
+    pub fn is_valid(&self) -> bool {
+        !self.size.w.is_nan()
+    }
+
+    #[inline(always)]
+    pub fn matches(&self, hash: u64, kw: u32, kh: u32) -> bool {
+        self.is_valid() && self.key == Self::make_key(hash, kw, kh)
+    }
+
+    #[inline(always)]
+    pub fn new(hash: u64, kw: u32, kh: u32, size: Size) -> Self {
+        Self {
+            key: Self::make_key(hash, kw, kh),
+            size,
+        }
+    }
+}
+
+impl Default for MeasuredSlot {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<MeasuredSlot>() == 16);
+
+struct FlatLayoutCtx<'a, F, P> {
+    arena: NodeSlice<'a>,
     styles: &'a StyleTable,
     interner: &'a Interner,
     text: &'a mut TextCache,
     cache: &'a mut LayoutCache,
     customs: Option<&'a WidgetRegistry>,
     scroll_offsets: Option<&'a ScrollOffsetTable>,
-    prev_measured: &'a [MeasuredSlot],
-    cur_measured: &'a mut [MeasuredSlot],
-    prev_nodes: &'a [Node],
+    measured: &'a mut [MeasuredSlot],
+    prev_nodes: &'a [P],
     prev_rects: &'a [Rect],
     prev_contiguous: &'a [u8],
     cur_contiguous: &'a [u8],
@@ -1161,8 +1562,10 @@ struct FlatLayoutCtx<'a, F> {
     lazy_measure: F,
 }
 
-impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Option<Size>>
-    FlatLayoutCtx<'_, F>
+impl<
+        F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Option<Size>,
+        P: PrevNodeView,
+    > FlatLayoutCtx<'_, F, P>
 {
     #[inline]
     fn measured(
@@ -1173,18 +1576,30 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
         width: u32,
         height: u32,
     ) -> Option<Size> {
-        let matches = |slot: &MeasuredSlot| {
-            slot.valid && slot.hash == hash && slot.kw == width && slot.kh == height
-        };
-        let current = &mut self.cur_measured[index];
-        if !matches(current) {
-            *current = *self
-                .prev_measured
-                .get(previous?)
-                .filter(|slot| matches(slot))?;
+        let key = MeasuredSlot::make_key(hash, width, height);
+        if index >= self.measured.len() {
+            return None;
         }
-        self.cache.hits += 1;
-        Some(current.size)
+        let current = self.measured[index];
+        if current.is_valid() && current.key == key {
+            self.cache.hits += 1;
+            return Some(current.size);
+        }
+        let pi = previous?;
+        let prev = *self.measured.get(pi)?;
+        if prev.is_valid() && prev.key == key {
+            self.measured[index] = prev;
+            self.cache.hits += 1;
+            return Some(prev.size);
+        }
+        None
+    }
+
+    #[inline]
+    fn store_measured(&mut self, index: usize, hash: u64, kw: u32, kh: u32, size: Size) {
+        if index < self.measured.len() {
+            self.measured[index] = MeasuredSlot::new(hash, kw, kh, size);
+        }
     }
 
     #[inline]
@@ -1209,13 +1624,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
         self.cache.misses += 1;
         let font_size = self.styles.get(node.style).font_size;
         let size = measure_label(self.text, self.interner, node.text, font_size, avail.w);
-        self.cur_measured[index] = MeasuredSlot {
-            hash: node.hash,
-            kw: width,
-            kh: 0,
-            size,
-            valid: true,
-        };
+        self.store_measured(index, node.hash, width, 0, size);
         size
     }
 
@@ -1304,46 +1713,28 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                 scroll_offsets: self.scroll_offsets,
             }
             .leaf(node, avail);
-            self.cur_measured[idx] = MeasuredSlot {
-                hash: node.hash,
-                kw,
-                kh,
-                size,
-                valid: true,
-            };
+            self.store_measured(idx, node.hash, kw, kh, size);
             return size;
         }
         let key = (node.hash, kw, kh);
-        if let Some(&s) = self.cache.map.get(&key) {
+        if let Some(s) = self.cache.get(key) {
             self.cache.hits += 1;
-            self.cur_measured[idx] = MeasuredSlot {
-                hash: node.hash,
-                kw,
-                kh,
-                size: s,
-                valid: true,
-            };
+            self.store_measured(idx, node.hash, kw, kh, s);
             return s;
         }
         if node.kind == Kind::Container && node.child_count == 0 && node.subtree_size > 1 {
             if let Some(size) =
                 (self.lazy_measure)(idx, avail, self.interner, self.text, self.cache)
             {
-                self.cur_measured[idx] = MeasuredSlot {
-                    hash: node.hash,
-                    kw,
-                    kh,
-                    size,
-                    valid: true,
-                };
+                self.store_measured(idx, node.hash, kw, kh, size);
                 return size;
             }
         }
         self.cache.misses += 1;
         let prev_first = prev_idx.and_then(|pi| {
             let pn = self.prev_nodes.get(pi)?;
-            (pn.id == node.id && pn.child_count == node.child_count)
-                .then_some(pn.first_child())
+            (pn.prev_id() == node.id && pn.prev_child_count().is_none_or(|c| c == node.child_count))
+                .then_some(pn.prev_first_child())
                 .flatten()
         });
         let size = if node.kind != Kind::Container {
@@ -1366,7 +1757,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
             let inner_h = (nst.height.unwrap_or(avail.h) - pad.vertical()).max(0.0);
             let (mut cw, mut rh) = (0.0f32, vec![0.0f32; rows]);
             let mut pc = prev_first;
-            for (i, c) in child_iter(self.arena, idx).enumerate() {
+            for (i, c) in child_iter_slice(self.arena, idx).enumerate() {
                 let m = self.styles.get(self.arena.get(c).style).margin;
                 let ca = Size::new(
                     (col_w - m.horizontal()).max(0.0),
@@ -1375,7 +1766,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                 let cs = self.measure(c, pc, ca);
                 cw = cw.max(cs.w + m.horizontal());
                 rh[i / cols] = rh[i / cols].max(cs.h + m.vertical());
-                pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+                pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
             }
             let w = cols as f32 * cw + cols.saturating_sub(1) as f32 * gap + pad.horizontal();
             let h = rh.iter().sum::<f32>() + rows.saturating_sub(1) as f32 * gap + pad.vertical();
@@ -1388,7 +1779,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
             let inner_h = (nst.height.unwrap_or(avail.h) - pad.vertical()).max(0.0);
             let (mut main, mut cross) = (0.0f32, 0.0f32);
             let mut pc = prev_first;
-            for c in child_iter(self.arena, idx) {
+            for c in child_iter_slice(self.arena, idx) {
                 let ch = self.arena.get(c);
                 let cflags = self.styles.flags_of(ch.style);
                 let cst = self.styles.get(ch.style);
@@ -1411,7 +1802,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                     main += ax.main(cs) + mm;
                     cross = cross.max(ax.cross(cs) + mc);
                 }
-                pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+                pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
             }
             let inner = ax.size(main + gap, cross);
             let raw = Size::new(
@@ -1424,14 +1815,8 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                 raw
             }
         };
-        self.cache.map.insert(key, size);
-        self.cur_measured[idx] = MeasuredSlot {
-            hash: node.hash,
-            kw,
-            kh,
-            size,
-            valid: true,
-        };
+        self.cache.insert(key, size);
+        self.store_measured(idx, node.hash, kw, kh, size);
         size
     }
 
@@ -1460,19 +1845,19 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                     let pn = &self.prev_nodes[pi];
                     let sz = node.subtree_size as usize;
                     if sz > 1
-                        && pn.id == node.id
-                        && pn.hash == node.hash
-                        && pn.subtree_size == node.subtree_size
+                        && pn.prev_id() == node.id
+                        && pn.prev_hash() == node.hash
+                        && pn.prev_subtree_size() == node.subtree_size
                         && self.prev_rects[pi] == rect
                         && pi + sz <= self.prev_rects.len()
                         && idx + sz <= rects.len()
                     {
                         rects[idx + 1..idx + sz].copy_from_slice(&self.prev_rects[pi + 1..pi + sz]);
-                        if pi + sz <= self.prev_measured.len()
-                            && idx + sz <= self.cur_measured.len()
+                        if pi != idx
+                            && pi + sz <= self.measured.len()
+                            && idx + sz <= self.measured.len()
                         {
-                            self.cur_measured[idx + 1..idx + sz]
-                                .copy_from_slice(&self.prev_measured[pi + 1..pi + sz]);
+                            self.measured.copy_within(pi + 1..pi + sz, idx + 1);
                         }
                         order.extend((idx as u32 + 1)..(idx + sz) as u32);
                         return;
@@ -1482,8 +1867,8 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
         }
         let prev_first = prev_idx.and_then(|pi| {
             let pn = self.prev_nodes.get(pi)?;
-            (pn.id == node.id && pn.child_count == node.child_count)
-                .then_some(pn.first_child())
+            (pn.prev_id() == node.id && pn.prev_child_count().is_none_or(|c| c == node.child_count))
+                .then_some(pn.prev_first_child())
                 .flatten()
         });
         let pad = nst.padding;
@@ -1503,12 +1888,12 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
             sc.reserve(n_kids);
             let gap = nst.gap;
             let cw = ((ct.w - (cols - 1) as f32 * gap) / cols as f32).max(0.0);
-            let kids = children(self.arena, idx);
+            let kids = children_slice(self.arena, idx);
             let mut pc = prev_first;
             for &c in &kids {
                 let m = self.styles.get(self.arena.get(c).style).margin;
                 sc.push(self.measure(c, pc, Size::new((cw - m.horizontal()).max(0.0), ct.h)));
-                pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+                pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
             }
             let (mut y, mut row) = (ct.y, 0usize);
             let mut pc = prev_first;
@@ -1528,7 +1913,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                     };
                     let cr = Rect::new(ct.x + col as f32 * (cw + gap) + m.left, y + m.top, w, cs.h);
                     self.arrange(cc, pc, cr, rects, order, sc);
-                    pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+                    pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
                 }
                 y += rh + gap;
                 row += 1;
@@ -1560,13 +1945,9 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                     let ch = self.arena.get(c);
                     let cst = self.styles.get(ch.style);
                     cur = ch.next_sibling();
-                    let measured = self.cur_measured[c];
+                    let measured = self.measured.get(c).copied().unwrap_or(MeasuredSlot::EMPTY);
                     // The parent may have just measured this child at the same width.
-                    let cs_raw = if ch.kind == Kind::Container
-                        && measured.valid
-                        && measured.hash == ch.hash
-                        && measured.kw == kw
-                        && measured.kh == kh
+                    let cs_raw = if ch.kind == Kind::Container && measured.matches(ch.hash, kw, kh)
                     {
                         self.cache.hits += 1;
                         if ch.child_count == 0
@@ -1580,7 +1961,8 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                                 Rect::new(ct.x, ct.y + cursor, ct.w.max(0.0), measured.size.h);
                             order.push(c as u32);
                             cursor += measured.size.h + gap;
-                            pc = pc.and_then(|previous| self.prev_nodes[previous].next_sibling());
+                            pc = pc
+                                .and_then(|previous| self.prev_nodes[previous].prev_next_sibling());
                             continue;
                         }
                         measured.size
@@ -1604,7 +1986,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                         self.arrange(c, pc, cr, rects, order, sc);
                     }
                     cursor += cs.h + m.vertical() + gap;
-                    pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+                    pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
                 }
                 return;
             }
@@ -1635,7 +2017,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                     self.arrange(c, pc, cr, rects, order, sc);
                 }
                 cursor += ax.main(cs) + mm + gap;
-                pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+                pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
             }
             return;
         }
@@ -1645,7 +2027,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
         let gap_t = n_kids.saturating_sub(1) as f32 * gap;
         let (mut fixed, mut grow) = (0.0f32, 0.0f32);
         let mut pc = prev_first;
-        for c in child_iter(self.arena, idx) {
+        for c in child_iter_slice(self.arena, idx) {
             let ch = self.arena.get(c);
             let cst = self.styles.get(ch.style);
             let known = (!ax.0 && stretch)
@@ -1655,12 +2037,12 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
             sc.push(cs);
             fixed += ax.main(cs) + ax.margin(cst.margin).2;
             grow += cst.grow.max(0.0);
-            pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+            pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
         }
         let leftover = (cm - fixed - gap_t).max(0.0);
         let mut used = fixed + gap_t;
         if grow > 0.0 {
-            for (i, c) in child_iter(self.arena, idx).enumerate() {
+            for (i, c) in child_iter_slice(self.arena, idx).enumerate() {
                 let cst = self.styles.get(self.arena.get(c).style);
                 let g = cst.grow.max(0.0);
                 if g > 0.0 {
@@ -1690,7 +2072,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
             ),
         };
         let mut pc = prev_first;
-        for (i, c) in child_iter(self.arena, idx).enumerate() {
+        for (i, c) in child_iter_slice(self.arena, idx).enumerate() {
             let ch = self.arena.get(c);
             let cst = self.styles.get(ch.style);
             let (ms, mcs, mm, mc) = ax.margin(cst.margin);
@@ -1716,7 +2098,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
                 self.arrange(c, pc, cr, rects, order, sc);
             }
             cursor += ax.main(cs) + mm + gap + spread;
-            pc = pc.and_then(|p| self.prev_nodes[p].next_sibling());
+            pc = pc.and_then(|p| self.prev_nodes[p].prev_next_sibling());
         }
         sc.truncate(base);
     }
@@ -1725,7 +2107,7 @@ impl<F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Optio
 /// Zero-HashMap flat arrangement into arena-indexed slices.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn arrange_flat<F>(
+pub fn arrange_flat<F, P: PrevNodeView>(
     arena: &Arena<Node>,
     styles: &StyleTable,
     interner: &Interner,
@@ -1738,9 +2120,57 @@ pub fn arrange_flat<F>(
     sc: &mut Vec<Size>,
     customs: Option<&WidgetRegistry>,
     scroll_offsets: Option<&ScrollOffsetTable>,
-    prev_measured: &[MeasuredSlot],
-    cur_measured: &mut [MeasuredSlot],
-    prev_nodes: &[Node],
+    measured: &mut [MeasuredSlot],
+    prev_nodes: &[P],
+    prev_rects: &[Rect],
+    prev_contiguous: &[u8],
+    cur_contiguous: &[u8],
+    can_skip_subtrees: bool,
+    lazy_measure: F,
+) where
+    F: FnMut(usize, Size, &Interner, &mut TextCache, &mut LayoutCache) -> Option<Size>,
+{
+    arrange_flat_slice(
+        arena.as_slice(),
+        styles,
+        interner,
+        text,
+        cache,
+        idx,
+        rect,
+        rects,
+        order,
+        sc,
+        customs,
+        scroll_offsets,
+        measured,
+        prev_nodes,
+        prev_rects,
+        prev_contiguous,
+        cur_contiguous,
+        can_skip_subtrees,
+        lazy_measure,
+    );
+}
+
+/// Zero-HashMap flat arrangement over a raw node slice (used by pooled memo regions).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn arrange_flat_slice<F, P: PrevNodeView>(
+    arena: &[Node],
+    styles: &StyleTable,
+    interner: &Interner,
+    text: &mut TextCache,
+    cache: &mut LayoutCache,
+    idx: usize,
+    rect: Rect,
+    rects: &mut [Rect],
+    order: &mut Vec<u32>,
+    sc: &mut Vec<Size>,
+    customs: Option<&WidgetRegistry>,
+    scroll_offsets: Option<&ScrollOffsetTable>,
+    measured: &mut [MeasuredSlot],
+    prev_nodes: &[P],
     prev_rects: &[Rect],
     prev_contiguous: &[u8],
     cur_contiguous: &[u8],
@@ -1751,15 +2181,14 @@ pub fn arrange_flat<F>(
 {
     let prev_root = (idx < prev_nodes.len()).then_some(idx);
     FlatLayoutCtx {
-        arena,
+        arena: NodeSlice(arena),
         styles,
         interner,
         text,
         cache,
         customs,
         scroll_offsets,
-        prev_measured,
-        cur_measured,
+        measured,
         prev_nodes,
         prev_rects,
         prev_contiguous,
@@ -1774,9 +2203,9 @@ pub fn arrange_flat<F>(
 /// skipping and exact HashMap fallback when tree structure changes.
 #[doc(hidden)]
 #[allow(clippy::too_many_arguments)]
-pub fn diff_flat(
+pub fn diff_flat<P: PrevNodeView>(
     prev_rects: &[Rect],
-    prev_nodes: &[Node],
+    prev_nodes: &[P],
     cur_nodes: &[Node],
     cur_rects: &[Rect],
     prev_contiguous: &[u8],
@@ -1798,14 +2227,14 @@ pub fn diff_flat(
     while ci < clen && pi < plen {
         let pn = &prev_nodes[pi];
         let cn = &cur_nodes[ci];
-        if pn.id != cn.id {
+        if pn.prev_id() != cn.id {
             diverged = true;
             break;
         }
         let pr = prev_rects[pi];
         let nr = cur_rects[ci];
         if !can_skip_subtrees {
-            if pn.own_hash != cn.own_hash || pr != nr {
+            if pn.prev_own_hash() != cn.own_hash || pr != nr {
                 d.add(pr.union(nr));
             }
             pi += 1;
@@ -1815,7 +2244,7 @@ pub fn diff_flat(
         let p_is_lazy = prev_lazy.get(pi).copied().unwrap_or(u32::MAX) != u32::MAX;
         let c_is_lazy = cur_lazy.get(ci).copied().unwrap_or(u32::MAX) != u32::MAX;
         if p_is_lazy && c_is_lazy {
-            if pn.hash != cn.hash || pn.subtree_size != cn.subtree_size || pr != nr {
+            if pn.prev_hash() != cn.hash || pn.prev_subtree_size() != cn.subtree_size || pr != nr {
                 d.add(pr.union(nr));
             }
             pi += 1;
@@ -1825,7 +2254,7 @@ pub fn diff_flat(
         let p_span = if p_is_lazy {
             Some(1usize)
         } else if prev_contiguous.get(pi).copied().unwrap_or(0) != 0 {
-            Some(pn.subtree_size as usize)
+            Some(pn.prev_subtree_size() as usize)
         } else {
             None
         };
@@ -1838,8 +2267,8 @@ pub fn diff_flat(
         };
         if let (Some(ps), Some(cs)) = (p_span, c_span) {
             if (ps > 1 || cs > 1 || p_is_lazy || c_is_lazy)
-                && pn.hash == cn.hash
-                && pn.subtree_size == cn.subtree_size
+                && pn.prev_hash() == cn.hash
+                && pn.prev_subtree_size() == cn.subtree_size
                 && pr == nr
             {
                 pi += ps;
@@ -1865,7 +2294,7 @@ pub fn diff_flat(
                 continue;
             }
         }
-        if pn.own_hash != cn.own_hash || pr != nr {
+        if pn.prev_own_hash() != cn.own_hash || pr != nr {
             d.add(pr.union(nr));
         }
         pi += 1;
@@ -1892,7 +2321,7 @@ pub fn diff_flat(
     #[cfg(not(feature = "std"))]
     let mut old_map: FastMap<NodeId, (Rect, u64, u64)> = FastMap::default();
     for (pn, &pr) in prev_nodes.iter().zip(prev_rects) {
-        old_map.insert(pn.id, (pr, pn.own_hash, pn.hash));
+        old_map.insert(pn.prev_id(), (pr, pn.prev_own_hash(), pn.prev_hash()));
     }
     for (idx, cn) in cur_nodes.iter().enumerate() {
         let nr = cur_rects[idx];
@@ -1955,8 +2384,48 @@ pub fn build_scene_flat<F>(
 ) where
     F: FnMut(u32, Rect, &mut Interner, &mut TextCache, &mut Vec<DisplayItem>),
 {
+    build_scene_flat_slice(
+        arena.as_slice(),
+        styles,
+        carets,
+        idx,
+        rects,
+        lazy_slots,
+        interner,
+        text,
+        hover,
+        items,
+        customs,
+        viewport,
+        damage_bounds,
+        emit_lazy,
+    );
+}
+
+/// Zero-HashMap flat scene builder over a raw node slice (used by pooled memo regions).
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn build_scene_flat_slice<F>(
+    arena: &[Node],
+    styles: &StyleTable,
+    carets: &CaretTable,
+    idx: usize,
+    rects: &[Rect],
+    lazy_slots: &[u32],
+    interner: &mut Interner,
+    text: &mut TextCache,
+    hover: Option<Point>,
+    items: &mut Vec<DisplayItem>,
+    customs: Option<&WidgetRegistry>,
+    viewport: Rect,
+    damage_bounds: Rect,
+    emit_lazy: F,
+) where
+    F: FnMut(u32, Rect, &mut Interner, &mut TextCache, &mut Vec<DisplayItem>),
+{
+    let arena = NodeSlice(arena);
     struct FlatSceneCtx<'a, F> {
-        arena: &'a Arena<Node>,
+        arena: NodeSlice<'a>,
         styles: &'a StyleTable,
         carets: Option<&'a CaretTable>,
         rects: &'a [Rect],
@@ -2208,7 +2677,7 @@ pub fn arrange_ex(
     customs: Option<&WidgetRegistry>,
 ) {
     LayoutCtx {
-        arena,
+        arena: NodeSlice(arena.as_slice()),
         styles,
         interner,
         text,
@@ -2644,7 +3113,7 @@ fn diff_each(
 }
 
 struct SceneCtx<'a> {
-    arena: &'a Arena<Node>,
+    arena: NodeSlice<'a>,
     styles: &'a StyleTable,
     carets: Option<&'a CaretTable>,
     rects: Option<&'a FastMap<NodeId, Rect>>,
@@ -2789,7 +3258,7 @@ impl SceneCtx<'_> {
         if pushed_clip {
             self.items.push(DisplayItem::PushClip { rect });
         }
-        for c in child_iter(self.arena, idx) {
+        for c in child_iter_slice(self.arena, idx) {
             self.walk(c);
         }
         if pushed_clip {
@@ -3178,7 +3647,7 @@ fn run_scene(
     viewport: Option<Rect>,
 ) {
     SceneCtx {
-        arena,
+        arena: NodeSlice(arena.as_slice()),
         styles,
         carets: None,
         rects: Some(rects),

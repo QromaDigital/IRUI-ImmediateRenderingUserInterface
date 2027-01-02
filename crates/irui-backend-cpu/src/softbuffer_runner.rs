@@ -12,6 +12,93 @@ use winit::window::Window;
 
 irui_frontends::define_winit_runner_extras!();
 
+fn collect_damage_rects(
+    (w, h): (u32, u32),
+    force_full: bool,
+    damage: &[Rect],
+    rects: &mut Vec<softbuffer::Rect>,
+) {
+    rects.clear();
+    if force_full {
+        return;
+    }
+    for r in damage {
+        if ![r.x, r.y, r.right(), r.bottom()]
+            .iter()
+            .all(|v| v.is_finite())
+        {
+            rects.clear();
+            break;
+        }
+        if let Some((x, y, cw, ch)) = r.pixel_bounds(w, h) {
+            if let (Some(width), Some(height)) = (NonZeroU32::new(cw), NonZeroU32::new(ch)) {
+                rects.push(softbuffer::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+    let total_pixels = u64::from(w) * u64::from(h);
+    let area = rects.iter().fold(0u64, |s, r| {
+        s.saturating_add(u64::from(r.width.get()) * u64::from(r.height.get()))
+    });
+    if !rects.is_empty() && area >= total_pixels / 2 {
+        // Large redraws copy/present the full buffer; clear damage rects so
+        // softbuffer uses a single full-window `present()`.
+        rects.clear();
+    }
+}
+
+fn mask_rgb_in_place(dst: &mut [u32]) {
+    let (dc, dr) = dst.as_chunks_mut::<8>();
+    for o in dc {
+        for p in o {
+            *p &= 0x00ff_ffff;
+        }
+    }
+    for o in dr {
+        *o &= 0x00ff_ffff;
+    }
+}
+
+fn prepare_cpu_direct(
+    target: &mut [u32],
+    (w, h): (u32, u32),
+    age: u8,
+    force_full: bool,
+    damage: &[Rect],
+    rects: &mut Vec<softbuffer::Rect>,
+) {
+    if age == 1 && !force_full && damage.is_empty() {
+        rects.clear();
+        return;
+    }
+    let full = force_full || age != 1;
+    collect_damage_rects((w, h), full, damage, rects);
+    if !full && !rects.is_empty() {
+        let stride = w as usize;
+        for r in rects.iter() {
+            let rw = r.width.get() as usize;
+            if r.x == 0 && rw == stride {
+                let s = r.y as usize * stride;
+                let e = (r.y + r.height.get()) as usize * stride;
+                mask_rgb_in_place(&mut target[s..e]);
+            } else {
+                for y in r.y..r.y + r.height.get() {
+                    let s = y as usize * stride + r.x as usize;
+                    let e = s + rw;
+                    mask_rgb_in_place(&mut target[s..e]);
+                }
+            }
+        }
+    } else {
+        mask_rgb_in_place(target);
+    }
+}
+
 fn prepare_cpu_present(
     target: &mut [u32],
     source: &[u32],
@@ -25,27 +112,7 @@ fn prepare_cpu_present(
     if age == 1 && !force_full && damage.is_empty() {
         return;
     }
-    if !force_full {
-        for r in damage {
-            if ![r.x, r.y, r.right(), r.bottom()]
-                .iter()
-                .all(|v| v.is_finite())
-            {
-                rects.clear();
-                break;
-            }
-            if let Some((x, y, cw, ch)) = r.pixel_bounds(w, h) {
-                if let (Some(width), Some(height)) = (NonZeroU32::new(cw), NonZeroU32::new(ch)) {
-                    rects.push(softbuffer::Rect {
-                        x,
-                        y,
-                        width,
-                        height,
-                    });
-                }
-            }
-        }
-    }
+    collect_damage_rects((w, h), force_full, damage, rects);
     let copy = |dst: &mut [u32], src: &[u32]| {
         let n = dst.len().min(src.len());
         let (dc, dr) = dst[..n].as_chunks_mut::<8>();
@@ -59,16 +126,7 @@ fn prepare_cpu_present(
             *o = p & 0x00ff_ffff;
         }
     };
-    let total_pixels = u64::from(w) * u64::from(h);
-    let area = rects.iter().fold(0u64, |s, r| {
-        s.saturating_add(u64::from(r.width.get()) * u64::from(r.height.get()))
-    });
-    if !rects.is_empty() && area >= total_pixels / 2 {
-        // Large redraws copy the full buffer; clear damage rects so softbuffer
-        // uses a single full-window `present()` instead of `present_with_damage`.
-        rects.clear();
-        copy(target, source);
-    } else if age == 1 && !rects.is_empty() {
+    if age == 1 && !rects.is_empty() {
         let stride = w as usize;
         for r in rects.iter() {
             let rw = r.width.get() as usize;
@@ -159,6 +217,53 @@ impl CpuPresenter {
         self.force_full = false;
         Ok(true)
     }
+
+    /// Render the App's current scene straight into the softbuffer surface,
+    /// avoiding a duplicate `app.renderer.fb` allocation.
+    pub fn present_direct<P: Program>(
+        &mut self,
+        app: &App<P>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let was_forced = self.force_full;
+        self.force_full = true;
+        let surface = &mut self.surface;
+        let (Some(w), Some(h)) = (
+            NonZeroU32::new(app.renderer.w),
+            NonZeroU32::new(app.renderer.h),
+        ) else {
+            return Ok(false);
+        };
+        let dims = (w.get(), h.get());
+        if self.surface_size != dims {
+            surface.resize(w, h)?;
+            self.surface_size = dims;
+        }
+        let mut buf = surface.buffer_mut()?;
+        let sz = (buf.width().get(), buf.height().get());
+        if sz != dims {
+            return Ok(false);
+        }
+        let age = buf.age();
+        let full = was_forced || age != 1;
+        if !app.render_into_pixels(&mut buf, sz.0, sz.1, full) {
+            return Ok(false);
+        }
+        prepare_cpu_direct(
+            &mut buf,
+            sz,
+            age,
+            was_forced,
+            app.last_damage_rects(),
+            &mut self.damage_rects,
+        );
+        if self.damage_rects.is_empty() {
+            buf.present()
+        } else {
+            buf.present_with_damage(&self.damage_rects)
+        }?;
+        self.force_full = false;
+        Ok(true)
+    }
 }
 
 /// Zero-GPU windowed path (feature `softbuffer`): winit events in, the
@@ -194,7 +299,7 @@ pub fn run_windowed_cpu<P: Program>(
             _: bool,
         ) -> Result<(), Box<dyn std::error::Error>> {
             self.presenter = Some(CpuPresenter::new(window.clone())?);
-            _app.set_cpu_render(true);
+            _app.set_cpu_render(false);
             #[cfg(feature = "shaped-text")]
             _app.set_text_system(std::rc::Rc::new(
                 irui_layout::shaping::CosmicTextSystem::new(),
@@ -234,16 +339,15 @@ pub fn run_windowed_cpu<P: Program>(
                 {
                     return false;
                 }
-                let succeeded =
-                    self.presenter
-                        .as_mut()
-                        .is_some_and(|presenter| match presenter.present(app) {
-                            Ok(presented) => presented,
-                            Err(error) => {
-                                eprintln!("irui: software presentation failed: {error}");
-                                false
-                            }
-                        });
+                let succeeded = self.presenter.as_mut().is_some_and(|presenter| {
+                    match presenter.present_direct(app) {
+                        Ok(presented) => presented,
+                        Err(error) => {
+                            eprintln!("irui: software presentation failed: {error}");
+                            false
+                        }
+                    }
+                });
                 self.retry.after_present(succeeded);
                 succeeded
             });

@@ -20,6 +20,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod inspect;
+mod memo;
+pub use memo::MemoCache;
+use memo::{RegionEntry, RegionFocus};
+mod memory;
 mod pickers;
 mod signal_column;
 use signal_column::SignalColumn;
@@ -377,7 +381,7 @@ impl LocSlot {
 pub(crate) struct UiFrame {
     arena_idx: usize,
     parent_id: NodeId,
-    inline: [LocSlot; 8],
+    inline: [LocSlot; 4],
     inline_len: u8,
 }
 impl UiFrame {
@@ -386,7 +390,7 @@ impl UiFrame {
         Self {
             arena_idx,
             parent_id,
-            inline: [LocSlot::EMPTY; 8],
+            inline: [LocSlot::EMPTY; 4],
             inline_len: 0,
         }
     }
@@ -451,226 +455,63 @@ impl std::ops::Index<usize> for UiFrameStack {
     }
 }
 
-/// Cached subtrees kept between frames for [`Ui::memo`] and [`Ui::reactive`].
-#[derive(Default)]
-pub struct MemoCache {
-    entries: Vec<RegionEntry>,
-    index: FastMap<NodeId, usize>,
-    cursor: usize,
-    touched: usize,
-    frame: u64,
-    hits: u64,
-    misses: u64,
-}
-
-impl MemoCache {
-    /// Number of cached regions.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-    /// Whether no region is cached.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-    /// Drops every cached region, so each one rebuilds on its next frame.
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.index.clear();
-        self.cursor = 0;
-        self.touched = 0;
-    }
-    fn begin_frame(&mut self) {
-        self.frame += 1;
-        self.cursor = 0;
-        self.touched = 0;
-    }
-    #[inline]
-    fn lookup_slot(&self, id: NodeId) -> Option<usize> {
-        if let Some(e) = self.entries.get(self.cursor) {
-            if e.id == id {
-                return Some(self.cursor);
-            }
-        }
-        self.index.get(&id).copied()
-    }
-    fn end_frame(&mut self, cur_lazy: &mut [u32]) -> bool {
-        if self.touched == self.entries.len() {
-            return false;
-        }
-        let frame = self.frame;
-        let old_len = self.entries.len();
-        let mut remap = vec![u32::MAX; old_len];
-        let mut write = 0usize;
-        for (read, slot) in remap.iter_mut().enumerate() {
-            if self.entries[read].last_frame == frame {
-                *slot = write as u32;
-                if write != read {
-                    self.entries.swap(write, read);
-                }
-                write += 1;
-            }
-        }
-        if write == old_len {
-            return false;
-        }
-        self.entries.truncate(write);
-        self.index.clear();
-        for (i, e) in self.entries.iter().enumerate() {
-            self.index.insert(e.id, i);
-        }
-        for slot in cur_lazy {
-            if *slot != u32::MAX {
-                *slot = remap[*slot as usize];
-            }
-        }
-        true
-    }
-}
-
-#[derive(Default)]
-enum RegionDeps {
-    #[default]
-    Empty,
-    One((u64, u64)),
-    Many(Box<[(u64, u64)]>),
-}
-
-impl RegionDeps {
-    #[inline(always)]
-    fn as_slice(&self) -> &[(u64, u64)] {
-        match self {
-            Self::Empty => &[],
-            Self::One(dep) => std::slice::from_ref(dep),
-            Self::Many(deps) => deps,
-        }
-    }
-    #[inline]
-    fn set_from(&mut self, src: &[(u64, u64)]) {
-        match src {
-            [] => *self = Self::Empty,
-            [dep] => *self = Self::One(*dep),
-            _ => match self {
-                Self::Many(deps) if deps.len() == src.len() => deps.copy_from_slice(src),
-                _ => *self = Self::Many(src.into()),
-            },
-        }
-    }
-}
-
 type NativeTextBinding = (String, bool);
 
-#[derive(Default)]
-struct RegionExtras {
-    focus: Option<NodeId>,
-    requested_focus: Option<NodeId>,
-    focusables: Vec<NodeId>,
-    passive_focusables: Vec<NodeId>,
-    has_active_focusable: bool,
-    bindings: Vec<(NodeId, BoundValue)>,
-    motions: Vec<(u64, Spring)>,
-    access: Vec<(NodeId, AccessInfo)>,
-    access_state: Vec<(NodeId, AccessState)>,
-    native_text: Vec<(NodeId, NativeTextBinding)>,
-    nested: Vec<NodeId>,
+#[derive(Clone, Copy)]
+enum PrevNodesRef<'a> {
+    Full(&'a [Node]),
+    Compact(&'a [PrevNode]),
 }
 
-#[derive(Default)]
-struct RegionCache {
-    arena: Arena<Node>,
-    cached_local_rects: Vec<Rect>,
-    local_bounds: Rect,
-    cached_layout_size: (u32, u32),
-    cached_scene: Vec<DisplayItem>,
-    cached_scene_gen: Option<u64>,
-}
-
-#[derive(Default)]
-struct RegionEntry {
-    id: NodeId,
-    root_node_id: NodeId,
-    inputs: u64,
-    deps: RegionDeps,
-    checked_epoch: u64,
-    // Zero means the cache owns the nodes. Otherwise the range belongs to this arena epoch.
-    capture_epoch: u64,
-    viewport: Option<Size>,
-    theme: Theme,
-    last_frame: u64,
-    capture_idx: u32,
-    capture_len: u32,
-    lazy_root: Option<Node>,
-    cacheable: bool,
-    unwrapped: bool,
-    extras: Option<Box<RegionExtras>>,
-    cache: Option<Box<RegionCache>>,
-}
-
-impl RegionEntry {
-    fn cached_nodes(&self) -> &[Node] {
-        self.cache.as_ref().unwrap().arena.as_slice()
-    }
-
-    fn cached_local_rects(&self) -> &[Rect] {
-        &self.cache.as_ref().unwrap().cached_local_rects
-    }
-
-    fn materialize(&mut self, nodes: &[Node], rects: &[Rect]) {
-        let start = self.capture_idx as usize;
-        let end = start + self.capture_len as usize;
-        let cache = self.cache.get_or_insert_with(Default::default);
-        cache.capture_contiguous(&nodes[start..end], start);
-        if let Some(region) = rects.get(start..end) {
-            let origin = region[0];
-            cache.cached_local_rects.extend(
-                region
-                    .iter()
-                    .map(|r| Rect::new(r.x - origin.x, r.y - origin.y, r.w, r.h)),
-            );
-            cache.record_layout(origin);
-            let needs_children = self.extras.as_ref().is_some_and(|extras| {
-                extras.focus.is_some() || !extras.bindings.is_empty() || !extras.motions.is_empty()
-            });
-            if nodes[start].hash != 0 && !needs_children {
-                // Retain the full subtree hash and logical size in a childless placeholder.
-                let mut root = cache.arena.get(0).clone();
-                root.set_first_child(None);
-                root.set_last_child(None);
-                root.child_count = 0;
-                root.set_has_grow_child(false);
-                self.lazy_root = Some(root);
-            }
+impl<'a> PrevNodesRef<'a> {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(s) => s.len(),
+            Self::Compact(s) => s.len(),
         }
-        self.capture_epoch = 0;
     }
-}
-
-impl RegionCache {
-    fn capture_contiguous(&mut self, nodes: &[Node], start: usize) {
-        self.arena.reset();
-        for (offset, node) in nodes.iter().enumerate() {
-            let mut copy = node.clone();
-            copy.set_first_child(copy.first_child().map(|i| i - start));
-            copy.set_last_child(copy.last_child().map(|i| i - start));
-            // The root's sibling can be a floating node allocated before the region.
-            copy.set_next_sibling(if offset == 0 {
-                None
-            } else {
-                copy.next_sibling().map(|i| i - start)
-            });
-            self.arena.alloc(copy);
+    #[inline(always)]
+    fn id_at(&self, i: usize) -> NodeId {
+        match self {
+            Self::Full(s) => s[i].id,
+            Self::Compact(s) => s[i].id,
         }
-        self.cached_local_rects.clear();
-        self.cached_scene_gen = None;
     }
-
-    fn record_layout(&mut self, rect: Rect) {
-        self.cached_layout_size = (rect.w.to_bits(), rect.h.to_bits());
-        self.local_bounds = self
-            .cached_local_rects
-            .iter()
-            .copied()
-            .fold(Rect::EMPTY, |bounds, r| bounds.union(r));
-        self.cached_scene_gen = None;
+    #[inline(always)]
+    fn kind_at(&self, i: usize) -> Kind {
+        match self {
+            Self::Full(s) => s[i].kind,
+            Self::Compact(s) => s[i].kind(),
+        }
+    }
+    #[inline(always)]
+    fn style_at(&self, i: usize) -> StyleId {
+        match self {
+            Self::Full(s) => s[i].style,
+            Self::Compact(s) => s[i].style(),
+        }
+    }
+    #[inline(always)]
+    fn is_inline_link_at(&self, i: usize) -> bool {
+        match self {
+            Self::Full(s) => s[i].is_inline_link(),
+            Self::Compact(s) => s[i].is_inline_link(),
+        }
+    }
+    #[inline(always)]
+    fn first_child_at(&self, i: usize) -> Option<usize> {
+        match self {
+            Self::Full(s) => s[i].first_child(),
+            Self::Compact(s) => s[i].first_child(),
+        }
+    }
+    #[inline(always)]
+    fn next_sibling_at(&self, i: usize) -> Option<usize> {
+        match self {
+            Self::Full(s) => s[i].next_sibling(),
+            Self::Compact(s) => s[i].next_sibling(),
+        }
     }
 }
 
@@ -678,7 +519,7 @@ enum PrevRects<'a> {
     Map(&'a FastMap<NodeId, Rect>),
     Lazy {
         cell: &'a std::cell::OnceCell<FastMap<NodeId, Rect>>,
-        nodes: &'a [Node],
+        nodes: PrevNodesRef<'a>,
         rects: &'a [Rect],
         extra: &'a [(NodeId, Rect)],
         linear_probes: std::cell::Cell<u8>,
@@ -686,6 +527,13 @@ enum PrevRects<'a> {
 }
 
 impl PrevRects<'_> {
+    #[inline]
+    fn prev_nodes_ref(&self) -> Option<PrevNodesRef<'_>> {
+        match self {
+            Self::Lazy { nodes, .. } => Some(*nodes),
+            Self::Map(_) => None,
+        }
+    }
     #[inline]
     fn get(&self, id: NodeId) -> Option<Rect> {
         match self {
@@ -701,18 +549,18 @@ impl PrevRects<'_> {
                     None
                 } else if let Some(map) = cell.get() {
                     map.get(&id).copied()
-                } else if rects.len() <= 24 || (rects.len() <= 256 && linear_probes.get() < 4) {
+                } else if rects.len() <= 24 || (rects.len() <= 1024 && linear_probes.get() < 4) {
                     linear_probes.set(linear_probes.get().saturating_add(1));
-                    nodes
-                        .iter()
-                        .zip(*rects)
+                    let n = nodes.len().min(rects.len());
+                    (0..n)
                         .rev()
-                        .find_map(|(node, &rect)| (node.id == id).then_some(rect))
+                        .find_map(|i| (nodes.id_at(i) == id).then_some(rects[i]))
                 } else {
                     cell.get_or_init(|| {
-                        let mut m = FastMap::with_capacity_and_hasher(rects.len(), BuildFastHasher);
-                        for (node, &rect) in nodes.iter().zip(*rects) {
-                            m.insert(node.id, rect);
+                        let n = nodes.len().min(rects.len());
+                        let mut m = FastMap::with_capacity_and_hasher(n, BuildFastHasher);
+                        for i in 0..n {
+                            m.insert(nodes.id_at(i), rects[i]);
                         }
                         m
                     })
@@ -809,20 +657,143 @@ impl ImageFit {
     }
 }
 
-/// Extra accessibility state exported alongside a node's role and label.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+/// Compact accessibility state bitflags + politeness (2 bytes total).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct AccessState {
-    checked: Option<bool>,
-    checked_mixed: bool,
-    numeric: Option<(f64, f64, f64, f64)>,
-    scrollable: bool,
-    radio_group: bool,
-    expanded: Option<bool>,
-    selected: Option<bool>,
-    invalid: bool,
-    required: bool,
-    live: irui_core::tree::AccessLive,
+    bits: u16,
 }
+
+impl AccessState {
+    const CHECKED_SHIFT: u16 = 0;
+    const CHECKED_MIXED: u16 = 1 << 2;
+    const SCROLLABLE: u16 = 1 << 3;
+    const RADIO_GROUP: u16 = 1 << 4;
+    const EXPANDED_SHIFT: u16 = 5;
+    const SELECTED_SHIFT: u16 = 7;
+    const INVALID: u16 = 1 << 9;
+    const REQUIRED: u16 = 1 << 10;
+    const LIVE_SHIFT: u16 = 11;
+
+    #[inline(always)]
+    fn get_opt_bool(self, shift: u16) -> Option<bool> {
+        match (self.bits >> shift) & 0b11 {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn set_opt_bool(&mut self, shift: u16, v: bool) {
+        self.bits = (self.bits & !(0b11 << shift)) | ((1 + u16::from(v)) << shift);
+    }
+
+    #[inline(always)]
+    fn checked(self) -> Option<bool> {
+        self.get_opt_bool(Self::CHECKED_SHIFT)
+    }
+    #[inline(always)]
+    fn set_checked(&mut self, v: bool) {
+        self.set_opt_bool(Self::CHECKED_SHIFT, v);
+    }
+    #[inline(always)]
+    fn checked_mixed(self) -> bool {
+        self.bits & Self::CHECKED_MIXED != 0
+    }
+    #[inline(always)]
+    fn set_checked_mixed(&mut self, v: bool) {
+        if v {
+            self.bits |= Self::CHECKED_MIXED;
+        } else {
+            self.bits &= !Self::CHECKED_MIXED;
+        }
+    }
+    #[cfg(feature = "accesskit")]
+    #[inline(always)]
+    fn scrollable(self) -> bool {
+        self.bits & Self::SCROLLABLE != 0
+    }
+    #[inline(always)]
+    fn set_scrollable(&mut self, v: bool) {
+        if v {
+            self.bits |= Self::SCROLLABLE;
+        } else {
+            self.bits &= !Self::SCROLLABLE;
+        }
+    }
+    #[cfg(feature = "web")]
+    #[inline(always)]
+    fn radio_group(self) -> bool {
+        self.bits & Self::RADIO_GROUP != 0
+    }
+    #[inline(always)]
+    fn set_radio_group(&mut self, v: bool) {
+        if v {
+            self.bits |= Self::RADIO_GROUP;
+        } else {
+            self.bits &= !Self::RADIO_GROUP;
+        }
+    }
+    #[inline(always)]
+    fn expanded(self) -> Option<bool> {
+        self.get_opt_bool(Self::EXPANDED_SHIFT)
+    }
+    #[inline(always)]
+    fn set_expanded(&mut self, v: bool) {
+        self.set_opt_bool(Self::EXPANDED_SHIFT, v);
+    }
+    #[inline(always)]
+    fn selected(self) -> Option<bool> {
+        self.get_opt_bool(Self::SELECTED_SHIFT)
+    }
+    #[inline(always)]
+    fn set_selected(&mut self, v: bool) {
+        self.set_opt_bool(Self::SELECTED_SHIFT, v);
+    }
+    #[inline(always)]
+    fn invalid(self) -> bool {
+        self.bits & Self::INVALID != 0
+    }
+    #[inline(always)]
+    fn set_invalid(&mut self, v: bool) {
+        if v {
+            self.bits |= Self::INVALID;
+        } else {
+            self.bits &= !Self::INVALID;
+        }
+    }
+    #[inline(always)]
+    fn required(self) -> bool {
+        self.bits & Self::REQUIRED != 0
+    }
+    #[inline(always)]
+    fn set_required(&mut self, v: bool) {
+        if v {
+            self.bits |= Self::REQUIRED;
+        } else {
+            self.bits &= !Self::REQUIRED;
+        }
+    }
+    #[inline(always)]
+    fn live(self) -> irui_core::tree::AccessLive {
+        match (self.bits >> Self::LIVE_SHIFT) & 0b11 {
+            1 => irui_core::tree::AccessLive::Polite,
+            2 => irui_core::tree::AccessLive::Assertive,
+            _ => irui_core::tree::AccessLive::Off,
+        }
+    }
+    #[inline(always)]
+    fn set_live(&mut self, live: irui_core::tree::AccessLive) {
+        let code = match live {
+            irui_core::tree::AccessLive::Off => 0u16,
+            irui_core::tree::AccessLive::Polite => 1u16,
+            irui_core::tree::AccessLive::Assertive => 2u16,
+        };
+        self.bits = (self.bits & !(0b11 << Self::LIVE_SHIFT)) | (code << Self::LIVE_SHIFT);
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<AccessState>() == 2);
 
 /// The view builder passed to [`Program::view`]: call widget methods in order to build this frame's tree.
 pub struct Ui<'a, M> {
@@ -839,6 +810,7 @@ pub struct Ui<'a, M> {
     customs: &'a mut WidgetRegistry,
     access: &'a mut FastMap<NodeId, AccessInfo>,
     access_state: FastMap<NodeId, AccessState>,
+    access_numeric: FastMap<NodeId, (f64, f64, f64, f64)>,
     native_text: Option<FastMap<NodeId, NativeTextBinding>>,
     pub(crate) capture: &'a mut Option<NodeId>,
     bindings: &'a mut Vec<(NodeId, BoundValue)>,
@@ -1131,6 +1103,7 @@ impl<'a, M> Ui<'a, M> {
             customs,
             access,
             access_state: FastMap::default(),
+            access_numeric: FastMap::default(),
             native_text: None,
             capture,
             bindings,
@@ -1287,9 +1260,13 @@ impl<'a, M> Ui<'a, M> {
                 || (self.input.click_edge
                     && self.input.mouse.is_some()
                     && self.prev_rect(id).is_some_and(|r| self.hovered_rect(r))
-                    && self
-                        .click_winner
-                        .is_none_or(|w| w == id || is_ancestor(self.prev_arena_nodes, w, id))))
+                    && self.click_winner.is_none_or(|w| {
+                        w == id
+                            || self
+                                .prev_rects
+                                .prev_nodes_ref()
+                                .is_some_and(|nodes| is_ancestor(nodes, w, id))
+                    })))
     }
     /// True if the application shortcut `mods + key` (case-insensitive ASCII
     /// character) was pressed this frame.
@@ -1397,23 +1374,35 @@ impl<'a, M> Ui<'a, M> {
     }
     /// Export the expanded/collapsed state of a node to assistive tech and agents.
     pub fn set_access_expanded(&mut self, id: NodeId, expanded: bool) {
-        self.access_state.entry(id).or_default().expanded = Some(expanded);
+        self.access_state
+            .entry(id)
+            .or_default()
+            .set_expanded(expanded);
     }
     /// Export the selected state of a tab, radio button or row to assistive tech and agents.
     pub fn set_access_selected(&mut self, id: NodeId, selected: bool) {
-        self.access_state.entry(id).or_default().selected = Some(selected);
+        self.access_state
+            .entry(id)
+            .or_default()
+            .set_selected(selected);
     }
     /// Export the validation error state of a form control.
     pub fn set_access_invalid(&mut self, id: NodeId, invalid: bool) {
-        self.access_state.entry(id).or_default().invalid = invalid;
+        self.access_state
+            .entry(id)
+            .or_default()
+            .set_invalid(invalid);
     }
     /// Export whether a form control requires a value.
     pub fn set_access_required(&mut self, id: NodeId, required: bool) {
-        self.access_state.entry(id).or_default().required = required;
+        self.access_state
+            .entry(id)
+            .or_default()
+            .set_required(required);
     }
     /// Mark a node as a live region for screen-reader announcements.
     pub fn set_access_live(&mut self, id: NodeId, live: irui_core::tree::AccessLive) {
-        self.access_state.entry(id).or_default().live = live;
+        self.access_state.entry(id).or_default().set_live(live);
     }
     /// Mark the node built just before this call as invalid (validation error).
     pub fn set_invalid_last(&mut self, invalid: bool) {
@@ -1514,7 +1503,7 @@ impl<'a, M> Ui<'a, M> {
         let id = self.node_id_peek(Kind::Container);
         self.container(style, |ui| {
             ui.set_access(id, AccessRole::Generic, label);
-            ui.access_state.entry(id).or_default().radio_group = true;
+            ui.access_state.entry(id).or_default().set_radio_group(true);
             f(ui);
         });
     }
@@ -1604,7 +1593,7 @@ impl<'a, M> Ui<'a, M> {
                     linear_probes,
                 } => PrevRects::Lazy {
                     cell,
-                    nodes,
+                    nodes: *nodes,
                     rects,
                     extra,
                     linear_probes: std::cell::Cell::new(linear_probes.get()),
@@ -1617,6 +1606,7 @@ impl<'a, M> Ui<'a, M> {
             customs: self.customs,
             access: self.access,
             access_state: std::mem::take(&mut self.access_state),
+            access_numeric: std::mem::take(&mut self.access_numeric),
             native_text: self.native_text.take(),
             capture: self.capture,
             bindings: self.bindings,
@@ -1683,6 +1673,7 @@ impl<'a, M> Ui<'a, M> {
         self.focused_control = child.focused_control;
         self.click_winner = child.click_winner;
         self.access_state = child.access_state;
+        self.access_numeric = child.access_numeric;
         self.native_text = child.native_text;
         self.lazy_slots = child.lazy_slots;
         self.built_regions = child.built_regions;
@@ -1745,13 +1736,13 @@ impl<'a, M> Ui<'a, M> {
         self.refresh_label_style();
         let text = self.interner.get_or_intern(text);
         let (parent, id) = self.resolve_id(Kind::Label, std::panic::Location::caller(), true);
-        let flags = (Kind::Label as u64) | ((text.0 as u64) << 8);
         let mut node = Node::new(id, Kind::Label);
         node.text = text;
         node.style = self.label_style_id;
         node.motion_key = self.take_motion_key();
+        let h = mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, id), Kind::Label as u64);
         node.own_hash = mix_u64(
-            mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, id), flags),
+            mix_u64(h, self.interner.hash_of(text)),
             self.label_style_hash,
         );
         let index = self.arena.alloc(node);
@@ -1825,9 +1816,9 @@ impl<'a, M> Ui<'a, M> {
             let tid = self.interner.get_or_intern(text);
             let (parent, id) =
                 self.resolve_id_unkeyed(Kind::Button, std::panic::Location::caller());
-            let flags = (Kind::Button as u64) | ((tid.0 as u64) << 8);
+            let h = mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, id), Kind::Button as u64);
             let own_hash = mix_u64(
-                mix_u64(mix_u64(0x2545_f491_4f6c_dd1d, id), flags),
+                mix_u64(h, self.interner.hash_of(tid)),
                 self.button_style_hash,
             );
             let mut node = Node::new(id, Kind::Button);
@@ -2164,10 +2155,11 @@ impl<'a, M> Ui<'a, M> {
         let cur_epoch = if let Some(slot) = existing_slot {
             let (reusable, cur_epoch) = self.region_reusable_slot(slot, inputs);
             if reusable {
-                let entry = &mut self.memo.entries[slot];
-                if entry.capture_epoch != 0 {
-                    entry.materialize(self.prev_arena_nodes, self.prev_arena_rects);
+                if self.memo.entries[slot].capture_epoch != 0 {
+                    self.memo
+                        .materialize(slot, self.prev_arena_nodes, self.prev_arena_rects);
                 }
+                let entry = &mut self.memo.entries[slot];
                 if entry.last_frame != self.memo.frame {
                     entry.last_frame = self.memo.frame;
                     self.memo.touched += 1;
@@ -2192,7 +2184,7 @@ impl<'a, M> Ui<'a, M> {
         );
         let customs_before = self.customs.len();
         let floating_before = self.ext.floating.len();
-        let theme = self.ext.theme;
+        let theme_hash = self.ext.theme.hash();
         let is_top_level = self.allow_lazy_memo && self.region_depth == 0;
         let try_unwrap = self.next_key.is_none()
             && self.next_motion.is_none()
@@ -2242,10 +2234,10 @@ impl<'a, M> Ui<'a, M> {
         entry.inputs = inputs;
         entry.checked_epoch = cur_epoch;
         entry.viewport = self.viewport;
-        entry.theme = theme;
+        entry.theme_hash = theme_hash;
         entry.cacheable = cacheable;
         entry.unwrapped = unwrapped;
-        entry.lazy_root = None;
+        entry.lazy_ready = false;
         exit_track(tracking.0.take().unwrap(), |deps| entry.deps.set_from(deps));
 
         let region_nodes = if defer_capture {
@@ -2256,15 +2248,15 @@ impl<'a, M> Ui<'a, M> {
             &self.arena.as_slice()[idx..]
         } else {
             entry.capture_epoch = 0;
-            let cache = entry.cache.get_or_insert_with(Default::default);
             if contiguous {
-                cache.capture_contiguous(&self.arena.as_slice()[idx..], idx);
+                self.memo
+                    .store_contiguous(slot, &self.arena.as_slice()[idx..], idx);
             } else {
-                capture_subtree_into(self.arena, idx, &mut cache.arena);
-                cache.cached_local_rects.clear();
-                cache.cached_scene_gen = None;
+                self.memo.store_subtree(slot, self.arena, idx);
             }
-            cache.arena.as_slice()
+            let e = &self.memo.entries[slot];
+            let s = e.node_start as usize;
+            &self.memo.node_pool[s..s + e.node_len as usize]
         };
 
         let focusables = &self.focusables[focus_start..];
@@ -2272,20 +2264,35 @@ impl<'a, M> Ui<'a, M> {
         let bindings = &self.bindings[binding_start..];
         let motions = &self.motions[motion_start..];
         let nested = &self.region_nested_buf[nested_start..];
-        if focusables.is_empty()
-            && passive.is_empty()
-            && bindings.is_empty()
+        let no_extra_maps = bindings.is_empty()
             && motions.is_empty()
             && nested.is_empty()
             && self.access.is_empty()
             && self.access_state.is_empty()
+            && self.access_numeric.is_empty()
             && self
                 .native_text
                 .as_ref()
-                .is_none_or(|fields| fields.is_empty())
+                .is_none_or(|fields| fields.is_empty());
+        let entry = &mut self.memo.entries[slot];
+        if focusables.is_empty() && passive.is_empty() && no_extra_maps {
+            entry.focus = RegionFocus::None;
+            entry.extras = None;
+        } else if focusables.len() == 1
+            && self.requested_focus.is_none_or(|r| r != focusables[0])
+            && no_extra_maps
+            && (passive.is_empty() || (passive.len() == 1 && passive[0] == focusables[0]))
         {
+            let fid = focusables[0];
+            let focused = self.focus_target == Some(fid);
+            entry.focus = if passive.is_empty() {
+                RegionFocus::Active { id: fid, focused }
+            } else {
+                RegionFocus::Passive { id: fid, focused }
+            };
             entry.extras = None;
         } else {
+            entry.focus = RegionFocus::None;
             let extras = entry.extras.get_or_insert_with(Default::default);
             extras.focus = self.focus_target.filter(|f| focusables.contains(f));
             extras.requested_focus = self.requested_focus.filter(|f| focusables.contains(f));
@@ -2309,6 +2316,14 @@ impl<'a, M> Ui<'a, M> {
                     region_nodes
                         .iter()
                         .filter_map(|n| self.access_state.get(&n.id).map(|state| (n.id, *state))),
+                );
+            }
+            extras.access_numeric.clear();
+            if !self.access_numeric.is_empty() {
+                extras.access_numeric.extend(
+                    region_nodes
+                        .iter()
+                        .filter_map(|n| self.access_numeric.get(&n.id).map(|num| (n.id, *num))),
                 );
             }
             extras.access.clear();
@@ -2447,7 +2462,7 @@ impl<'a, M> Ui<'a, M> {
             || !e.cacheable
             || e.inputs != inputs
             || e.viewport != self.viewport
-            || e.theme != self.ext.theme
+            || e.theme_hash != self.ext.theme.hash()
         {
             return (false, cur_epoch);
         }
@@ -2458,6 +2473,41 @@ impl<'a, M> Ui<'a, M> {
                 || c_idx + c_len > self.prev_arena_nodes.len())
         {
             return (false, cur_epoch);
+        }
+        match e.focus {
+            RegionFocus::None => {}
+            RegionFocus::Active { id, focused } => {
+                match self.focus_target {
+                    Some(target) => {
+                        if (target == id) != focused {
+                            return (false, cur_epoch);
+                        }
+                    }
+                    None => return (false, cur_epoch),
+                }
+                if (self.input.has_text_or_key() || self.input.ime_composition.is_some()) && focused
+                {
+                    return (false, cur_epoch);
+                }
+            }
+            RegionFocus::Passive { id, focused } => {
+                match self.focus_target {
+                    Some(target) => {
+                        if (target == id) != focused {
+                            return (false, cur_epoch);
+                        }
+                    }
+                    None => {
+                        if focused {
+                            return (false, cur_epoch);
+                        }
+                    }
+                }
+                if (self.input.has_text_or_key() || self.input.ime_composition.is_some()) && focused
+                {
+                    return (false, cur_epoch);
+                }
+            }
         }
         if let Some(ex) = e.extras.as_deref() {
             if !ex.focusables.is_empty() {
@@ -2490,7 +2540,7 @@ impl<'a, M> Ui<'a, M> {
             let region_nodes = if has_prev_capture {
                 &self.prev_arena_nodes[c_idx..c_idx + c_len]
             } else {
-                e.cached_nodes()
+                e.cached_nodes(&self.memo.node_pool)
             };
             let owns = |id: NodeId| region_nodes.iter().any(|n| n.id == id);
             if inp.access_click.is_some_and(owns)
@@ -2516,19 +2566,18 @@ impl<'a, M> Ui<'a, M> {
                     let Some(root_rect) = self.prev_rect(e.root_node_id) else {
                         return (false, cur_epoch);
                     };
-                    let c = e.cache.as_deref().unwrap();
-                    if c.cached_local_rects.len() == c.arena.alive() && !c.local_bounds.is_empty() {
+                    if e.has_local_rects && !e.local_bounds.is_empty() {
                         let b = Rect::new(
-                            root_rect.x + c.local_bounds.x,
-                            root_rect.y + c.local_bounds.y,
-                            c.local_bounds.w,
-                            c.local_bounds.h,
+                            root_rect.x + e.local_bounds.x,
+                            root_rect.y + e.local_bounds.y,
+                            e.local_bounds.w,
+                            e.local_bounds.h,
                         );
                         if b.inflate(8.0).contains(m) {
                             return (false, cur_epoch);
                         }
                     } else {
-                        let hit = c.arena.as_slice().iter().any(|n| {
+                        let hit = e.cached_nodes(&self.memo.node_pool).iter().any(|n| {
                             self.prev_rect(n.id)
                                 .is_some_and(|r| r.inflate(8.0).contains(m))
                         });
@@ -2546,17 +2595,18 @@ impl<'a, M> Ui<'a, M> {
     fn replay_region(&mut self, slot: usize) {
         let entry = &self.memo.entries[slot];
         let base = self.arena.alive();
-        let lazy_root = entry
-            .lazy_root
-            .as_ref()
-            .filter(|_| self.allow_lazy_memo && self.region_depth == 0);
-        if let Some(root) = lazy_root {
-            self.arena.alloc(root.clone());
+        let lazy_placeholder = if self.allow_lazy_memo && self.region_depth == 0 {
+            entry.lazy_placeholder(&self.memo.node_pool)
+        } else {
+            None
+        };
+        if let Some(root) = lazy_placeholder {
+            self.arena.alloc(root);
             self.lazy_slots.resize(base, u32::MAX);
             self.lazy_slots.push(slot as u32);
             self.lazy_node_delta += entry.capture_len as usize - 1;
         } else {
-            for node in entry.cached_nodes() {
+            for node in entry.cached_nodes(&self.memo.node_pool) {
                 let mut copy = node.clone();
                 copy.hash = 0;
                 copy.own_hash = 0;
@@ -2572,6 +2622,38 @@ impl<'a, M> Ui<'a, M> {
             self.stack.last().unwrap().arena_idx,
             base,
         );
+
+        let entry = &self.memo.entries[slot];
+        match entry.focus {
+            RegionFocus::Active { id, focused } => {
+                self.focusables.push(id);
+                if focused {
+                    *self.focus = Some(id);
+                    if let Some(i) = entry
+                        .cached_nodes(&self.memo.node_pool)
+                        .iter()
+                        .position(|n| n.id == id && n.is_keyboard_button() && !n.is_disabled())
+                    {
+                        self.focused_button = Some(base + i);
+                    }
+                }
+            }
+            RegionFocus::Passive { id, focused } => {
+                self.focusables.push(id);
+                self.ext.passive_focusables.push(id);
+                if focused {
+                    *self.focus = Some(id);
+                    if let Some(i) = entry
+                        .cached_nodes(&self.memo.node_pool)
+                        .iter()
+                        .position(|n| n.id == id && n.is_keyboard_button() && !n.is_disabled())
+                    {
+                        self.focused_button = Some(base + i);
+                    }
+                }
+            }
+            RegionFocus::None => {}
+        }
 
         if entry.extras.is_some() {
             self.replay_registrations(slot, base);
@@ -2594,7 +2676,7 @@ impl<'a, M> Ui<'a, M> {
         if let Some(focus) = extras.focus {
             *self.focus = Some(focus);
             if let Some(i) = entry
-                .cached_nodes()
+                .cached_nodes(&self.memo.node_pool)
                 .iter()
                 .position(|n| n.id == focus && n.is_keyboard_button() && !n.is_disabled())
             {
@@ -2608,6 +2690,8 @@ impl<'a, M> Ui<'a, M> {
         }
         self.access_state
             .extend(extras.access_state.iter().copied());
+        self.access_numeric
+            .extend(extras.access_numeric.iter().copied());
         if let Some(fields) = &mut self.native_text {
             fields.extend(extras.native_text.iter().cloned());
         }
@@ -2663,7 +2747,7 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         let base_lh = mix_u64(mix_u64(pid, kind as u64 + 1), lh);
-        if len < 8 {
+        if len < 4 {
             top.inline[len] = LocSlot {
                 ptr: lp,
                 lh,
@@ -2720,7 +2804,7 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         let base_lh = mix_u64(mix_u64(pid, kind as u64 + 1), lh);
-        let ord = if len < 8 {
+        let ord = if len < 4 {
             0
         } else {
             self.loc_counts.get(&(pid, lh, ku)).copied().unwrap_or(0)
@@ -3473,7 +3557,10 @@ impl<'a, M> Ui<'a, M> {
         self.focus_register(list_id);
         self.set_access(list_id, AccessRole::List, "Scrollable list");
         if total > page {
-            self.access_state.entry(list_id).or_default().scrollable = true;
+            self.access_state
+                .entry(list_id)
+                .or_default()
+                .set_scrollable(true);
         }
         let first = state.offset.floor();
         for i in visible_rows(total, first, first + page as f64) {
@@ -3592,7 +3679,18 @@ pub struct FlightRecord {
     pub duration_us: u64,
 }
 
-const FLIGHT_CAPACITY: usize = 256;
+const FLIGHT_CAPACITY: usize = 8;
+
+struct ViewFrameOutput<M> {
+    root: usize,
+    flow_children: (Option<usize>, u32),
+    pending: Vec<M>,
+    forced: Vec<NodeId>,
+    lazy_node_delta: usize,
+    focus_changed: bool,
+    has_unused_regions: bool,
+    theme_changed: bool,
+}
 
 /// Running totals since the app started.
 #[derive(Debug, Default)]
@@ -3628,6 +3726,7 @@ pub const INTERNER_COMPACT_BYTES: usize = 32 << 20;
 struct AppInner {
     arena: Arena<Node>,
     prev_arena: Arena<Node>,
+    prev_compact: Vec<PrevNode>,
     arena_holds_prev: bool,
     prev_arena_epoch: u64,
     region_nested_buf: Vec<NodeId>,
@@ -3642,12 +3741,11 @@ struct AppInner {
     prev_rects: Vec<Rect>,
     prev_order: Vec<u32>,
     prev_contiguous: Vec<u8>,
-    prev_measured: Vec<MeasuredSlot>,
+    measured: Vec<MeasuredSlot>,
     prev_lazy: Vec<u32>,
     cur_rects: Vec<Rect>,
     cur_order: Vec<u32>,
     cur_contiguous: Vec<u8>,
-    cur_measured: Vec<MeasuredSlot>,
     cur_lazy: Vec<u32>,
     built_regions: Vec<u32>,
     lazy_prev_rects: Vec<(NodeId, Rect)>,
@@ -3666,6 +3764,10 @@ struct AppInner {
     customs: WidgetRegistry,
     access_info: FastMap<NodeId, AccessInfo>,
     access_state: FastMap<NodeId, AccessState>,
+    access_numeric: FastMap<NodeId, (f64, f64, f64, f64)>,
+    last_live_strings: usize,
+    last_live_bytes: usize,
+    last_live_styles: usize,
     native_text: Option<FastMap<NodeId, NativeTextBinding>>,
     hit_index: FlatSpatialIndex,
     hit_index_valid: bool,
@@ -3732,6 +3834,14 @@ impl AppInner {
         }
     }
     #[inline]
+    fn prev_nodes_ref(&self) -> PrevNodesRef<'_> {
+        if !self.prev_compact.is_empty() {
+            PrevNodesRef::Compact(&self.prev_compact)
+        } else {
+            PrevNodesRef::Full(self.prev_nodes())
+        }
+    }
+    #[inline]
     fn arena_lazy_slot(&self, idx: usize) -> Option<usize> {
         let slots = if self.arena_holds_prev {
             &self.prev_lazy
@@ -3744,7 +3854,7 @@ impl AppInner {
     fn rect_of_id(&self, id: NodeId) -> Option<Rect> {
         if let Some(r) = (PrevRects::Lazy {
             cell: &self.prev_rects_cell,
-            nodes: self.prev_nodes(),
+            nodes: self.prev_nodes_ref(),
             rects: &self.prev_rects,
             extra: &[],
             linear_probes: std::cell::Cell::new(0),
@@ -3759,13 +3869,11 @@ impl AppInner {
                     continue;
                 }
                 let e = &self.memo.entries[slot as usize];
-                if let Some(c) = e.cache.as_deref() {
-                    if let Some(k) = c.arena.as_slice().iter().position(|n| n.id == id) {
-                        if let (Some(&origin), Some(&lr)) =
-                            (self.prev_rects.get(i), c.cached_local_rects.get(k))
-                        {
-                            return Some(Rect::new(origin.x + lr.x, origin.y + lr.y, lr.w, lr.h));
-                        }
+                let nodes = e.cached_nodes(&self.memo.node_pool);
+                let lrects = e.cached_local_rects(&self.memo.rect_pool);
+                if let Some(k) = nodes.iter().position(|n| n.id == id) {
+                    if let (Some(&origin), Some(&lr)) = (self.prev_rects.get(i), lrects.get(k)) {
+                        return Some(Rect::new(origin.x + lr.x, origin.y + lr.y, lr.w, lr.h));
                     }
                 }
             }
@@ -3789,17 +3897,17 @@ impl AppInner {
                 let slot = self.prev_lazy.get(i).copied().unwrap_or(u32::MAX);
                 if slot != u32::MAX {
                     let e = &self.memo.entries[slot as usize];
-                    if let Some(c) = e.cache.as_deref() {
-                        for (k, rn) in c.arena.as_slice().iter().enumerate() {
-                            let lr = c.cached_local_rects.get(k).copied().unwrap_or(Rect::EMPTY);
-                            rects.insert(
-                                rn.id,
-                                Rect::new(origin.x + lr.x, origin.y + lr.y, lr.w, lr.h),
-                            );
-                            hashes.insert(rn.id, rn.own_hash);
-                            info.insert(rn.id, (rn.kind, rn.text));
-                            order.push(rn.id);
-                        }
+                    let rnodes = e.cached_nodes(&self.memo.node_pool);
+                    let lrects = e.cached_local_rects(&self.memo.rect_pool);
+                    for (k, rn) in rnodes.iter().enumerate() {
+                        let lr = lrects.get(k).copied().unwrap_or(Rect::EMPTY);
+                        rects.insert(
+                            rn.id,
+                            Rect::new(origin.x + lr.x, origin.y + lr.y, lr.w, lr.h),
+                        );
+                        hashes.insert(rn.id, rn.own_hash);
+                        info.insert(rn.id, (rn.kind, rn.text));
+                        order.push(rn.id);
                     }
                 } else {
                     rects.insert(node.id, origin);
@@ -3820,7 +3928,6 @@ impl AppInner {
         std::mem::swap(&mut self.prev_rects, &mut self.cur_rects);
         std::mem::swap(&mut self.prev_order, &mut self.cur_order);
         std::mem::swap(&mut self.prev_contiguous, &mut self.cur_contiguous);
-        std::mem::swap(&mut self.prev_measured, &mut self.cur_measured);
     }
     fn invalidate_layout(&mut self) {
         #[cfg(feature = "taffy-layout")]
@@ -3833,12 +3940,13 @@ impl AppInner {
         self.signal_column = SignalColumn::default();
         self.layout_cache.clear();
         self.prev_arena.reset();
+        self.prev_compact = Vec::new();
         self.arena_holds_prev = false;
         self.prev_arena_epoch = self.prev_arena_epoch.wrapping_add(1).max(1);
         self.prev_rects.clear();
         self.prev_order.clear();
         self.prev_contiguous.clear();
-        self.prev_measured.clear();
+        self.measured.clear();
         self.prev_lazy.clear();
         self.cur_lazy.clear();
         self.scene_gen = self.scene_gen.wrapping_add(1);
@@ -3925,7 +4033,7 @@ impl<P: Program> App<P> {
             styles: StyleTable::new(),
             interner: Interner::new(),
             fmt_buf: String::with_capacity(64),
-            ui_stack: UiFrameStack::with_capacity(32),
+            ui_stack: UiFrameStack::with_capacity(4),
             scale: 1.0,
             cpu_render: true,
             title: String::from("IRUI"),
@@ -3936,7 +4044,7 @@ impl<P: Program> App<P> {
         Self {
             model,
             viewport,
-            renderer: CpuRenderer::new(
+            renderer: CpuRenderer::new_deferred(
                 viewport.w as u32,
                 viewport.h as u32,
                 Theme::dark().background,
@@ -3948,22 +4056,6 @@ impl<P: Program> App<P> {
             subscribed: false,
             _program: std::marker::PhantomData,
         }
-    }
-
-    /// Drop every interned string and the caches keyed by them. The next
-    /// frame rebuilds from scratch.
-    fn compact_interner(&mut self) {
-        let d = &mut self.inner;
-        d.interner = Interner::new();
-        d.styles = StyleTable::new();
-        d.carets.clear();
-        d.scroll_offsets.clear();
-        d.text_cache.clear();
-        d.memo.clear();
-        d.ink_damage = InkDamage::default();
-        d.scene.clear();
-        d.invalidate_layout();
-        self.stats.interner_compactions += 1;
     }
 
     /// Install a shaping backend (e.g. cosmic-text); forces a full relayout.
@@ -4257,24 +4349,24 @@ impl<P: Program> App<P> {
             let slot = d.prev_lazy.get(i).copied().unwrap_or(u32::MAX);
             if slot != u32::MAX {
                 let e = &d.memo.entries[slot as usize];
-                if let Some(c) = e.cache.as_deref() {
-                    if c.cached_local_rects.len() == c.arena.alive() {
-                        let b = Rect::new(
-                            r.x + c.local_bounds.x,
-                            r.y + c.local_bounds.y,
-                            c.local_bounds.w,
-                            c.local_bounds.h,
-                        );
-                        if !b.contains(m) {
-                            continue;
-                        }
-                        for (k, rn) in c.arena.as_slice().iter().enumerate().rev() {
-                            let lr = c.cached_local_rects[k];
-                            let rr = Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h);
-                            if rr.contains(m) {
-                                if let Some(c) = node_cursor(rn) {
-                                    return c;
-                                }
+                if e.has_local_rects {
+                    let b = Rect::new(
+                        r.x + e.local_bounds.x,
+                        r.y + e.local_bounds.y,
+                        e.local_bounds.w,
+                        e.local_bounds.h,
+                    );
+                    if !b.contains(m) {
+                        continue;
+                    }
+                    let rnodes = e.cached_nodes(&d.memo.node_pool);
+                    let lrects = e.cached_local_rects(&d.memo.rect_pool);
+                    for (k, rn) in rnodes.iter().enumerate().rev() {
+                        let lr = lrects[k];
+                        let rr = Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h);
+                        if rr.contains(m) {
+                            if let Some(c) = node_cursor(rn) {
+                                return c;
                             }
                         }
                     }
@@ -4685,10 +4777,7 @@ impl<P: Program> App<P> {
             );
             (self.renderer.w, self.renderer.h) = (pw, ph);
             self.renderer.fb.clear();
-            self.renderer
-                .fb
-                .resize((pw * ph) as usize, self.renderer.clear.to_argb());
-            // Repaint the new framebuffer while keeping hit targets for the current input.
+            // Repaint lazily allocated framebuffer on the next frame while keeping hit targets.
             self.request_repaint(ROOT_ID);
         } else {
             self.renderer.fb = Vec::new();
@@ -4717,13 +4806,15 @@ impl<P: Program> App<P> {
     }
 
     /// Writes the current scene as a binary PPM image. With CPU rendering
-    /// disabled, rasterizes a snapshot on demand at the physical viewport size.
+    /// disabled (or before the CPU framebuffer is allocated), streams strips
+    /// directly to disk with minimal RAM instead of allocating a full buffer.
     pub fn write_ppm(&self, path: &str) -> std::io::Result<()> {
-        if self.inner.cpu_render {
+        if self.inner.cpu_render && !self.renderer.fb.is_empty() {
             return self.renderer.write_ppm(path);
         }
+        use std::io::Write;
         let (width, height) = (self.renderer.w, self.renderer.h);
-        if width.checked_mul(height).is_none() {
+        if width == 0 || height == 0 || width.checked_mul(height).is_none() {
             return Err(std::io::Error::other(
                 "viewport is too large to write a PPM",
             ));
@@ -4733,8 +4824,46 @@ impl<P: Program> App<P> {
         } else {
             &self.inner.scaled_scene
         };
-        self.rasterize_snapshot(width, height, items)
-            .write_ppm(path)
+        let mut out = std::io::BufWriter::with_capacity(4096, std::fs::File::create(path)?);
+        write!(out, "P6\n{} {}\n255\n", width, height)?;
+        let strip_rows = 2u32.min(height);
+        let mut scratch = vec![0u32; width as usize * strip_rows as usize];
+        let mut row_rgb = Vec::with_capacity(width as usize * 3);
+        let mut io_err: Option<std::io::Error> = None;
+        let imgs = (!self.inner.images.is_empty()).then_some(&self.inner.images);
+        let ok = CpuRenderer::render_strips_in_with_assets(
+            width,
+            height,
+            (0, 0, width, height),
+            self.renderer.clear,
+            items,
+            self.interner(),
+            self.text_cache().system(),
+            imgs,
+            &mut scratch,
+            |_first, strip| {
+                if io_err.is_some() {
+                    return;
+                }
+                for row in strip.chunks_exact(width as usize) {
+                    row_rgb.clear();
+                    for &px in row {
+                        row_rgb.extend_from_slice(&[(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+                    }
+                    if let Err(e) = out.write_all(&row_rgb) {
+                        io_err = Some(e);
+                        return;
+                    }
+                }
+            },
+        );
+        if let Some(e) = io_err {
+            return Err(e);
+        }
+        if !ok {
+            return Err(std::io::Error::other("failed to rasterize PPM strips"));
+        }
+        out.flush()
     }
 
     pub(crate) fn rasterize_snapshot(
@@ -4781,7 +4910,7 @@ impl<P: Program> App<P> {
             (viewport.w * s).round() as u32,
             (viewport.h * s).round() as u32,
         );
-        if self.inner.cpu_render {
+        if self.inner.cpu_render && !self.renderer.fb.is_empty() {
             self.renderer.resize(pw, ph);
         } else {
             (self.renderer.w, self.renderer.h) = (pw, ph);
@@ -4896,86 +5025,106 @@ impl<P: Program> App<P> {
         }
     }
 
-    fn render_frame(&mut self, input: &FrameInput, device: &mut dyn GpuDevice) -> FrameStats {
-        let started = Instant::now();
+    /// Renders the current scene directly into a caller-owned ARGB pixel buffer
+    /// (such as a `softbuffer` surface), avoiding a duplicate `renderer.fb`.
+    #[doc(hidden)]
+    pub fn render_into_pixels(&self, pixels: &mut [u32], w: u32, h: u32, force_full: bool) -> bool {
+        let Some(mut renderer) = CpuRenderer::from_pixels(w, h, self.renderer.clear, pixels) else {
+            return false;
+        };
+        let d = &self.inner;
+        let items = if d.scale == 1.0 {
+            &d.scene
+        } else {
+            &d.scaled_scene
+        };
+        let mut dmg = Damage::default();
+        if force_full || d.last_damage.is_empty() {
+            dmg.add(Rect::new(0.0, 0.0, w as f32, h as f32));
+        } else {
+            dmg.rects.extend_from_slice(&d.last_damage);
+        }
+        let imgs = (!d.images.is_empty()).then_some(&d.images);
+        renderer.render_with_assets(items, &d.interner, &dmg, d.text_cache.system(), imgs);
+        true
+    }
+
+    fn prepare_devtools_input(&mut self, input: &FrameInput) -> Option<FrameInput> {
+        let mut tools = self.inner.devtools.take()?;
+        let changed = tools.begin_frame(input);
+        if tools.inspector.enabled {
+            let target = input
+                .access_click
+                .or_else(|| input.access_value.as_ref().map(|(id, _)| *id));
+            let hit = if let Some(id) = target {
+                self.accessibility_tree()
+                    .into_iter()
+                    .find(|node| node.id == id)
+                    .map(|node| node.id)
+            } else {
+                input
+                    .mouse
+                    .filter(|_| input.click_edge)
+                    .and_then(|p| self.inner.inspector_hit(p))
+            };
+            if let Some(id) = hit {
+                tools.inspector.selected = Some(id);
+            }
+        }
+        let overlays = tools.inspector.enabled
+            || tools
+                .overlay
+                .needs_redraw(tools.started.elapsed().as_millis() as u64)
+            || tools.overlay_was_visible;
+        if changed || overlays {
+            self.inner.last_root_hash = None;
+        }
         let mut inspected_input = None;
-        if let Some(mut tools) = self.inner.devtools.take() {
-            let changed = tools.begin_frame(input);
-            if tools.inspector.enabled {
-                let target = input
-                    .access_click
-                    .or_else(|| input.access_value.as_ref().map(|(id, _)| *id));
-                let hit = if let Some(id) = target {
-                    self.accessibility_tree()
-                        .into_iter()
-                        .find(|node| node.id == id)
-                        .map(|node| node.id)
-                } else {
-                    input
-                        .mouse
-                        .filter(|_| input.click_edge)
-                        .and_then(|p| self.inner.inspector_hit(p))
-                };
-                if let Some(id) = hit {
-                    tools.inspector.selected = Some(id);
-                }
-            }
-            let overlays = tools.inspector.enabled
-                || tools
-                    .overlay
-                    .needs_redraw(tools.started.elapsed().as_millis() as u64)
-                || tools.overlay_was_visible;
-            if changed || overlays {
-                self.inner.last_root_hash = None;
-            }
-            if tools.inspector.enabled {
-                // Cancel active gestures before filtering the press or release.
-                self.inner.capture = None;
-                self.inner.ext.drag = None;
-                self.inner.ext.prev_mouse_down = false;
-                let mut selected = input.clone();
-                selected.click_edge = false;
-                selected.mouse_down = false;
-                selected.right_click = false;
-                selected.middle_click = false;
-                selected.access_click = None;
-                selected.access_value = None;
-                inspected_input = Some(selected);
-            }
-            tools.record_input(
-                inspected_input.as_ref().unwrap_or(input),
-                inspected_input.is_some()
-                    && (input.click_edge
-                        || input.mouse_down
-                        || input.right_click
-                        || input.middle_click
-                        || input.access_click.is_some()
-                        || input.access_value.is_some()),
-            );
-            self.inner.devtools = Some(tools);
+        if tools.inspector.enabled {
+            // Cancel active gestures before filtering the press or release.
+            self.inner.capture = None;
+            self.inner.ext.drag = None;
+            self.inner.ext.prev_mouse_down = false;
+            let mut selected = input.clone();
+            selected.click_edge = false;
+            selected.mouse_down = false;
+            selected.right_click = false;
+            selected.middle_click = false;
+            selected.access_click = None;
+            selected.access_value = None;
+            inspected_input = Some(selected);
         }
-        let input = inspected_input.as_ref().unwrap_or(input);
-        let (mut marks, traced) = (
-            [None; 4],
-            self.inner.perfetto.is_some() || self.inner.devtools.is_some(),
+        tools.record_input(
+            inspected_input.as_ref().unwrap_or(input),
+            inspected_input.is_some()
+                && (input.click_edge
+                    || input.mouse_down
+                    || input.right_click
+                    || input.middle_click
+                    || input.access_click.is_some()
+                    || input.access_value.is_some()),
         );
-        let ts = || traced.then(|| started.elapsed().as_micros() as u64);
-        self.stats.frames += 1;
-        self.run_effects();
-        let d = &mut self.inner;
-        if d.wake_at.is_some_and(|t| Instant::now() >= t) {
-            d.wake_at = None;
-        }
-        d.executor.step_all();
-        if d.interner.byte_len() > INTERNER_COMPACT_BYTES || d.styles.len() > 16_384 {
-            // Changing text or dynamic styles (a scrolled log, animated colors)
-            // intern new entries every frame. Start over before tables grow
-            // without bound; one full repaint pays for it.
-            self.compact_interner();
-        }
+        self.inner.devtools = Some(tools);
+        inspected_input
+    }
+
+    fn build_view_frame(&mut self, input: &FrameInput) -> ViewFrameOutput<P::Msg> {
         let d = &mut self.inner;
         if d.arena_holds_prev {
-            std::mem::swap(&mut d.prev_arena, &mut d.arena);
+            if !d.memo.is_empty()
+                || !d.built_regions.is_empty()
+                || d.signal_column.is_active()
+                || d.hit_index_valid
+            {
+                std::mem::swap(&mut d.prev_arena, &mut d.arena);
+                d.prev_compact = Vec::new();
+            } else {
+                let prev_len = d.arena.alive();
+                d.prev_compact = Vec::with_capacity(prev_len);
+                d.prev_compact
+                    .extend(d.arena.as_slice().iter().map(PrevNode::from_node));
+                d.prev_arena = Arena::default();
+            }
             d.arena_holds_prev = false;
         }
         d.arena.reset();
@@ -4990,6 +5139,7 @@ impl<P: Program> App<P> {
         d.customs.clear();
         d.access_info.clear();
         d.access_state.clear();
+        d.access_numeric.clear();
         d.bindings.clear();
         d.motion.pending.clear();
         d.last_damage.clear();
@@ -5010,29 +5160,27 @@ impl<P: Program> App<P> {
                 }
                 let origin = d.prev_rects.get(i).copied().unwrap_or(Rect::EMPTY);
                 let e = &d.memo.entries[slot as usize];
-                let Some(c) = e.cache.as_deref() else {
-                    continue;
-                };
-                if c.cached_local_rects.len() != c.arena.alive() {
+                if !e.has_local_rects {
                     continue;
                 }
+                let rnodes = e.cached_nodes(&d.memo.node_pool);
+                let lrects = e.cached_local_rects(&d.memo.rect_pool);
                 let hit_mouse = m.is_some_and(|pt| {
                     Rect::new(
-                        origin.x + c.local_bounds.x,
-                        origin.y + c.local_bounds.y,
-                        c.local_bounds.w,
-                        c.local_bounds.h,
+                        origin.x + e.local_bounds.x,
+                        origin.y + e.local_bounds.y,
+                        e.local_bounds.w,
+                        e.local_bounds.h,
                     )
                     .inflate(8.0)
                     .contains(pt)
                 });
                 let hit_id = (cap.is_some() || ac.is_some() || av.is_some())
-                    && c.arena
-                        .as_slice()
+                    && rnodes
                         .iter()
                         .any(|n| cap == Some(n.id) || ac == Some(n.id) || av == Some(n.id));
                 if hit_mouse || hit_id {
-                    for (rn, &lr) in c.arena.as_slice().iter().zip(&c.cached_local_rects) {
+                    for (rn, &lr) in rnodes.iter().zip(lrects) {
                         d.lazy_prev_rects.push((
                             rn.id,
                             Rect::new(origin.x + lr.x, origin.y + lr.y, lr.w, lr.h),
@@ -5045,7 +5193,8 @@ impl<P: Program> App<P> {
             .mouse
             .filter(|_| input.click_edge || pointer_released)
             .and_then(|pt| {
-                (!d.prev_arena.as_slice().is_empty()).then(|| topmost_click_target(d, pt))
+                (!d.prev_arena.as_slice().is_empty() || !d.prev_compact.is_empty())
+                    .then(|| topmost_click_target(d, pt))
             });
         let native_focus = d
             .pending_native_focus
@@ -5053,6 +5202,11 @@ impl<P: Program> App<P> {
             .map(|target| target.filter(|id| d.focusables.contains(id)));
         let native_focus_changed = native_focus.is_some_and(|target| target != d.focus);
         let (pending, forced, lazy_node_delta, focus_requested_rebuild) = {
+            let prev_nodes_ref = if !d.prev_compact.is_empty() {
+                PrevNodesRef::Compact(&d.prev_compact)
+            } else {
+                PrevNodesRef::Full(d.prev_arena.as_slice())
+            };
             let mut ui = Ui::new_inner(
                 &mut d.arena,
                 &mut d.styles,
@@ -5061,7 +5215,7 @@ impl<P: Program> App<P> {
                 &mut d.interner,
                 PrevRects::Lazy {
                     cell: &d.prev_rects_cell,
-                    nodes: d.prev_arena.as_slice(),
+                    nodes: prev_nodes_ref,
                     rects: &d.prev_rects,
                     extra: &d.lazy_prev_rects,
                     linear_probes: std::cell::Cell::new(0),
@@ -5120,6 +5274,7 @@ impl<P: Program> App<P> {
             P::view(&mut self.model, &mut ui);
             d.native_text = ui.native_text.take();
             d.access_state = std::mem::take(&mut ui.access_state);
+            d.access_numeric = std::mem::take(&mut ui.access_numeric);
             if ui.focus.is_some_and(|id| !ui.focusables.contains(&id)) {
                 *ui.focus = None;
             }
@@ -5225,81 +5380,35 @@ impl<P: Program> App<P> {
             d.scene_gen = d.scene_gen.wrapping_add(1);
         }
         let flow_children = attach_floating(d, root);
+        ViewFrameOutput {
+            root,
+            flow_children,
+            pending,
+            forced,
+            lazy_node_delta,
+            focus_changed: focus_requested_rebuild || native_focus_changed,
+            has_unused_regions,
+            theme_changed,
+        }
+    }
 
-        let had_msgs = !pending.is_empty();
-        self.inner.settle =
-            input.has_edge_events() || focus_requested_rebuild || native_focus_changed;
-        self.inner.settle_after_messages = had_msgs;
-        for m in pending {
-            self.update(m);
-        }
-        self.resubscribe();
-
+    #[allow(clippy::too_many_arguments)]
+    fn layout_and_diff_frame(
+        &mut self,
+        input: &FrameInput,
+        root: usize,
+        flow_children: (Option<usize>, u32),
+        vp_rect: Rect,
+        theme_changed: bool,
+        forced: Vec<NodeId>,
+        hover_changed: bool,
+        label_damage: Option<Damage>,
+        n_nodes: usize,
+        lazy_node_delta: usize,
+        h0: u64,
+        m0: u64,
+    ) -> (Damage, FrameStats, bool, bool) {
         let d = &mut self.inner;
-        let vp_rect = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
-        let (h0, m0) = (d.layout_cache.hits, d.layout_cache.misses);
-        let label_damage = d.update_signal_column(
-            vp_rect,
-            !theme_changed
-                && !had_msgs
-                && !input.has_events()
-                && input.mouse.is_none()
-                && d.last_hover.is_none()
-                && forced.is_empty()
-                && d.pending_force.is_empty(),
-        );
-        if label_damage.is_none() {
-            d.apply_bindings();
-            d.capture_signal_column();
-        }
-        (self.stats.memo_hits, self.stats.memo_misses) = (d.memo.hits, d.memo.misses);
-
-        let root_hash = if label_damage.is_some() {
-            d.arena.get(root).hash
-        } else {
-            hash_subtree_tracked(
-                &mut d.arena,
-                &d.styles,
-                &d.carets,
-                root,
-                &mut d.cur_contiguous,
-            )
-        };
-        let n_nodes = d.arena.alive();
-        if !d.cur_lazy.is_empty() {
-            d.cur_lazy.resize(n_nodes, u32::MAX);
-        }
-        let hover_now = self.hover_at(input.mouse);
-        let d = &mut self.inner;
-        let hover_changed = hover_now != d.last_hover;
-        let identical = d.last_root_hash == Some(root_hash);
-        let removed_motion = d.motion.index_and_prune();
-        if !had_msgs
-            && !input.has_events()
-            && !hover_changed
-            && identical
-            && !has_unused_regions
-            && !removed_motion
-            && !d.motion.is_active()
-            && d.pending_force.is_empty()
-            && forced.is_empty()
-        {
-            if !self.inner.built_regions.is_empty() {
-                materialize_built_regions(&mut self.inner, false);
-            }
-            self.stats.skipped_frames += 1;
-            let out = FrameStats {
-                skipped: true,
-                nodes: self.inner.arena.alive() + lazy_node_delta,
-                items: self.inner.scene.len(),
-                ..Default::default()
-            };
-            self.record_flight(&out, started, marks);
-            return out;
-        }
-        let d = &mut self.inner;
-        d.last_root_hash = Some(root_hash);
-        marks[0] = ts();
         let has_motion = !d.motion.pending.is_empty();
         let is_incremental = label_damage.is_some();
         let mut damage = if let Some(damage) = label_damage {
@@ -5309,8 +5418,21 @@ impl<P: Program> App<P> {
             d.cur_rects.resize(n_nodes, Rect::EMPTY);
             d.cur_order.clear();
             d.cur_order.reserve(n_nodes);
-            d.cur_measured.clear();
-            d.cur_measured.resize(n_nodes, MeasuredSlot::default());
+            let has_nested_containers = d
+                .arena
+                .as_slice()
+                .iter()
+                .filter(|n| n.kind == Kind::Container)
+                .take(2)
+                .count()
+                > 1;
+            let keep_measured = (has_nested_containers && n_nodes > 512)
+                || (!has_nested_containers && n_nodes <= 4_096);
+            if keep_measured {
+                d.measured.resize(n_nodes, MeasuredSlot::EMPTY);
+            } else {
+                d.measured.clear();
+            }
             let can_skip = !has_motion && !d.last_had_motion && d.customs.is_empty();
             arrange_with_floating_flat(d, root, vp_rect, flow_children, can_skip);
 
@@ -5318,17 +5440,31 @@ impl<P: Program> App<P> {
                 d.motion.advance(d.arena.as_slice(), &mut d.cur_rects);
             }
 
-            diff_flat(
-                &d.prev_rects,
-                d.prev_arena.as_slice(),
-                d.arena.as_slice(),
-                &d.cur_rects,
-                &d.prev_contiguous,
-                &d.cur_contiguous,
-                &d.prev_lazy,
-                &d.cur_lazy,
-                can_skip,
-            )
+            if !d.prev_compact.is_empty() {
+                diff_flat(
+                    &d.prev_rects,
+                    &d.prev_compact,
+                    d.arena.as_slice(),
+                    &d.cur_rects,
+                    &d.prev_contiguous,
+                    &d.cur_contiguous,
+                    &d.prev_lazy,
+                    &d.cur_lazy,
+                    can_skip,
+                )
+            } else {
+                diff_flat(
+                    &d.prev_rects,
+                    d.prev_arena.as_slice(),
+                    d.arena.as_slice(),
+                    &d.cur_rects,
+                    &d.prev_contiguous,
+                    &d.cur_contiguous,
+                    &d.prev_lazy,
+                    &d.cur_lazy,
+                    can_skip,
+                )
+            }
         };
         if theme_changed {
             self.renderer.clear = d.ext.theme.background;
@@ -5343,7 +5479,7 @@ impl<P: Program> App<P> {
             d.arena.as_slice(),
             &d.cur_rects,
             &d.cur_lazy,
-            &d.memo.entries,
+            &d.memo,
         );
         let painted_id = painted.map(|(id, _)| id);
         if hover_changed || painted_id != d.last_hover {
@@ -5356,56 +5492,32 @@ impl<P: Program> App<P> {
         }
         d.last_hover = painted_id;
 
-        let mut stats = FrameStats {
+        let stats = FrameStats {
             nodes: n_nodes + lazy_node_delta,
             layout_hits: d.layout_cache.hits - h0,
             layout_misses: d.layout_cache.misses - m0,
             ..Default::default()
         };
-        let has_shaped_text = d.text_cache.system().is_some();
-        let track_ink = d.cpu_render && !self.renderer.fb.is_empty() && has_shaped_text;
-        // Shaped ink can extend outside an empty layout rectangle. An external
-        // renderer still needs the changed scene even when CPU ink tracking is off.
-        let debug_paint = d.devtools.as_ref().is_some_and(|tools| {
-            tools.inspector.enabled
-                || tools
-                    .overlay
-                    .needs_redraw(tools.started.elapsed().as_millis() as u64)
-                || tools.overlay_was_visible
-        });
-        let refresh_shaped_scene = !identical && (track_ink || (!d.cpu_render && has_shaped_text));
-        let refresh_effects_scene = !identical
-            && !debug_paint
-            && damage.is_empty()
-            && (!d.previous_shadows.is_empty()
-                || d.scene.iter().any(|item| match item {
-                    DisplayItem::PushClip { .. } => true,
-                    DisplayItem::Text(t) => t.bold || t.italic,
-                    _ => false,
-                })
-                || d.arena.as_slice().iter().any(|node| {
-                    let style = d.styles.get(node.style);
-                    style.clip || style.shadow.is_some() || style.text.bold || style.text.italic
-                }));
-        if damage.is_empty()
-            && !debug_paint
-            && !refresh_shaped_scene
-            && !refresh_effects_scene
-            && !has_unused_regions
-        {
-            if !d.built_regions.is_empty() {
-                materialize_built_regions(d, true);
-            }
-            self.stats.paint_skipped_frames += 1;
-            let out = FrameStats {
-                items: d.scene.len(),
-                ..stats
-            };
-            self.record_flight(&out, started, marks);
-            return out;
-        }
+        (damage, stats, has_motion, is_incremental)
+    }
 
-        marks[1] = ts();
+    #[allow(clippy::too_many_arguments)]
+    fn paint_scene_frame(
+        &mut self,
+        input: &FrameInput,
+        root: usize,
+        vp_rect: Rect,
+        identical: bool,
+        track_ink: bool,
+        has_shaped_text: bool,
+        debug_paint: bool,
+        damage: &mut Damage,
+        stats: &mut FrameStats,
+        device: &mut dyn GpuDevice,
+        marks: &mut crate::perfetto::Marks,
+        ts: &impl Fn() -> Option<u64>,
+    ) -> usize {
+        let d = &mut self.inner;
         let scene_damage = if debug_paint {
             damage.bounds().union(vp_rect)
         } else {
@@ -5424,7 +5536,7 @@ impl<P: Program> App<P> {
         d.scene.clear();
         let scene_gen = d.scene_gen;
         let hover = input.mouse;
-        let memo_entries = &mut d.memo.entries;
+        let memo = &mut d.memo;
         let layout_cache = &mut d.layout_cache;
         let hovered_scene = &mut d.hovered_scene;
         let region_order = &mut d.region_order;
@@ -5447,28 +5559,34 @@ impl<P: Program> App<P> {
             vp_rect,
             dmg_bounds,
             |slot, rect, interner, text, items| {
-                let cache = memo_entries[slot as usize].cache.as_mut().unwrap();
+                let sidx = slot as usize;
                 let size = (rect.w.to_bits(), rect.h.to_bits());
-                if cache.cached_layout_size != size {
-                    let count = cache.arena.alive();
-                    cache.cached_local_rects.fill(Rect::EMPTY);
+                let (ns, nl, old_size) = {
+                    let e = &memo.entries[sidx];
+                    (
+                        e.node_start as usize,
+                        e.node_len as usize,
+                        e.cached_layout_size,
+                    )
+                };
+                if old_size != size {
                     region_order.clear();
                     region_measured.clear();
-                    region_measured.resize(count, MeasuredSlot::default());
-                    arrange_flat(
-                        &cache.arena,
+                    region_measured.resize(nl, MeasuredSlot::EMPTY);
+                    memo.rect_pool[ns..ns + nl].fill(Rect::EMPTY);
+                    arrange_flat_slice::<_, Node>(
+                        &memo.node_pool[ns..ns + nl],
                         styles,
                         interner,
                         text,
                         layout_cache,
                         0,
                         Rect::new(0.0, 0.0, rect.w, rect.h),
-                        &mut cache.cached_local_rects,
+                        &mut memo.rect_pool[ns..ns + nl],
                         region_order,
                         region_scratch,
                         None,
                         None,
-                        &[],
                         region_measured,
                         &[],
                         &[],
@@ -5477,40 +5595,55 @@ impl<P: Program> App<P> {
                         false,
                         |_, _, _, _, _| None,
                     );
-                    cache.record_layout(rect);
+                    memo.entries[sidx].has_local_rects = true;
+                    memo.entries[sidx].record_layout(&memo.rect_pool, rect);
                 }
                 let local_hover = hover
                     .map(|p| Point::new(p.x - rect.x, p.y - rect.y))
-                    .filter(|p| cache.local_bounds.contains(*p));
-                // Hover is transient. Keep the normal scene for the next pointer move.
-                let scene = if local_hover.is_some() {
-                    &mut *hovered_scene
-                } else {
-                    &mut cache.cached_scene
-                };
-                if local_hover.is_some() || cache.cached_scene_gen != Some(scene_gen) {
-                    scene.clear();
-                    build_scene_flat(
-                        &cache.arena,
+                    .filter(|p| memo.entries[sidx].local_bounds.contains(*p));
+                if local_hover.is_some() {
+                    hovered_scene.clear();
+                    build_scene_flat_slice(
+                        &memo.node_pool[ns..ns + nl],
                         styles,
                         carets,
                         0,
-                        &cache.cached_local_rects,
+                        &memo.rect_pool[ns..ns + nl],
                         &[],
                         interner,
                         text,
                         local_hover,
-                        scene,
+                        hovered_scene,
                         None,
                         Rect::new(-1e6, -1e6, 2e6, 2e6),
                         Rect::EMPTY,
                         |_, _, _, _, _| {},
                     );
-                    if local_hover.is_none() {
-                        cache.cached_scene_gen = Some(scene_gen);
+                    translate_items_into(hovered_scene, rect.x, rect.y, items);
+                } else {
+                    if memo.entries[sidx].cached_scene_gen != Some(scene_gen) {
+                        hovered_scene.clear();
+                        build_scene_flat_slice(
+                            &memo.node_pool[ns..ns + nl],
+                            styles,
+                            carets,
+                            0,
+                            &memo.rect_pool[ns..ns + nl],
+                            &[],
+                            interner,
+                            text,
+                            None,
+                            hovered_scene,
+                            None,
+                            Rect::new(-1e6, -1e6, 2e6, 2e6),
+                            Rect::EMPTY,
+                            |_, _, _, _, _| {},
+                        );
+                        memo.store_scene(sidx, hovered_scene, scene_gen);
                     }
+                    let scene = memo.entries[sidx].cached_scene(&memo.scene_pool);
+                    translate_items_into(scene, rect.x, rect.y, items);
                 }
-                translate_items_into(scene, rect.x, rect.y, items);
             },
         );
         if d.cpu_render {
@@ -5520,7 +5653,7 @@ impl<P: Program> App<P> {
                 } else {
                     &[]
                 };
-                add_clip_damage(previous, &d.scene, vp_rect, &mut damage);
+                add_clip_damage(previous, &d.scene, vp_rect, damage);
             }
             d.next_shadows.extend(
                 d.scene
@@ -5554,11 +5687,10 @@ impl<P: Program> App<P> {
             }
         };
         if let Some(sys) = d.text_cache.system().filter(|_| track_ink) {
-            d.ink_damage.update(&d.scene, &d.interner, sys, &mut damage);
+            d.ink_damage.update(&d.scene, &d.interner, sys, damage);
             snap(&mut damage.rects, 1.0, vp_rect);
         } else if d.cpu_render && !has_shaped_text {
-            d.ink_damage
-                .update_bitmap(&d.scene, &d.interner, &mut damage);
+            d.ink_damage.update_bitmap(&d.scene, &d.interner, damage);
         }
         let selection = d.devtools.as_ref().and_then(|tools| {
             let id = tools
@@ -5611,13 +5743,17 @@ impl<P: Program> App<P> {
         device.draw(batches, items, &d.interner);
         marks[3] = ts();
         if d.cpu_render {
+            if self.renderer.ensure_fb() {
+                let full = Rect::new(0.0, 0.0, self.renderer.w as f32, self.renderer.h as f32);
+                damage.add(full);
+            }
             let imgs = (!d.images.is_empty()).then_some(&d.images);
             if d.scale == 1.0 && track_ink {
                 if let Some(sys) = sys {
                     self.renderer.render_with_ink_and_images(
                         items,
                         &d.interner,
-                        &damage,
+                        damage,
                         sys,
                         &d.ink_damage,
                         imgs,
@@ -5625,10 +5761,26 @@ impl<P: Program> App<P> {
                 }
             } else {
                 self.renderer
-                    .render_with_assets(items, &d.interner, &damage, sys, imgs);
+                    .render_with_assets(items, &d.interner, damage, sys, imgs);
             }
         }
+        batch_count
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    fn commit_frame(
+        &mut self,
+        input: &FrameInput,
+        n_nodes: usize,
+        has_motion: bool,
+        is_incremental: bool,
+        batch_count: usize,
+        damage_rect_count: usize,
+        stats: FrameStats,
+        started: Instant,
+        marks: crate::perfetto::Marks,
+    ) -> FrameStats {
+        let d = &mut self.inner;
         // Commit deferred capture ranges in O(1): `Ui::memo` already stamped
         // `e.capture_epoch = next_arena_epoch`, so advancing `prev_arena_epoch`
         // publishes every built region without revisiting `memo.entries`.
@@ -5641,21 +5793,30 @@ impl<P: Program> App<P> {
         std::mem::swap(&mut d.prev_lazy, &mut d.cur_lazy);
         d.arena_holds_prev = true;
         if !is_incremental {
-            d.signal_column.commit(&d.prev_measured);
+            d.signal_column.commit(d.arena.as_slice());
         }
+        let n_containers = d
+            .arena
+            .as_slice()
+            .iter()
+            .filter(|n| n.kind == Kind::Container)
+            .count();
+        d.trim_frame_buffers(n_nodes, n_containers);
         d.last_had_motion = has_motion;
         d.retained_cell.take();
         d.prev_rects_cell.take();
         d.hit_index_valid =
-            input.mouse.is_some() && d.prev_order.len() > 256 && d.prev_lazy.is_empty();
+            input.mouse.is_some() && d.prev_order.len() > 1024 && d.prev_lazy.is_empty();
         if d.hit_index_valid {
             d.hit_index.rebuild(&d.prev_rects, &d.prev_order);
+        } else {
+            d.hit_index = FlatSpatialIndex::default();
         }
 
         self.stats.nodes_total += stats.nodes as u64;
         self.stats.items_total += d.scene.len() as u64;
         self.stats.batches_total += batch_count as u64;
-        self.stats.damage_rects_total += damage.rects.len() as u64;
+        self.stats.damage_rects_total += damage_rect_count as u64;
 
         let out = FrameStats {
             items: d.scene.len(),
@@ -5666,21 +5827,223 @@ impl<P: Program> App<P> {
         out
     }
 
+    fn render_frame(&mut self, input: &FrameInput, device: &mut dyn GpuDevice) -> FrameStats {
+        let started = Instant::now();
+        let inspected_input = self.prepare_devtools_input(input);
+        let input = inspected_input.as_ref().unwrap_or(input);
+        let (mut marks, traced) = (
+            [None; 4],
+            self.inner.perfetto.is_some() || self.inner.devtools.is_some(),
+        );
+        let ts = || traced.then(|| started.elapsed().as_micros() as u64);
+        self.stats.frames += 1;
+        self.run_effects();
+        let d = &mut self.inner;
+        if d.wake_at.is_some_and(|t| Instant::now() >= t) {
+            d.wake_at = None;
+        }
+        d.executor.step_all();
+        if d.maybe_compact_live() {
+            self.stats.interner_compactions += 1;
+        }
+
+        let ViewFrameOutput {
+            root,
+            flow_children,
+            pending,
+            forced,
+            lazy_node_delta,
+            focus_changed,
+            has_unused_regions,
+            theme_changed,
+        } = self.build_view_frame(input);
+
+        let had_msgs = !pending.is_empty();
+        self.inner.settle = input.has_edge_events() || focus_changed;
+        self.inner.settle_after_messages = had_msgs;
+        for m in pending {
+            self.update(m);
+        }
+        self.resubscribe();
+
+        let d = &mut self.inner;
+        let vp_rect = Rect::new(0.0, 0.0, self.viewport.w, self.viewport.h);
+        let (h0, m0) = (d.layout_cache.hits, d.layout_cache.misses);
+        let label_damage = d.update_signal_column(
+            vp_rect,
+            !theme_changed
+                && !had_msgs
+                && !input.has_events()
+                && input.mouse.is_none()
+                && d.last_hover.is_none()
+                && forced.is_empty()
+                && d.pending_force.is_empty(),
+        );
+        if label_damage.is_none() {
+            d.apply_bindings();
+            d.capture_signal_column();
+        }
+        (self.stats.memo_hits, self.stats.memo_misses) = (d.memo.hits, d.memo.misses);
+
+        let root_hash = if label_damage.is_some() {
+            d.arena.get(root).hash
+        } else {
+            hash_subtree_tracked(
+                &mut d.arena,
+                &d.styles,
+                &d.interner,
+                &d.carets,
+                root,
+                &mut d.cur_contiguous,
+            )
+        };
+        let n_nodes = d.arena.alive();
+        if !d.cur_lazy.is_empty() {
+            d.cur_lazy.resize(n_nodes, u32::MAX);
+        }
+        let hover_now = self.hover_at(input.mouse);
+        let d = &mut self.inner;
+        let hover_changed = hover_now != d.last_hover;
+        let identical = d.last_root_hash == Some(root_hash);
+        let removed_motion = d.motion.index_and_prune();
+        if !had_msgs
+            && !input.has_events()
+            && !hover_changed
+            && identical
+            && !has_unused_regions
+            && !removed_motion
+            && !d.motion.is_active()
+            && d.pending_force.is_empty()
+            && forced.is_empty()
+        {
+            if !self.inner.built_regions.is_empty() {
+                materialize_built_regions(&mut self.inner, false);
+            }
+            if !self.inner.prev_compact.is_empty() {
+                self.inner.arena_holds_prev = true;
+                self.inner.prev_compact = Vec::new();
+            }
+            self.stats.skipped_frames += 1;
+            let out = FrameStats {
+                skipped: true,
+                nodes: self.inner.arena.alive() + lazy_node_delta,
+                items: self.inner.scene.len(),
+                ..Default::default()
+            };
+            self.record_flight(&out, started, marks);
+            return out;
+        }
+        self.inner.last_root_hash = Some(root_hash);
+        marks[0] = ts();
+
+        let (mut damage, mut stats, has_motion, is_incremental) = self.layout_and_diff_frame(
+            input,
+            root,
+            flow_children,
+            vp_rect,
+            theme_changed,
+            forced,
+            hover_changed,
+            label_damage,
+            n_nodes,
+            lazy_node_delta,
+            h0,
+            m0,
+        );
+
+        let d = &mut self.inner;
+        let has_shaped_text = d.text_cache.system().is_some();
+        let track_ink = d.cpu_render && has_shaped_text;
+        // Shaped ink can extend outside an empty layout rectangle. An external
+        // renderer still needs the changed scene even when CPU ink tracking is off.
+        let debug_paint = d.devtools.as_ref().is_some_and(|tools| {
+            tools.inspector.enabled
+                || tools
+                    .overlay
+                    .needs_redraw(tools.started.elapsed().as_millis() as u64)
+                || tools.overlay_was_visible
+        });
+        let refresh_shaped_scene = !identical && (track_ink || (!d.cpu_render && has_shaped_text));
+        let refresh_effects_scene = !identical
+            && !debug_paint
+            && damage.is_empty()
+            && (!d.previous_shadows.is_empty()
+                || d.scene.iter().any(|item| match item {
+                    DisplayItem::PushClip { .. } => true,
+                    DisplayItem::Text(t) => t.bold || t.italic,
+                    _ => false,
+                })
+                || d.arena.as_slice().iter().any(|node| {
+                    let style = d.styles.get(node.style);
+                    style.clip || style.shadow.is_some() || style.text.bold || style.text.italic
+                }));
+        if damage.is_empty()
+            && !debug_paint
+            && !refresh_shaped_scene
+            && !refresh_effects_scene
+            && !has_unused_regions
+        {
+            if !d.built_regions.is_empty() {
+                materialize_built_regions(d, true);
+            }
+            if !d.prev_compact.is_empty() {
+                d.swap_layout_buffers();
+                d.arena_holds_prev = true;
+                d.prev_compact = Vec::new();
+            }
+            self.stats.paint_skipped_frames += 1;
+            let out = FrameStats {
+                items: d.scene.len(),
+                ..stats
+            };
+            self.record_flight(&out, started, marks);
+            return out;
+        }
+
+        marks[1] = ts();
+        let batch_count = self.paint_scene_frame(
+            input,
+            root,
+            vp_rect,
+            identical,
+            track_ink,
+            has_shaped_text,
+            debug_paint,
+            &mut damage,
+            &mut stats,
+            device,
+            &mut marks,
+            &ts,
+        );
+        let damage_rect_count = damage.rects.len();
+        self.commit_frame(
+            input,
+            n_nodes,
+            has_motion,
+            is_incremental,
+            batch_count,
+            damage_rect_count,
+            stats,
+            started,
+            marks,
+        )
+    }
+
     fn hover_at(&self, mouse: Option<Point>) -> Option<NodeId> {
         let m = mouse?;
         let d = &self.inner;
-        if d.hit_index_valid && d.prev_order.len() > 256 {
+        if d.hit_index_valid && d.prev_order.len() > 1024 {
             return d
                 .hit_index
                 .topmost_matching(m, d.prev_nodes(), &d.prev_rects, |n| n.kind == Kind::Button);
         }
-        Self::hover_in_flat(
+        Self::hover_in_flat_ref(
             Some(m),
             &d.prev_order,
-            d.prev_nodes(),
+            d.prev_nodes_ref(),
             &d.prev_rects,
             &d.prev_lazy,
-            &d.memo.entries,
+            &d.memo,
         )
         .map(|(id, _)| id)
     }
@@ -5691,40 +6054,53 @@ impl<P: Program> App<P> {
         nodes: &[Node],
         rects: &[Rect],
         lazy: &[u32],
-        memo_entries: &[RegionEntry],
+        memo: &MemoCache,
+    ) -> Option<(NodeId, Rect)> {
+        Self::hover_in_flat_ref(mouse, order, PrevNodesRef::Full(nodes), rects, lazy, memo)
+    }
+
+    fn hover_in_flat_ref(
+        mouse: Option<Point>,
+        order: &[u32],
+        nodes: PrevNodesRef<'_>,
+        rects: &[Rect],
+        lazy: &[u32],
+        memo: &MemoCache,
     ) -> Option<(NodeId, Rect)> {
         let m = mouse?;
         for &idx in order.iter().rev() {
             let i = idx as usize;
-            let n = nodes.get(i)?;
+            if i >= nodes.len() {
+                return None;
+            }
             let r = *rects.get(i)?;
             let slot = lazy.get(i).copied().unwrap_or(u32::MAX);
             if slot != u32::MAX {
-                let e = &memo_entries[slot as usize];
-                if let Some(c) = e.cache.as_deref() {
-                    if c.cached_local_rects.len() == c.arena.alive() {
-                        let b = Rect::new(
-                            r.x + c.local_bounds.x,
-                            r.y + c.local_bounds.y,
-                            c.local_bounds.w,
-                            c.local_bounds.h,
-                        );
-                        if !b.contains(m) {
-                            continue;
-                        }
-                        for (k, rn) in c.arena.as_slice().iter().enumerate().rev() {
-                            if rn.kind == Kind::Button {
-                                let lr = c.cached_local_rects[k];
-                                let rr = Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h);
-                                if rr.contains(m) {
-                                    return Some((rn.id, rr));
-                                }
+                let e = &memo.entries[slot as usize];
+                if e.has_local_rects {
+                    let b = Rect::new(
+                        r.x + e.local_bounds.x,
+                        r.y + e.local_bounds.y,
+                        e.local_bounds.w,
+                        e.local_bounds.h,
+                    );
+                    if !b.contains(m) {
+                        continue;
+                    }
+                    let rnodes = e.cached_nodes(&memo.node_pool);
+                    let lrects = e.cached_local_rects(&memo.rect_pool);
+                    for (k, rn) in rnodes.iter().enumerate().rev() {
+                        if rn.kind == Kind::Button {
+                            let lr = lrects[k];
+                            let rr = Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h);
+                            if rr.contains(m) {
+                                return Some((rn.id, rr));
                             }
                         }
                     }
                 }
-            } else if n.kind == Kind::Button && r.contains(m) {
-                return Some((n.id, r));
+            } else if nodes.kind_at(i) == Kind::Button && r.contains(m) {
+                return Some((nodes.id_at(i), r));
             }
         }
         None
@@ -5746,21 +6122,21 @@ impl<P: Program> App<P> {
             let slot = d.prev_lazy.get(i).copied().unwrap_or(u32::MAX);
             if slot != u32::MAX {
                 let e = &d.memo.entries[slot as usize];
-                if let Some(c) = e.cache.as_deref() {
-                    if c.cached_local_rects.len() == c.arena.alive() {
-                        let b = Rect::new(
-                            r.x + c.local_bounds.x,
-                            r.y + c.local_bounds.y,
-                            c.local_bounds.w,
-                            c.local_bounds.h,
-                        );
-                        if b.contains(p) {
-                            for (k, rn) in c.arena.as_slice().iter().enumerate().rev() {
-                                let lr = c.cached_local_rects[k];
-                                let rr = Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h);
-                                if rr.contains(p) {
-                                    out.push(rn.id);
-                                }
+                if e.has_local_rects {
+                    let b = Rect::new(
+                        r.x + e.local_bounds.x,
+                        r.y + e.local_bounds.y,
+                        e.local_bounds.w,
+                        e.local_bounds.h,
+                    );
+                    if b.contains(p) {
+                        let rnodes = e.cached_nodes(&d.memo.node_pool);
+                        let lrects = e.cached_local_rects(&d.memo.rect_pool);
+                        for (k, rn) in rnodes.iter().enumerate().rev() {
+                            let lr = lrects[k];
+                            let rr = Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h);
+                            if rr.contains(p) {
+                                out.push(rn.id);
                             }
                         }
                     }
@@ -5782,13 +6158,13 @@ impl<P: Program> App<P> {
             let slot = d.prev_lazy.get(i).copied().unwrap_or(u32::MAX);
             if slot != u32::MAX {
                 let e = &d.memo.entries[slot as usize];
-                if let Some(c) = e.cache.as_deref() {
-                    if c.cached_local_rects.len() == c.arena.alive() {
-                        for (k, rn) in c.arena.as_slice().iter().enumerate().rev() {
-                            if d.interner.resolve(rn.text) == text {
-                                let lr = c.cached_local_rects[k];
-                                return Some(Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h));
-                            }
+                if e.has_local_rects {
+                    let rnodes = e.cached_nodes(&d.memo.node_pool);
+                    let lrects = e.cached_local_rects(&d.memo.rect_pool);
+                    for (k, rn) in rnodes.iter().enumerate().rev() {
+                        if d.interner.resolve(rn.text) == text {
+                            let lr = lrects[k];
+                            return Some(Rect::new(r.x + lr.x, r.y + lr.y, lr.w, lr.h));
                         }
                     }
                 }
@@ -6276,7 +6652,7 @@ fn materialize_built_regions(d: &mut AppInner, has_rects: bool) {
         &[]
     };
     for &slot in &d.built_regions {
-        d.memo.entries[slot as usize].materialize(d.arena.as_slice(), rects);
+        d.memo.materialize(slot as usize, d.arena.as_slice(), rects);
     }
 }
 
@@ -6285,25 +6661,28 @@ fn materialize_built_regions(d: &mut AppInner, has_rects: bool) {
 /// every tree walk (hashing, painting, accessibility) sees them on top.
 /// Returns the root's last in-flow child and in-flow child count, which
 /// layout needs to lay the floating part out separately.
-fn is_ancestor(nodes: &[Node], ancestor: NodeId, target: NodeId) -> bool {
-    let Some(start) = nodes.iter().position(|n| n.id == ancestor) else {
+fn is_ancestor(nodes: PrevNodesRef<'_>, ancestor: NodeId, target: NodeId) -> bool {
+    let len = nodes.len();
+    let Some(start) = (0..len).find(|&i| nodes.id_at(i) == ancestor) else {
         return false;
     };
     let mut stack = Vec::new();
-    let mut child = nodes[start].first_child();
+    let mut child = nodes.first_child_at(start);
     while let Some(ci) = child {
         stack.push(ci);
-        child = nodes.get(ci).and_then(Node::next_sibling);
+        child = (ci < len).then(|| nodes.next_sibling_at(ci)).flatten();
     }
     while let Some(idx) = stack.pop() {
-        let Some(n) = nodes.get(idx) else { continue };
-        if n.id == target {
+        if idx >= len {
+            continue;
+        }
+        if nodes.id_at(idx) == target {
             return true;
         }
-        let mut c = n.first_child();
+        let mut c = nodes.first_child_at(idx);
         while let Some(ci) = c {
             stack.push(ci);
-            c = nodes.get(ci).and_then(Node::next_sibling);
+            c = (ci < len).then(|| nodes.next_sibling_at(ci)).flatten();
         }
     }
     false
@@ -6312,60 +6691,61 @@ fn is_ancestor(nodes: &[Node], ancestor: NodeId, target: NodeId) -> bool {
 /// Finds the topmost interactive control containing `pt` in reverse paint
 /// order, respecting container clips, floating layers, and an active modal.
 fn topmost_click_target(d: &AppInner, pt: Point) -> Option<NodeId> {
+    type HitEntry = (usize, Option<(u32, Point)>, bool, Option<Rect>, bool);
     let modal = d.ext.modal;
-    let mut stack = vec![(0, None, modal.is_none(), None::<Rect>, false)];
+    let mut stack: Vec<HitEntry> = vec![(0, None, modal.is_none(), None::<Rect>, false)];
     while let Some((idx, region, in_modal, clip, post)) = stack.pop() {
         let (nodes, rects, origin) = match region {
-            Some((cache, origin)) => {
-                let cache: &RegionCache = cache;
+            Some((slot, origin)) => {
+                let e = &d.memo.entries[slot as usize];
                 (
-                    cache.arena.as_slice(),
-                    cache.cached_local_rects.as_slice(),
+                    PrevNodesRef::Full(e.cached_nodes(&d.memo.node_pool)),
+                    e.cached_local_rects(&d.memo.rect_pool),
                     origin,
                 )
             }
             None => (
-                d.prev_arena.as_slice(),
+                if !d.prev_compact.is_empty() {
+                    PrevNodesRef::Compact(&d.prev_compact)
+                } else {
+                    PrevNodesRef::Full(d.prev_arena.as_slice())
+                },
                 d.prev_rects.as_slice(),
                 Point::ZERO,
             ),
         };
-        let node = nodes.get(idx)?;
+        if idx >= nodes.len() {
+            return None;
+        }
         let local = rects.get(idx)?;
         let r = Rect::new(origin.x + local.x, origin.y + local.y, local.w, local.h);
         if region.is_none() {
-            if let Some(cache) = d
+            if let Some(&slot) = d
                 .prev_lazy
                 .get(idx)
-                .filter(|&&slot| slot != u32::MAX)
-                .and_then(|&slot| d.memo.entries[slot as usize].cache.as_deref())
-                .filter(|cache| cache.cached_local_rects.len() == cache.arena.alive())
+                .filter(|&&slot| slot != u32::MAX && d.memo.entries[slot as usize].has_local_rects)
             {
-                stack.push((
-                    0,
-                    Some((cache, Point::new(r.x, r.y))),
-                    in_modal,
-                    clip,
-                    false,
-                ));
+                stack.push((0, Some((slot, Point::new(r.x, r.y))), in_modal, clip, false));
                 continue;
             }
         }
+        let node_id = nodes.id_at(idx);
+        let node_kind = nodes.kind_at(idx);
         if post {
             if in_modal
                 && clip.is_none_or(|c| c.contains(pt))
                 && r.contains(pt)
                 && (matches!(
-                    node.kind,
+                    node_kind,
                     Kind::Button | Kind::TextInput | Kind::Checkbox | Kind::Slider
-                ) || node.is_inline_link()
-                    || d.focusables.contains(&node.id))
+                ) || nodes.is_inline_link_at(idx)
+                    || d.focusables.contains(&node_id))
             {
-                return Some(node.id);
+                return Some(node_id);
             }
             continue;
         }
-        let style = d.styles.get(node.style);
+        let style = d.styles.get(nodes.style_at(idx));
         let next_clip = if style.clip {
             Some(match clip {
                 Some(c) => c.intersect(r),
@@ -6379,13 +6759,15 @@ fn topmost_click_target(d: &AppInner, pt: Point) -> Option<NodeId> {
         }
         // Floating layers (e.g. a combo-box popup opened from inside a dialog)
         // are attached directly to the root rather than inside the modal node.
-        let is_floating = d.ext.prev_floating.iter().any(|&(fid, _)| fid == node.id);
-        let next_in_modal = in_modal || is_floating || modal == Some(node.id);
+        let is_floating = d.ext.prev_floating.iter().any(|&(fid, _)| fid == node_id);
+        let next_in_modal = in_modal || is_floating || modal == Some(node_id);
         stack.push((idx, region, next_in_modal, next_clip, true));
-        let mut child = node.first_child();
+        let mut child = nodes.first_child_at(idx);
         while let Some(ci) = child {
             stack.push((ci, region, next_in_modal, next_clip, false));
-            child = nodes.get(ci).and_then(Node::next_sibling);
+            child = (ci < nodes.len())
+                .then(|| nodes.next_sibling_at(ci))
+                .flatten();
         }
     }
     None
@@ -6435,45 +6817,67 @@ fn arrange_with_floating_flat(
     let arrange_builtin = |d: &mut AppInner, idx, rect, allow_skip| {
         let styles = &d.styles;
         let cur_lazy = &d.cur_lazy;
-        let memo_entries = &d.memo.entries;
+        let memo = &d.memo;
         let scroll_offsets = (!d.scroll_offsets.is_empty()).then_some(&d.scroll_offsets);
-        arrange_flat(
-            &d.arena,
-            styles,
-            &d.interner,
-            &mut d.text_cache,
-            &mut d.layout_cache,
-            idx,
-            rect,
-            &mut d.cur_rects,
-            &mut d.cur_order,
-            &mut d.arrange_scratch,
-            Some(&d.customs),
-            scroll_offsets,
-            &d.prev_measured,
-            &mut d.cur_measured,
-            d.prev_arena.as_slice(),
-            &d.prev_rects,
-            &d.prev_contiguous,
-            &d.cur_contiguous,
-            allow_skip,
-            |node_idx, avail, interner, text, cache| {
-                let slot = cur_lazy.get(node_idx).copied().unwrap_or(u32::MAX);
-                if slot == u32::MAX {
-                    return None;
-                }
-                let region = memo_entries[slot as usize].cache.as_ref().unwrap();
-                Some(irui_core::tree::measure(
-                    &region.arena,
-                    styles,
-                    interner,
-                    text,
-                    cache,
-                    0,
-                    avail,
-                ))
-            },
-        );
+        let lazy_measure = |node_idx,
+                            avail,
+                            interner: &Interner,
+                            text: &mut TextCache,
+                            cache: &mut LayoutCache| {
+            let slot = cur_lazy.get(node_idx).copied().unwrap_or(u32::MAX);
+            if slot == u32::MAX {
+                return None;
+            }
+            let rnodes = memo.cached_nodes(slot as usize);
+            Some(irui_core::tree::measure_slice(
+                rnodes, styles, interner, text, cache, 0, avail,
+            ))
+        };
+        if !d.prev_compact.is_empty() {
+            arrange_flat(
+                &d.arena,
+                styles,
+                &d.interner,
+                &mut d.text_cache,
+                &mut d.layout_cache,
+                idx,
+                rect,
+                &mut d.cur_rects,
+                &mut d.cur_order,
+                &mut d.arrange_scratch,
+                Some(&d.customs),
+                scroll_offsets,
+                &mut d.measured,
+                &d.prev_compact,
+                &d.prev_rects,
+                &d.prev_contiguous,
+                &d.cur_contiguous,
+                allow_skip,
+                lazy_measure,
+            );
+        } else {
+            arrange_flat(
+                &d.arena,
+                styles,
+                &d.interner,
+                &mut d.text_cache,
+                &mut d.layout_cache,
+                idx,
+                rect,
+                &mut d.cur_rects,
+                &mut d.cur_order,
+                &mut d.arrange_scratch,
+                Some(&d.customs),
+                scroll_offsets,
+                &mut d.measured,
+                d.prev_arena.as_slice(),
+                &d.prev_rects,
+                &d.prev_contiguous,
+                &d.cur_contiguous,
+                allow_skip,
+                lazy_measure,
+            );
+        }
     };
     let arrange_sub = |d: &mut AppInner, idx, rect, allow_skip| {
         if irui_layout::USES_BUILT_IN_LAYOUT {
@@ -7433,7 +7837,8 @@ mod tests {
         }
         let mut app = App::<Immediate<ManyButtons>>::new(ManyButtons(0), Size::new(400.0, 9000.0));
         assert!(app.cpu_render());
-        assert!(!app.renderer.fb.is_empty());
+        // Framebuffer is allocated lazily on the first CPU paint.
+        assert!(app.renderer.fb.is_empty());
 
         app.set_cpu_render(false);
         assert!(!app.cpu_render());
@@ -7459,10 +7864,11 @@ mod tests {
         assert!(!hits.is_empty());
         assert!(app.hover_at(Some(Point::new(10.0, 10.0))).is_some());
 
-        // Re-enabling reallocates the CPU framebuffer and paints normally.
+        // Re-enabling allocates the CPU framebuffer on the next paint and renders normally.
         app.set_cpu_render(true);
-        assert_eq!(app.renderer.fb.len(), 320 * 9000);
+        assert!(app.renderer.fb.is_empty());
         app.frame(&FrameInput::default());
+        assert_eq!(app.renderer.fb.len(), 320 * 9000);
         assert!(app.renderer.pixels_written > 0);
     }
 

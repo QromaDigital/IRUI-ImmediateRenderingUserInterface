@@ -487,24 +487,13 @@ fn write_mask(px: &mut [u8], stride: u32, x: u32, y: u32, g: &GlyphImage) {
     }
 }
 
-#[cfg(feature = "shaped-text")]
-fn write_mask_ref(px: &mut [u8], stride: u32, x: u32, y: u32, g: &GlyphRef<'_>) {
-    if g.width == 0 || g.height == 0 {
-        return;
-    }
-    for (row, src) in g.alpha.chunks_exact(g.width as usize).enumerate() {
-        let d = (y as usize + row) * stride as usize + x as usize;
-        px[d..d + src.len()].copy_from_slice(src);
-    }
-}
-
 fn create_mask_texture(dev: &Device, size: [u32; 2]) -> Texture {
     tex2d(
         dev,
         Some("irui-glyph-mask"),
         size,
         TextureFormat::R8Unorm,
-        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
     )
 }
 
@@ -523,7 +512,7 @@ fn upload_mask(
             origin: wgpu::Origin3d { x, y, z: 0 },
             aspect: wgpu::TextureAspect::All,
         },
-        &px[(y * stride + x) as usize..],
+        px,
         wgpu::TexelCopyBufferLayout {
             offset: 0,
             bytes_per_row: Some(stride),

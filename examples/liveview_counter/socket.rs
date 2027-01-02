@@ -50,6 +50,7 @@ struct Model {
     level: f64,
     password: String,
     mixed: CheckState,
+    alternate: bool,
     number: f64,
     knob: Option<irui_core::creative_models::KnobState>,
     code: Option<irui_frontends::qr::QrCode>,
@@ -117,6 +118,10 @@ impl Program for Counter {
                 model.note, model.enabled, model.level
             ));
             ui.tri_checkbox(&mut model.mixed, "Mixed checkbox");
+            ui.row(Style::default().gap(8.0), |ui| {
+                ui.radio_value(&mut model.alternate, false, "Primary");
+                ui.radio_value(&mut model.alternate, true, "Alternate");
+            });
             ui.drag_value(
                 &mut model.number,
                 10.0,

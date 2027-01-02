@@ -182,10 +182,10 @@ export class IruiLiveViewClient {
       );
       const control = target?.hasAttribute("data-irui-composite")
         ? target.querySelector(":scope > button[data-irui-id]")
-        : target?.matches("button[data-irui-id],[role=button][data-irui-id]") ? target : null;
+        : target?.matches("button[data-irui-id],[role=button][data-irui-id],input[type=radio][data-irui-id]") ? target : null;
       if (control && this.root.contains(control) && !control.disabled &&
           control.getAttribute("aria-disabled") !== "true" &&
-          (control.tagName === "BUTTON" || event.detail === 0)) {
+          (control.tagName === "BUTTON" || control.type === "radio" || event.detail === 0)) {
         this.send({ tag: 0, id: control.dataset.iruiId });
       }
     });
@@ -302,8 +302,8 @@ export class IruiLiveViewClient {
 
   sendInput(control) {
     const id = control?.getAttribute?.("data-irui-id");
-    if (id == null || control.disabled) return;
-    if (control.type === "checkbox" || control.type === "radio") this.send({ tag: 2, id, checked: control.checked });
+    if (id == null || control.disabled || control.type === "radio") return;
+    if (control.type === "checkbox") this.send({ tag: 2, id, checked: control.checked });
     else if (control.type === "number") this.numberDrafts.set(id, control.value);
     else if (control.type === "range") {
       if (control.value !== "" && Number.isFinite(control.valueAsNumber)) this.send({ tag: 3, id, value: control.valueAsNumber });

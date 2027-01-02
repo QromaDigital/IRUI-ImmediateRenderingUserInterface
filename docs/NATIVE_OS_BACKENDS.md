@@ -116,3 +116,8 @@ switches have no visible title. Native toolkits lay out and wrap their text.
 
 Unchanged projected image pixels reuse their native image. Recreating a native
 view invalidates its installed image.
+
+On Win32, GTK and AppKit, use `install_menu` for the first application
+menu group and `replace_menu` when its command list changes. Invalid
+replacements leave the installed group and pending commands intact. A
+successful replacement discards pending commands from the previous group.

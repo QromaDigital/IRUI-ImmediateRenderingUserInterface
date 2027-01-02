@@ -216,11 +216,30 @@ impl AppKitHost {
 
     /// Install one menu, mirroring the Win32 host: labels must be nonempty
     /// and NUL-free, and the 1–64 command IDs distinct and nonzero.
-    /// Replacement is not supported. Commands arrive as menu item tags.
+    /// Commands arrive as menu item tags.
     pub fn install_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         if self.menu.is_some() {
             return Err(HostError::MenuAlreadyInstalled);
         }
+        self.update_menu(title, commands)
+    }
+
+    /// Replace the installed menu group in place, leaving other application
+    /// menus in the menu bar. Queued commands from the old group are discarded
+    /// on success. Returns an error if the group is no longer installed.
+    pub fn replace_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
+        let app = NSApplication::sharedApplication(self.mtm);
+        if !self.menu.as_ref().is_some_and(|(bar, item)| {
+            app.mainMenu()
+                .is_some_and(|current| Retained::as_ptr(&current) == Retained::as_ptr(bar))
+                && bar.indexOfItem(item) >= 0
+        }) {
+            return Err(HostError::Runtime("no host-owned menu to replace".into()));
+        }
+        self.update_menu(title, commands)
+    }
+
+    fn update_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         validate_menu(title, commands)?;
         let app = NSApplication::sharedApplication(self.mtm);
         let mk_menu = |t: &str| -> Retained<NSMenu> {
@@ -249,19 +268,27 @@ impl AppKitHost {
             };
             sub.addItem(&it);
         }
-        // SAFETY: main-thread allocation with valid title and no action.
-        let top = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(self.mtm),
-                &ns(title),
-                None,
-                &ns(""),
-            )
-        };
-        top.setSubmenu(Some(&sub));
-        bar.addItem(&top);
-        self.state(|s| s.menu_ids = commands.iter().map(|&(id, _)| id).collect());
-        self.menu = Some((bar, top));
+        if let Some((_, top)) = &self.menu {
+            top.setTitle(&ns(title));
+            top.setSubmenu(Some(&sub));
+        } else {
+            // SAFETY: main-thread allocation with valid title and no action.
+            let top = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(self.mtm),
+                    &ns(title),
+                    None,
+                    &ns(""),
+                )
+            };
+            top.setSubmenu(Some(&sub));
+            bar.addItem(&top);
+            self.menu = Some((bar, top));
+        }
+        self.state(|s| {
+            s.menu_pending.clear();
+            s.menu_ids = commands.iter().map(|&(id, _)| id).collect();
+        });
         Ok(())
     }
 

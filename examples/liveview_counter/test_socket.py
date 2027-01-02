@@ -23,6 +23,24 @@ class SocketBrowserTest(unittest.TestCase):
         self.assertIn(engine, ("chromium", "firefox", "webkit"))
         return getattr(playwright, engine).launch(headless=True)
 
+    def test_modal_background_is_inert_and_focus_is_restored(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            page = self.client_page(browser)
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                const client = new IruiLiveViewClient(root, "");
+                const opener = '<button data-irui-id="1">Open</button>';
+                client.applyHtml(opener, null, true);
+                root.querySelector("button").focus();
+                client.applyHtml(opener + '<div data-irui-id="2" role="dialog" aria-modal="true" aria-label="Confirm"><button data-irui-id="3">Done</button></div>', null, true);
+                window.closeTestModal = () => client.applyHtml(opener, null, true);
+            }""")
+            expect(page.get_by_role("button", name="Done")).to_be_focused()
+            self.assertTrue(page.locator('[data-irui-id="1"]').evaluate("el => el.inert"))
+            page.evaluate("window.closeTestModal()")
+            expect(page.get_by_role("button", name="Open")).to_be_focused()
+
     @staticmethod
     def client_page(browser):
         client_js = Path(__file__).resolve().parents[2] / "crates/irui-backend-web/js"
@@ -584,6 +602,12 @@ class SocketBrowserTest(unittest.TestCase):
                         # No client sends another event while the delayed effect runs.
                         expect(first.locator("#app")).to_contain_text("Count: 2")
                         expect(second.locator("#app")).to_contain_text("Count: 2")
+                        details = first.locator("textarea")
+                        expect(details).to_have_attribute("placeholder", "Details")
+                        expect(details).to_have_attribute("aria-multiline", "true")
+                        details.fill("\nfirst\nsecond")
+                        details.press("Tab")
+                        expect(second.locator("textarea")).to_have_value("\nfirst\nsecond")
                         self.assertEqual(js_errors, [])
                         first.evaluate("window.iruiClient.close()")
                         second.evaluate("window.iruiClient.close()")

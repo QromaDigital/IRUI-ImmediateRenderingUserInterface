@@ -1,7 +1,13 @@
 # Release Pipeline Template (`D43`)
 
-Copy this workflow into `.github/workflows/release.yml` to build, package,
-generate delta patches, sign feeds, and upload artifacts on tag pushes.
+Use this example in a downstream app to build, package, and upload Windows
+and Linux artifacts on tag pushes. Configure feed signing and delta generation
+separately using the [updater guide](AUTOUPDATE.md).
+
+IRUI itself uses the repository's release and publish workflows. After a
+release commit lands on `main`, a matching version tag starts package
+verification and creates a release draft. Publishing the reviewed GitHub
+release triggers crates.io publication.
 
 ```yaml
 name: Release
@@ -25,9 +31,6 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             formats: nsis,archive
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            formats: app,dmg,archive
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

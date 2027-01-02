@@ -32,6 +32,8 @@ fn accesskit_role(role: irui_core::tree::AccessRole) -> accesskit::Role {
         R::Switch => accesskit::Role::Switch,
         R::ComboBox => accesskit::Role::ComboBox,
         R::Tab => accesskit::Role::Tab,
+        R::TabList => accesskit::Role::TabList,
+        R::TabPanel => accesskit::Role::TabPanel,
         R::Menu => accesskit::Role::Menu,
         R::MenuItem => accesskit::Role::MenuItem,
         R::Dialog => accesskit::Role::Dialog,
@@ -64,6 +66,9 @@ fn live_accesskit_node(n: &irui_core::tree::AccessNode, scrollable: bool) -> acc
     let mut node = accesskit::Node::default();
     node.set_role(accesskit_role(n.role));
     node.set_label(n.label.clone());
+    if n.role == irui_core::tree::AccessRole::Dialog {
+        node.set_modal();
+    }
     if n.checked_mixed {
         node.set_toggled(accesskit::Toggled::Mixed);
     } else if let Some(checked) = n.checked {

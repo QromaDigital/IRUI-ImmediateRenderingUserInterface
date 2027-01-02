@@ -16,8 +16,8 @@ use std::time::Instant;
 use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
     BrowserFrame, ControlState, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE,
-    LIVE_POLITE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD, PASSWORD_EMPTY, RADIO_GROUP, REQUIRED,
-    SELECTED, UNSELECTED,
+    LIVE_POLITE, MAX_CONTROL_STRING_BYTES, MIXED, MULTILINE, PASSWORD, PASSWORD_EMPTY, RADIO_GROUP,
+    REQUIRED, SELECTED, UNSELECTED,
 };
 use irui_backend_web::{
     diff,
@@ -617,6 +617,7 @@ impl<P: Program> WebApp<P> {
                         .selected
                         .map_or(0, |selected| if selected { SELECTED } else { UNSELECTED })
                     | (u16::from(self.app.access_radio_group(node.id)) * RADIO_GROUP)
+                    | (u16::from(self.app.native_text_is_multiline(node.id)) * MULTILINE)
                     | match node.live {
                         irui_core::tree::AccessLive::Off => 0,
                         irui_core::tree::AccessLive::Polite => LIVE_POLITE,

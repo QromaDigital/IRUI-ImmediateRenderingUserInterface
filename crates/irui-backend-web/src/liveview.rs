@@ -345,6 +345,9 @@ fn write_semantic_attrs(s: &mut String, tag: &str, control: &crate::controls::Co
         role_name, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE, LIVE_POLITE,
         MIXED, REQUIRED, SELECTED, UNSELECTED,
     };
+    if control.role == irui_core::tree::AccessRole::Dialog {
+        s.push_str(" aria-modal=\"true\"");
+    }
     if let Some(role) = role_name(control.role) {
         let _ = write!(s, " role=\"{role}\"");
     }
@@ -353,11 +356,11 @@ fn write_semantic_attrs(s: &mut String, tag: &str, control: &crate::controls::Co
     s.push('"');
     if control.flags & DISABLED != 0 {
         s.push_str(" aria-disabled=\"true\"");
-        if matches!(tag, "input" | "button") {
+        if matches!(tag, "input" | "button" | "textarea") {
             s.push_str(" disabled");
         }
     }
-    if control.flags & FOCUSABLE != 0 && !matches!(tag, "input" | "button") {
+    if control.flags & FOCUSABLE != 0 && !matches!(tag, "input" | "button" | "textarea") {
         let _ = write!(
             s,
             " tabindex=\"{}\"",
@@ -499,6 +502,15 @@ fn write_attrs(
         }
         match control.role {
             AccessRole::TextInput => {
+                if tag == "textarea" {
+                    s.push_str(" aria-multiline=\"true\"");
+                    if placeholder {
+                        s.push_str(" placeholder=\"");
+                        write_escaped(s, &node.text);
+                        s.push('"');
+                    }
+                    return;
+                }
                 let password = control.flags & PASSWORD != 0;
                 let _ = write!(
                     s,
@@ -654,6 +666,9 @@ fn semantic_tag(
     control: Option<&crate::controls::ControlState>,
 ) -> &'static str {
     use irui_core::tree::AccessRole;
+    if control.is_some_and(|control| control.flags & crate::controls::MULTILINE != 0) {
+        return "textarea";
+    }
     match control.map(|control| control.role) {
         Some(AccessRole::Slider) => "input",
         Some(
@@ -743,6 +758,13 @@ fn render_node(
     }
     html.push('>');
     if matches!(tag, "input" | "img") {
+        return;
+    }
+    if tag == "textarea" {
+        // HTML strips the first newline in a textarea's source.
+        html.push('\n');
+        write_escaped(html, control.and_then(|c| c.text.as_deref()).unwrap_or(""));
+        html.push_str("</textarea>");
         return;
     }
     write_escaped(html, &node.text);

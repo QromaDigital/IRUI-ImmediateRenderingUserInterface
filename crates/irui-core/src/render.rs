@@ -1008,7 +1008,12 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
 
     /// The colour at `(x, y)`. Panics if out of bounds.
     pub fn pixel(&self, x: u32, y: u32) -> Color {
-        Color::from_argb(self.fb.as_ref()[(y * self.w + x) as usize])
+        assert!(x < self.w && y < self.h, "pixel coordinates out of bounds");
+        let fb = self.fb.as_ref();
+        if fb.is_empty() {
+            return self.clear;
+        }
+        Color::from_argb(fb[y as usize * self.w as usize + x as usize])
     }
     #[inline(always)]
     fn blend_swar(dst: u32, src_rb: u32, src_g: u32, a: u32) -> u32 {

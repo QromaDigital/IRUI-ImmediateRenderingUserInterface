@@ -455,7 +455,7 @@ impl std::ops::Index<usize> for UiFrameStack {
     }
 }
 
-type NativeTextBinding = (String, bool);
+type NativeTextBinding = (String, bool, bool);
 
 #[derive(Clone, Copy)]
 enum PrevNodesRef<'a> {
@@ -1202,10 +1202,21 @@ impl<'a, M> Ui<'a, M> {
         (width - style.padding.horizontal()).max(1.0)
     }
 
-    pub(crate) fn inline_measure(&self, text: &str, size: f32) -> f32 {
+    pub(crate) fn inline_measure(&self, text: &str, style: &Style) -> f32 {
+        let size = style.font_size;
         self.text_cache.map_or_else(
             || measure_text_size(text, size).w,
-            |cache| cache.measure_any(text, size),
+            |cache| {
+                if let Some(system) = cache.system().filter(|system| {
+                    (style.text.bold || style.text.italic) && system.has_styled_shaping()
+                }) {
+                    system
+                        .measure_styled(text, size, style.text.bold, style.text.italic)
+                        .w
+                } else {
+                    cache.measure_any(text, size)
+                }
+            },
         )
     }
 
@@ -3285,7 +3296,7 @@ impl<'a, M> Ui<'a, M> {
         let moved = (st.cursor(), st.anchor()) != before;
         let text = buf.text();
         if let Some(fields) = &mut self.native_text {
-            fields.insert(id, (text.to_string(), masked));
+            fields.insert(id, (text.to_string(), masked, B::MULTILINE));
         }
         let (shown, caret) = match (focused, comp) {
             (true, Some(c)) => {
@@ -4812,8 +4823,17 @@ impl<P: Program> App<P> {
     /// Raw model text and whether a native field should obscure it.
     #[doc(hidden)]
     pub fn native_text_binding(&self, id: NodeId) -> Option<(&str, bool)> {
-        let (text, masked) = self.inner.native_text.as_ref()?.get(&id)?;
+        let (text, masked, _) = self.inner.native_text.as_ref()?.get(&id)?;
         Some((text.as_str(), *masked))
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn native_text_is_multiline(&self, id: NodeId) -> bool {
+        self.inner
+            .native_text
+            .as_ref()
+            .and_then(|fields| fields.get(&id))
+            .is_some_and(|(_, _, multiline)| *multiline)
     }
 
     /// Whether the built-in CPU software framebuffer is active (true by default).

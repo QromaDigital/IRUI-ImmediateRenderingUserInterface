@@ -177,9 +177,11 @@ events preserve pointer press/move/release, secondary and multi-clicks, wheel
 input, modifiers, repeats, editing commands, shortcuts, IME and simultaneous
 actions. JSON exports use decimal strings for node IDs to avoid precision loss.
 The CLI accepts these frames within its existing event/byte/viewport bounds;
-it still runs the built-in counter, not an arbitrary recorded application.
-Use `decode_frame` (the `automation` feature) and `App::frame` to replay against
-the original application and viewport, or export a Rust harness test. YAML's
+it runs the built-in counter. With the `automation` feature,
+`irui::recorder::replay_input_trace(&mut app, &trace)` plays an exact JSON
+recording against an initialized instance of the original application and
+viewport. It validates the whole trace before applying input. Export a Rust
+harness test if the replay needs custom timing or fixtures. YAML's
 `input_frame` is an IRUI extension for consumers that implement this schema.
 Invalid or oversized frames are rejected instead of partially applied. Recording
 captures effective input, not wall-clock timing, network responses or model

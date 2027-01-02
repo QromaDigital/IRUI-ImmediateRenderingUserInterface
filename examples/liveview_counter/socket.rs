@@ -46,6 +46,7 @@ struct Model {
     shortcuts: u32,
     scroll: ScrollAreaState,
     note: String,
+    details: String,
     enabled: bool,
     level: f64,
     password: String,
@@ -186,6 +187,11 @@ impl Program for Counter {
             ui.menu_button("Actions", |ui| {
                 ui.menu_item("Example action");
             });
+            ui.text_area(
+                &mut model.details,
+                "Details",
+                Style::default().width(220.0).height(64.0).font_size(16.0),
+            );
         });
     }
 }
@@ -211,7 +217,7 @@ fn main() -> io::Result<()> {
             ),
             ..Model::default()
         },
-        Size::new(480.0, 850.0),
+        Size::new(480.0, 930.0),
         16,
     );
     app.enable_scene_pointer();

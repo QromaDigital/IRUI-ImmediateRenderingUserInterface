@@ -44,10 +44,13 @@ const SEMANTIC_FLAGS: u16 = EXPANDED
 /// A container explicitly groups descendant radio buttons for LiveView.
 pub const RADIO_GROUP: u16 = 1 << 13;
 
+/// An editable field accepts line breaks even when its value is empty.
+pub const MULTILINE: u16 = 1 << 14;
+
 /// Maximum UTF-8 byte length of a semantic label or text value, shared with the browser.
 pub const MAX_CONTROL_STRING_BYTES: usize = 1024 * 1024;
 
-const ROLES: [AccessRole; 19] = [
+const ROLES: [AccessRole; 21] = [
     AccessRole::Button,
     AccessRole::CheckBox,
     AccessRole::RadioButton,
@@ -67,6 +70,8 @@ const ROLES: [AccessRole; 19] = [
     AccessRole::ProgressBar,
     AccessRole::Text,
     AccessRole::Generic,
+    AccessRole::TabList,
+    AccessRole::TabPanel,
 ];
 
 /// ARIA role spelling for a control's semantic role.
@@ -78,6 +83,8 @@ pub fn role_name(role: AccessRole) -> Option<&'static str> {
         AccessRole::Switch => "switch",
         AccessRole::ComboBox => "combobox",
         AccessRole::Tab => "tab",
+        AccessRole::TabList => "tablist",
+        AccessRole::TabPanel => "tabpanel",
         AccessRole::Menu => "menu",
         AccessRole::MenuItem => "menuitem",
         AccessRole::Dialog => "dialog",
@@ -156,14 +163,20 @@ impl BrowserFrame {
             .controls
             .iter()
             .any(|control| control.flags & SEMANTIC_FLAGS != 0);
-        out.push(if extended {
+        let needs_v4 = self.controls.iter().any(|control| {
+            control.flags & MULTILINE != 0
+                || matches!(control.role, AccessRole::TabList | AccessRole::TabPanel)
+        });
+        out.push(if needs_v4 {
+            4
+        } else if extended {
             3
         } else if ack.is_some() {
             2
         } else {
             1
         });
-        if extended {
+        if extended || needs_v4 {
             out.push(u8::from(ack.is_some()));
         }
         if let Some(ack) = ack {
@@ -219,8 +232,8 @@ impl BrowserFrame {
             return Err(DecodeError::InvalidData("browser frame exceeds 4 MiB"));
         }
         let mut c = Cursor { bytes, pos: 0 };
-        let version = c.header(b"IRUF", &[1, 2, 3])?;
-        if version == 2 || (version == 3 && c.bool("password acknowledgement present")?) {
+        let version = c.header(b"IRUF", &[1, 2, 3, 4])?;
+        if version == 2 || (version >= 3 && c.bool("password acknowledgement present")?) {
             c.u64()?; // Acknowledgements are only used by the browser editor.
         }
         let length = usize::try_from(c.uvarint()?).map_err(|_| DecodeError::Truncated)?;
@@ -240,11 +253,18 @@ impl BrowserFrame {
             if !ids.insert(id) {
                 return Err(DecodeError::InvalidData("duplicate control identity"));
             }
-            let role = c.tag(&ROLES, "control role")?;
+            let role = c.tag(
+                if version >= 4 { &ROLES } else { &ROLES[..19] },
+                "control role",
+            )?;
             let label = c.bounded_string(MAX_CONTROL_STRING_BYTES)?;
             let flags = u16::from_le_bytes(c.bytes(2)?.try_into().unwrap());
-            let allowed = LEGACY_FLAGS | if version == 3 { SEMANTIC_FLAGS } else { 0 };
+            let allowed = LEGACY_FLAGS
+                | if version >= 3 { SEMANTIC_FLAGS } else { 0 }
+                | if version >= 4 { MULTILINE } else { 0 };
             if flags & !allowed != 0
+                || (flags & MULTILINE != 0
+                    && (role != AccessRole::TextInput || flags & PASSWORD != 0))
                 || [
                     EXPANDED | COLLAPSED,
                     SELECTED | UNSELECTED,

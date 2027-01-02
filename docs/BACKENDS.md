@@ -17,7 +17,8 @@ and wgpu talks to the graphics API.
 
 The terminal app waits for input, effects, and deadlines. Its input reader
 uses a bounded wait so it releases the terminal on programmatic exit,
-before raw mode is restored.
+before raw mode is restored. The runner enables bracketed paste for terminal
+emulators that support it and restores the mode on exit.
 
 The alternative CPU devices render clipping, rounded geometry, shadows, lines,
 registered RGBA images and text through the reference rasterizer when the native

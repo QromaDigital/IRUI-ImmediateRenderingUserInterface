@@ -67,12 +67,14 @@ function reconcileChildren(parent, incoming, preserved = null) {
         for (const { name, value } of next.attributes) {
           if (node.getAttribute(name) !== value) node.setAttribute(name, value);
         }
+        // Moving the incoming text child can change the textarea's default value.
+        const textareaValue = next.nodeName === "TEXTAREA" ? next.value : null;
         reconcileChildren(node, next);
         if (node.nodeName === "INPUT" && node.type !== "file") {
           if (node.value !== next.value) node.value = next.value;
           if (node.checked !== next.checked) node.checked = next.checked;
         }
-        if (node.nodeName === "TEXTAREA" && node.value !== next.value) node.value = next.value;
+        if (textareaValue !== null && node.value !== textareaValue) node.value = textareaValue;
       } else if (node.nodeValue !== next.nodeValue) {
         node.nodeValue = next.nodeValue;
       }
@@ -259,6 +261,21 @@ export class IruiLiveViewClient {
       }
       const arrows = ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
       const arrow = arrows.indexOf(event.key);
+      const tab = event.target.closest?.('[role="tab"]');
+      const tabList = tab?.parentElement?.closest('[role="tablist"]');
+      if (tabList && (arrow >= 0 || event.key === "Home" || event.key === "End")) {
+        const tabs = Array.from(tabList.querySelectorAll('[role="tab"]:not([disabled])'))
+          .filter(item => item.closest('[role="tablist"]') === tabList);
+        const index = tabs.indexOf(tab);
+        if (index >= 0) {
+          event.preventDefault();
+          const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs.at(-1)
+            : tabs[(index + (arrow < 2 ? -1 : 1) + tabs.length) % tabs.length];
+          next.focus({ preventScroll: true });
+          next.click();
+        }
+        return;
+      }
       if (radio?.name && arrow >= 0) {
         const direction = arrow < 2 ? -1 : 1;
         // WebKit can skip moving focus when the radio's click is canceled.
@@ -464,7 +481,7 @@ export class IruiLiveViewClient {
     }
     // Snapshot focus, selection, and scroll positions keyed by data-irui-id.
     const active = document.activeElement;
-    const focusId =
+    let focusId =
       active && this.root.contains(active) && active.getAttribute
         ? active.getAttribute("data-irui-id")
         : null;
@@ -558,6 +575,26 @@ export class IruiLiveViewClient {
         el.scrollTop = top;
         el.scrollLeft = left;
       }
+    }
+    const modal = Array.from(this.root.querySelectorAll('[role="dialog"][aria-modal="true"]')).at(-1);
+    if (modal) {
+      if (!this.modalId) this.focusBeforeModal = focusId;
+      this.modalId = modal.dataset.iruiId;
+      for (let branch = modal; branch !== this.root; branch = branch.parentElement) {
+        for (const sibling of branch.parentElement.children) {
+          if (sibling !== branch && sibling !== this.liveRegionHost) sibling.inert = true;
+        }
+      }
+      if (!modal.contains(document.activeElement)) {
+        modal.tabIndex = -1;
+        const initial = modal.querySelector('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex="0"]');
+        (initial ?? modal).focus({ preventScroll: true });
+        focusId = null;
+      }
+    } else if (this.modalId) {
+      focusId = this.focusBeforeModal;
+      this.modalId = null;
+      this.focusBeforeModal = null;
     }
     if (focusId !== null) {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);

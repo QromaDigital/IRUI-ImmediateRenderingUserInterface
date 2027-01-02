@@ -67,6 +67,8 @@ fn tree(app: &App<CounterApp>) -> Vec<Value> {
                 AccessRole::Switch => "switch",
                 AccessRole::ComboBox => "comboBox",
                 AccessRole::Tab => "tab",
+                AccessRole::TabList => "tablist",
+                AccessRole::TabPanel => "tabpanel",
                 AccessRole::Menu => "menu",
                 AccessRole::MenuItem => "menuItem",
                 AccessRole::Dialog => "dialog",

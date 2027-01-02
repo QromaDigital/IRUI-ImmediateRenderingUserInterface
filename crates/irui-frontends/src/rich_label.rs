@@ -54,7 +54,7 @@ impl<M> Ui<'_, M> {
         let measure = |chars: &[StyledChar]| {
             visual_runs(chars)
                 .iter()
-                .map(|(span, text)| self.inline_measure(text, styles[*span].font_size))
+                .map(|(span, text)| self.inline_measure(text, &styles[*span]))
                 .sum::<f32>()
         };
         let mut lines = Vec::new();
@@ -122,7 +122,7 @@ impl<M> Ui<'_, M> {
                 ui.row(Style::default().height(height).gap(0.0), |row| {
                     for (span, text) in runs {
                         let mut style = styles[span].clone();
-                        style.width = Some(row.inline_measure(&text, style.font_size));
+                        style.width = Some(row.inline_measure(&text, &style));
                         let source = &rich.spans()[span];
                         if let Some(url) = &source.style.link {
                             let id = link_ids[span];

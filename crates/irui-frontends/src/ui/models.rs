@@ -11,6 +11,7 @@ use irui_core::table_tree::ColumnLayout;
 #[derive(Debug)]
 pub struct ColumnTableState {
     rows: ScrollController,
+    variable_rows: VariableScrollState,
     /// Horizontal pixel offset of non-frozen columns.
     pub horizontal_offset: f32,
     /// Multi-row selection, keyed by application row index.
@@ -22,6 +23,7 @@ impl Default for ColumnTableState {
     fn default() -> Self {
         Self {
             rows: ScrollController::new(44.0),
+            variable_rows: VariableScrollState::default(),
             horizontal_offset: 0.0,
             selection: TableSelection::new(),
             show_column_controls: false,
@@ -438,6 +440,43 @@ impl<M> Ui<'_, M> {
         total_rows: usize,
         size: Size,
         row_key: impl Fn(usize) -> u64,
+        cell: impl FnMut(&mut Self, usize, &str),
+    ) {
+        self.column_table_inner(columns, state, total_rows, None, size, row_key, cell);
+    }
+
+    /// A column table with frozen/reorderable columns and indexed row heights.
+    #[track_caller]
+    pub fn column_table_variable(
+        &mut self,
+        columns: &mut ColumnLayout,
+        state: &mut ColumnTableState,
+        heights: &VariableHeightIndex,
+        size: Size,
+        row_key: impl Fn(usize) -> u64,
+        cell: impl FnMut(&mut Self, usize, &str),
+    ) {
+        self.column_table_inner(
+            columns,
+            state,
+            heights.len(),
+            Some(heights),
+            size,
+            row_key,
+            cell,
+        );
+    }
+
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    fn column_table_inner(
+        &mut self,
+        columns: &mut ColumnLayout,
+        state: &mut ColumnTableState,
+        total_rows: usize,
+        heights: Option<&VariableHeightIndex>,
+        size: Size,
+        row_key: impl Fn(usize) -> u64,
         mut cell: impl FnMut(&mut Self, usize, &str),
     ) {
         if !size.w.is_finite() || !size.h.is_finite() || size.w <= 0.0 || size.h <= 44.0 {
@@ -522,6 +561,7 @@ impl<M> Ui<'_, M> {
         self.column(Style::default().size(size.w, size.h).clip(), |ui| {
             let table = ui.stack.last().expect("table root").parent_id;
             ui.set_access(table, AccessRole::Table, "Column table");
+            const HEADER_HEIGHT: f32 = 44.0;
             ui.column_table_row(
                 &frozen,
                 &scrollable,
@@ -529,36 +569,50 @@ impl<M> Ui<'_, M> {
                 scroll_width,
                 leading,
                 offset,
+                HEADER_HEIGHT,
                 |ui, column| ui.label(column),
             );
-            ui.virtual_scroll(
-                &mut state.rows,
-                total_rows,
-                size.h - 44.0,
-                row_key,
-                |_| None,
-                |ui, row, _| {
-                    let row_id = ui.stack.last().expect("row root").parent_id;
-                    if ui.activated(row_id) {
-                        if ui.input.mods.shift {
-                            state.selection.select_range_to(row, false);
-                        } else if ui.input.mods.word {
-                            state.selection.toggle(row);
-                        } else {
-                            state.selection.select_single(row);
-                        }
+            let mut render_row = |ui: &mut Self, row| {
+                let row_id = ui.stack.last().expect("row root").parent_id;
+                if ui.activated(row_id) {
+                    if ui.input.mods.shift {
+                        state.selection.select_range_to(row, false);
+                    } else if ui.input.mods.word {
+                        state.selection.toggle(row);
+                    } else {
+                        state.selection.select_single(row);
                     }
-                    ui.column_table_row(
-                        &frozen,
-                        &scrollable,
-                        frozen_width.min(size.w),
-                        scroll_width,
-                        leading,
-                        offset,
-                        |ui, column| cell(ui, row, column),
-                    );
-                },
-            );
+                }
+                ui.column_table_row(
+                    &frozen,
+                    &scrollable,
+                    frozen_width.min(size.w),
+                    scroll_width,
+                    leading,
+                    offset,
+                    heights.map_or(HEADER_HEIGHT, |index| index.height(row)),
+                    |ui, column| cell(ui, row, column),
+                );
+            };
+            let height = size.h - HEADER_HEIGHT;
+            if let Some(heights) = heights {
+                ui.variable_scroll(
+                    &mut state.variable_rows,
+                    heights,
+                    height,
+                    row_key,
+                    render_row,
+                );
+            } else {
+                ui.virtual_scroll(
+                    &mut state.rows,
+                    total_rows,
+                    height,
+                    row_key,
+                    |_| None,
+                    |ui, row, _| render_row(ui, row),
+                );
+            }
         });
     }
 
@@ -571,19 +625,20 @@ impl<M> Ui<'_, M> {
         scroll_width: f32,
         leading: f32,
         offset: f32,
+        height: f32,
         mut cell: impl FnMut(&mut Self, &str),
     ) {
-        self.row(Style::default().height(44.0).clip(), |ui| {
+        self.row(Style::default().height(height).clip(), |ui| {
             ui.row(
                 Style::default()
-                    .size(frozen_width, 44.0)
+                    .size(frozen_width, height)
                     .clip()
                     .bg(ui.theme().surface),
                 |ui| {
                     for column in frozen {
                         ui.key(fnv1a(0, column.id.as_bytes()));
                         ui.container(
-                            Style::default().size(column.width.max(0.0), 44.0).clip(),
+                            Style::default().size(column.width.max(0.0), height).clip(),
                             |ui| cell(ui, &column.id),
                         );
                     }
@@ -592,7 +647,7 @@ impl<M> Ui<'_, M> {
             let index = ui.push_node(
                 Kind::Container,
                 "",
-                Style::default().row().size(scroll_width, 44.0).clip(),
+                Style::default().row().size(scroll_width, height).clip(),
                 0.0,
                 false,
             );
@@ -613,7 +668,7 @@ impl<M> Ui<'_, M> {
             for column in scrollable {
                 ui.key(fnv1a(0, column.id.as_bytes()));
                 ui.container(
-                    Style::default().size(column.width.max(0.0), 44.0).clip(),
+                    Style::default().size(column.width.max(0.0), height).clip(),
                     |ui| cell(ui, &column.id),
                 );
             }

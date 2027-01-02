@@ -4,7 +4,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const NONE = (1n << 64n) - 1n;
 const LIMIT = 4096;
-const ROLES = ["button", "checkbox", "radio", "switch", "combobox", "tab", "menu", "menuitem", "dialog", "heading", "link", "list", "tree", "table", "slider", "textbox", "progressbar", null, null];
+const ROLES = ["button", "checkbox", "radio", "switch", "combobox", "tab", "menu", "menuitem", "dialog", "heading", "link", "list", "tree", "table", "slider", "textbox", "progressbar", null, null, "tablist", "tabpanel"];
 
 class Reader {
   constructor(bytes) {
@@ -69,8 +69,8 @@ export function decodePatch(bytes) {
   }
   if (magic === "IRUF") {
     const version = reader.byte();
-    if (![1, 2, 3].includes(version)) throw new Error("Unsupported browser frame version");
-    const passwordAck = version === 2 || (version === 3 && reader.tag(1)) ? reader.u64() : null;
+    if (![1, 2, 3, 4].includes(version)) throw new Error("Unsupported browser frame version");
+    const passwordAck = version === 2 || (version >= 3 && reader.tag(1)) ? reader.u64() : null;
     const embedded = reader.take(reader.count(4 * 1024 * 1024));
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUI") throw new Error("Invalid embedded patch");
     const patch = decodePatch(embedded);
@@ -80,11 +80,11 @@ export function decodePatch(bytes) {
       const id = reader.u64().toString();
       if (ids.has(id)) throw new Error("Duplicate control identity");
       ids.add(id);
-      const role = ROLES[reader.tag(18)];
+      const role = ROLES[reader.tag(version >= 4 ? ROLES.length - 1 : 18)];
       const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
       const flags = reader.u16();
-      const knownFlags = version === 3 ? 16383 : 31;
-      if ((flags & ~knownFlags) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
+      const knownFlags = version >= 4 ? 32767 : version === 3 ? 16383 : 31;
+      if ((flags & ~knownFlags) || ((flags & 16384) && (role !== "textbox" || (flags & 8))) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
         throw new Error("Invalid control flags");
       }
       const checked = reader.optional(() => reader.tag(1) === 1);
@@ -202,6 +202,19 @@ export function sceneHtml(nodes, radioNamespace = "irui") {
     list.push(node); children.set(node.parent, list);
   }
   for (const list of children.values()) list.sort((a, b) => a.sibling - b.sibling || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+  const tabPanels = new Map(), panelTabs = new Map();
+  for (const list of children.values()) {
+    for (let index = 1; index < list.length; index++) {
+      const panel = list[index], tabList = list[index - 1];
+      if (panel.control?.role !== "tabpanel" || tabList.control?.role !== "tablist") continue;
+      const tabs = (children.get(tabList.id) ?? []).filter(node => node.control?.role === "tab");
+      const selected = tabs.find(node => node.control.flags & 128);
+      if (!selected) continue;
+      tabPanels.set(selected.id, panel.id);
+      panelTabs.set(panel.id, selected.id);
+    }
+  }
+  const elementId = id => escapeHtml(radioNamespace + "-node-" + id);
   const hasInteractiveChildren = new Set();
   for (const node of nodes.values()) {
     if (!interactive(node)) continue;
@@ -231,6 +244,7 @@ export function sceneHtml(nodes, radioNamespace = "irui") {
     const control = node.control;
     const isGroup = Boolean(control?.flags & 8192);
     const numeric = control?.role === "slider";
+    const multiline = Boolean(control?.flags & 16384);
     const checkable = checkRoles.has(control?.role);
     const action = actionRoles.has(control?.role);
     const rasterControl = node.image && control && !numeric;
@@ -238,14 +252,23 @@ export function sceneHtml(nodes, radioNamespace = "irui") {
     let tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
     if (rasterControl) tag = "canvas";
     else if (numeric) tag = "input";
+    else if (multiline) tag = "textarea";
     else if ((checkable || action) && tag !== "input") tag = "button";
     let attrs = ` data-irui-id="${node.id}" style="${rasterControl ? canvasStyle : css.join(";")}"`;
     if (control) {
+      if (control.role === "dialog") attrs += ' aria-modal="true"';
+      if (control.role === "tab") {
+        attrs += ' id="' + elementId(node.id) + '" tabindex="' + ((control.flags & 128) && !(control.flags & 1) ? 0 : -1) + '"';
+        if (tabPanels.has(node.id)) attrs += ' aria-controls="' + elementId(tabPanels.get(node.id)) + '"';
+      }
+      if (control.role === "tabpanel" && panelTabs.has(node.id)) {
+        attrs += ' id="' + elementId(node.id) + '" aria-labelledby="' + elementId(panelTabs.get(node.id)) + '"';
+      }
       if (isGroup) attrs += ' role="radiogroup"';
       else if (control.role && !numeric) attrs += ` role="${control.role}"`;
       if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
-      if (control.flags & 1) attrs += ` aria-disabled="true"${tag === "button" || tag === "input" ? " disabled" : ""}`;
-      if (control.flags & 2 && !["button", "input"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
+      if (control.flags & 1) attrs += ` aria-disabled="true"${["button", "input", "textarea"].includes(tag) ? " disabled" : ""}`;
+      if (control.flags & 2 && control.role !== "tab" && !["button", "input", "textarea"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
       for (const [positive, negative, attribute] of [
         [32, 64, "aria-expanded"], [128, 256, "aria-selected"],
         [512, 0, "aria-invalid"], [1024, 0, "aria-required"]
@@ -262,6 +285,10 @@ export function sceneHtml(nodes, radioNamespace = "irui") {
       const placeholder = s.foreground.slice(0, 3).join(",") === "138,138,149";
       const password = Boolean(control?.flags & 8);
       const value = password ? "" : control?.text ?? (placeholder ? "" : node.text);
+      if (multiline) {
+        const hint = placeholder ? ` placeholder="${escapeHtml(node.text)}"` : "";
+        return `<textarea${attrs}${hint} aria-multiline="true">\n${escapeHtml(value)}</textarea>`;
+      }
       attrs += ` type="${password ? "password" : "text"}" value="${escapeHtml(value)}"${password ? ` data-irui-password-empty="${Boolean(control.flags & 16)}"` : ""}${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
     }
     if (node.kind === 4) attrs += ` type="${control?.role === "radio" ? "radio" : "checkbox"}"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;

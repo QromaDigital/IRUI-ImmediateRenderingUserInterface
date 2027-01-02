@@ -1349,6 +1349,8 @@ impl<M> Ui<'_, M> {
             .bg(t.surface)
             .border(t.border);
         self.container(bar, |ui| {
+            let id = ui.stack.last().expect("tab list container").parent_id;
+            ui.set_access(id, AccessRole::TabList, "Tabs");
             for (i, label) in labels.iter().enumerate() {
                 let s = if i == *selected {
                     Style::default().bg(t.accent).fg(t.on_accent)
@@ -1369,6 +1371,29 @@ impl<M> Ui<'_, M> {
                     ui.set_access(id, AccessRole::Tab, label.as_ref());
                     ui.set_access_selected(id, i == *selected);
                 }
+            }
+        });
+        changed
+    }
+
+    /// A tab list with an accessible panel containing the selected tab's content.
+    /// The panel is named after the selected tab.
+    #[track_caller]
+    pub fn tabs_with_panel(
+        &mut self,
+        selected: &mut usize,
+        labels: &[impl AsRef<str>],
+        content: impl FnOnce(&mut Self, usize),
+    ) -> bool {
+        let mut changed = false;
+        self.column(Style::default(), |ui| {
+            changed = ui.tabs(selected, labels);
+            if let Some(label) = labels.get(*selected) {
+                ui.container(Style::default(), |ui| {
+                    let id = ui.stack.last().expect("tab panel container").parent_id;
+                    ui.set_access(id, AccessRole::TabPanel, label.as_ref());
+                    content(ui, *selected);
+                });
             }
         });
         changed
@@ -1716,6 +1741,9 @@ impl<M> Ui<'_, M> {
         self.floating_keyed(key, Point::ZERO, backdrop, |ui| {
             let modal = ui.stack.last().map(|f| f.parent_id);
             ui.ext.modal = modal;
+            if let Some(id) = modal {
+                ui.set_access(id, AccessRole::Dialog, title);
+            }
             let start = ui.focusables.len();
             let win = Style::default()
                 .bg(t.surface)
@@ -4618,6 +4646,9 @@ mod tests {
         );
         h.frame(&FrameInput::default());
         assert!(h.texts().contains(&"Sure?".to_owned()));
+        let dialog = h.find_access(AccessRole::Dialog, "Confirm").unwrap();
+        let done = h.find_access(AccessRole::Button, "Done").unwrap();
+        assert_eq!(done.parent, Some(dialog.id));
         let behind = h.app.find_rect("Behind").unwrap();
         h.click_at(center(behind));
         h.frame(&FrameInput::default());

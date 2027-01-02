@@ -455,7 +455,7 @@ impl std::ops::Index<usize> for UiFrameStack {
     }
 }
 
-type NativeTextBinding = (String, bool);
+type NativeTextBinding = (String, bool, bool);
 
 #[derive(Clone, Copy)]
 enum PrevNodesRef<'a> {
@@ -673,6 +673,11 @@ impl AccessState {
     const INVALID: u16 = 1 << 9;
     const REQUIRED: u16 = 1 << 10;
     const LIVE_SHIFT: u16 = 11;
+    const HANDLES_PAGE_KEYS: u16 = 1 << 13;
+
+    fn handles_page_keys(self) -> bool {
+        self.bits & Self::HANDLES_PAGE_KEYS != 0
+    }
 
     #[inline(always)]
     fn get_opt_bool(self, shift: u16) -> Option<bool> {
@@ -1202,10 +1207,21 @@ impl<'a, M> Ui<'a, M> {
         (width - style.padding.horizontal()).max(1.0)
     }
 
-    pub(crate) fn inline_measure(&self, text: &str, size: f32) -> f32 {
+    pub(crate) fn inline_measure(&self, text: &str, style: &Style) -> f32 {
+        let size = style.font_size;
         self.text_cache.map_or_else(
             || measure_text_size(text, size).w,
-            |cache| cache.measure_any(text, size),
+            |cache| {
+                if let Some(system) = cache.system().filter(|system| {
+                    (style.text.bold || style.text.italic) && system.has_styled_shaping()
+                }) {
+                    system
+                        .measure_styled(text, size, style.text.bold, style.text.italic)
+                        .w
+                } else {
+                    cache.measure_any(text, size)
+                }
+            },
         )
     }
 
@@ -1376,6 +1392,10 @@ impl<'a, M> Ui<'a, M> {
     pub fn last_submitted(&self) -> bool {
         self.last_focused() && !self.input.key_repeat && self.input.key == Some(KeyAction::Enter)
     }
+    pub(crate) fn register_page_key_consumer(&mut self, id: NodeId) {
+        self.access_state.entry(id).or_default().bits |= AccessState::HANDLES_PAGE_KEYS;
+    }
+
     pub(crate) fn set_access(&mut self, id: NodeId, role: AccessRole, label: impl Into<String>) {
         self.access.insert(
             id,
@@ -2971,6 +2991,9 @@ impl<'a, M> Ui<'a, M> {
         let value = if value.is_nan() { 0.0 } else { value };
         let (mut v, mut changed) = (value.clamp(0.0, 1.0), false);
         let id = self.node_id_peek(Kind::Slider);
+        if enabled {
+            self.register_page_key_consumer(id);
+        }
         let focused = enabled && self.focus_register_passive(id);
         if enabled {
             if self.focus_target == Some(id) && focused {
@@ -3218,6 +3241,9 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         let id = self.node_id_peek(Kind::TextInput);
+        if enabled {
+            self.register_page_key_consumer(id);
+        }
         let focused = enabled && self.focus_register(id);
         let inp = self.input;
         let mut st = self.edit_states.remove(&id).unwrap_or_else(|| {
@@ -3285,7 +3311,7 @@ impl<'a, M> Ui<'a, M> {
         let moved = (st.cursor(), st.anchor()) != before;
         let text = buf.text();
         if let Some(fields) = &mut self.native_text {
-            fields.insert(id, (text.to_string(), masked));
+            fields.insert(id, (text.to_string(), masked, B::MULTILINE));
         }
         let (shown, caret) = match (focused, comp) {
             (true, Some(c)) => {
@@ -3508,6 +3534,7 @@ impl<'a, M> Ui<'a, M> {
         };
         let idx = self.push_node(Kind::Container, "", box_style, 0.0, false);
         let list_id = self.arena.get(idx).id;
+        self.register_page_key_consumer(list_id);
         let focused_row = state
             .focused_row
             .take()
@@ -4812,8 +4839,17 @@ impl<P: Program> App<P> {
     /// Raw model text and whether a native field should obscure it.
     #[doc(hidden)]
     pub fn native_text_binding(&self, id: NodeId) -> Option<(&str, bool)> {
-        let (text, masked) = self.inner.native_text.as_ref()?.get(&id)?;
+        let (text, masked, _) = self.inner.native_text.as_ref()?.get(&id)?;
         Some((text.as_str(), *masked))
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn native_text_is_multiline(&self, id: NodeId) -> bool {
+        self.inner
+            .native_text
+            .as_ref()
+            .and_then(|fields| fields.get(&id))
+            .is_some_and(|(_, _, multiline)| *multiline)
     }
 
     /// Whether the built-in CPU software framebuffer is active (true by default).
@@ -6809,7 +6845,8 @@ fn attach_floating(d: &mut AppInner, root: usize) -> (Option<usize>, u32) {
     }
     let r = d.arena.get(root);
     let flow = (r.last_child(), r.child_count);
-    for &(idx, _, _) in &d.ext.floating {
+    for layer in &d.ext.floating {
+        let idx = layer.index;
         irui_core::tree::link_child(&mut d.arena, &d.styles, root, idx);
     }
     flow
@@ -6991,7 +7028,8 @@ fn arrange_with_floating_flat(
     }
     let mut placed = Vec::with_capacity(d.ext.floating.len());
     for i in 0..d.ext.floating.len() {
-        let (idx, at, passthrough) = d.ext.floating[i];
+        let layer = &d.ext.floating[i];
+        let (idx, at, passthrough) = (layer.index, layer.origin, layer.passthrough);
         let size = measure_ex(
             &d.arena,
             &d.styles,
@@ -7020,8 +7058,8 @@ fn arrange_with_floating_flat(
     r.set_first_child(full.0);
     r.set_last_child(full.1);
     r.child_count = full.2;
-    if let (Some(l), Some(&(first, _, _))) = (flow_last, d.ext.floating.first()) {
-        d.arena.get_mut(l).set_next_sibling(Some(first));
+    if let (Some(l), Some(first)) = (flow_last, d.ext.floating.first()) {
+        d.arena.get_mut(l).set_next_sibling(Some(first.index));
     }
 }
 

@@ -11,6 +11,7 @@ use irui_core::table_tree::ColumnLayout;
 #[derive(Debug)]
 pub struct ColumnTableState {
     rows: ScrollController,
+    variable_rows: VariableScrollState,
     /// Horizontal pixel offset of non-frozen columns.
     pub horizontal_offset: f32,
     /// Multi-row selection, keyed by application row index.
@@ -22,6 +23,7 @@ impl Default for ColumnTableState {
     fn default() -> Self {
         Self {
             rows: ScrollController::new(44.0),
+            variable_rows: VariableScrollState::default(),
             horizontal_offset: 0.0,
             selection: TableSelection::new(),
             show_column_controls: false,
@@ -403,6 +405,8 @@ pub struct VariableScrollState {
     /// Current vertical offset in logical pixels.
     pub offset: f64,
     requested_row: Option<usize>,
+    // Focusable descendants and whether they handle page keys, from the last build.
+    child_focusables: Vec<(NodeId, bool)>,
 }
 impl VariableScrollState {
     /// Reveal a row on the next frame, using the index's current heights.
@@ -436,6 +440,43 @@ impl<M> Ui<'_, M> {
         columns: &mut ColumnLayout,
         state: &mut ColumnTableState,
         total_rows: usize,
+        size: Size,
+        row_key: impl Fn(usize) -> u64,
+        cell: impl FnMut(&mut Self, usize, &str),
+    ) {
+        self.column_table_inner(columns, state, total_rows, None, size, row_key, cell);
+    }
+
+    /// A column table with frozen/reorderable columns and indexed row heights.
+    #[track_caller]
+    pub fn column_table_variable(
+        &mut self,
+        columns: &mut ColumnLayout,
+        state: &mut ColumnTableState,
+        heights: &VariableHeightIndex,
+        size: Size,
+        row_key: impl Fn(usize) -> u64,
+        cell: impl FnMut(&mut Self, usize, &str),
+    ) {
+        self.column_table_inner(
+            columns,
+            state,
+            heights.len(),
+            Some(heights),
+            size,
+            row_key,
+            cell,
+        );
+    }
+
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    fn column_table_inner(
+        &mut self,
+        columns: &mut ColumnLayout,
+        state: &mut ColumnTableState,
+        total_rows: usize,
+        heights: Option<&VariableHeightIndex>,
         size: Size,
         row_key: impl Fn(usize) -> u64,
         mut cell: impl FnMut(&mut Self, usize, &str),
@@ -522,6 +563,7 @@ impl<M> Ui<'_, M> {
         self.column(Style::default().size(size.w, size.h).clip(), |ui| {
             let table = ui.stack.last().expect("table root").parent_id;
             ui.set_access(table, AccessRole::Table, "Column table");
+            const HEADER_HEIGHT: f32 = 44.0;
             ui.column_table_row(
                 &frozen,
                 &scrollable,
@@ -529,36 +571,50 @@ impl<M> Ui<'_, M> {
                 scroll_width,
                 leading,
                 offset,
+                HEADER_HEIGHT,
                 |ui, column| ui.label(column),
             );
-            ui.virtual_scroll(
-                &mut state.rows,
-                total_rows,
-                size.h - 44.0,
-                row_key,
-                |_| None,
-                |ui, row, _| {
-                    let row_id = ui.stack.last().expect("row root").parent_id;
-                    if ui.activated(row_id) {
-                        if ui.input.mods.shift {
-                            state.selection.select_range_to(row, false);
-                        } else if ui.input.mods.word {
-                            state.selection.toggle(row);
-                        } else {
-                            state.selection.select_single(row);
-                        }
+            let mut render_row = |ui: &mut Self, row| {
+                let row_id = ui.stack.last().expect("row root").parent_id;
+                if ui.activated(row_id) {
+                    if ui.input.mods.shift {
+                        state.selection.select_range_to(row, false);
+                    } else if ui.input.mods.word {
+                        state.selection.toggle(row);
+                    } else {
+                        state.selection.select_single(row);
                     }
-                    ui.column_table_row(
-                        &frozen,
-                        &scrollable,
-                        frozen_width.min(size.w),
-                        scroll_width,
-                        leading,
-                        offset,
-                        |ui, column| cell(ui, row, column),
-                    );
-                },
-            );
+                }
+                ui.column_table_row(
+                    &frozen,
+                    &scrollable,
+                    frozen_width.min(size.w),
+                    scroll_width,
+                    leading,
+                    offset,
+                    heights.map_or(HEADER_HEIGHT, |index| index.height(row)),
+                    |ui, column| cell(ui, row, column),
+                );
+            };
+            let height = size.h - HEADER_HEIGHT;
+            if let Some(heights) = heights {
+                ui.variable_scroll(
+                    &mut state.variable_rows,
+                    heights,
+                    height,
+                    row_key,
+                    render_row,
+                );
+            } else {
+                ui.virtual_scroll(
+                    &mut state.rows,
+                    total_rows,
+                    height,
+                    row_key,
+                    |_| None,
+                    |ui, row, _| render_row(ui, row),
+                );
+            }
         });
     }
 
@@ -571,19 +627,20 @@ impl<M> Ui<'_, M> {
         scroll_width: f32,
         leading: f32,
         offset: f32,
+        height: f32,
         mut cell: impl FnMut(&mut Self, &str),
     ) {
-        self.row(Style::default().height(44.0).clip(), |ui| {
+        self.row(Style::default().height(height).clip(), |ui| {
             ui.row(
                 Style::default()
-                    .size(frozen_width, 44.0)
+                    .size(frozen_width, height)
                     .clip()
                     .bg(ui.theme().surface),
                 |ui| {
                     for column in frozen {
                         ui.key(fnv1a(0, column.id.as_bytes()));
                         ui.container(
-                            Style::default().size(column.width.max(0.0), 44.0).clip(),
+                            Style::default().size(column.width.max(0.0), height).clip(),
                             |ui| cell(ui, &column.id),
                         );
                     }
@@ -592,7 +649,7 @@ impl<M> Ui<'_, M> {
             let index = ui.push_node(
                 Kind::Container,
                 "",
-                Style::default().row().size(scroll_width, 44.0).clip(),
+                Style::default().row().size(scroll_width, height).clip(),
                 0.0,
                 false,
             );
@@ -613,7 +670,7 @@ impl<M> Ui<'_, M> {
             for column in scrollable {
                 ui.key(fnv1a(0, column.id.as_bytes()));
                 ui.container(
-                    Style::default().size(column.width.max(0.0), 44.0).clip(),
+                    Style::default().size(column.width.max(0.0), height).clip(),
                     |ui| cell(ui, &column.id),
                 );
             }
@@ -1072,12 +1129,19 @@ impl<M> Ui<'_, M> {
         state.offset = (state.offset + f64::from(self.scroll_y())).clamp(0.0, max);
         let focused = self.focus_register_passive(id);
         self.set_access(id, AccessRole::List, "Variable height list");
+        self.register_page_key_consumer(id);
         if max > 0.0 {
             self.access_state
                 .entry(id)
                 .or_default()
                 .set_scrollable(true);
         }
+        let focused_child = state
+            .child_focusables
+            .iter()
+            .find(|&&(child, _)| self.focus_target == Some(child))
+            .filter(|_| !self.blocked_by_modal());
+        let page_list = focused || focused_child.is_some_and(|&(_, handles_page)| !handles_page);
         let delta = match self.input.access_value {
             Some((target, AccessValue::Scroll { forward, page }))
                 if target == id && !self.blocked_by_modal() =>
@@ -1093,14 +1157,13 @@ impl<M> Ui<'_, M> {
                     -amount
                 }
             }
-            _ if focused => match self.input.key {
-                Some(KeyAction::PageDown) => f64::from(height),
-                Some(KeyAction::PageUp) => -f64::from(height),
-                Some(KeyAction::Home) => -state.offset,
-                Some(KeyAction::End) => max - state.offset,
+            _ => match self.input.key {
+                Some(KeyAction::PageDown) if page_list => f64::from(height),
+                Some(KeyAction::PageUp) if page_list => -f64::from(height),
+                Some(KeyAction::Home) if focused => -state.offset,
+                Some(KeyAction::End) if focused => max - state.offset,
                 _ => 0.0,
             },
-            _ => 0.0,
         };
         state.offset = (state.offset + delta).clamp(0.0, max);
         if let Some(row) = state.requested_row.take().filter(|_| !index.is_empty()) {
@@ -1124,18 +1187,47 @@ impl<M> Ui<'_, M> {
         ));
         self.ext.clip_stack.push(clip);
         let visible = index.visible_range(state.offset, f64::from(height));
-        // Bounded even if callers provide millions of zero-height rows.
+        let focus_start = self.focusables.len();
         if visible.start > 0 {
             self.spacer(Style::default().height(index.offset_of(visible.start) as f32));
         }
-        let end = visible.end;
-        for row in visible.take(4096) {
+        let mut row = visible.start;
+        let mut rendered = 0;
+        while row < visible.end && rendered < 4096 {
+            if index.height(row) == 0.0 {
+                let offset = index.offset_of(row);
+                if offset >= index.total_height() {
+                    break;
+                }
+                row = index.row_at_offset(offset).max(row + 1);
+                continue;
+            }
             self.key(row_key(row));
             self.column(Style::default().height(index.height(row)).clip(), |ui| {
                 render_row(ui, row)
             });
+            row += 1;
+            rendered += 1;
         }
-        let remaining = index.total_height() - index.offset_of(end);
+        let child_focusables = &self.focusables[focus_start..];
+        if focused_child.is_some()
+            && self
+                .focus
+                .is_some_and(|child| !child_focusables.contains(&child))
+        {
+            *self.focus = Some(id);
+        }
+        state.child_focusables.clear();
+        state
+            .child_focusables
+            .extend(child_focusables.iter().map(|&child| {
+                let handles_page = self
+                    .access_state
+                    .get(&child)
+                    .is_some_and(|state| state.handles_page_keys());
+                (child, handles_page)
+            }));
+        let remaining = index.total_height() - index.offset_of(row);
         if remaining > 0.0 {
             self.spacer(Style::default().height(remaining as f32));
         }

@@ -126,6 +126,12 @@ impl<'a, M> Ui<'a, M> {
         let line_h = (fs * 1.25).ceil();
         let h = style.height.unwrap_or(320.0).max(line_h + 2.0);
         let fg = style.fg;
+        let mut text_style = Style::default().font_size(fs).fg(fg);
+        text_style.text.bold = style.text.bold;
+        text_style.text.italic = style.text.italic;
+        text_style.text.underline = style.text.underline;
+        text_style.text.strikethrough = style.text.strikethrough;
+        let (bold, italic) = (text_style.text.bold, text_style.text.italic);
         let mut outer = style;
         outer.height = Some(h);
         outer.direction = Direction::Column;
@@ -135,6 +141,7 @@ impl<'a, M> Ui<'a, M> {
         outer.cursor.get_or_insert(CursorIcon::Text);
         let idx = self.push_node(Kind::Container, "", outer, 0.0, false);
         let id = self.arena.get(idx).id;
+        self.register_page_key_consumer(id);
         let focused = self.focus_register(id);
         let prev = self.prev_rect(id);
         let inp = self.input;
@@ -142,7 +149,7 @@ impl<'a, M> Ui<'a, M> {
         let measure = |text: &str| {
             cache.map_or_else(
                 || measure_text_size(text, fs),
-                |cache| cache.measure_editor(text, fs),
+                |cache| cache.measure_editor_styled(text, fs, bold, italic),
             )
         };
         let ascii_adv = cache.is_none().then_some(fs * 0.6);
@@ -306,7 +313,6 @@ impl<'a, M> Ui<'a, M> {
                 left: 6.0,
                 ..Edges::ZERO
             });
-        let text_style = Style::default().font_size(fs).fg(fg);
         let end = (tv.first_line + rows_n).min(total);
         let mut caret_start = None;
         for line in tv.first_line..end {

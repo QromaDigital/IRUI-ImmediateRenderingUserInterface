@@ -4,6 +4,23 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
 
 ## [Unreleased]
 
+### Fixed
+
+- Rich paragraphs wrap using styled glyph advances. Virtualized editors
+  honor emphasis and measure the caret with the same text attributes.
+- LiveView projects multiline editor values into textareas and preserves
+  line breaks through scene updates. Dialogs and tab panels expose their
+  accessibility roles.
+- Reading a CPU pixel before the initial paint returns the clear color.
+  Terminal sessions enable and restore bracketed paste.
+
+### Added
+
+- Column tables can combine frozen and reorderable columns with indexed
+  row heights.
+- Applications can replay exact developer-tools traces against their own
+  initialized app through `irui::recorder::replay_input_trace`.
+
 ## [1.0.0] — 2027-01-02
 
 ### Added
@@ -156,7 +173,7 @@ Notable changes to IRUI, following [Keep a Changelog](https://keepachangelog.com
   `ellipsis` (one line ending in `...`), and the CSS properties `text-align`,
   `text-decoration` and `text-overflow` in the HTML frontend. `Style` has a new
   `text` field, so a `Style { .. }` literal without `..Style::default()` no
-  longer compiles. LiveView does not send text styles yet.
+  longer compiles. LiveView also sends text styles.
 - Additional label text style options on `TextStyle`: `Style::max_lines`,
   `no_wrap`, `line_height`, `bold` and `italic`.
 

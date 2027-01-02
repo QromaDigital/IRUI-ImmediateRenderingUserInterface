@@ -125,6 +125,7 @@ impl<K: Eq + Ord + core::hash::Hash + Copy, V> BoundedCache<K, V> {
 #[derive(Default)]
 struct EditorMetrics {
     font_bits: u32,
+    emphasis: (bool, bool),
     bytes: usize,
     fragments: FastMap<String, Size>,
 }
@@ -278,29 +279,55 @@ impl TextCache {
     /// Exact unwrapped editor measurements, without interning transient line prefixes.
     #[doc(hidden)]
     pub fn measure_editor(&self, text: &str, font_size: f32) -> Size {
+        self.measure_editor_styled(text, font_size, false, false)
+    }
+
+    /// Measure an editor fragment using the same emphasis as the painted run.
+    #[doc(hidden)]
+    pub fn measure_editor_styled(
+        &self,
+        text: &str,
+        font_size: f32,
+        bold: bool,
+        italic: bool,
+    ) -> Size {
         const MAX_BYTES: usize = 2 * 1024 * 1024;
         const MAX_FRAGMENTS: usize = 2048;
         let system = self.active_system();
+        let emphasis = if system.has_styled_shaping() {
+            (bold, italic)
+        } else {
+            (false, false)
+        };
+        let measure = || {
+            if emphasis == (false, false) {
+                system.measure(text, font_size)
+            } else {
+                system.measure_styled(text, font_size, emphasis.0, emphasis.1)
+            }
+        };
         if !system.stable_glyphs() || text.len() > MAX_BYTES {
-            return system.measure(text, font_size);
+            return measure();
         }
         let font_bits = font_size.to_bits();
         {
             let editor = self.editor.borrow();
-            if editor.font_bits == font_bits {
+            if editor.font_bits == font_bits && editor.emphasis == emphasis {
                 if let Some(&size) = editor.fragments.get(text) {
                     return size;
                 }
             }
         }
-        let size = system.measure(text, font_size);
+        let size = measure();
         let mut editor = self.editor.borrow_mut();
         if editor.font_bits != font_bits
+            || editor.emphasis != emphasis
             || editor.bytes + text.len() > MAX_BYTES
             || editor.fragments.len() >= MAX_FRAGMENTS
         {
             editor.fragments.clear();
             editor.font_bits = font_bits;
+            editor.emphasis = emphasis;
             editor.bytes = 0;
         }
         editor.bytes += text.len();

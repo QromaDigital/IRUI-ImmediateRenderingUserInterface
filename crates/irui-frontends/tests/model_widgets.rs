@@ -427,6 +427,117 @@ fn column_models_control_live_cell_order_visibility_and_frozen_geometry() {
     assert_eq!(frozen.x, after.x);
 }
 
+#[test]
+fn variable_table_skips_empty_rows_and_pages_from_a_focused_cell() {
+    struct Table {
+        columns: ColumnLayout,
+        state: ColumnTableState,
+        heights: VariableHeightIndex,
+        built: Vec<usize>,
+        slider: f64,
+    }
+    impl Program for Table {
+        type Model = Self;
+        type Msg = ();
+        fn update(_: &mut Self, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Self, ui: &mut Ui<'_, ()>) {
+            model.built.clear();
+            ui.column_table_variable(
+                &mut model.columns,
+                &mut model.state,
+                &model.heights,
+                Size::new(240.0, 140.0),
+                |row| row as u64,
+                |ui, row, _| {
+                    model.built.push(row);
+                    ui.add(irui_frontends::widget::Button::new(format!("Cell {row}")));
+                    if row == 0 {
+                        model.slider = ui.slider(model.slider, Style::default()).1;
+                    }
+                },
+            );
+        }
+    }
+
+    let mut heights = VariableHeightIndex::new(5002, 0.0);
+    heights.set_height(0, 1.0);
+    heights.set_height(5001, 44.0);
+    let mut app = App::<Table>::new(
+        Table {
+            columns: ColumnLayout::new(vec![ColumnConfig {
+                id: "Name".into(),
+                width: 150.0,
+                frozen: true,
+                hidden: false,
+            }]),
+            state: ColumnTableState::default(),
+            heights,
+            built: vec![],
+            slider: 0.5,
+        },
+        Size::new(240.0, 140.0),
+    );
+    app.frame(&FrameInput::default());
+    assert_eq!(app.model.built, [0, 5001]);
+
+    app.model.heights = VariableHeightIndex::new(20, 48.0);
+    app.frame(&FrameInput::default());
+    assert_eq!(app.model.built, [0, 1]);
+    let slider = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.role == irui_core::tree::AccessRole::Slider)
+        .unwrap();
+    app.set_focus_by_id(Some(slider.id));
+    for (key, want) in [(KeyAction::PageDown, 0.25), (KeyAction::PageUp, 0.5)] {
+        app.frame(&FrameInput {
+            key: Some(key),
+            ..Default::default()
+        });
+        assert_eq!(app.model.built, [0, 1]);
+        assert!((app.model.slider - want).abs() < f64::EPSILON);
+        assert!(app
+            .accessibility_tree()
+            .iter()
+            .any(|node| node.id == slider.id && node.focused));
+    }
+    let cell = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.label == "Cell 0")
+        .unwrap();
+    app.set_focus_by_id(Some(cell.id));
+    app.frame(&FrameInput {
+        key: Some(KeyAction::PageDown),
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [2, 3]);
+    app.frame(&FrameInput {
+        key: Some(KeyAction::PageUp),
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [0, 1]);
+
+    app.set_focus_by_id(Some(cell.id));
+    app.frame(&FrameInput {
+        mouse: Some(Point::new(40.0, 80.0)),
+        scroll_y: 96.0,
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [2, 3]);
+    assert!(app
+        .accessibility_tree()
+        .iter()
+        .any(|node| { node.label == "Variable height list" && node.focused }));
+    app.frame(&FrameInput {
+        key: Some(KeyAction::PageUp),
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [0, 1]);
+}
+
 struct Calendar;
 struct Schedule {
     week: CalendarWeek,

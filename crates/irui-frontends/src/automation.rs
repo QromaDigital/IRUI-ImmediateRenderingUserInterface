@@ -908,6 +908,8 @@ pub fn role_name(role: AccessRole) -> &'static str {
         AccessRole::Switch => "switch",
         AccessRole::ComboBox => "comboBox",
         AccessRole::Tab => "tab",
+        AccessRole::TabList => "tablist",
+        AccessRole::TabPanel => "tabpanel",
         AccessRole::Menu => "menu",
         AccessRole::MenuItem => "menuItem",
         AccessRole::Dialog => "dialog",
@@ -944,6 +946,8 @@ fn parse_role(s: &str) -> Option<AccessRole> {
         AccessRole::ProgressBar,
         AccessRole::Text,
         AccessRole::Generic,
+        AccessRole::TabList,
+        AccessRole::TabPanel,
     ]
     .into_iter()
     .find(|&r| role_name(r) == s)

@@ -16,8 +16,8 @@ use std::time::Instant;
 use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
     BrowserFrame, ControlState, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE,
-    LIVE_POLITE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD, PASSWORD_EMPTY, RADIO_GROUP, REQUIRED,
-    SELECTED, UNSELECTED,
+    LIVE_POLITE, MAX_CONTROL_STRING_BYTES, MIXED, MODAL, MULTILINE, PASSWORD, PASSWORD_EMPTY,
+    RADIO_GROUP, REQUIRED, SELECTED, UNSELECTED,
 };
 use irui_backend_web::{
     diff,
@@ -605,7 +605,8 @@ impl<P: Program> WebApp<P> {
             .accessibility_tree()
             .into_iter()
             .map(|node| {
-                let mut flags = (u16::from(node.disabled) * DISABLED)
+                let mut flags = (u16::from(self.app.access_modal(node.id)) * MODAL)
+                    | (u16::from(node.disabled) * DISABLED)
                     | (u16::from(node.focusable) * FOCUSABLE)
                     | (u16::from(node.checked_mixed) * MIXED)
                     | (u16::from(node.invalid) * INVALID)
@@ -617,6 +618,7 @@ impl<P: Program> WebApp<P> {
                         .selected
                         .map_or(0, |selected| if selected { SELECTED } else { UNSELECTED })
                     | (u16::from(self.app.access_radio_group(node.id)) * RADIO_GROUP)
+                    | (u16::from(self.app.native_text_is_multiline(node.id)) * MULTILINE)
                     | match node.live {
                         irui_core::tree::AccessLive::Off => 0,
                         irui_core::tree::AccessLive::Polite => LIVE_POLITE,
@@ -641,6 +643,7 @@ impl<P: Program> WebApp<P> {
                     role: node.role,
                     label: node.label,
                     flags,
+                    modal_owner: None,
                     checked: node.checked,
                     value: node.value.filter(|value| value.is_finite()),
                     range: node.value_range.and_then(|(min, max, step)| {
@@ -656,6 +659,21 @@ impl<P: Program> WebApp<P> {
                     text,
                 }
             })
+            .chain(
+                self.app
+                    .modal_popup_layers()
+                    .map(|(id, owner)| ControlState {
+                        id,
+                        role: irui_core::tree::AccessRole::Generic,
+                        label: String::new(),
+                        flags: 0,
+                        modal_owner: Some(owner),
+                        checked: None,
+                        value: None,
+                        range: None,
+                        text: None,
+                    }),
+            )
             .collect()
     }
 

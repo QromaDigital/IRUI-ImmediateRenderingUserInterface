@@ -222,6 +222,20 @@ impl<P: Program> App<P> {
         nodes
     }
 
+    #[cfg(any(feature = "web", feature = "accesskit"))]
+    pub(crate) fn access_modal(&self, id: NodeId) -> bool {
+        self.inner.ext.modal == Some(id)
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn modal_popup_layers(&self) -> impl Iterator<Item = (NodeId, NodeId)> + '_ {
+        self.inner.ext.floating.iter().filter_map(|layer| {
+            let owner = layer.modal_owner?;
+            (!layer.passthrough && self.access_modal(owner))
+                .then(|| (self.inner.arena.get(layer.index).id, owner))
+        })
+    }
+
     #[cfg(feature = "web")]
     pub(crate) fn access_radio_group(&self, id: NodeId) -> bool {
         self.inner

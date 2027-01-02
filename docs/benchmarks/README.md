@@ -883,3 +883,27 @@ Iced full repaint with IRUI's forced full-window repaint.
 ```sh
 cargo test --locked --release iced_reused_renderer_matches_fresh_frames
 ```
+## RAM churn and output parity after PR #335
+
+The Windows MSVC release rerun used the same `bench_ram` source and
+`shaped-text` feature on the pre-merge baseline (`e546803`) and the
+post-merge follow-up checkout. Run the executable both with and without
+`--shaped`. The benchmark measures allocator activity and hashes the
+sequence of pixel, scene, and accessibility outputs.
+
+| Workload | Peak heap delta, before → after | Pixel digest | Scene digest | Accessibility digest |
+| --- | ---: | --- | --- | --- |
+| Dashboard churn | 10,512,854 B → 53,214 B | Matches | Differs | Differs |
+| Virtual table scroll | 9,486,262 B → 51,208 B | Matches | Matches | Differs |
+| Multi-regime | 8,456,194 B → 84,582 B | Matches | Matches | Differs |
+| Reactive list | 17,139,990 B → 4,055,025 B | Matches | Matches | Differs |
+| Retained framebuffer churn | 13,032,854 B → 2,573,214 B | Matches | Differs | Differs |
+| Large inventory | 22,595,038 B → 14,907,838 B | Matches | Matches | Differs |
+| Shaped dashboard churn | 17,706,446 B → 159,625 B | Matches | Matches | Differs |
+| Shaped multi-regime | 2,529,801 B → 102,926 B | Matches | Matches | Differs |
+
+These are heap deltas within the benchmark, and the retained-framebuffer row
+includes the framebuffer. The PPM and inventory snapshot hashes also matched.
+The accessibility digest includes node identities and parent links. The runs
+establish pixel equivalence for these traces. Scene and accessibility parity
+require a frame-level comparison to identify the differing fields.

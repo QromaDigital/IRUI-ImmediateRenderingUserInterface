@@ -16,6 +16,43 @@ use frame::{rust_frame, write_frame_json};
 
 pub(crate) const MAX_FRAME_STRING_BYTES: usize = 1024 * 1024;
 
+/// Replay an exact developer-tools recording against an already initialized app.
+///
+/// Uses the caller's model and viewport. The entire trace is validated before
+/// applying any input. The caller owns timing and effect fixtures.
+#[cfg(feature = "automation")]
+pub fn replay_input_trace<P: crate::ui::Program>(
+    app: &mut crate::ui::App<P>,
+    json: &str,
+) -> Result<usize, String> {
+    const MAX_TRACE_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_FRAMES: usize = 4096;
+    if json.len() > MAX_TRACE_BYTES {
+        return Err("input trace exceeds 16 MiB".into());
+    }
+    let events: Vec<serde_json::Value> =
+        serde_json::from_str(json).map_err(|error| format!("invalid input trace: {error}"))?;
+    if events.len() > MAX_FRAMES {
+        return Err("input trace exceeds 4096 frames".into());
+    }
+    let inputs = events
+        .iter()
+        .enumerate()
+        .map(|(index, event)| {
+            let frame = event
+                .as_object()
+                .filter(|event| event.len() == 1)
+                .and_then(|event| event.get("frame"))
+                .ok_or_else(|| format!("event {} is not an exact input frame", index + 1))?;
+            decode_frame(frame).map_err(|error| format!("event {}: {error}", index + 1))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for input in &inputs {
+        app.frame(input);
+    }
+    Ok(inputs.len())
+}
+
 /// One recorded user or automation step.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RecordedStep {

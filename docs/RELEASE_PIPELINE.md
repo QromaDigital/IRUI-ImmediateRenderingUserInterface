@@ -1,7 +1,27 @@
 # Release Pipeline Template (`D43`)
 
-Copy this workflow into `.github/workflows/release.yml` to build, package,
-generate delta patches, sign feeds, and upload artifacts on tag pushes.
+Use this example in a downstream app to build, package, and upload Windows
+and Linux artifacts on tag pushes. Configure feed signing and delta generation
+separately using the [updater guide](AUTOUPDATE.md). Configure
+`[package.metadata.irui-bundle]` in the app's manifest before running the
+workflow. The template installs `irui-bundle` from a pinned IRUI revision
+that provides both the `doctor` and `package` commands.
+
+If your manifest uses `certificate-thumbprint = "env:WINDOWS_CERT_THUMBPRINT"`
+from the updater guide, set the `WINDOWS_CERT_THUMBPRINT` repository variable.
+The packaging step passes it to both matrix jobs because this CLI version
+resolves the setting on Linux as well as Windows. The thumbprint only identifies
+the certificate. Add a Windows-only step before **Package artifacts** that
+imports the matching certificate and its private key into the Windows runner's
+certificate store. Supply the PFX and its password through repository secrets.
+If you do not sign Windows installers, omit `certificate-thumbprint` from the
+manifest and skip the import.
+
+IRUI itself uses the repository's release and publish workflows. After a
+release commit lands on `main`, a matching version tag starts package
+verification and creates a release draft. Enable **Immutable releases** in
+the repository settings before publishing the draft. Publishing the reviewed
+GitHub release triggers the crates.io workflow, which rejects mutable releases.
 
 ```yaml
 name: Release
@@ -25,9 +45,6 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             formats: nsis,archive
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            formats: app,dmg,archive
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -35,12 +52,14 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo install --locked cargo-packager
-      - run: cargo build --release --manifest-path crates/irui-bundle/Cargo.toml
+      - run: cargo install --locked --git https://github.com/QromaDigital/IRUI-ImmediateRenderingUserInterface.git --rev 7b10dabe4b18851987d94757be2da309f1549939 irui-bundle
       - name: Check bundle readiness
-        run: ./target/release/irui-bundle doctor
+        run: irui-bundle doctor
       - name: Package artifacts
+        env:
+          WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
         run: >
-          ./target/release/irui-bundle package
+          irui-bundle package
           --target ${{ matrix.target }}
           --formats ${{ matrix.formats }}
       - name: Upload release artifacts

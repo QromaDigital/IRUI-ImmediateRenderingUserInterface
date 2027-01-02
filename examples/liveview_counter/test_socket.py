@@ -23,6 +23,124 @@ class SocketBrowserTest(unittest.TestCase):
         self.assertIn(engine, ("chromium", "firefox", "webkit"))
         return getattr(playwright, engine).launch(headless=True)
 
+    def test_modal_background_is_inert_and_focus_is_restored(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            page = self.client_page(browser)
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                const client = new IruiLiveViewClient(root, "");
+                const opener = '<button data-irui-id="1">Open</button>';
+                client.applyHtml(opener, null, true);
+                root.querySelector("button").focus();
+                client.applyHtml(opener + '<div data-irui-id="2" role="dialog" aria-modal="true" aria-label="Confirm"><button data-irui-id="3">Done</button></div>', null, true);
+                window.closeTestModal = () => client.applyHtml(opener, null, true);
+            }""")
+            expect(page.get_by_role("button", name="Done")).to_be_focused()
+            self.assertTrue(page.locator('[data-irui-id="1"]').evaluate("el => el.inert"))
+            page.evaluate("window.closeTestModal()")
+            expect(page.get_by_role("button", name="Open")).to_be_focused()
+
+    def test_nested_modal_restores_each_opener(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            for scene in (False, True):
+                with self.subTest(scene=scene):
+                    page = self.client_page(browser)
+                    page.evaluate("""async scene => {
+                        const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                        const root = document.querySelector("#app");
+                        const client = new IruiLiveViewClient(root, "");
+                        window.showModalLevel = level => {
+                            const background = '<button data-irui-id="1">Open outer</button>';
+                            const outer = `<div data-irui-id="2" role="dialog" ${level === 1 ? 'aria-modal="true"' : ''}>
+                                <button data-irui-id="3">First outer control</button>
+                                <button data-irui-id="4">Open inner</button>
+                            </div>`;
+                            const inner = '<div data-irui-id="5" role="dialog" aria-modal="true"><button data-irui-id="6">Close inner</button></div>';
+                            client.applyHtml(background + (level > 0 ? outer : "") + (level === 2 ? inner : ""), null, scene);
+                        };
+                        window.showModalLevel(0);
+                    }""", scene)
+                    opener = page.locator('[data-irui-id="1"]')
+                    inner_opener = page.locator('[data-irui-id="4"]')
+                    opener.focus()
+                    page.evaluate("window.showModalLevel(1)")
+                    expect(page.locator('[data-irui-id="3"]')).to_be_focused()
+                    inner_opener.focus()
+                    page.evaluate("window.showModalLevel(2)")
+                    expect(page.locator('[data-irui-id="6"]')).to_be_focused()
+                    page.evaluate("window.showModalLevel(1)")
+                    expect(inner_opener).to_be_focused()
+                    page.evaluate("window.showModalLevel(0)")
+                    expect(opener).to_be_focused()
+                    page.close()
+
+    def test_modal_tab_cycles_through_owned_popup_and_excludes_host(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            page = self.client_page(browser)
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                root.insertAdjacentHTML("beforebegin", '<button id="before">Before</button>');
+                root.insertAdjacentHTML("afterend", '<button id="after">After</button>');
+                const client = new IruiLiveViewClient(root, "");
+                const opener = '<button data-irui-id="1">Open</button>';
+                window.showModal = open => client.applyHtml(opener + (open ? `
+                    <div data-irui-id="2" role="dialog" aria-modal="true">
+                        <button data-irui-id="3">First</button>
+                        <button data-irui-id="4" disabled>Disabled</button>
+                    </div>
+                    <div data-irui-modal-owner="2"><button data-irui-id="5">Option</button></div>
+                    <div data-irui-modal-owner="99"><button data-irui-id="6">Other</button></div>
+                ` : ""));
+                window.showModal(false);
+                root.querySelector("button").focus();
+                window.showModal(true);
+            }""")
+            first = page.locator('[data-irui-id="3"]')
+            option = page.locator('[data-irui-id="5"]')
+            expect(first).to_be_focused()
+            for key, target in (("Tab", option), ("Tab", first), ("Shift+Tab", option), ("Shift+Tab", first)):
+                page.keyboard.press(key)
+                expect(target).to_be_focused()
+            page.evaluate("window.showModal(false)")
+            page.keyboard.press("Tab")
+            expect(page.locator("#after")).to_be_focused()
+
+    def test_modal_popup_and_editor_survive_html_replacement(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            page = self.client_page(browser)
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                const client = new IruiLiveViewClient(root, "");
+                const scene = `
+                    <button data-irui-id="1">Background</button>
+                    <div data-irui-id="2" role="dialog" aria-modal="true">
+                        <button data-irui-id="3">First</button>
+                        <input data-irui-id="4" value="abcdef">
+                    </div>
+                    <div data-irui-modal-owner="2"><button data-irui-id="5">Pick</button></div>
+                    <div data-irui-modal-owner="99"><button data-irui-id="6">Other</button></div>
+                `;
+                window.replaceModal = () => client.applyHtml(scene);
+                window.replaceModal();
+            }""")
+            editor = page.locator('[data-irui-id="4"]')
+            editor.focus()
+            editor.evaluate("el => el.setSelectionRange(2, 4, 'backward')")
+            page.evaluate("window.replaceModal()")
+            expect(editor).to_be_focused()
+            self.assertEqual(editor.evaluate("el => [el.selectionStart, el.selectionEnd, el.selectionDirection]"),
+                             [2, 4, "backward"])
+            popup = page.locator('[data-irui-id="5"]')
+            popup.click()
+            page.evaluate("window.replaceModal()")
+            expect(popup).to_be_focused()
+            for identifier in ("1", "6"):
+                self.assertTrue(page.locator(f'[data-irui-id="{identifier}"]').evaluate(
+                    'el => Boolean(el.closest("[inert]"))'))
+
     @staticmethod
     def client_page(browser):
         client_js = Path(__file__).resolve().parents[2] / "crates/irui-backend-web/js"
@@ -584,6 +702,12 @@ class SocketBrowserTest(unittest.TestCase):
                         # No client sends another event while the delayed effect runs.
                         expect(first.locator("#app")).to_contain_text("Count: 2")
                         expect(second.locator("#app")).to_contain_text("Count: 2")
+                        details = first.locator("textarea")
+                        expect(details).to_have_attribute("placeholder", "Details")
+                        expect(details).to_have_attribute("aria-multiline", "true")
+                        details.fill("\nfirst\nsecond")
+                        details.press("Tab")
+                        expect(second.locator("textarea")).to_have_value("\nfirst\nsecond")
                         self.assertEqual(js_errors, [])
                         first.evaluate("window.iruiClient.close()")
                         second.evaluate("window.iruiClient.close()")

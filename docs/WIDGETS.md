@@ -32,7 +32,8 @@ and `target/widgets-light.ppm` headlessly.
 | Toggle switch | New | `toggle` | Mouse and keyboard (Space/Enter) |
 | Separator | New | `separator` | Horizontal in a column, vertical in a row |
 | Collapsing section | New | `collapsing` | Remembers open state |
-| Modal dialog | New | `modal` | Dims and blocks everything behind it |
+| Modal dialog | New | `modal` | Named dialog with modal semantics and scoped focus |
+| Tabs and panel | New | `tabs`, `tabs_with_panel` | Named selected panel and keyboard navigation |
 | Drag and drop | New | `drag_source`, `drop_target`, `dragging` | Ghost follows the pointer |
 | Floating layer | New | `floating` | Building block for popups |
 | Tree view | New | `kit::tree_view` | Keyboard navigation; walks your data through a callback |

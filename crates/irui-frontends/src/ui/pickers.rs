@@ -324,6 +324,7 @@ impl<'a, M> Ui<'a, M> {
     pub fn date_picker(&mut self, date: &mut Date) -> bool {
         let t = self.ext.theme;
         let id = self.node_id_peek(Kind::Container);
+        self.register_page_key_consumer(id);
         let was_open = self.mem(id) == 1;
         let mut open = self.popup_state(id);
         let mut changed = false;

@@ -67,12 +67,14 @@ function reconcileChildren(parent, incoming, preserved = null) {
         for (const { name, value } of next.attributes) {
           if (node.getAttribute(name) !== value) node.setAttribute(name, value);
         }
+        // Moving the incoming text child can change the textarea's default value.
+        const textareaValue = next.nodeName === "TEXTAREA" ? next.value : null;
         reconcileChildren(node, next);
         if (node.nodeName === "INPUT" && node.type !== "file") {
           if (node.value !== next.value) node.value = next.value;
           if (node.checked !== next.checked) node.checked = next.checked;
         }
-        if (node.nodeName === "TEXTAREA" && node.value !== next.value) node.value = next.value;
+        if (textareaValue !== null && node.value !== textareaValue) node.value = textareaValue;
       } else if (node.nodeValue !== next.nodeValue) {
         node.nodeValue = next.nodeValue;
       }
@@ -125,6 +127,8 @@ export class IruiLiveViewClient {
     this.liveRegions = new Map();
     this.liveRegionHost = null;
     this.sceneDom = false;
+    this.modalStack = [];
+    this.modalScopes = [];
     this.paintedCanvases = new WeakMap();
     this.lastSeq = null;
     this.awaitingSnapshot = true;
@@ -252,6 +256,11 @@ export class IruiLiveViewClient {
     root.addEventListener("keydown", event => {
       if (this.composing || event.isComposing || event.defaultPrevented ||
           event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === "Tab" && this.modalScopes.length) {
+        event.preventDefault();
+        this.tabInModal(event.target, event.shiftKey);
+        return;
+      }
       const radio = event.target.closest?.('input[type="radio"][data-irui-id]');
       if (radio && event.key === " ") {
         event.preventDefault();
@@ -259,6 +268,21 @@ export class IruiLiveViewClient {
       }
       const arrows = ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
       const arrow = arrows.indexOf(event.key);
+      const tab = event.target.closest?.('[role="tab"]');
+      const tabList = tab?.parentElement?.closest('[role="tablist"]');
+      if (tabList && (arrow >= 0 || event.key === "Home" || event.key === "End")) {
+        const tabs = Array.from(tabList.querySelectorAll('[role="tab"]:not([disabled])'))
+          .filter(item => item.closest('[role="tablist"]') === tabList);
+        const index = tabs.indexOf(tab);
+        if (index >= 0) {
+          event.preventDefault();
+          const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs.at(-1)
+            : tabs[(index + (arrow < 2 ? -1 : 1) + tabs.length) % tabs.length];
+          next.focus({ preventScroll: true });
+          next.click();
+        }
+        return;
+      }
       if (radio?.name && arrow >= 0) {
         const direction = arrow < 2 ? -1 : 1;
         // WebKit can skip moving focus when the radio's click is canceled.
@@ -277,7 +301,7 @@ export class IruiLiveViewClient {
       const key = keys.indexOf(event.key === "Tab" && event.shiftKey ? "BackTab" : event.key);
       const control = event.target.closest?.("[data-irui-id]");
       // Editable controls use browser editing and send their complete value.
-      // Tab stays native, preserving DOM focus traversal without round trips.
+      // Outside a modal, Tab uses native focus traversal without round trips.
       if (!control || (control.tagName === "BUTTON" && (key === 6 || key === 9)) || key < 0 || key === 7 || key === 8 || control.tagName === "INPUT" || control.tagName === "TEXTAREA") return;
       if (!event.target.closest?.("input,textarea,select,[contenteditable]") &&
           (event.key === "Enter" || event.key === " ") && control.getAttribute("role") === "button") {
@@ -298,6 +322,31 @@ export class IruiLiveViewClient {
       event.preventDefault();
       radio.click();
     });
+  }
+
+  tabInModal(active, reverse) {
+    const [modal] = this.modalScopes;
+    const candidates = Array.from(this.root.querySelectorAll(
+      'button,input,select,textarea,a[href],[tabindex],[contenteditable]:not([contenteditable="false"])'
+    )).filter(el => (el.tabIndex >= 0 || (el.isContentEditable && !el.hasAttribute("tabindex"))) &&
+      this.modalScopes.some(scope => scope.contains(el)) &&
+      !el.matches(':disabled,input[type="hidden"],[aria-disabled="true"]') &&
+      !el.closest('[inert],[hidden]') && el.getClientRects().length &&
+      getComputedStyle(el).visibility === "visible");
+    // Use one stop per radio group, preferring its checked member.
+    const stops = candidates.filter(el => {
+      if (!el.matches('input[type="radio"]') || !el.name) return true;
+      const group = candidates.filter(other => other.matches('input[type="radio"]') &&
+        el.name === other.name && el.form === other.form);
+      return el === (group.find(other => other.checked) ?? group[0]);
+    });
+    const order = el => el.tabIndex > 0 ? el.tabIndex : Number.MAX_SAFE_INTEGER;
+    stops.sort((a, b) => order(a) - order(b));
+    let index = stops.indexOf(active);
+    if (index < 0) index = stops.findIndex(el => el.contains(active));
+    const next = index < 0 ? (reverse ? stops.at(-1) : stops[0])
+      : stops[(index + (reverse ? -1 : 1) + stops.length) % stops.length];
+    (next ?? modal).focus();
   }
 
   scenePointer(event, active) {
@@ -464,7 +513,7 @@ export class IruiLiveViewClient {
     }
     // Snapshot focus, selection, and scroll positions keyed by data-irui-id.
     const active = document.activeElement;
-    const focusId =
+    let focusId =
       active && this.root.contains(active) && active.getAttribute
         ? active.getAttribute("data-irui-id")
         : null;
@@ -559,9 +608,50 @@ export class IruiLiveViewClient {
         el.scrollLeft = left;
       }
     }
+    const modal = Array.from(this.root.querySelectorAll('[role="dialog"][aria-modal="true"][data-irui-id]')).at(-1);
+    const modalId = modal?.dataset.iruiId;
+    const stack = this.modalStack;
+    if (modalId !== stack.at(-1)?.id) {
+      if (!modal) {
+        focusId = stack[0].opener;
+        stack.length = 0;
+        selStart = null;
+      } else {
+        const previous = stack.findIndex(entry => entry.id === modalId);
+        if (previous === -1) {
+          stack.push({ id: modalId, opener: focusId });
+        } else {
+          // The child immediately above the returning modal saved its opener.
+          focusId = stack[previous + 1].opener;
+          stack.length = previous + 1;
+          selStart = null;
+        }
+      }
+    }
+    this.modalScopes = [];
+    let inScope = () => true;
+    if (modal) {
+      modal.tabIndex = -1;
+      const scopes = this.modalScopes = [modal, ...this.root.querySelectorAll(
+        `[data-irui-modal-owner="${escapeId(modalId)}"]`)];
+      inScope = el => scopes.some(scope => scope.contains(el));
+      const branches = new Set();
+      for (const scope of scopes) {
+        for (let branch = scope; branch !== this.root; branch = branch.parentElement) {
+          branches.add(branch);
+        }
+      }
+      for (const branch of branches) {
+        for (const sibling of branch.parentElement.children) {
+          if (!branches.has(sibling) && sibling !== this.liveRegionHost && !inScope(sibling)) {
+            sibling.inert = true;
+          }
+        }
+      }
+    }
     if (focusId !== null) {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);
-      if (el) {
+      if (el && inScope(el)) {
         el.focus({ preventScroll: true });
         // Reconciliation restores the scene style even if focus never moved.
         if (document.activeElement === el) setCanvasFocusOutline(el, true);
@@ -571,6 +661,11 @@ export class IruiLiveViewClient {
           } catch (_) {}
         }
       }
+    }
+    if (modal && !inScope(document.activeElement)) {
+      const initial = modal.querySelector('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex="0"]:not([disabled])');
+      initial?.focus({ preventScroll: true });
+      if (!inScope(document.activeElement)) modal.focus({ preventScroll: true });
     }
   }
 

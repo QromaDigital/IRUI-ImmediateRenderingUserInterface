@@ -22,6 +22,7 @@ pub use crate::effect::{AbortHandle, Subscription, Task};
 pub use crate::extend::{Immediate, ImmediateApp, NoMsg};
 pub use crate::panels::{CentralPanel, SidePanel, SplitPane, TopBottomPanel};
 pub use crate::render::ImageData;
+pub use crate::rich_text::{RichText, SpanStyle, TextSpan};
 pub use crate::table::{Column, RowUi, SortOrder, Table, TableResponse, TableState};
 pub use crate::text_doc::Lines;
 pub use crate::text_edit::EditCommand;

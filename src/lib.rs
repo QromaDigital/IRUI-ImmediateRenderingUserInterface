@@ -196,13 +196,13 @@ pub use irui_layout::shaping;
 
 pub mod prelude;
 
-pub use irui_core::EditHistoryRetention;
 pub use irui_core::{
-    anim, core, executor, fuzzy, geom, history, i18n, text_doc, text_edit, theme, window,
+    anim, core, executor, fuzzy, geom, history, i18n, rich_text, text_doc, text_edit, theme, window,
 };
+pub use irui_core::{EditHistoryRetention, RichText, SpanStyle, TextSpan};
 #[cfg(feature = "automation")]
 pub use irui_frontends::automation;
-pub use irui_frontends::{effect, extend, kit, panels, snapshot, table, ui, widget};
+pub use irui_frontends::{effect, extend, kit, panels, recorder, snapshot, table, ui, widget};
 
 pub mod application;
 pub use application::{app, application, immediate, Application, ImmediateApplication};

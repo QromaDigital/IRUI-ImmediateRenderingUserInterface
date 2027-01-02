@@ -32,6 +32,8 @@ fn accesskit_role(role: irui_core::tree::AccessRole) -> accesskit::Role {
         R::Switch => accesskit::Role::Switch,
         R::ComboBox => accesskit::Role::ComboBox,
         R::Tab => accesskit::Role::Tab,
+        R::TabList => accesskit::Role::TabList,
+        R::TabPanel => accesskit::Role::TabPanel,
         R::Menu => accesskit::Role::Menu,
         R::MenuItem => accesskit::Role::MenuItem,
         R::Dialog => accesskit::Role::Dialog,
@@ -59,11 +61,18 @@ pub fn to_accesskit_node(info: &irui_core::tree::AccessInfo) -> accesskit::Node 
 }
 
 #[cfg(feature = "accesskit")]
-fn live_accesskit_node(n: &irui_core::tree::AccessNode, scrollable: bool) -> accesskit::Node {
+fn live_accesskit_node(
+    n: &irui_core::tree::AccessNode,
+    scrollable: bool,
+    modal: bool,
+) -> accesskit::Node {
     use irui_core::tree::AccessLive as L;
     let mut node = accesskit::Node::default();
     node.set_role(accesskit_role(n.role));
     node.set_label(n.label.clone());
+    if modal {
+        node.set_modal();
+    }
     if n.checked_mixed {
         node.set_toggled(accesskit::Toggled::Mixed);
     } else if let Some(checked) = n.checked {
@@ -224,7 +233,10 @@ pub fn build_accesskit_tree_update<P: Program>(app: &crate::ui::App<P>) -> acces
         if n.focused {
             focus = id;
         }
-        pairs.push((id, live_accesskit_node(n, app.access_scrollable(n.id))));
+        pairs.push((
+            id,
+            live_accesskit_node(n, app.access_scrollable(n.id), app.access_modal(n.id)),
+        ));
         kids.entry(n.parent).or_default().push(id);
     }
     for (id, node) in &mut pairs[1..] {
@@ -281,7 +293,10 @@ pub fn build_accesskit_tree<P: Program>(
             if n.focused {
                 focus = Some(id);
             }
-            (id, live_accesskit_node(n, app.access_scrollable(n.id)))
+            (
+                id,
+                live_accesskit_node(n, app.access_scrollable(n.id), app.access_modal(n.id)),
+            )
         })
         .collect();
     (pairs, focus)
@@ -506,30 +521,33 @@ mod tests {
             required: false,
             live: AccessLive::Off,
         };
-        let s = live_accesskit_node(&node(AccessRole::Slider, None), false);
+        let dialog = node(AccessRole::Dialog, None);
+        assert!(!live_accesskit_node(&dialog, false, false).is_modal());
+        assert!(live_accesskit_node(&dialog, false, true).is_modal());
+        let s = live_accesskit_node(&node(AccessRole::Slider, None), false, false);
         assert!(s.supports_action(accesskit::Action::Increment));
         assert!(s.supports_action(accesskit::Action::Decrement));
         assert!(s.supports_action(accesskit::Action::SetValue));
 
         let mut slider_without_value = node(AccessRole::Slider, None);
         slider_without_value.value = None;
-        let drag_value = live_accesskit_node(&slider_without_value, false);
+        let drag_value = live_accesskit_node(&slider_without_value, false, false);
         assert!(!drag_value.supports_action(accesskit::Action::SetValue));
         assert!(!drag_value.supports_action(accesskit::Action::Increment));
         assert!(!drag_value.supports_action(accesskit::Action::Decrement));
 
-        let t = live_accesskit_node(&node(AccessRole::TextInput, None), false);
+        let t = live_accesskit_node(&node(AccessRole::TextInput, None), false, false);
         assert!(t.supports_action(accesskit::Action::SetValue));
 
-        let closed = live_accesskit_node(&node(AccessRole::ComboBox, Some(false)), false);
+        let closed = live_accesskit_node(&node(AccessRole::ComboBox, Some(false)), false, false);
         assert!(closed.supports_action(accesskit::Action::Expand));
-        let open = live_accesskit_node(&node(AccessRole::ComboBox, Some(true)), false);
+        let open = live_accesskit_node(&node(AccessRole::ComboBox, Some(true)), false, false);
         assert!(open.supports_action(accesskit::Action::Collapse));
 
-        let list = live_accesskit_node(&node(AccessRole::List, None), false);
+        let list = live_accesskit_node(&node(AccessRole::List, None), false, false);
         assert!(!list.supports_action(accesskit::Action::ScrollUp));
         assert!(!list.supports_action(accesskit::Action::ScrollDown));
-        let scrollable = live_accesskit_node(&node(AccessRole::List, None), true);
+        let scrollable = live_accesskit_node(&node(AccessRole::List, None), true, false);
         assert!(scrollable.supports_action(accesskit::Action::ScrollUp));
         assert!(scrollable.supports_action(accesskit::Action::ScrollDown));
     }

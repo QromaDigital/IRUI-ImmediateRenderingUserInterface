@@ -24,7 +24,9 @@ a visible error. Edges retain their actual port indexes and socket positions.
 LiveView transports use the `IRUF` semantic envelope around the existing `IRUI`
 arena patch. `BrowserFrame` carries real control roles, checked/mixed states,
 disabled flags, numeric domains and ordinary editor values independently of
-layout kinds. Password values remain server-side: browser password editors
+layout kinds. IRUF v5 adds explicit modality for the active `Ui::modal`
+and ownership for its floating layers. Frames without modal metadata retain
+the older encoding. Password values remain server-side: browser password editors
 start empty and replace the stored value when edited. See the WebSocket counter
 example and its Chromium regression for a complete transport integration.
 For background work, register `WebApp::set_waker` with the transport event loop,
@@ -176,6 +178,9 @@ Keep widget state in the app model and scope repeated widget instances with
 stable `Ui::key`/`scope` identities. These APIs update only the model passed into
 that widget in response to input; they do not persist or migrate application data.
 
+Use `column_table_variable` with a `VariableHeightIndex` when a table needs
+both per-row heights and frozen or reorderable columns.
+
 ## QR content
 
 Enable the optional `qr` feature. Encode content once with
@@ -201,10 +206,16 @@ adapter and software surface. Models can share `Signal`s for coordinated views.
 Closing one window keeps its siblings running; the final close ends the event
 loop. Commands are capped at 64 and windows at 16. Handles are weak references
 and stop accepting commands after the host exits. The existing single-window
-GPU/CPU runners remain available; this multi-window API uses CPU presentation.
+GPU/CPU runners remain available. For coordinated GPU windows, pass the same
+application and close callback to `run_multi_window_gpu` with a fallback
+policy.
 See `examples/multi_window.rs` for dynamic tool windows and close confirmation.
 
 ### Wheel input and shortcuts in LiveView
+
+`text_area` and the multiline field editors use a browser `textarea`, including
+when empty. The IRUF v4 semantic frame carries the multiline flag and tab
+roles. The decoder also accepts v1–v3 frames.
 
 Pass `captureWheel: true` to `IruiLiveViewClient` for a WebSocket surface
 whose scrolling is managed by Rust. The browser sends logical wheel

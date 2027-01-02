@@ -142,6 +142,10 @@ pub enum AccessRole {
     Text,
     /// A container or custom control with no more specific role.
     Generic,
+    /// A group of related tabs.
+    TabList,
+    /// Content associated with a tab.
+    TabPanel,
 }
 
 impl AccessRole {
@@ -3424,13 +3428,15 @@ impl SceneCtx<'_> {
                         rect.y + st.padding.top,
                     );
                     if c.cursor == 0 && c.anchor == 0 && c.hide_caret && !c.select_eol {
-                        self.push_text(x0, y0, node.text, st);
+                        self.push_label_line(x0, y0, node.text, st, 0.0);
                         return;
                     }
                     let line = self.interner.resolve(node.text);
                     let w = |b: usize| {
                         let b = line.floor_char_boundary(b);
-                        self.text.measure_editor(&line[..b], fs).w
+                        self.text
+                            .measure_editor_styled(&line[..b], fs, st.text.bold, st.text.italic)
+                            .w
                     };
                     let (lo, hi) = (
                         c.cursor.min(c.anchor) as usize,
@@ -3447,7 +3453,7 @@ impl SceneCtx<'_> {
                             None,
                         );
                     }
-                    self.push_text(x0, y0, node.text, st);
+                    self.push_label_line(x0, y0, node.text, st, 0.0);
                     if let Some(cr) = caret_rect {
                         self.push_rect(cr, st.fg, 0.0, None);
                     }

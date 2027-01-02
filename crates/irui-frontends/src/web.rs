@@ -432,6 +432,13 @@ impl<P: Program> WebApp<P> {
                 input.access_value = Some((*id, AccessValue::Text(value.clone())))
             }
             ClientEvent::Toggle { id, checked }
+                if target.is_some_and(|node| node.role == AccessRole::RadioButton) =>
+            {
+                if *checked && target.and_then(|node| node.checked) != Some(true) {
+                    input.access_click = Some(*id);
+                }
+            }
+            ClientEvent::Toggle { id, checked }
                 if target.is_some_and(|node| {
                     matches!(node.role, AccessRole::CheckBox | AccessRole::Switch)
                 }) =>

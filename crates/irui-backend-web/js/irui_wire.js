@@ -211,7 +211,7 @@ export function sceneHtml(nodes) {
       const value = password ? "" : control?.text ?? (placeholder ? "" : node.text);
       attrs += ` type="${password ? "password" : "text"}" value="${escapeHtml(value)}"${password ? ` data-irui-password-empty="${Boolean(control.flags & 16)}"` : ""}${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
     }
-    if (node.kind === 4) attrs += ` type="checkbox"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
+    if (node.kind === 4) attrs += ` type="${control?.role === "radio" ? "radio" : "checkbox"}"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
     if (numeric) {
       const value = control.value ?? node.value;
       attrs += ` type="${node.kind === 5 || node.image ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;

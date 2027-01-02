@@ -492,7 +492,11 @@ fn write_attrs(
                     }
                 );
                 if tag == "input" {
-                    s.push_str(" type=\"checkbox\"");
+                    s.push_str(if control.role == AccessRole::RadioButton {
+                        " type=\"radio\""
+                    } else {
+                        " type=\"checkbox\""
+                    });
                     if control.checked == Some(true) {
                         s.push_str(" checked");
                     }

@@ -245,7 +245,10 @@ Chromium regression covering pixels, keyboard, dragging and shared updates.
 Registered `ui.image` assets are projected to native and LiveView hosts through
 `App::projected_images`, alongside custom graphics. Hosts receive bounded RGBA
 pixels from the application image store; asset keys are not interpreted as browser
-URLs. Unregistered paths stay available to the Rust LiveView URL renderer.
+URLs. The browser also renders unregistered HTTP(S) URLs and explicit
+relative paths as images, using the widget's alt text. It uses native
+progress elements, and places the activator for a composite control
+beside its nested controls so browsers preserve their DOM parents.
 Image rasters respect the original painted size and inherited opacity, blended
 against the raster clear color. Embedding native hosts should use the accessible
 projector and install the rasters from `App::projected_images_where` through

@@ -958,9 +958,22 @@ fn unmask_byte(real: &str, drawn: &str) -> usize {
 }
 
 /// Measures field text exactly like the scene builder does.
-fn field_measure(cache: Option<&TextCache>, fs: f32) -> impl Fn(&str) -> Size + '_ {
+fn field_measure<'a>(cache: Option<&'a TextCache>, style: &Style) -> impl Fn(&str) -> Size + 'a {
     let sys = cache.and_then(|c| c.system());
-    move |s: &str| sys.map_or_else(|| measure_text_size(s, fs), |t| t.measure(s, fs))
+    let fs = style.font_size;
+    let (bold, italic) = (style.text.bold, style.text.italic);
+    move |s: &str| {
+        sys.map_or_else(
+            || measure_text_size(s, fs),
+            |system| {
+                if system.has_styled_shaping() {
+                    system.measure_styled(s, fs, bold, italic)
+                } else {
+                    system.measure(s, fs)
+                }
+            },
+        )
+    }
 }
 
 /// Keep what a field can hold: single-line fields turn line breaks into
@@ -3233,7 +3246,7 @@ impl<'a, M> Ui<'a, M> {
         if focused {
             if let (Some((m, dragging)), Some(r)) = (self.pointer_drag(id, prev), prev) {
                 let text = buf.text();
-                let measure = field_measure(self.text_cache, style.font_size);
+                let measure = field_measure(self.text_cache, &style);
                 // Hit-test against what is drawn: bullets when masked. The
                 // hit is a char index in the drawing, mapped back to a byte
                 // offset in the real buffer for the EditState.
@@ -3316,7 +3329,7 @@ impl<'a, M> Ui<'a, M> {
             (shown, caret)
         };
         if let (Some(c), Some(r)) = (caret, prev) {
-            let measure = field_measure(self.text_cache, style.font_size);
+            let measure = field_measure(self.text_cache, &style);
             let g = FieldGeom::new(r, &style, &shown, Some(c.cursor as usize), &measure);
             self.ime_area = Some(g.caret_rect(&shown, c.cursor as usize, &measure));
         }

@@ -272,6 +272,7 @@ fn upload_rgba_region(
 
 pub(super) struct DynamicAtlas {
     pub(super) texture: Texture,
+    pub(super) mask_sampler: wgpu::Sampler,
     pub(super) color: Option<ColorAtlas>,
     color_keys: FastMap<u64, ()>,
     system: Rc<dyn TextSystem>,
@@ -298,10 +299,12 @@ impl DynamicAtlas {
             .max(w)
             .max(h);
         let texture = create_mask_texture(dev, ATLAS_SIZE);
+        let mask_sampler = dev.create_sampler(&wgpu::SamplerDescriptor::default());
         let bitmap = bitmap_mask(w, shelf::RESERVED_ROWS);
         upload_mask(q, &texture, [0, 0], [ATLAS_W, ATLAS_H], w, &bitmap);
         Self {
             texture,
+            mask_sampler,
             color: None,
             color_keys: FastMap::default(),
             system,
@@ -788,6 +791,19 @@ impl DynamicAtlas {
             }
             if color_pressure && !color_evicted {
                 if let Some(ca) = self.color.as_mut() {
+                    // Start with zeroed texels so linear filtering cannot sample
+                    // an evicted glyph through the padding of a new placement.
+                    ca.texture = tex2d(
+                        dev,
+                        Some("irui-color-glyph-atlas"),
+                        ca.size,
+                        ca.format,
+                        TextureUsages::TEXTURE_BINDING
+                            | TextureUsages::COPY_DST
+                            | TextureUsages::COPY_SRC,
+                    );
+                    ca.bind_group =
+                        WgpuRenderer::make_bind_group(dev, layout, uniform, &ca.texture, sampler);
                     ca.entries.clear();
                     ca.shelf = Shelf::default();
                     ca.pending.clear();

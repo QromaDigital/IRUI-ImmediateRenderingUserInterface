@@ -1293,17 +1293,12 @@ impl WgpuRenderer {
     #[cfg(feature = "shaped-text")]
     pub fn set_dynamic_text_system(&mut self, sys: std::rc::Rc<dyn TextSystem>) {
         let atlas = glyph_atlas::DynamicAtlas::new(&self.device, &self.queue, sys);
-        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
-            ..Default::default()
-        });
         self.bind_group = Self::make_bind_group(
             &self.device,
             &self.bind_layout,
             &self.uniform,
             &atlas.texture,
-            &sampler,
+            &atlas.mask_sampler,
         );
         self.shaped = None;
         self.dynamic = Some(atlas);
@@ -1653,7 +1648,7 @@ impl WgpuRenderer {
                     &self.bind_layout,
                     &self.uniform,
                     &atlas.texture,
-                    &self.sampler,
+                    &atlas.mask_sampler,
                 );
             }
             return;

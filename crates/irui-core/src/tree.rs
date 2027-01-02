@@ -3285,7 +3285,13 @@ impl SceneCtx<'_> {
         let st = self.styles.get(node.style);
         let fs = st.font_size;
         let sys = self.text.active_system();
-        let measure = |s: &str| sys.measure(s, fs);
+        let measure = |s: &str| {
+            if sys.has_styled_shaping() {
+                sys.measure_styled(s, fs, st.text.bold, st.text.italic)
+            } else {
+                sys.measure(s, fs)
+            }
+        };
         let full = self.interner.resolve(node.text);
         let caret = self.caret_of(node.id);
         let g = FieldGeom::new(rect, st, full, caret.map(|c| c.cursor as usize), &measure);

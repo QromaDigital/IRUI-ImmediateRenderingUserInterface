@@ -390,7 +390,8 @@ impl<P: Program> WebApp<P> {
             click_edge: start,
             ..Default::default()
         });
-        if flags == 0 {
+        if flags == 0 && target.is_none() {
+            // The drop can change model state after earlier widgets rendered.
             self.app.frame(&self.idle_input());
         }
         self.publish();

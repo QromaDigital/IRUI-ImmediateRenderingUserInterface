@@ -93,6 +93,58 @@ fn browser_events_update_shared_state_and_each_client_gets_contiguous_patches() 
 }
 
 #[test]
+fn scene_pointer_release_publishes_the_drop_result() {
+    struct DragDemo;
+    impl Program for DragDemo {
+        type Model = u64;
+        type Msg = ();
+
+        fn update(_: &mut u64, _: ()) -> Task<()> {
+            Task::none()
+        }
+
+        fn view(model: &mut u64, ui: &mut Ui<'_, ()>) {
+            ui.label(format!("Dropped: {model}"));
+            let region = Style::default().size(120.0, 40.0);
+            ui.drag_source(42, region.clone(), |ui| {
+                ui.label("Drag");
+            });
+            if let Some(key) = ui.drop_target(region, |ui| {
+                ui.label("Drop here");
+            }) {
+                *model = key;
+            }
+        }
+    }
+
+    let mut app = WebApp::<DragDemo>::new(0, Size::new(300.0, 200.0), 1);
+    app.enable_scene_pointer();
+    app.connect("one", "fixture").unwrap();
+    app.take_pending("one", "fixture").unwrap().unwrap();
+    let center = |label| {
+        let scene = app.app().arena_snapshot();
+        let rect = scene.iter().find(|node| node.text == label).unwrap().rect;
+        Point::new(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+    };
+    let source = center("Drag");
+    let target = center("Drop here");
+    for (flags, point) in [(3, source), (1, target), (0, target)] {
+        let mut frame = *b"IRUV\x01\0\0\0\0\0\0\0\0\0";
+        frame[5..9].copy_from_slice(&point.x.to_le_bytes());
+        frame[9..13].copy_from_slice(&point.y.to_le_bytes());
+        frame[13] = flags;
+        app.handle("one", "fixture", &frame).unwrap();
+        if flags != 0 {
+            app.take_pending("one", "fixture").unwrap();
+        }
+    }
+    assert_eq!(app.app().model, 42);
+    let bytes = app.take_pending("one", "fixture").unwrap().unwrap();
+    let patch = Patch::decode(&bytes).unwrap();
+    assert!(patch.upserts.iter().any(|node| node.text == "Dropped: 42"));
+}
+
+#[test]
 fn malformed_and_wrong_role_events_do_not_mutate_the_app() {
     let mut app = WebApp::<Demo>::new(Model::default(), Size::new(400.0, 300.0), 1);
     connect(&mut app, "one");

@@ -69,12 +69,36 @@ class SocketBrowserTest(unittest.TestCase):
                     assertive.textContent === "Ready Now Finished" && polite.textContent === "Ready");
                 client.applyHtml('<span data-irui-id="1">Static</span>');
                 asserts.push(!polite.isConnected && !assertive.isConnected);
-                for (const hidden of ["hidden", 'aria-hidden="true"']) {
-                    client.applyHtml(`<section ${hidden}><div data-irui-id="7" aria-live="polite">Hidden update</div></section>`);
-                    asserts.push(client.liveRegions.size === 0);
-                }
                 return asserts;
-            }"""), [True] * 7)
+            }"""), [True] * 5)
+            browser.close()
+
+    def test_html_live_regions_ignore_hidden_ancestors(self):
+        with sync_playwright() as playwright:
+            browser = self.launch_browser(playwright)
+            page = self.client_page(browser)
+            self.assertEqual(page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                const client = new IruiLiveViewClient(root, "");
+                const scene = hidden => `
+                    <section ${hidden}><div><span data-irui-id="1" aria-live="polite">
+                        Status
+                    </span></div></section>
+                `;
+                const waitForPaint = () => new Promise(resolve =>
+                    requestAnimationFrame(() => requestAnimationFrame(resolve)));
+                const results = [];
+                for (const hidden of ["hidden", 'aria-hidden="true"']) {
+                    client.applyHtml(scene(""));
+                    await waitForPaint();
+                    const announcement = client.liveRegions.get("1")?.region;
+                    results.push(announcement?.textContent === "Status");
+                    client.applyHtml(scene(hidden));
+                    results.push(!announcement?.isConnected && !client.liveRegions.has("1"));
+                }
+                return results;
+            }"""), [True] * 4)
             browser.close()
 
     def test_activation_and_focus_for_raster_and_native_buttons(self):

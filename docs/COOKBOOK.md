@@ -220,7 +220,7 @@ and require a server that handles the corresponding messages.
 
 ### Custom graphics in LiveView
 
-The WebApp driver sends custom Rust widget paint as bounded straight-alpha RGBA canvases
+The WebApp driver sends custom Rust widget paint as bounded RGBA canvases
 inside an IRUG v1 envelope around the existing IRUF semantic frame. QR modules,
 knobs, XY pads and graph geometry therefore use the same CPU paint operations in
 the browser. Up to 4,096 images share 262,144 raster pixels per frame.
@@ -242,15 +242,20 @@ port/coordinate controls remain available. Pixel rendering does not download or
 execute widget code. The WebSocket counter includes real QR/knob graphics and a
 Chromium regression covering pixels, keyboard, dragging and shared updates.
 
-Registered `ui.image` assets are projected to native and LiveView hosts through
-`App::projected_images`, alongside custom graphics. Hosts receive bounded RGBA
+Registered `ui.image` assets are projected to native and LiveView hosts
+alongside custom graphics. Hosts receive bounded RGBA
 pixels from the application image store; asset keys are not interpreted as browser
 URLs. The browser also renders unregistered HTTP(S) URLs and explicit
 relative paths as images, using the widget's alt text. It uses native
 progress elements, and places the activator for a composite control
 beside its nested controls so browsers preserve their DOM parents.
-Browser rasters preserve pixel alpha. LiveView applies node opacity through CSS.
-Native rasters from `App::projected_images` and `App::projected_images_where`
-bake registered image opacity into pixels blended against the clear color.
-Embedding native hosts should install these through `NativeHost::set_custom_image`.
-Both paths apply a raster budget.
+Image rasters respect the original painted size. For native hosts,
+`App::projected_images` and `App::projected_images_where` apply inherited opacity
+and blend against the raster clear color. Embedding native hosts should use
+the accessible projector and install the rasters through
+`NativeHost::set_custom_image`. The opaque raster budget applies to both
+image and custom-widget projection.
+
+WebApp sends straight-alpha RGBA pixels without node opacity baked in.
+The browser composites the pixels over the scene and applies each node's
+opacity through CSS. A parent's opacity also affects its descendants.

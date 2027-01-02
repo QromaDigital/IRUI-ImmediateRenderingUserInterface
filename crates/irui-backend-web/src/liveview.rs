@@ -626,6 +626,13 @@ fn project_with_controls(
         kids.sort_by_key(|n| n.sibling_index);
     }
     let mut html = String::new();
+    if images.keys().any(|id| {
+        controls
+            .get(id)
+            .is_some_and(|control| control.role == irui_core::tree::AccessRole::Slider)
+    }) {
+        html.push_str("<style>input[data-irui-raster-slider]:focus + img[data-irui-canvas-id]{outline:2px solid currentColor;outline-offset:-2px}</style>");
+    }
     if let Some(roots) = children.get(&None) {
         for root in roots {
             render_node(
@@ -1130,6 +1137,53 @@ mod tests {
             );
             assert!(!html.contains("type=\"checkbox\""), "{html}");
         }
+    }
+
+    #[test]
+    fn transparent_slider_raster_keeps_a_focusable_hidden_editor() {
+        use crate::controls::{ControlState, FOCUSABLE};
+        use crate::graphics::CanvasImage;
+        use irui_core::tree::AccessRole;
+
+        let state = to_state(&[snap(1, None, Kind::Custom, "", (0.0, 0.0, 20.0, 20.0))]);
+        let controls = BTreeMap::from([(
+            1,
+            ControlState {
+                id: 1,
+                role: AccessRole::Slider,
+                label: "Gain".into(),
+                flags: FOCUSABLE,
+                checked: None,
+                value: Some(2.0),
+                range: Some((0.0, 5.0, 1.0)),
+                text: None,
+            },
+        )]);
+        let images = BTreeMap::from([(
+            1,
+            CanvasImage {
+                id: 1,
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 0],
+            },
+        )]);
+
+        let html = project_with_controls(&state, &controls, &images);
+        let (editor, image) = html
+            .split_once("<input")
+            .unwrap()
+            .1
+            .split_once('>')
+            .unwrap();
+        assert!(editor.contains(";opacity:0"), "{editor}");
+        assert!(editor.contains("type=\"number\" value=\"2\""), "{editor}");
+        assert!(editor.contains("aria-label=\"Gain\""), "{editor}");
+        assert!(!editor.contains("tabindex=\"-1\""), "{editor}");
+        assert!(
+            image.starts_with("<img data-irui-canvas-id=\"1\""),
+            "{image}"
+        );
     }
 
     #[test]

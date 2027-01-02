@@ -119,8 +119,8 @@ export class IruiLiveViewClient {
         event.preventDefault();
       }
     }, { passive: false });
-    const shortcutScope = opts.shortcutScope ?? root;
-    shortcutScope.addEventListener("keydown", event => {
+    this.shortcutScope = opts.shortcutScope ?? root;
+    this.onShortcut = event => {
       if (this.composing || event.isComposing || event.defaultPrevented) return;
       const editor = event.target.closest?.("input,textarea,select,[contenteditable]");
       if ((!editor || opts.captureShortcutsInEditors) && !event.getModifierState?.("AltGraph") && opts.captureShortcut?.(event)) {
@@ -130,7 +130,8 @@ export class IruiLiveViewClient {
           return;
         }
       }
-    }, { capture: shortcutScope !== root });
+    };
+    this.shortcutScope.addEventListener("keydown", this.onShortcut, this.shortcutScope !== root);
     root.addEventListener("keydown", event => {
       if (this.composing || event.isComposing || event.defaultPrevented ||
           event.ctrlKey || event.metaKey || event.altKey) return;
@@ -158,6 +159,11 @@ export class IruiLiveViewClient {
     if (!active && (x < 0 || y < 0 || x > width || y > height)) return;
     x = Math.max(0, Math.min(width, x));
     y = Math.max(0, Math.min(height, y));
+    if (!active && !this.closed && !this.awaitingSnapshot && this.ws?.readyState === 1) {
+      // Capturing the press cancels native focus changes. Commit any draft first.
+      const focused = this.root.getRootNode().activeElement;
+      if (focused && this.root.contains(focused)) focused.blur?.();
+    }
     if (!down) this.clearCanvasPointer();
     if (!this.sendFrame(() => encodeScenePointer(x, y, down, !active))) return;
     if (down) {
@@ -236,6 +242,9 @@ export class IruiLiveViewClient {
   }
 
   connect() {
+    if (this.closed && this.shortcutScope !== this.root) {
+      this.shortcutScope.addEventListener("keydown", this.onShortcut, true);
+    }
     this.closed = false;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -277,6 +286,9 @@ export class IruiLiveViewClient {
 
   close() {
     this.closed = true;
+    if (this.shortcutScope !== this.root) {
+      this.shortcutScope.removeEventListener("keydown", this.onShortcut, true);
+    }
     this.clearCanvasPointer();
     this.pendingHtml = null;
     this.awaitingSnapshot = true;

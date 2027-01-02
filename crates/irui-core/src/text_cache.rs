@@ -3,7 +3,7 @@
 use crate::core::{
     shape_text, wrap_lines, DefaultTextSystem, FastMap, InternId, Interner, ShapedText, TextSystem,
 };
-use crate::geom::Size;
+use crate::geom::{Size, Style};
 use alloc::borrow::ToOwned;
 use alloc::rc::Rc;
 use alloc::string::String;
@@ -129,14 +129,16 @@ struct EditorMetrics {
     fragments: FastMap<String, Size>,
 }
 
+type SizeKey = (InternId, u32, u32, (bool, bool));
+
 /// `(text, font_size)` -> measured/shaped text. This is the cache that makes
 /// repeated frames measure text in O(1) regardless of string length growth.
 pub struct TextCache {
     editor: RefCell<EditorMetrics>,
     map: BoundedCache<(InternId, u32, u32), Rc<ShapedText>>,
-    sizes: BoundedCache<(InternId, u32, u32), Size>,
-    wrapped: BoundedCache<(InternId, u32, u32), Vec<InternId>>,
-    ellipsized: FastMap<(InternId, u32, u32), InternId>,
+    sizes: BoundedCache<SizeKey, Size>,
+    wrapped: BoundedCache<SizeKey, Vec<InternId>>,
+    ellipsized: FastMap<SizeKey, InternId>,
     /// Direct-indexed fast table for the primary font size (unwrapped).
     fast_fs: u32,
     fast_sizes: Vec<Size>,
@@ -226,15 +228,15 @@ impl TextCache {
         self.fast_sizes = new_fast;
         self.fast_len = new_fast_len;
 
-        self.sizes.retain_map(|(id, fs, w), sz| {
+        self.sizes.retain_map(|(id, fs, w, style), sz| {
             let new_id = *remap.get(id.0 as usize)?;
-            (new_id != u32::MAX).then_some(((InternId(new_id), fs, w), sz))
+            (new_id != u32::MAX).then_some(((InternId(new_id), fs, w, style), sz))
         });
         self.map.retain_map(|(id, fs, w), sh| {
             let new_id = *remap.get(id.0 as usize)?;
             (new_id != u32::MAX).then_some(((InternId(new_id), fs, w), sh))
         });
-        self.wrapped.retain_map(|(id, fs, w), mut lines| {
+        self.wrapped.retain_map(|(id, fs, w, style), mut lines| {
             let new_id = *remap.get(id.0 as usize)?;
             if new_id == u32::MAX {
                 return None;
@@ -246,10 +248,10 @@ impl TextCache {
                 }
                 *lid = InternId(nl);
             }
-            Some(((InternId(new_id), fs, w), lines))
+            Some(((InternId(new_id), fs, w, style), lines))
         });
         let old_ellipsized = core::mem::take(&mut self.ellipsized);
-        for ((id, fs, w), out_id) in old_ellipsized {
+        for ((id, fs, w, style), out_id) in old_ellipsized {
             let (Some(&new_id), Some(&new_out)) =
                 (remap.get(id.0 as usize), remap.get(out_id.0 as usize))
             else {
@@ -257,7 +259,7 @@ impl TextCache {
             };
             if new_id != u32::MAX && new_out != u32::MAX {
                 self.ellipsized
-                    .insert((InternId(new_id), fs, w), InternId(new_out));
+                    .insert((InternId(new_id), fs, w, style), InternId(new_out));
             }
         }
     }
@@ -335,6 +337,56 @@ impl TextCache {
         self.fast_len = 0;
     }
 
+    fn emphasis(&self, style: &Style) -> (bool, bool) {
+        if (style.text.bold || style.text.italic) && self.active_system().has_styled_shaping() {
+            (style.text.bold, style.text.italic)
+        } else {
+            (false, false)
+        }
+    }
+
+    pub(crate) fn measure_styled_size(
+        &mut self,
+        inr: &Interner,
+        text: InternId,
+        st: &Style,
+    ) -> Size {
+        let (bold, italic) = self.emphasis(st);
+        let fs = st.font_size;
+        if !bold && !italic {
+            return self.measure_size(inr, text, fs);
+        }
+        self.cached((text, fs.to_bits(), 0, (bold, italic)), |sys| {
+            sys.measure_styled(inr.resolve(text), fs, bold, italic)
+        })
+    }
+
+    pub(crate) fn measure_styled_wrapped(
+        &mut self,
+        inr: &Interner,
+        text: InternId,
+        st: &Style,
+        max_w: f32,
+    ) -> Size {
+        let (bold, italic) = self.emphasis(st);
+        let fs = st.font_size;
+        if !bold && !italic {
+            return self.measure_wrapped_str(inr, text, fs, max_w);
+        }
+        self.cached(
+            (text, fs.to_bits(), max_w.to_bits(), (bold, italic)),
+            |sys| sys.measure_wrapped_styled(inr.resolve(text), fs, max_w, bold, italic),
+        )
+    }
+
+    fn measure_for_style(&self, s: &str, fs: f32, (bold, italic): (bool, bool)) -> f32 {
+        if bold || italic {
+            self.active_system().measure_styled(s, fs, bold, italic).w
+        } else {
+            self.measure_any(s, fs)
+        }
+    }
+
     /// Cached greedy word-wrapping into interned line IDs for scene building.
     #[doc(hidden)]
     pub fn wrap_lines_cached(
@@ -344,9 +396,32 @@ impl TextCache {
         fs: f32,
         max_w: f32,
     ) -> &[InternId] {
-        let key = (text, fs.to_bits(), max_w.to_bits());
+        self.wrap_lines_with_emphasis(inr, text, fs, max_w, (false, false))
+    }
+
+    pub(crate) fn wrap_lines_styled(
+        &mut self,
+        inr: &mut Interner,
+        text: InternId,
+        st: &Style,
+        max_w: f32,
+    ) -> &[InternId] {
+        self.wrap_lines_with_emphasis(inr, text, st.font_size, max_w, self.emphasis(st))
+    }
+
+    fn wrap_lines_with_emphasis(
+        &mut self,
+        inr: &mut Interner,
+        text: InternId,
+        fs: f32,
+        max_w: f32,
+        emphasis: (bool, bool),
+    ) -> &[InternId] {
+        let key = (text, fs.to_bits(), max_w.to_bits(), emphasis);
         if self.wrapped.get(&key).is_none() {
-            let lines = wrap_lines(inr.resolve(text), max_w, |s| self.measure_any(s, fs));
+            let lines = wrap_lines(inr.resolve(text), max_w, |s| {
+                self.measure_for_style(s, fs, emphasis)
+            });
             let ids: Vec<InternId> = if lines.len() <= 1 {
                 vec![text]
             } else {
@@ -366,22 +441,25 @@ impl TextCache {
         &mut self,
         inr: &mut Interner,
         text: InternId,
-        fs: f32,
+        st: &Style,
         max_w: f32,
     ) -> InternId {
-        let key = (text, fs.to_bits(), max_w.to_bits());
+        let fs = st.font_size;
+        let emphasis = self.emphasis(st);
+        let key = (text, fs.to_bits(), max_w.to_bits(), emphasis);
         if let Some(&id) = self.ellipsized.get(&key) {
             return id;
         }
         let full = inr.resolve(text);
         let line = full.split('\n').next().unwrap_or("");
-        let id = if line.len() == full.len() && self.measure_any(line, fs) <= max_w {
+        let id = if line.len() == full.len() && self.measure_for_style(line, fs, emphasis) <= max_w
+        {
             text
         } else {
             // Three dots: the built-in font has no ellipsis glyph.
             let suffix = ["...", "..", "."]
                 .into_iter()
-                .find(|suffix| self.measure_any(suffix, fs) <= max_w)
+                .find(|suffix| self.measure_for_style(suffix, fs, emphasis) <= max_w)
                 .unwrap_or("");
             let ends: Vec<usize> = line
                 .char_indices()
@@ -389,7 +467,11 @@ impl TextCache {
                 .chain([line.len()])
                 .collect();
             let keep = ends.partition_point(|&end| {
-                self.measure_any(&alloc::format!("{}{suffix}", line[..end].trim_end()), fs) <= max_w
+                self.measure_for_style(
+                    &alloc::format!("{}{suffix}", line[..end].trim_end()),
+                    fs,
+                    emphasis,
+                ) <= max_w
             });
             let end = ends[keep.saturating_sub(1)];
             let short = alloc::format!("{}{suffix}", line[..end].trim_end());
@@ -403,11 +485,7 @@ impl TextCache {
     }
 
     #[inline]
-    fn cached(
-        &mut self,
-        key: (InternId, u32, u32),
-        f: impl FnOnce(&dyn TextSystem) -> Size,
-    ) -> Size {
+    fn cached(&mut self, key: SizeKey, f: impl FnOnce(&dyn TextSystem) -> Size) -> Size {
         if let Some(&sz) = self.sizes.get(&key) {
             self.hits += 1;
             return sz;
@@ -439,7 +517,9 @@ impl TextCache {
             self.fast_len += 1;
             return sz;
         }
-        self.cached((text, fs_bits, 0), |sys| sys.measure(inr.resolve(text), fs))
+        self.cached((text, fs_bits, 0, (false, false)), |sys| {
+            sys.measure(inr.resolve(text), fs)
+        })
     }
 
     /// Shapes interned `text` at size `fs`, from the cache when possible.
@@ -468,7 +548,8 @@ impl TextCache {
             }
             self.fast_sizes[idx] = sh.size;
         } else {
-            self.sizes.insert(key, sh.size);
+            self.sizes
+                .insert((key.0, key.1, key.2, (false, false)), sh.size);
         }
         self.map.insert(key, Rc::clone(&sh));
         sh
@@ -483,7 +564,7 @@ impl TextCache {
         text: InternId,
         fs: f32,
     ) -> Size {
-        self.cached((text, fs.to_bits(), 0), |_| {
+        self.cached((text, fs.to_bits(), 0, (false, false)), |_| {
             sys.measure(inr.resolve(text), fs)
         })
     }
@@ -497,8 +578,9 @@ impl TextCache {
         fs: f32,
         max_w: f32,
     ) -> Size {
-        self.cached((text, fs.to_bits(), max_w.to_bits()), |sys| {
-            sys.measure_wrapped(inr.resolve(text), fs, max_w)
-        })
+        self.cached(
+            (text, fs.to_bits(), max_w.to_bits(), (false, false)),
+            |sys| sys.measure_wrapped(inr.resolve(text), fs, max_w),
+        )
     }
 }

@@ -244,7 +244,10 @@ impl CpuPresenter {
             return Ok(false);
         }
         let age = buf.age();
-        let full = was_forced || age != 1;
+        // Without the owned CPU renderer, scene damage omits clip, shadow,
+        // and glyph overhang expansion. Repaint direct frames conservatively.
+        let force_full = was_forced || !app.cpu_render();
+        let full = force_full || age != 1;
         if !app.render_into_pixels(&mut buf, sz.0, sz.1, full) {
             return Ok(false);
         }
@@ -252,7 +255,7 @@ impl CpuPresenter {
             &mut buf,
             sz,
             age,
-            was_forced,
+            force_full,
             app.last_damage_rects(),
             &mut self.damage_rects,
         );

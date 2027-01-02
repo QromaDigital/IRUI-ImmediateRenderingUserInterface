@@ -529,9 +529,25 @@ impl DynamicAtlas {
                         }
                         let text_rgba = c4_lin(t.color, lin);
                         if !(t.size > 0.0 && t.size <= MAX_GLYPH_PX as f32) {
+                            let first = insts.len();
                             emit_char_text(insts, t, raw, lin, atlas_size, true, |_, _| None);
+                            emphasize_text_instances(&mut insts[first..], t);
                             return;
                         }
+                        let emit_fallback = |insts: &mut Vec<InstanceData>, ch, x, y| {
+                            let first = insts.len();
+                            emit_bitmap_fallback(
+                                insts,
+                                ch,
+                                t.origin.x + x,
+                                t.origin.y + y,
+                                t,
+                                lh,
+                                text_rgba,
+                                atlas_size,
+                            );
+                            emphasize_text_instances(&mut insts[first..], t);
+                        };
                         let emit_alpha =
                             |insts: &mut Vec<InstanceData>,
                              pen_x: f32,
@@ -556,16 +572,7 @@ impl DynamicAtlas {
                                     }
                                 } else {
                                     *pressure |= matches!(slot, Slot::Full);
-                                    emit_bitmap_fallback(
-                                        insts,
-                                        ch,
-                                        t.origin.x + pen_x,
-                                        t.origin.y + base_dy,
-                                        t,
-                                        lh,
-                                        text_rgba,
-                                        atlas_size,
-                                    );
+                                    emit_fallback(insts, ch, pen_x, base_dy);
                                 }
                             };
                         let emit_color = |insts: &mut Vec<InstanceData>,
@@ -640,20 +647,9 @@ impl DynamicAtlas {
                                                 self.color_keys.insert(key, ());
                                                 emit_color(insts, color_ranges, x, y, ag);
                                             }
-                                            Slot::Full => {
-                                                color_pressure = true;
-                                            }
-                                            Slot::Missing => {
-                                                emit_bitmap_fallback(
-                                                    insts,
-                                                    ch,
-                                                    t.origin.x + x,
-                                                    t.origin.y + y,
-                                                    t,
-                                                    lh,
-                                                    text_rgba,
-                                                    atlas_size,
-                                                );
+                                            Slot::Full | Slot::Missing => {
+                                                color_pressure |= matches!(slot, Slot::Full);
+                                                emit_fallback(insts, ch, x, y);
                                             }
                                         }
                                     }

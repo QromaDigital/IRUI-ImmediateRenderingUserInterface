@@ -3,7 +3,7 @@
 //! Tracks exact heap allocations through a `#[global_allocator]` wrapper and
 //! renders every damaged frame via `CpuRenderer::render_strips_in_with_sys`
 //! into a reusable 8-row strip buffer, hashing every rendered pixel, scene
-//! item (with resolved text rather than raw `InternId`), scene texts, and the
+//! item (with resolved text rather than raw `InternId`) and the
 //! full accessibility tree.
 //!
 //! Run:
@@ -14,6 +14,7 @@
 
 use irui::*;
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 #[cfg(feature = "shaped-text")]
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,10 +27,20 @@ static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_ALLOC_BYTES: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    // Hashing the accessibility output creates temporary copies of its labels.
+    // Those copies are benchmark instrumentation and do not escape the sample.
+    static SAMPLING_OUTPUT: Cell<bool> = const { Cell::new(false) };
+}
+
+fn tracking() -> bool {
+    !SAMPLING_OUTPUT.try_with(Cell::get).unwrap_or(false)
+}
+
 unsafe impl GlobalAlloc for TrackingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
+        if !ptr.is_null() && tracking() {
             let size = layout.size();
             let cur = CUR_BYTES.fetch_add(size, Ordering::Relaxed) + size;
             let mut peak = PEAK_BYTES.load(Ordering::Relaxed);
@@ -52,12 +63,14 @@ unsafe impl GlobalAlloc for TrackingAlloc {
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe { System.dealloc(ptr, layout) };
-        CUR_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        if tracking() {
+            CUR_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
-        if !new_ptr.is_null() {
+        if !new_ptr.is_null() && tracking() {
             let old_size = layout.size();
             let cur = if new_size >= old_size {
                 let diff = new_size - old_size;
@@ -195,8 +208,47 @@ impl Hasher64 {
         self.write_f32(p.y);
     }
 
-    fn finish(self) -> u64 {
+    fn finish(&self) -> u64 {
         self.0
+    }
+}
+
+struct WorkloadDigest {
+    pixel: Hasher64,
+    scene: Hasher64,
+    a11y: Hasher64,
+}
+
+impl WorkloadDigest {
+    fn new() -> Self {
+        Self {
+            pixel: Hasher64::new(),
+            scene: Hasher64::new(),
+            a11y: Hasher64::new(),
+        }
+    }
+
+    fn record<P: Program>(&mut self, app: &App<P>, pixel_hash: u64, skipped: bool) {
+        // A skipped frame reuses the previous output. Record its position
+        // without allocating or visiting an unchanged accessibility tree.
+        for hash in [&mut self.pixel, &mut self.scene, &mut self.a11y] {
+            hash.write_u8(u8::from(skipped));
+        }
+        if !skipped {
+            let (scene, a11y) = SAMPLING_OUTPUT.with(|sampling| {
+                let previous = sampling.replace(true);
+                let outputs = hash_frame_outputs(app);
+                sampling.set(previous);
+                outputs
+            });
+            self.pixel.write_u64(pixel_hash);
+            self.scene.write_u64(scene);
+            self.a11y.write_u64(a11y);
+        }
+    }
+
+    fn finish(&self) -> (u64, u64, u64) {
+        (self.pixel.finish(), self.scene.finish(), self.a11y.finish())
     }
 }
 
@@ -208,6 +260,7 @@ struct StripRasterDevice {
     #[cfg(feature = "shaped-text")]
     sys: Option<Rc<dyn TextSystem>>,
     last_pixel_hash: u64,
+    digest: WorkloadDigest,
     frames_drawn: u64,
 }
 
@@ -222,6 +275,7 @@ impl StripRasterDevice {
             #[cfg(feature = "shaped-text")]
             sys: None,
             last_pixel_hash: 0,
+            digest: WorkloadDigest::new(),
             frames_drawn: 0,
         }
     }
@@ -230,6 +284,12 @@ impl StripRasterDevice {
     fn with_text_system(mut self, sys: Rc<dyn TextSystem>) -> Self {
         self.sys = Some(sys);
         self
+    }
+
+    fn frame<P: Program>(&mut self, app: &mut App<P>, input: &FrameInput) -> FrameStats {
+        let stats = app.frame_with(input, self);
+        self.digest.record(app, self.last_pixel_hash, stats.skipped);
+        stats
     }
 
     fn hash_scene_pixels(&mut self, items: &[DisplayItem], inr: &Interner) -> u64 {
@@ -279,7 +339,7 @@ fn hash_fb(fb: &[u32]) -> u64 {
     h.finish()
 }
 
-fn hash_frame_outputs<P: Program>(app: &App<P>, pixel_hash: u64) -> (u64, u64, u64) {
+fn hash_frame_outputs<P: Program>(app: &App<P>) -> (u64, u64) {
     let inr = app.interner();
     let mut sh = Hasher64::new();
     for item in app.scene() {
@@ -362,14 +422,19 @@ fn hash_frame_outputs<P: Program>(app: &App<P>, pixel_hash: u64) -> (u64, u64, u
     }
     let scene_hash = sh.finish();
 
-    let mut th = Hasher64::new();
-    for t in app.scene_texts() {
-        th.write_str(&t);
-    }
-    let texts_hash = th.finish();
-
     let mut ah = Hasher64::new();
     for n in app.accessibility_tree() {
+        ah.write_u64(n.id);
+        ah.write_u8(u8::from(n.parent.is_some()));
+        if let Some(parent) = n.parent {
+            ah.write_u64(parent);
+        }
+        ah.write_u8(u8::from(n.value_range.is_some()));
+        if let Some((min, max, step)) = n.value_range {
+            ah.write_f64(min);
+            ah.write_f64(max);
+            ah.write_f64(step);
+        }
         ah.write_u8(n.role as u8);
         ah.write_str(&n.label);
         ah.write_rect(n.rect);
@@ -402,14 +467,7 @@ fn hash_frame_outputs<P: Program>(app: &App<P>, pixel_hash: u64) -> (u64, u64, u
         ah.write_u8(u8::from(n.required));
         ah.write_u8(n.live as u8);
     }
-    let a11y_hash = ah.finish();
-
-    let mut ch = Hasher64::new();
-    ch.write_u64(pixel_hash);
-    ch.write_u64(scene_hash);
-    ch.write_u64(texts_hash);
-    ch.write_u64(a11y_hash);
-    (pixel_hash, scene_hash, a11y_hash)
+    (scene_hash, ah.finish())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -480,12 +538,12 @@ fn run_dashboard_churn(
     let input = FrameInput::default();
     for _ in 0..frames {
         app.model.tick += 1;
-        let stats = app.frame_with(&input, &mut dev);
+        let stats = dev.frame(&mut app, &input);
         assert!(!stats.skipped);
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let end = snap_mem();
-    let (px, sc, aa) = hash_frame_outputs(&app, dev.last_pixel_hash);
+    let (px, sc, aa) = dev.digest.finish();
     let extra = format!(
         "\tcompactions={}\tinterned={}",
         app.stats.interner_compactions,
@@ -547,12 +605,12 @@ fn run_virtual_table_scroll() {
     for frame in 0..5_000usize {
         let target = (frame * 19) % 100_000;
         app.model.table.scroll_to_row(target);
-        let stats = app.frame_with(&input, &mut dev);
+        let stats = dev.frame(&mut app, &input);
         assert!(!stats.skipped);
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let end = snap_mem();
-    let (px, sc, aa) = hash_frame_outputs(&app, dev.last_pixel_hash);
+    let (px, sc, aa) = dev.digest.finish();
     let extra = format!(
         "\tcompactions={}\tinterned={}",
         app.stats.interner_compactions,
@@ -633,15 +691,15 @@ fn run_multi_regime_app(
         app.set_text_system(s);
     }
     let input = FrameInput::default();
-    app.frame_with(&input, &mut dev);
+    dev.frame(&mut app, &input);
     for _ in 0..idle_n {
-        assert!(app.frame_with(&input, &mut dev).skipped);
+        assert!(dev.frame(&mut app, &input).skipped);
     }
     let mut tick = 0u64;
     for _ in 0..tick_n {
         tick += 1;
         app.model.tick.set(tick);
-        assert!(!app.frame_with(&input, &mut dev).skipped);
+        assert!(!dev.frame(&mut app, &input).skipped);
     }
     let hover_points: Vec<Point> = app
         .accessibility_tree()
@@ -651,23 +709,23 @@ fn run_multi_regime_app(
         .collect();
     assert!(!hover_points.is_empty());
     for i in 0..hover_n {
-        app.frame_with(
+        dev.frame(
+            &mut app,
             &FrameInput {
                 mouse: Some(hover_points[i % hover_points.len()]),
                 ..Default::default()
             },
-            &mut dev,
         );
     }
     app.model.churn = true;
     for _ in 0..churn_n {
         tick += 1;
         app.model.tick.set(tick);
-        assert!(!app.frame_with(&input, &mut dev).skipped);
+        assert!(!dev.frame(&mut app, &input).skipped);
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let end = snap_mem();
-    let (px, sc, aa) = hash_frame_outputs(&app, dev.last_pixel_hash);
+    let (px, sc, aa) = dev.digest.finish();
     let extra = format!(
         "\tcompactions={}\tinterned={}",
         app.stats.interner_compactions,
@@ -721,26 +779,26 @@ fn run_reactive_list() {
         App::<Immediate<ReactiveList>>::new(ReactiveList { cells }, Size::new(600.0, 1000.0));
     app.set_cpu_render(false);
     let input = FrameInput::default();
-    app.frame_with(&input, &mut dev);
+    dev.frame(&mut app, &input);
     for _ in 0..50 {
-        assert!(app.frame_with(&input, &mut dev).skipped);
+        assert!(dev.frame(&mut app, &input).skipped);
     }
     let mut tick = 0u32;
     for _ in 0..100 {
         tick += 1;
         app.model.cells[(tick as usize * 7) % 2_000].set(tick);
-        assert!(!app.frame_with(&input, &mut dev).skipped);
+        assert!(!dev.frame(&mut app, &input).skipped);
     }
     for _ in 0..60 {
         tick += 1;
         for c in &app.model.cells {
             c.set(tick);
         }
-        assert!(!app.frame_with(&input, &mut dev).skipped);
+        assert!(!dev.frame(&mut app, &input).skipped);
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let end = snap_mem();
-    let (px, sc, aa) = hash_frame_outputs(&app, dev.last_pixel_hash);
+    let (px, sc, aa) = dev.digest.finish();
     let extra = format!(
         "\tcompactions={}\tinterned={}",
         app.stats.interner_compactions,
@@ -759,10 +817,12 @@ fn run_retained_fb_churn() {
     let mut app =
         App::<Immediate<DashboardChurn>>::new(DashboardChurn { tick: 0 }, Size::new(900.0, 700.0));
     let input = FrameInput::default();
+    let mut digest = WorkloadDigest::new();
     for _ in 0..5_000 {
         app.model.tick += 1;
         let stats = app.frame(&input);
         assert!(!stats.skipped);
+        digest.record(&app, hash_fb(&app.renderer.fb), stats.skipped);
     }
     let fb_hash = hash_fb(&app.renderer.fb);
     let strip_hash = strip.hash_scene_pixels(app.scene(), app.interner());
@@ -771,7 +831,7 @@ fn run_retained_fb_churn() {
     let fb_bytes = 900 * 700 * 4;
     let peak_delta = end.peak.saturating_sub(base.cur);
     let non_fb_peak = peak_delta.saturating_sub(fb_bytes);
-    let (px, sc, aa) = hash_frame_outputs(&app, fb_hash);
+    let (px, sc, aa) = digest.finish();
 
     // Also measure streamed PPM write with CPU framebuffer disabled.
     let tmp = std::env::temp_dir().join(format!("irui_bench_ram_{}.ppm", std::process::id()));
@@ -839,14 +899,14 @@ fn run_large_inventory() {
     );
     h.app.set_cpu_render(false);
     let input = FrameInput::default();
-    h.app.frame_with(&input, &mut dev);
+    dev.frame(&mut h.app, &input);
     let snap1 = h.a11y_snapshot();
     h.app.model.entries[0].0 = "crates/pkg-000/src/renamed_0000.rs".to_owned();
-    h.app.frame_with(&input, &mut dev);
+    dev.frame(&mut h.app, &input);
     let snap2 = h.a11y_snapshot();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let end = snap_mem();
-    let (px, sc, aa) = hash_frame_outputs(&h.app, dev.last_pixel_hash);
+    let (px, sc, aa) = dev.digest.finish();
     let mut sh = Hasher64::new();
     sh.write_str(&snap1);
     sh.write_str(&snap2);
@@ -903,4 +963,49 @@ fn main() {
     run_reactive_list();
     run_retained_fb_churn();
     run_large_inventory();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DigestProbe(bool);
+    impl ImmediateApp for DigestProbe {
+        fn ui(&mut self, ui: &mut Ui<'_, NoMsg>) {
+            ui.label(if self.0 { "intermediate" } else { "final" });
+        }
+    }
+
+    #[test]
+    fn workload_digest_distinguishes_intermediate_output_with_the_same_final_frame() {
+        let run = |intermediate| {
+            let mut app = App::<Immediate<DigestProbe>>::new(
+                DigestProbe(intermediate),
+                Size::new(128.0, 32.0),
+            );
+            let mut dev = StripRasterDevice::new(128, 32, Color::BLACK);
+            app.set_cpu_render(false);
+            let input = FrameInput::default();
+            dev.frame(&mut app, &input);
+            app.model.0 = false;
+            // An input event keeps this frame observable even when the text did not change.
+            let stats = dev.frame(
+                &mut app,
+                &FrameInput {
+                    mouse: Some(Point::new(1.0, 1.0)),
+                    click_edge: true,
+                    ..input
+                },
+            );
+            assert!(!stats.skipped);
+            let final_frame = (dev.last_pixel_hash, hash_frame_outputs(&app));
+            (dev.digest.finish(), final_frame)
+        };
+        let ((pixel_a, scene_a, a11y_a), final_a) = run(true);
+        let ((pixel_b, scene_b, a11y_b), final_b) = run(false);
+        assert_eq!(final_a, final_b);
+        assert_ne!(pixel_a, pixel_b);
+        assert_ne!(scene_a, scene_b);
+        assert_ne!(a11y_a, a11y_b);
+    }
 }

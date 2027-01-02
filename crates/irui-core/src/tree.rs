@@ -1146,14 +1146,20 @@ impl LayoutCtx<'_> {
                 let lh = st.text.line_height();
                 let ts = if st.text.ellipsis && st.text.max_lines <= 1 {
                     // One line, never wider than the space it has.
-                    let full = self.text.measure_size(self.interner, n.text, st.font_size);
+                    let full = self.text.measure_styled_size(self.interner, n.text, st);
                     let w = if aw > 0.0 { full.w.min(aw) } else { full.w };
                     sz(w, st.font_size * lh)
                 } else if st.text.no_wrap {
-                    let full = self.text.measure_size(self.interner, n.text, st.font_size);
+                    let full = self.text.measure_styled_size(self.interner, n.text, st);
                     sz(full.w, st.font_size * lh)
                 } else {
-                    let raw = measure_label(self.text, self.interner, n.text, st.font_size, aw);
+                    let full = self.text.measure_styled_size(self.interner, n.text, st);
+                    let raw = if aw > 0.0 && full.w > aw + WRAP_SLACK {
+                        self.text
+                            .measure_styled_wrapped(self.interner, n.text, st, aw)
+                    } else {
+                        full
+                    };
                     let denom = st.font_size * 1.25;
                     let lines_est = if denom > 0.0 {
                         (raw.h / denom).max(1.0)
@@ -1176,7 +1182,7 @@ impl LayoutCtx<'_> {
                 sz(ts.w + pad.horizontal(), ts.h + under + pad.vertical())
             }
             Kind::Button | Kind::TextInput => {
-                let ts = self.text.measure_size(self.interner, n.text, st.font_size);
+                let ts = self.text.measure_styled_size(self.interner, n.text, st);
                 let min_w = if n.kind == Kind::Button { 64.0 } else { 140.0 };
                 sz(
                     (ts.w + pad.horizontal()).max(min_w),
@@ -1184,7 +1190,7 @@ impl LayoutCtx<'_> {
                 )
             }
             Kind::Checkbox => {
-                let ts = self.text.measure_size(self.interner, n.text, st.font_size);
+                let ts = self.text.measure_styled_size(self.interner, n.text, st);
                 sz(
                     24.0 + ts.w + pad.horizontal(),
                     18.0f32.max(ts.h) + pad.vertical(),
@@ -3192,7 +3198,7 @@ impl SceneCtx<'_> {
             self.push_text(x, y, text, st);
             return;
         }
-        let w = self.text.measure_size(self.interner, text, st.font_size).w;
+        let w = self.text.measure_styled_size(self.interner, text, st).w;
         let slack = (max_w - w).max(0.0);
         let x = x + match t.align {
             TextAlign::Start => 0.0,
@@ -3441,7 +3447,7 @@ impl SceneCtx<'_> {
                 let max_w = (rect.w - st.padding.horizontal()).max(0.0);
                 let sw = self
                     .text
-                    .measure_size(self.interner, node.text, st.font_size)
+                    .measure_styled_size(self.interner, node.text, st)
                     .w;
                 let (x, y0) = (rect.x + st.padding.left, rect.y + st.padding.top);
                 let fits = max_w <= 0.0 || sw <= max_w + WRAP_SLACK;
@@ -3453,7 +3459,7 @@ impl SceneCtx<'_> {
                         node.text
                     } else {
                         self.text
-                            .ellipsize_cached(self.interner, node.text, fs, max_w)
+                            .ellipsize_cached(self.interner, node.text, st, max_w)
                     };
                     self.push_label_line(x, y0, id, st, max_w);
                 } else if st.text.no_wrap
@@ -3465,7 +3471,7 @@ impl SceneCtx<'_> {
                 } else {
                     let lines = self
                         .text
-                        .wrap_lines_cached(self.interner, node.text, fs, max_w)
+                        .wrap_lines_styled(self.interner, node.text, st, max_w)
                         .to_vec();
                     let limit = if st.text.max_lines > 0 {
                         (st.text.max_lines as usize).min(lines.len())
@@ -3475,7 +3481,7 @@ impl SceneCtx<'_> {
                     let truncated = st.text.max_lines > 0 && lines.len() > limit;
                     for (i, mut id) in lines.into_iter().take(limit).enumerate() {
                         if truncated && st.text.ellipsis && i + 1 == limit {
-                            id = self.text.ellipsize_cached(self.interner, id, fs, max_w);
+                            id = self.text.ellipsize_cached(self.interner, id, st, max_w);
                         }
                         self.push_label_line(x, y0 + i as f32 * fs * lh, id, st, max_w);
                     }
@@ -3505,9 +3511,7 @@ impl SceneCtx<'_> {
                         });
                     }
                 }
-                let ts = self
-                    .text
-                    .measure_size(self.interner, node.text, st.font_size);
+                let ts = self.text.measure_styled_size(self.interner, node.text, st);
                 self.push_text(
                     rect.x + (rect.w - ts.w) / 2.0,
                     rect.y + (rect.h - ts.h) / 2.0,
@@ -3581,9 +3585,7 @@ impl SceneCtx<'_> {
                     let outline = st.fg.with_alpha(150);
                     self.push_rect(b, st.bg.unwrap_or(hex(0x2a2a33)), rad, Some(outline));
                 }
-                let ts = self
-                    .text
-                    .measure_size(self.interner, node.text, st.font_size);
+                let ts = self.text.measure_styled_size(self.interner, node.text, st);
                 self.push_text(rect.x + 24.0, rect.y + (rect.h - ts.h) / 2.0, node.text, st);
             }
             Kind::Progress => {

@@ -285,10 +285,14 @@ struct InkMetrics {
     rows: Option<(i32, i32, u32)>,
 }
 impl InkMetrics {
-    fn y_span(self, t: &TextItem) -> Option<(f32, f32)> {
+    fn y_span(self, t: &TextItem, styled: bool) -> Option<(f32, f32)> {
         let (y, line) = (t.origin.y, t.size * 1.25);
         let mut top = y;
         let mut bot = bitmap_text_bottom(y, line, line / 7.0);
+        if styled && !self.rect.is_empty() {
+            top = top.min(floorf(y + self.rect.y));
+            bot = bot.max(ceilf(y + self.rect.y + self.rect.h));
+        }
         if let Some((lo, hi, last)) = self.rows {
             let base = y + t.size * 0.9;
             top = top.min(base - hi as f32);
@@ -348,7 +352,9 @@ impl InkDamage {
                     self.runs.insert(key, v);
                     v
                 };
-                let y = stable.then(|| ink.y_span(text)).flatten();
+                let y = stable
+                    .then(|| ink.y_span(text, sys.has_styled_shaping()))
+                    .flatten();
                 let rect = if ink.rect.is_empty() {
                     Rect::EMPTY
                 } else {
@@ -433,6 +439,44 @@ fn emphasis_extension(size: f32, height: u32, bold: bool, italic: bool) -> (u32,
 fn shaped_ink(text: &str, t: &TextItem, sys: &dyn TextSystem, stable: bool) -> InkMetrics {
     let size = t.size;
     let (mut bounds, mut rows, base) = (Rect::EMPTY, None::<(i32, i32, u32)>, size * 0.9);
+    if sys.has_styled_shaping() {
+        sys.for_each_shaped_glyph_styled(
+            text,
+            size,
+            t.bold,
+            t.italic,
+            &mut |x, y, _, glyph, ch| {
+                let (width, height, left, top) = match glyph {
+                    Some(ShapedGlyph::Alpha(g)) => (g.width, g.height, g.left, g.top),
+                    Some(ShapedGlyph::Rgba {
+                        width,
+                        height,
+                        left,
+                        top,
+                        ..
+                    }) => (width, height, left, top),
+                    None => {
+                        let (weight, shear) =
+                            emphasis_extension(size, ceilf(size * 1.25) as u32, t.bold, t.italic);
+                        bounds = bounds.union(Rect::new(
+                            x,
+                            y,
+                            char_advance(ch, size) + weight as f32 + shear as f32,
+                            size * 1.25 + 1.0,
+                        ));
+                        return;
+                    }
+                };
+                bounds = bounds.union(Rect::new(
+                    x + left as f32,
+                    base + y - top as f32,
+                    width as f32,
+                    height as f32,
+                ));
+            },
+        );
+        return InkMetrics { rect: bounds, rows };
+    }
     sys.for_each_shaped_glyph(text, size, &mut |x, y_off, _key, g, ch| {
         if let Some(g) = g {
             let (weight, shear) = emphasis_extension(size, g.height, t.bold, t.italic);
@@ -2024,22 +2068,24 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                                 let mut written = 0u64;
                                 let fb = self.fb.as_mut();
                                 for row in 0..height {
-                                    let iy = (gy + row as f32) as i32;
+                                    let sample_y = gy + row as f32;
+                                    let iy = sample_y as i32;
                                     if iy < 0
                                         || iy >= fb_h
-                                        || (iy as f32) < clip_t
-                                        || (iy as f32) >= clip_b
+                                        || sample_y < clip_t
+                                        || sample_y >= clip_b
                                     {
                                         continue;
                                     }
                                     let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
                                     let src_row = (row as usize) * (width as usize) * 4;
                                     for col in 0..width {
-                                        let ix = (gx + col as f32) as i32;
+                                        let sample_x = gx + col as f32;
+                                        let ix = sample_x as i32;
                                         if ix < 0
                                             || ix >= fb_w
-                                            || (ix as f32) < clip_l
-                                            || (ix as f32) >= clip_r
+                                            || sample_x < clip_l
+                                            || sample_x >= clip_r
                                         {
                                             continue;
                                         }
@@ -2090,22 +2136,24 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                                 let fb = self.fb.as_mut();
                                 let gw = g.width as usize;
                                 for row in 0..g.height {
-                                    let iy = (gy + row as f32) as i32;
+                                    let sample_y = gy + row as f32;
+                                    let iy = sample_y as i32;
                                     if iy < 0
                                         || iy >= fb_h
-                                        || (iy as f32) < clip_t
-                                        || (iy as f32) >= clip_b
+                                        || sample_y < clip_t
+                                        || sample_y >= clip_b
                                     {
                                         continue;
                                     }
                                     let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
                                     let src_row = row as usize * gw;
                                     for col in 0..g.width {
-                                        let ix = (gx + col as f32) as i32;
+                                        let sample_x = gx + col as f32;
+                                        let ix = sample_x as i32;
                                         if ix < 0
                                             || ix >= fb_w
-                                            || (ix as f32) < clip_l
-                                            || (ix as f32) >= clip_r
+                                            || sample_x < clip_l
+                                            || sample_x >= clip_r
                                         {
                                             continue;
                                         }
@@ -2882,6 +2930,86 @@ mod tests {
     }
     fn dmg(r: Rect) -> Damage {
         Damage { rects: vec![r] }
+    }
+
+    #[test]
+    fn styled_alpha_and_color_glyphs_respect_fractional_clips_and_removal_damage() {
+        struct StyledGlyphs;
+        impl TextSystem for StyledGlyphs {
+            fn measure(&self, _: &str, _: f32) -> Size {
+                Size::new(2.0, 10.0)
+            }
+            fn stable_glyphs(&self) -> bool {
+                true
+            }
+            fn has_styled_shaping(&self) -> bool {
+                true
+            }
+            #[allow(clippy::type_complexity)]
+            fn for_each_shaped_glyph_styled(
+                &self,
+                _: &str,
+                _: f32,
+                bold: bool,
+                _: bool,
+                f: &mut dyn FnMut(f32, f32, u64, Option<ShapedGlyph<'_>>, char),
+            ) {
+                f(
+                    0.0,
+                    0.0,
+                    0,
+                    Some(ShapedGlyph::Alpha(GlyphRef {
+                        width: 1,
+                        height: 1,
+                        left: 0,
+                        top: 0,
+                        advance: 1.0,
+                        alpha: &[255],
+                    })),
+                    'A',
+                );
+                f(
+                    if bold { 12.0 } else { 1.0 },
+                    0.0,
+                    1,
+                    Some(ShapedGlyph::Rgba {
+                        width: 1,
+                        height: 1,
+                        left: 0,
+                        top: 0,
+                        advance: 1.0,
+                        rgba: &[255; 4],
+                    }),
+                    'B',
+                );
+            }
+        }
+        let mut inr = Interner::new();
+        let DisplayItem::Text(mut text) =
+            ti(6.75, 4.25, inr.get_or_intern("AB"), 10.0, Color::WHITE)
+        else {
+            unreachable!()
+        };
+        text.bold = true;
+        let items = [DisplayItem::Text(text)];
+        let mut renderer = CpuRenderer::new(24, 24, Color::BLACK);
+        for x in [6.75, 18.75] {
+            renderer.render_with_sys(
+                &items,
+                &inr,
+                &dmg(Rect::new(x, 13.25, 1.0, 1.0)),
+                Some(&StyledGlyphs),
+            );
+            assert_eq!(renderer.pixel(x as u32, 13), Color::WHITE);
+        }
+        let mut ink = InkDamage::default();
+        ink.update(&items, &inr, &StyledGlyphs, &mut Damage::default());
+        let mut removal = Damage::default();
+        ink.update(&[], &inr, &StyledGlyphs, &mut removal);
+        renderer.render_with_ink(&[], &inr, &removal, &StyledGlyphs, &ink);
+        for x in [6, 18] {
+            assert_eq!(renderer.pixel(x, 13), Color::BLACK);
+        }
     }
 
     #[test]

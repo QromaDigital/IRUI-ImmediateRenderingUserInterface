@@ -673,6 +673,25 @@ fn build_instances_with_text(
     );
 }
 
+fn emphasize_text_instances(instances: &mut [InstanceData], t: &TextItem) {
+    if !t.bold && !t.italic {
+        return;
+    }
+    for glyph in instances {
+        let kind = glyph.radius_kind[1];
+        // Signed kinds distinguish atlas glyphs from placeholders;
+        // the fractional part selects oblique geometry.
+        glyph.radius_kind = [
+            if t.bold {
+                (t.size * 0.04).max(1.0)
+            } else {
+                0.0
+            },
+            if t.italic { kind * 1.25 } else { kind },
+        ];
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_instances_with_text_opts(
     insts: &mut Vec<InstanceData>,
@@ -758,19 +777,7 @@ fn build_instances_with_text_opts(
                 color_ranges.clear();
                 emit_text(t, inr.resolve(t.text), insts, &mut color_ranges);
                 if apply_emphasis && (t.bold || t.italic) {
-                    for glyph in &mut insts[first..] {
-                        let kind = glyph.radius_kind[1];
-                        // Signed kinds distinguish atlas glyphs from placeholders;
-                        // the fractional part selects oblique geometry.
-                        glyph.radius_kind = [
-                            if t.bold {
-                                (t.size * 0.04).max(1.0)
-                            } else {
-                                0.0
-                            },
-                            if t.italic { kind * 1.25 } else { kind },
-                        ];
-                    }
+                    emphasize_text_instances(&mut insts[first..], t);
                 }
                 #[cfg(feature = "shaped-text")]
                 if !color_ranges.is_empty() {

@@ -441,6 +441,32 @@ pub trait TextSystem {
             .fold(0.0f32, f32::max);
         Size::new(w, font_size * 1.25 * lines.len().max(1) as f32)
     }
+    /// Measure using the same font attributes as styled glyph iteration.
+    #[doc(hidden)]
+    fn measure_styled(&self, text: &str, font_size: f32, _bold: bool, _italic: bool) -> Size {
+        self.measure(text, font_size)
+    }
+    /// Measure the lines produced by greedy wrapping with styled advances.
+    #[doc(hidden)]
+    fn measure_wrapped_styled(
+        &self,
+        text: &str,
+        font_size: f32,
+        max_w: f32,
+        bold: bool,
+        italic: bool,
+    ) -> Size {
+        if max_w <= 0.0 {
+            return self.measure_styled(text, font_size, bold, italic);
+        }
+        let measure = |s: &str| self.measure_styled(s, font_size, bold, italic).w;
+        let lines = wrap_lines(text, max_w, measure);
+        let width = lines
+            .iter()
+            .map(|line| measure(line))
+            .fold(0.0f32, f32::max);
+        Size::new(width, font_size * 1.25 * lines.len().max(1) as f32)
+    }
     /// Rasterize one glyph at `px` font size (coverage alpha, row-major).
     /// `None` falls back to the built-in bitmap font.
     fn glyph(&self, _ch: char, _px: f32) -> Option<GlyphImage> {

@@ -278,3 +278,33 @@ fn text_damage_timings() {
         }
     }
 }
+
+#[test]
+fn label_wrap_and_ellipsis_use_styled_advances() {
+    struct StyledMetrics;
+    impl TextSystem for StyledMetrics {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            self.measure_styled(text, size, false, false)
+        }
+        fn has_styled_shaping(&self) -> bool {
+            true
+        }
+        fn measure_styled(&self, text: &str, size: f32, bold: bool, _: bool) -> Size {
+            Size::new(
+                text.chars().count() as f32 * if bold { 20.0 } else { 10.0 },
+                size * 1.25,
+            )
+        }
+    }
+    view_app!(StyledLabels, (), |_m, ui| {
+        let style = Style::default().width(20.0);
+        ui.label_styled("AB", style.clone());
+        ui.label_styled("AB", style.clone().bold());
+        ui.label_styled("AB", style.clone().ellipsis());
+        ui.label_styled("AB", style.bold().ellipsis());
+    });
+    let mut app = App::<StyledLabels>::new((), Size::new(120.0, 200.0));
+    app.set_text_system(Rc::new(StyledMetrics));
+    app.frame(&FrameInput::default());
+    assert_eq!(app.scene_texts(), ["AB", "A", "B", "AB", "."]);
+}

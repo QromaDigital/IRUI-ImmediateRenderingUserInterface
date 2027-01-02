@@ -968,6 +968,24 @@ impl TextSystem for CosmicTextSystem {
         self.measure_inner(text, font_size, None)
     }
 
+    fn measure_styled(&self, text: &str, font_size: f32, bold: bool, italic: bool) -> Size {
+        if (!bold && !italic) || text.is_empty() {
+            return self.measure(text, font_size);
+        }
+        let mut inner = self.lock();
+        Self::shape_into_scratch_styled(
+            &mut inner,
+            text,
+            font_size,
+            bold,
+            italic,
+            Wrap::None,
+            1_000_000.0,
+        );
+        let (w, h) = Self::measure_buf(&inner.scratch_buf, font_size);
+        Size::new(w, h)
+    }
+
     fn measure_wrapped(&self, text: &str, font_size: f32, max_w: f32) -> Size {
         self.measure_inner(text, font_size, (max_w > 0.0).then_some(max_w))
     }

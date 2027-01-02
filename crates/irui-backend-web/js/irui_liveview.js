@@ -253,6 +253,10 @@ export class IruiLiveViewClient {
       if (this.composing || event.isComposing || event.defaultPrevented ||
           event.ctrlKey || event.metaKey || event.altKey) return;
       const radio = event.target.closest?.('input[type="radio"][data-irui-id]');
+      if (radio && event.key === " ") {
+        event.preventDefault();
+        return;
+      }
       const arrows = ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
       const arrow = arrows.indexOf(event.key);
       if (radio?.name && arrow >= 0) {
@@ -285,6 +289,14 @@ export class IruiLiveViewClient {
         return;
       }
       if (this.send({ tag: 4, id: control.dataset.iruiId, key })) event.preventDefault();
+    });
+    root.addEventListener("keyup", event => {
+      if (this.composing || event.isComposing || event.defaultPrevented || event.key !== " " ||
+          event.ctrlKey || event.metaKey || event.altKey) return;
+      const radio = event.target.closest?.('input[type="radio"][data-irui-id]');
+      if (!radio || radio.disabled) return;
+      event.preventDefault();
+      radio.click();
     });
   }
 

@@ -253,7 +253,7 @@ class SocketBrowserTest(unittest.TestCase):
             }""")
             primary = page.get_by_role("radio", name="Primary", exact=True)
             alternate = page.get_by_role("radio", name="Alternate", exact=True)
-            for count, activate in enumerate((alternate.click, lambda: primary.press("ArrowRight")), 1):
+            for count, activate in enumerate((alternate.click, lambda: primary.press("ArrowRight"), lambda: alternate.press("Space")), 1):
                 activate()
                 self.assertEqual(page.evaluate("window.attempts"), [page.evaluate("window.alternateClick")] * count)
                 expect(alternate).to_be_focused()

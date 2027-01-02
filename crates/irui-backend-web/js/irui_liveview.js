@@ -128,6 +128,7 @@ export class IruiLiveViewClient {
     this.liveRegionHost = null;
     this.sceneDom = false;
     this.modalStack = [];
+    this.modalScopes = [];
     this.paintedCanvases = new WeakMap();
     this.lastSeq = null;
     this.awaitingSnapshot = true;
@@ -255,6 +256,11 @@ export class IruiLiveViewClient {
     root.addEventListener("keydown", event => {
       if (this.composing || event.isComposing || event.defaultPrevented ||
           event.ctrlKey || event.metaKey || event.altKey) return;
+      if (event.key === "Tab" && this.modalScopes.length) {
+        event.preventDefault();
+        this.tabInModal(event.target, event.shiftKey);
+        return;
+      }
       const radio = event.target.closest?.('input[type="radio"][data-irui-id]');
       if (radio && event.key === " ") {
         event.preventDefault();
@@ -295,7 +301,7 @@ export class IruiLiveViewClient {
       const key = keys.indexOf(event.key === "Tab" && event.shiftKey ? "BackTab" : event.key);
       const control = event.target.closest?.("[data-irui-id]");
       // Editable controls use browser editing and send their complete value.
-      // Tab stays native, preserving DOM focus traversal without round trips.
+      // Outside a modal, Tab uses native focus traversal without round trips.
       if (!control || (control.tagName === "BUTTON" && (key === 6 || key === 9)) || key < 0 || key === 7 || key === 8 || control.tagName === "INPUT" || control.tagName === "TEXTAREA") return;
       if (!event.target.closest?.("input,textarea,select,[contenteditable]") &&
           (event.key === "Enter" || event.key === " ") && control.getAttribute("role") === "button") {
@@ -316,6 +322,31 @@ export class IruiLiveViewClient {
       event.preventDefault();
       radio.click();
     });
+  }
+
+  tabInModal(active, reverse) {
+    const [modal] = this.modalScopes;
+    const candidates = Array.from(this.root.querySelectorAll(
+      'button,input,select,textarea,a[href],[tabindex],[contenteditable]:not([contenteditable="false"])'
+    )).filter(el => (el.tabIndex >= 0 || (el.isContentEditable && !el.hasAttribute("tabindex"))) &&
+      this.modalScopes.some(scope => scope.contains(el)) &&
+      !el.matches(':disabled,input[type="hidden"],[aria-disabled="true"]') &&
+      !el.closest('[inert],[hidden]') && el.getClientRects().length &&
+      getComputedStyle(el).visibility === "visible");
+    // Use one stop per radio group, preferring its checked member.
+    const stops = candidates.filter(el => {
+      if (!el.matches('input[type="radio"]') || !el.name) return true;
+      const group = candidates.filter(other => other.matches('input[type="radio"]') &&
+        el.name === other.name && el.form === other.form);
+      return el === (group.find(other => other.checked) ?? group[0]);
+    });
+    const order = el => el.tabIndex > 0 ? el.tabIndex : Number.MAX_SAFE_INTEGER;
+    stops.sort((a, b) => order(a) - order(b));
+    let index = stops.indexOf(active);
+    if (index < 0) index = stops.findIndex(el => el.contains(active));
+    const next = index < 0 ? (reverse ? stops.at(-1) : stops[0])
+      : stops[(index + (reverse ? -1 : 1) + stops.length) % stops.length];
+    (next ?? modal).focus();
   }
 
   scenePointer(event, active) {
@@ -597,10 +628,11 @@ export class IruiLiveViewClient {
         }
       }
     }
+    this.modalScopes = [];
     let inScope = () => true;
     if (modal) {
       modal.tabIndex = -1;
-      const scopes = [modal, ...this.root.querySelectorAll(
+      const scopes = this.modalScopes = [modal, ...this.root.querySelectorAll(
         `[data-irui-modal-owner="${escapeId(modalId)}"]`)];
       inScope = el => scopes.some(scope => scope.contains(el));
       const branches = new Set();

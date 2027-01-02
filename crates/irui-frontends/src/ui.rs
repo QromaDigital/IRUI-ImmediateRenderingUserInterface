@@ -673,6 +673,11 @@ impl AccessState {
     const INVALID: u16 = 1 << 9;
     const REQUIRED: u16 = 1 << 10;
     const LIVE_SHIFT: u16 = 11;
+    const HANDLES_PAGE_KEYS: u16 = 1 << 13;
+
+    fn handles_page_keys(self) -> bool {
+        self.bits & Self::HANDLES_PAGE_KEYS != 0
+    }
 
     #[inline(always)]
     fn get_opt_bool(self, shift: u16) -> Option<bool> {
@@ -1387,6 +1392,10 @@ impl<'a, M> Ui<'a, M> {
     pub fn last_submitted(&self) -> bool {
         self.last_focused() && !self.input.key_repeat && self.input.key == Some(KeyAction::Enter)
     }
+    pub(crate) fn register_page_key_consumer(&mut self, id: NodeId) {
+        self.access_state.entry(id).or_default().bits |= AccessState::HANDLES_PAGE_KEYS;
+    }
+
     pub(crate) fn set_access(&mut self, id: NodeId, role: AccessRole, label: impl Into<String>) {
         self.access.insert(
             id,
@@ -2982,6 +2991,9 @@ impl<'a, M> Ui<'a, M> {
         let value = if value.is_nan() { 0.0 } else { value };
         let (mut v, mut changed) = (value.clamp(0.0, 1.0), false);
         let id = self.node_id_peek(Kind::Slider);
+        if enabled {
+            self.register_page_key_consumer(id);
+        }
         let focused = enabled && self.focus_register_passive(id);
         if enabled {
             if self.focus_target == Some(id) && focused {
@@ -3229,6 +3241,9 @@ impl<'a, M> Ui<'a, M> {
             }
         }
         let id = self.node_id_peek(Kind::TextInput);
+        if enabled {
+            self.register_page_key_consumer(id);
+        }
         let focused = enabled && self.focus_register(id);
         let inp = self.input;
         let mut st = self.edit_states.remove(&id).unwrap_or_else(|| {
@@ -3519,6 +3534,7 @@ impl<'a, M> Ui<'a, M> {
         };
         let idx = self.push_node(Kind::Container, "", box_style, 0.0, false);
         let list_id = self.arena.get(idx).id;
+        self.register_page_key_consumer(list_id);
         let focused_row = state
             .focused_row
             .take()

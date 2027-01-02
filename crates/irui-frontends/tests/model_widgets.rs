@@ -434,6 +434,7 @@ fn variable_table_skips_empty_rows_and_pages_from_a_focused_cell() {
         state: ColumnTableState,
         heights: VariableHeightIndex,
         built: Vec<usize>,
+        slider: f64,
     }
     impl Program for Table {
         type Model = Self;
@@ -452,6 +453,9 @@ fn variable_table_skips_empty_rows_and_pages_from_a_focused_cell() {
                 |ui, row, _| {
                     model.built.push(row);
                     ui.add(irui_frontends::widget::Button::new(format!("Cell {row}")));
+                    if row == 0 {
+                        model.slider = ui.slider(model.slider, Style::default()).1;
+                    }
                 },
             );
         }
@@ -471,6 +475,7 @@ fn variable_table_skips_empty_rows_and_pages_from_a_focused_cell() {
             state: ColumnTableState::default(),
             heights,
             built: vec![],
+            slider: 0.5,
         },
         Size::new(240.0, 140.0),
     );
@@ -480,6 +485,24 @@ fn variable_table_skips_empty_rows_and_pages_from_a_focused_cell() {
     app.model.heights = VariableHeightIndex::new(20, 48.0);
     app.frame(&FrameInput::default());
     assert_eq!(app.model.built, [0, 1]);
+    let slider = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.role == irui_core::tree::AccessRole::Slider)
+        .unwrap();
+    app.set_focus_by_id(Some(slider.id));
+    for (key, want) in [(KeyAction::PageDown, 0.25), (KeyAction::PageUp, 0.5)] {
+        app.frame(&FrameInput {
+            key: Some(key),
+            ..Default::default()
+        });
+        assert_eq!(app.model.built, [0, 1]);
+        assert!((app.model.slider - want).abs() < f64::EPSILON);
+        assert!(app
+            .accessibility_tree()
+            .iter()
+            .any(|node| node.id == slider.id && node.focused));
+    }
     let cell = app
         .accessibility_tree()
         .into_iter()

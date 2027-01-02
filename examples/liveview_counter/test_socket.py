@@ -75,6 +75,38 @@ class SocketBrowserTest(unittest.TestCase):
                     expect(opener).to_be_focused()
                     page.close()
 
+    def test_modal_tab_cycles_through_owned_popup_and_excludes_host(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            page = self.client_page(browser)
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                root.insertAdjacentHTML("beforebegin", '<button id="before">Before</button>');
+                root.insertAdjacentHTML("afterend", '<button id="after">After</button>');
+                const client = new IruiLiveViewClient(root, "");
+                const opener = '<button data-irui-id="1">Open</button>';
+                window.showModal = open => client.applyHtml(opener + (open ? `
+                    <div data-irui-id="2" role="dialog" aria-modal="true">
+                        <button data-irui-id="3">First</button>
+                        <button data-irui-id="4" disabled>Disabled</button>
+                    </div>
+                    <div data-irui-modal-owner="2"><button data-irui-id="5">Option</button></div>
+                    <div data-irui-modal-owner="99"><button data-irui-id="6">Other</button></div>
+                ` : ""));
+                window.showModal(false);
+                root.querySelector("button").focus();
+                window.showModal(true);
+            }""")
+            first = page.locator('[data-irui-id="3"]')
+            option = page.locator('[data-irui-id="5"]')
+            expect(first).to_be_focused()
+            for key, target in (("Tab", option), ("Tab", first), ("Shift+Tab", option), ("Shift+Tab", first)):
+                page.keyboard.press(key)
+                expect(target).to_be_focused()
+            page.evaluate("window.showModal(false)")
+            page.keyboard.press("Tab")
+            expect(page.locator("#after")).to_be_focused()
+
     def test_modal_popup_and_editor_survive_html_replacement(self):
         with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
             page = self.client_page(browser)

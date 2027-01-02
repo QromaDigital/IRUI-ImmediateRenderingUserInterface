@@ -504,6 +504,7 @@ impl Table {
         let show_vbar = total_rows > visible_rows && visible_rows > 0 && eff_body_h > 8.0;
 
         // Keyboard focus & Up/Down/PageUp/PageDown/Home/End navigation when focused.
+        ui.register_page_key_consumer(table_id);
         let focused = ui.focus_register_passive(table_id);
         if focused && total_rows > 0 {
             let prev_sel = state.selected;

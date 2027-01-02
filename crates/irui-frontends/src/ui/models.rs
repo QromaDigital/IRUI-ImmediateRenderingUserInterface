@@ -405,7 +405,8 @@ pub struct VariableScrollState {
     /// Current vertical offset in logical pixels.
     pub offset: f64,
     requested_row: Option<usize>,
-    child_focusables: Vec<NodeId>,
+    // Focusable descendants and whether they handle page keys, from the last build.
+    child_focusables: Vec<(NodeId, bool)>,
 }
 impl VariableScrollState {
     /// Reveal a row on the next frame, using the index's current heights.
@@ -1128,16 +1129,19 @@ impl<M> Ui<'_, M> {
         state.offset = (state.offset + f64::from(self.scroll_y())).clamp(0.0, max);
         let focused = self.focus_register_passive(id);
         self.set_access(id, AccessRole::List, "Variable height list");
+        self.register_page_key_consumer(id);
         if max > 0.0 {
             self.access_state
                 .entry(id)
                 .or_default()
                 .set_scrollable(true);
         }
-        let focused_child = self
-            .focus_target
-            .is_some_and(|child| state.child_focusables.contains(&child))
-            && !self.blocked_by_modal();
+        let focused_child = state
+            .child_focusables
+            .iter()
+            .find(|&&(child, _)| self.focus_target == Some(child))
+            .filter(|_| !self.blocked_by_modal());
+        let page_list = focused || focused_child.is_some_and(|&(_, handles_page)| !handles_page);
         let delta = match self.input.access_value {
             Some((target, AccessValue::Scroll { forward, page }))
                 if target == id && !self.blocked_by_modal() =>
@@ -1154,8 +1158,8 @@ impl<M> Ui<'_, M> {
                 }
             }
             _ => match self.input.key {
-                Some(KeyAction::PageDown) if focused || focused_child => f64::from(height),
-                Some(KeyAction::PageUp) if focused || focused_child => -f64::from(height),
+                Some(KeyAction::PageDown) if page_list => f64::from(height),
+                Some(KeyAction::PageUp) if page_list => -f64::from(height),
                 Some(KeyAction::Home) if focused => -state.offset,
                 Some(KeyAction::End) if focused => max - state.offset,
                 _ => 0.0,
@@ -1205,17 +1209,24 @@ impl<M> Ui<'_, M> {
             row += 1;
             rendered += 1;
         }
-        state.child_focusables.clear();
-        state
-            .child_focusables
-            .extend_from_slice(&self.focusables[focus_start..]);
-        if focused_child
+        let child_focusables = &self.focusables[focus_start..];
+        if focused_child.is_some()
             && self
                 .focus
-                .is_some_and(|child| !state.child_focusables.contains(&child))
+                .is_some_and(|child| !child_focusables.contains(&child))
         {
             *self.focus = Some(id);
         }
+        state.child_focusables.clear();
+        state
+            .child_focusables
+            .extend(child_focusables.iter().map(|&child| {
+                let handles_page = self
+                    .access_state
+                    .get(&child)
+                    .is_some_and(|state| state.handles_page_keys());
+                (child, handles_page)
+            }));
         let remaining = index.total_height() - index.offset_of(row);
         if remaining > 0.0 {
             self.spacer(Style::default().height(remaining as f32));

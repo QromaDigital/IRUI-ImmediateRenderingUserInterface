@@ -141,6 +141,7 @@ impl<'a, M> Ui<'a, M> {
         outer.cursor.get_or_insert(CursorIcon::Text);
         let idx = self.push_node(Kind::Container, "", outer, 0.0, false);
         let id = self.arena.get(idx).id;
+        self.register_page_key_consumer(id);
         let focused = self.focus_register(id);
         let prev = self.prev_rect(id);
         let inp = self.input;

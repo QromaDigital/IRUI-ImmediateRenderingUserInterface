@@ -10,8 +10,12 @@ that provides both the `doctor` and `package` commands.
 If your manifest uses `certificate-thumbprint = "env:WINDOWS_CERT_THUMBPRINT"`
 from the updater guide, set the `WINDOWS_CERT_THUMBPRINT` repository variable.
 The packaging step passes it to both matrix jobs because this CLI version
-resolves the setting on Linux as well as Windows. If you do not sign Windows
-installers, omit `certificate-thumbprint` from the manifest.
+resolves the setting on Linux as well as Windows. The thumbprint only identifies
+the certificate. Add a Windows-only step before **Package artifacts** that
+imports the matching certificate and its private key into the Windows runner's
+certificate store. Supply the PFX and its password through repository secrets.
+If you do not sign Windows installers, omit `certificate-thumbprint` from the
+manifest and skip the import.
 
 IRUI itself uses the repository's release and publish workflows. After a
 release commit lands on `main`, a matching version tag starts package

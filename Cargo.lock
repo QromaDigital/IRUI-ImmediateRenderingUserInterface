@@ -1603,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "irui"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -1627,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "irui-autoupdate"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "bsdiff",
@@ -1648,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "irui-backend-baremetal"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "embedded-graphics",
  "irui-core",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "irui-backend-cpu"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "irui-backend-gpu"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "accesskit",
  "accesskit_winit",
@@ -1691,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "irui-backend-os"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "accesskit",
  "accesskit_windows",
@@ -1708,7 +1708,7 @@ dependencies = [
 
 [[package]]
 name = "irui-backend-tui"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "crossterm",
  "irui-core",
@@ -1719,14 +1719,14 @@ dependencies = [
 
 [[package]]
 name = "irui-backend-web"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "irui-core",
 ]
 
 [[package]]
 name = "irui-bundle"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-compact",
@@ -1745,11 +1745,11 @@ dependencies = [
 
 [[package]]
 name = "irui-core"
-version = "0.2.3"
+version = "1.0.0"
 
 [[package]]
 name = "irui-frontends"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "accesskit",
  "irui-backend-web",
@@ -1763,7 +1763,7 @@ dependencies = [
 
 [[package]]
 name = "irui-layout"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "cosmic-text",
  "irui-core",

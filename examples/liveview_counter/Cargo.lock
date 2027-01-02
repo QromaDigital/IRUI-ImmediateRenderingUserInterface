@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "irui-backend-web"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "irui-core",
 ]
 
 [[package]]
 name = "irui-core"
-version = "0.2.3"
+version = "1.0.0"
 
 [[package]]
 name = "irui-frontends"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "irui-backend-web",
  "irui-core",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "irui-layout"
-version = "0.2.3"
+version = "1.0.0"
 dependencies = [
  "irui-core",
 ]

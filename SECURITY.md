@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-IRUI is pre-1.0 (`0.2.x`). Only the latest commit on the default
+IRUI is at `1.x`. Only the latest commit on the default
 branch receives fixes; older milestone snapshots do not.
 
 ## Reporting a vulnerability

@@ -122,7 +122,7 @@ figure as specific to that setup. [Linux window measurements](docs/benchmarks/RE
 The default features are `window`, `accesskit-winit`, `shaped-text`,
 `clipboard`, and `grapheme`. For a headless, terminal, or embedded build,
 depend on
-`irui = { version = "0.2", default-features = false }` and add back what you
+`irui = { version = "1.0", default-features = false }` and add back what you
 need. Commonly used features:
 
 | Feature | Adds |
@@ -204,8 +204,8 @@ is a minor-version change and is noted in the [changelog](CHANGELOG.md).
 
 ## Stability
 
-IRUI is pre-1.0. Patch releases (0.x.y) never break your build; minor
-releases (0.x.0) may, and the changelog says how to upgrade. Every crate in
+IRUI follows Semantic Versioning. Patch and minor releases never break your
+build; only a new major version may, and the changelog says how to upgrade. Every crate in
 the workspace shares one version. [Stability and versioning](docs/STABILITY.md)
 lists what counts as public API and how CI checks each release with
 cargo-semver-checks.

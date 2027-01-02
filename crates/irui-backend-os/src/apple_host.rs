@@ -22,12 +22,12 @@ use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSButtonType,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
-    NSFont, NSFontManager, NSFontTraitMask, NSMenu, NSMenuItem, NSProgressIndicator, NSResponder,
-    NSSecureTextField, NSSecureTextFieldCell, NSSlider, NSTextField, NSView, NSWindow,
+    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFont, NSFontManager, NSFontTraitMask, NSMenu, NSMenuItem, NSProgressIndicator,
+    NSResponder, NSSecureTextField, NSSecureTextFieldCell, NSSlider, NSTextField, NSView, NSWindow,
     NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize};
 
 focus_control!(FocusButton, NSButton, acceptsFirstResponder);
 focus_control!(FocusTextField, NSTextField, acceptsFirstResponder);
@@ -322,22 +322,39 @@ impl AppKitHost {
         }
     }
 
+    fn button_title_color(button: &NSButton) -> Retained<NSColor> {
+        if button.isEnabled() {
+            NSColor::controlTextColor()
+        } else {
+            NSColor::disabledControlTextColor()
+        }
+    }
+
     fn apply_state(&self, view: &Retained<NSView>, node: &NodeSnapshot) {
         view.setFrame(self.frame_for(node));
         let bound = node.kind == Kind::TextInput && self.state(|s| s.is_bound_edit(key_of(view)));
         match node.kind {
-            Kind::Label | Kind::Image => as_ctrl::<NSTextField>(view)
-                .setAttributedStringValue(&attributed_title(node, &self.font(node), None)),
+            Kind::Label | Kind::Image => as_ctrl::<NSTextField>(view).setAttributedStringValue(
+                &attributed_title(node, &self.font(node), &NSColor::labelColor()),
+            ),
             Kind::Button => {
                 let button = as_ctrl::<NSButton>(view);
                 if let Some(cell) = button.cell() {
                     cell.setWraps(node.text.contains('\n'));
                 }
-                button.setAttributedTitle(&attributed_title(node, &self.font(node), None));
+                button.setAttributedTitle(&attributed_title(
+                    node,
+                    &self.font(node),
+                    &Self::button_title_color(&button),
+                ));
             }
             Kind::Checkbox => {
                 let b = as_ctrl::<NSButton>(view);
-                b.setAttributedTitle(&attributed_title(node, &self.font(node), None));
+                b.setAttributedTitle(&attributed_title(
+                    node,
+                    &self.font(node),
+                    &Self::button_title_color(&b),
+                ));
                 b.setState(if node.checked {
                     NSControlStateValueOn
                 } else {
@@ -463,12 +480,34 @@ impl NativeHost for AppKitHost {
             }
         }
         set_focus_eligible(&**view, node.focusable && !node.disabled);
-        // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
-        unsafe {
-            let supports: bool =
-                objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
-            if supports {
-                let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+        if let Some(button) = view.downcast_ref::<NSButton>() {
+            let enabled = !node.disabled;
+            if button.isEnabled() != enabled {
+                button.setEnabled(enabled);
+                // Enabled state can change independently of the projected title.
+                let title = button.attributedTitle();
+                let title = NSMutableAttributedString::initWithAttributedString(
+                    NSMutableAttributedString::alloc(),
+                    &title,
+                );
+                // SAFETY: The foreground attribute takes an NSColor, over the full UTF-16 range.
+                unsafe {
+                    title.addAttribute_value_range(
+                        objc2_app_kit::NSForegroundColorAttributeName,
+                        &Self::button_title_color(button),
+                        NSRange::new(0, title.length()),
+                    );
+                }
+                button.setAttributedTitle(&title);
+            }
+        } else {
+            // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
+            unsafe {
+                let supports: bool =
+                    objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
+                if supports {
+                    let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+                }
             }
         }
         if matches!(

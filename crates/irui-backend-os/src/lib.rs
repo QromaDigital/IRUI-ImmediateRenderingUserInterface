@@ -695,12 +695,13 @@ mod apple_common {
     pub(crate) fn attributed_title(
         node: &irui_core::tree::NodeSnapshot,
         font: &objc2::runtime::AnyObject,
-        color: Option<&objc2::runtime::AnyObject>,
+        color: &objc2::runtime::AnyObject,
     ) -> objc2::rc::Retained<objc2_foundation::NSAttributedString> {
         use objc2::AnyThread;
         #[cfg(target_os = "macos")]
         use objc2_app_kit::{
-            NSFontAttributeName, NSForegroundColorAttributeName, NSStrikethroughStyleAttributeName,
+            NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
+            NSParagraphStyleAttributeName, NSStrikethroughStyleAttributeName, NSTextAlignment,
             NSUnderlineStyleAttributeName,
         };
         use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber};
@@ -711,14 +712,21 @@ mod apple_common {
         };
         let text = node.style.text;
         let single_line = NSNumber::new_i32(1);
+        #[cfg(target_os = "macos")]
+        let paragraph = (node.kind == irui_core::tree::Kind::Button).then(|| {
+            let style = NSMutableParagraphStyle::new();
+            style.setAlignment(NSTextAlignment::Center);
+            style
+        });
         // SAFETY: the frameworks export these attribute keys as static strings;
         // the accompanying objects use the types required by each attribute.
         unsafe {
-            let mut keys = vec![NSFontAttributeName];
-            let mut values = vec![font];
-            if let Some(color) = color {
-                keys.push(NSForegroundColorAttributeName);
-                values.push(color);
+            let mut keys = vec![NSFontAttributeName, NSForegroundColorAttributeName];
+            let mut values = vec![font, color];
+            #[cfg(target_os = "macos")]
+            if let Some(paragraph) = &paragraph {
+                keys.push(NSParagraphStyleAttributeName);
+                values.push(paragraph);
             }
             if text.underline {
                 keys.push(NSUnderlineStyleAttributeName);

@@ -21,7 +21,7 @@ use irui_core::core::{FastMap, NodeId};
 use irui_core::tree::{Kind, NodeSnapshot};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_ui_kit::{
@@ -218,20 +218,34 @@ impl UIKitHost {
             })
     }
 
+    fn label_color() -> Retained<UIColor> {
+        // SAFETY: UIKit exposes +labelColor from iOS and tvOS 13; the binding
+        // omits it. Check for the selector before calling it on older systems.
+        unsafe {
+            let class = UIColor::class();
+            let available: bool = msg_send![class, respondsToSelector: sel!(labelColor)];
+            if available {
+                msg_send![class, labelColor]
+            } else {
+                UIColor::blackColor()
+            }
+        }
+    }
+
     fn apply_state(&self, view: &Retained<UIView>, node: &NodeSnapshot) {
         view.setFrame(self.frame_for(node));
         let bound = node.kind == Kind::TextInput && self.state(|s| s.is_bound_edit(key_of(view)));
         match node.kind {
-            Kind::Label | Kind::Image => as_ctrl::<UILabel>(view)
-                .setAttributedText(Some(&attributed_title(node, &Self::font(node), None))),
+            Kind::Label | Kind::Image => as_ctrl::<UILabel>(view).setAttributedText(Some(
+                &attributed_title(node, &Self::font(node), &Self::label_color()),
+            )),
             Kind::Button => {
                 let button = as_ctrl::<UIButton>(view);
                 // A frame-initialized UIButton subclass defaults to custom styling.
                 let font = Self::font(node);
-                let tint = button.tintColor();
-                let normal =
-                    attributed_title(node, &font, tint.as_deref().map(|color| color.as_ref()));
-                let disabled = attributed_title(node, &font, Some(&*UIColor::grayColor()));
+                let tint = button.tintColor().unwrap_or_else(Self::label_color);
+                let normal = attributed_title(node, &font, &tint);
+                let disabled = attributed_title(node, &font, &UIColor::grayColor());
                 button.setAttributedTitle_forState(Some(&normal), UIControlState::Normal);
                 button.setAttributedTitle_forState(Some(&disabled), UIControlState::Disabled);
                 if let Some(label) = button.titleLabel() {

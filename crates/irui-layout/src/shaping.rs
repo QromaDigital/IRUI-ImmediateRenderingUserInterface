@@ -8,9 +8,11 @@
 
 use cosmic_text::{
     Attrs, AttrsList, Buffer, CacheKey, Ellipsize, FontSystem, LayoutLine, Metrics, ShapeBuffer,
-    ShapeLine, ShapeSpan, ShapeWord, Shaping, SwashCache, Wrap,
+    ShapeLine, ShapeSpan, ShapeWord, Shaping, Style as FontStyle, SwashCache, Weight, Wrap,
 };
-use irui_core::core::{fnv1a, FastMap, GlyphImage, GlyphRef, OutlineCmd, Size, TextSystem};
+use irui_core::core::{
+    fnv1a, FastMap, GlyphImage, GlyphRef, OutlineCmd, ShapedGlyph, Size, TextSystem,
+};
 use std::sync::Mutex;
 use unicode_bidi::{BidiClass, BidiInfo};
 
@@ -209,7 +211,7 @@ struct Inner {
     layout_scratch: ShapeBuffer,
     layout_lines: Vec<LayoutLine>,
     glyph_keys: FastMap<(char, u32), Option<(CacheKey, f32)>>,
-    run_cache: FastMap<(u64, u32), (String, Vec<ShapedGlyphSlot>)>,
+    run_cache: FastMap<(u64, u32, u8), (String, Vec<ShapedGlyphSlot>)>,
     scratch_alpha: Vec<u8>,
     ascii_caches: Vec<(u32, Vec<Option<Option<CachedAsciiGlyph>>>)>,
 }
@@ -438,6 +440,18 @@ impl CosmicTextSystem {
     }
 
     fn shape_into_scratch(inner: &mut Inner, text: &str, font_size: f32, wrap: Wrap, width: f32) {
+        Self::shape_into_scratch_styled(inner, text, font_size, false, false, wrap, width);
+    }
+
+    fn shape_into_scratch_styled(
+        inner: &mut Inner,
+        text: &str,
+        font_size: f32,
+        bold: bool,
+        italic: bool,
+        wrap: Wrap,
+        width: f32,
+    ) {
         let Inner {
             fs, scratch_buf, ..
         } = inner;
@@ -447,7 +461,14 @@ impl CosmicTextSystem {
             Some(1_000_000.0),
         );
         scratch_buf.set_wrap(wrap);
-        scratch_buf.set_text(text, &Attrs::new(), Shaping::Advanced, None);
+        let attrs = Attrs::new()
+            .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
+            .style(if italic {
+                FontStyle::Italic
+            } else {
+                FontStyle::Normal
+            });
+        scratch_buf.set_text(text, &attrs, Shaping::Advanced, None);
         scratch_buf.shape_until_scroll(fs, false);
     }
 
@@ -460,9 +481,24 @@ impl CosmicTextSystem {
         (w, font_size * 1.25 * lines.max(1) as f32)
     }
 
-    fn ensure_shaped_run(inner: &mut Inner, text: &str, px: f32) -> (u64, u32) {
+    fn ensure_shaped_run(inner: &mut Inner, text: &str, px: f32) -> (u64, u32, u8) {
+        Self::ensure_shaped_run_styled(inner, text, px, false, false)
+    }
+
+    fn ensure_shaped_run_styled(
+        inner: &mut Inner,
+        text: &str,
+        px: f32,
+        bold: bool,
+        italic: bool,
+    ) -> (u64, u32, u8) {
         let px_bits = px.to_bits();
-        let run_key = (fnv1a(0xcbf2_9ce4_8422_2325, text.as_bytes()), px_bits);
+        let style_bits = u8::from(bold) | (u8::from(italic) << 1);
+        let run_key = (
+            fnv1a(0xcbf2_9ce4_8422_2325, text.as_bytes()),
+            px_bits,
+            style_bits,
+        );
         let hit = inner
             .run_cache
             .get(&run_key)
@@ -491,23 +527,46 @@ impl CosmicTextSystem {
             let hinting = inner.scratch_buf.hinting();
             let mut scratch = std::mem::take(&mut inner.layout_scratch);
             let mut lines = std::mem::take(&mut inner.layout_lines);
-            if let Some(line) = Self::ascii_line(inner, text, px) {
-                line.layout_to_buffer(
-                    &mut scratch,
-                    px,
-                    Some(1_000_000.0),
-                    Wrap::None,
-                    Ellipsize::None,
-                    None,
-                    &mut lines,
-                    None,
-                    hinting,
-                );
-                for run in &lines {
-                    collect(&run.glyphs);
+            if !bold && !italic {
+                if let Some(line) = Self::ascii_line(inner, text, px) {
+                    line.layout_to_buffer(
+                        &mut scratch,
+                        px,
+                        Some(1_000_000.0),
+                        Wrap::None,
+                        Ellipsize::None,
+                        None,
+                        &mut lines,
+                        None,
+                        hinting,
+                    );
+                    for run in &lines {
+                        collect(&run.glyphs);
+                    }
+                } else {
+                    Self::shape_into_scratch_styled(
+                        inner,
+                        text,
+                        px,
+                        false,
+                        false,
+                        Wrap::None,
+                        1_000_000.0,
+                    );
+                    for run in inner.scratch_buf.layout_runs() {
+                        collect(run.glyphs);
+                    }
                 }
             } else {
-                Self::shape_into_scratch(inner, text, px, Wrap::None, 1_000_000.0);
+                Self::shape_into_scratch_styled(
+                    inner,
+                    text,
+                    px,
+                    bold,
+                    italic,
+                    Wrap::None,
+                    1_000_000.0,
+                );
                 for run in inner.scratch_buf.layout_runs() {
                     collect(run.glyphs);
                 }
@@ -535,6 +594,100 @@ impl TextSystem for CosmicTextSystem {
     }
 
     fn has_shaped_runs(&self) -> bool {
+        true
+    }
+
+    fn has_styled_shaping(&self) -> bool {
+        true
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn for_each_shaped_glyph_styled(
+        &self,
+        text: &str,
+        px: f32,
+        bold: bool,
+        italic: bool,
+        f: &mut dyn FnMut(f32, f32, u64, Option<ShapedGlyph<'_>>, char),
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        let run_key = Self::ensure_shaped_run_styled(&mut inner, text, px, bold, italic);
+        let Inner {
+            fs,
+            cache,
+            run_cache,
+            ..
+        } = &mut *inner;
+        let slots = &run_cache[&run_key].1;
+        for slot in slots {
+            if cache.image_cache.len() >= MAX_RASTER_KEYS
+                && !cache.image_cache.contains_key(&slot.key)
+            {
+                cache.image_cache.clear();
+            }
+            let Some(img) = cache.get_image(fs, slot.key).as_ref() else {
+                f(slot.x, slot.y, slot.key_u64, None, slot.ch);
+                continue;
+            };
+            let (w, h) = (img.placement.width, img.placement.height);
+            let n = (w * h) as usize;
+            if img.data.len() == n {
+                f(
+                    slot.x,
+                    slot.y,
+                    slot.key_u64,
+                    Some(ShapedGlyph::Alpha(GlyphRef {
+                        width: w,
+                        height: h,
+                        left: img.placement.left,
+                        top: img.placement.top,
+                        advance: 0.0,
+                        alpha: &img.data,
+                    })),
+                    slot.ch,
+                );
+            } else if img.data.len() == n * 4 {
+                f(
+                    slot.x,
+                    slot.y,
+                    slot.key_u64,
+                    Some(ShapedGlyph::Rgba {
+                        width: w,
+                        height: h,
+                        left: img.placement.left,
+                        top: img.placement.top,
+                        advance: 0.0,
+                        rgba: &img.data,
+                    }),
+                    slot.ch,
+                );
+            } else {
+                f(slot.x, slot.y, slot.key_u64, None, slot.ch);
+            }
+        }
+    }
+
+    fn for_each_shaped_glyph_styled_keys(
+        &self,
+        text: &str,
+        px: f32,
+        bold: bool,
+        italic: bool,
+        f: &mut dyn FnMut(f32, f32, u64, char) -> bool,
+    ) -> bool {
+        if text.is_empty() {
+            return true;
+        }
+        let mut inner = self.lock();
+        let run_key = Self::ensure_shaped_run_styled(&mut inner, text, px, bold, italic);
+        for slot in &inner.run_cache[&run_key].1 {
+            if !f(slot.x, slot.y, slot.key_u64, slot.ch) {
+                return false;
+            }
+        }
         true
     }
 

@@ -200,6 +200,12 @@ enum DrawCmd {
         instance: u32,
         scissor: [u32; 4],
     },
+    #[cfg(feature = "shaped-text")]
+    ColorGlyph {
+        start: u32,
+        end: u32,
+        scissor: [u32; 4],
+    },
 }
 
 struct GpuImage {
@@ -664,11 +670,39 @@ fn build_instances_with_text(
     has_image: impl Fn(u64) -> bool,
     mut emit_text: impl FnMut(&TextItem, &str, &mut Vec<InstanceData>),
 ) {
+    build_instances_with_text_opts(
+        insts,
+        cmds,
+        items,
+        inr,
+        lin,
+        viewport,
+        target_size,
+        has_image,
+        true,
+        |t, raw, insts, _color_ranges| emit_text(t, raw, insts),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_instances_with_text_opts(
+    insts: &mut Vec<InstanceData>,
+    cmds: &mut Vec<DrawCmd>,
+    items: &[DisplayItem],
+    inr: &Interner,
+    lin: bool,
+    viewport: Size,
+    target_size: [u32; 2],
+    has_image: impl Fn(u64) -> bool,
+    apply_emphasis: bool,
+    mut emit_text: impl FnMut(&TextItem, &str, &mut Vec<InstanceData>, &mut Vec<(usize, usize)>),
+) {
     cmds.clear();
     let full_scissor = [0, 0, target_size[0], target_size[1]];
     let mut clip_stack: Vec<[u32; 4]> = Vec::new();
     let mut cur_scissor = full_scissor;
     let mut span_start = insts.len() as u32;
+    let mut color_ranges: Vec<(usize, usize)> = Vec::new();
 
     let flush_span = |insts: &Vec<InstanceData>,
                       cmds: &mut Vec<DrawCmd>,
@@ -732,8 +766,9 @@ fn build_instances_with_text(
             }
             DisplayItem::Text(t) => {
                 let first = insts.len();
-                emit_text(t, inr.resolve(t.text), insts);
-                if t.bold || t.italic {
+                color_ranges.clear();
+                emit_text(t, inr.resolve(t.text), insts, &mut color_ranges);
+                if apply_emphasis && (t.bold || t.italic) {
                     for glyph in &mut insts[first..] {
                         let kind = glyph.radius_kind[1];
                         // Signed kinds distinguish atlas glyphs from placeholders;
@@ -746,6 +781,28 @@ fn build_instances_with_text(
                             },
                             if t.italic { kind * 1.25 } else { kind },
                         ];
+                    }
+                }
+                #[cfg(feature = "shaped-text")]
+                if !color_ranges.is_empty() {
+                    for &(cs, ce) in &color_ranges {
+                        let cs = cs as u32;
+                        let ce = ce as u32;
+                        if cs > span_start {
+                            cmds.push(DrawCmd::Instanced {
+                                start: span_start,
+                                end: cs,
+                                scissor: cur_scissor,
+                            });
+                        }
+                        if ce > cs {
+                            cmds.push(DrawCmd::ColorGlyph {
+                                start: cs,
+                                end: ce,
+                                scissor: cur_scissor,
+                            });
+                        }
+                        span_start = ce;
                     }
                 }
             }
@@ -1580,6 +1637,11 @@ impl WgpuRenderer {
         #[cfg(feature = "shaped-text")]
         if let Some(atlas) = &mut self.dynamic {
             atlas.build(
+                &self.device,
+                &self.queue,
+                &self.bind_layout,
+                &self.uniform,
+                &self.sampler,
                 &mut self.instances,
                 &mut self.draw_cmds,
                 items,
@@ -1589,6 +1651,15 @@ impl WgpuRenderer {
                 self.target_size,
                 has_image,
             );
+            if atlas.take_needs_rebind() {
+                self.bind_group = Self::make_bind_group(
+                    &self.device,
+                    &self.bind_layout,
+                    &self.uniform,
+                    &atlas.texture,
+                    &self.sampler,
+                );
+            }
             return;
         }
         build_instances(
@@ -1736,6 +1807,25 @@ impl WgpuRenderer {
                                     active_scissor = Some(scissor);
                                 }
                                 pass.draw(0..6, instance..instance + 1);
+                            }
+                        }
+                        #[cfg(feature = "shaped-text")]
+                        DrawCmd::ColorGlyph {
+                            start,
+                            end,
+                            scissor,
+                        } => {
+                            if let Some(ca) = self.dynamic.as_ref().and_then(|a| a.color.as_ref()) {
+                                pass.set_pipeline(&self.img_pipeline);
+                                pass.set_bind_group(0, &ca.bind_group, &[]);
+                                active_main = false;
+                                if active_scissor != Some(scissor) {
+                                    pass.set_scissor_rect(
+                                        scissor[0], scissor[1], scissor[2], scissor[3],
+                                    );
+                                    active_scissor = Some(scissor);
+                                }
+                                pass.draw(0..6, start..end);
                             }
                         }
                     }
@@ -1918,6 +2008,27 @@ impl WgpuRenderer {
                                         clipped[0], clipped[1], clipped[2], clipped[3],
                                     );
                                     pass.draw(0..6, instance..instance + 1);
+                                }
+                            }
+                            #[cfg(feature = "shaped-text")]
+                            DrawCmd::ColorGlyph {
+                                start,
+                                end,
+                                scissor,
+                            } => {
+                                let Some(clipped) = clip_scissor(scissor, dmg) else {
+                                    continue;
+                                };
+                                if let Some(ca) =
+                                    self.dynamic.as_ref().and_then(|a| a.color.as_ref())
+                                {
+                                    pass.set_pipeline(&self.img_pipeline);
+                                    pass.set_bind_group(0, &ca.bind_group, &[]);
+                                    active_main = false;
+                                    pass.set_scissor_rect(
+                                        clipped[0], clipped[1], clipped[2], clipped[3],
+                                    );
+                                    pass.draw(0..6, start..end);
                                 }
                             }
                         }

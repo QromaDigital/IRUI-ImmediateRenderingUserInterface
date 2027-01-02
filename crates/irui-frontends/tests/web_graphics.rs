@@ -46,8 +46,18 @@ fn custom_images_cross_the_wire_and_pointer_frames_change_the_model() {
         .find(|node| node.id == image.id)
         .unwrap();
     assert_eq!(node.style.opacity, 0.5);
-    assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[3] == 0));
-    assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
+    assert!(image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] == 0));
+    assert!(image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[3] == 255));
     assert_eq!(
         (image.width, image.height, image.rgba.len()),
         (64, 64, 16384)

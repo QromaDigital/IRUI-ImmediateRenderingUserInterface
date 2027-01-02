@@ -125,3 +125,9 @@ Scene opacity uses the browser CSS opacity of each projected subtree.
 Binary node patches use IRUI v5 when opacity differs from one. Graphics
 carry straight RGBA pixels, allowing canvas corners and translucent image
 pixels to show the content behind them. Raster size budgets still apply.
+
+The Linux CI browser matrix runs the WebSocket fixture with Chromium, Firefox,
+and WebKit. For a local run, install the selected Playwright engine and set
+`IRUI_BROWSER` to `chromium`, `firefox`, or `webkit`. Playwright checks the
+desktop browser engines. Safari on Apple devices, touch hardware, and screen
+readers have separate runtime checks.

@@ -220,7 +220,7 @@ and require a server that handles the corresponding messages.
 
 ### Custom graphics in LiveView
 
-The WebApp driver sends custom Rust widget paint as bounded opaque RGBA canvases
+The WebApp driver sends custom Rust widget paint as bounded straight-alpha RGBA canvases
 inside an IRUG v1 envelope around the existing IRUF semantic frame. QR modules,
 knobs, XY pads and graph geometry therefore use the same CPU paint operations in
 the browser. Up to 4,096 images share 262,144 raster pixels per frame.
@@ -249,8 +249,8 @@ URLs. The browser also renders unregistered HTTP(S) URLs and explicit
 relative paths as images, using the widget's alt text. It uses native
 progress elements, and places the activator for a composite control
 beside its nested controls so browsers preserve their DOM parents.
-Image rasters respect the original painted size and inherited opacity, blended
-against the raster clear color. Embedding native hosts should use the accessible
-projector and install the rasters from `App::projected_images_where` through
-`NativeHost::set_custom_image`. The existing opaque raster budget applies to both
-image and custom-widget projection.
+Browser rasters preserve pixel alpha. LiveView applies node opacity through CSS.
+Native rasters from `App::projected_images` and `App::projected_images_where`
+bake registered image opacity into pixels blended against the clear color.
+Embedding native hosts should install these through `NativeHost::set_custom_image`.
+Both paths apply a raster budget.

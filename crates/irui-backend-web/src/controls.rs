@@ -38,7 +38,11 @@ const SEMANTIC_FLAGS: u16 = EXPANDED
     | INVALID
     | REQUIRED
     | LIVE_POLITE
-    | LIVE_ASSERTIVE;
+    | LIVE_ASSERTIVE
+    | RADIO_GROUP;
+
+/// A container explicitly groups descendant radio buttons for LiveView.
+pub const RADIO_GROUP: u16 = 1 << 13;
 
 /// Maximum UTF-8 byte length of a semantic label or text value, shared with the browser.
 pub const MAX_CONTROL_STRING_BYTES: usize = 1024 * 1024;

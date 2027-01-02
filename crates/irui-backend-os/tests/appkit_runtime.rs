@@ -28,7 +28,84 @@ mod tests {
         }
     }
 
+    fn independent_radios_remain_selected() {
+        use irui_backend_os::Projector;
+        use irui_core::{core::Size, tree::AccessRole};
+        use irui_frontends::effect::Task;
+        use irui_frontends::ui::{App, FrameInput, Program, Ui};
+
+        struct Choices;
+        impl Program for Choices {
+            type Model = (bool, bool);
+            type Msg = ();
+
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+
+            fn view((first, second): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.column(Style::default(), |ui| {
+                    ui.radio_value(first, true, "First selection");
+                    ui.radio_value(second, true, "Second selection");
+                });
+            }
+        }
+
+        let mut app = App::<Choices>::new((true, true), Size::new(320.0, 200.0));
+        app.frame(&FrameInput::default());
+        let snapshot = app.arena_snapshot();
+        let controls = app.accessibility_tree();
+        let radios: Vec<_> = controls
+            .iter()
+            .filter(|node| node.role == AccessRole::RadioButton)
+            .collect();
+        assert_eq!(radios.len(), 2);
+        let native_parent = |id| snapshot.iter().find(|node| node.id == id).unwrap().parent;
+        assert_eq!(native_parent(radios[0].id), native_parent(radios[1].id));
+
+        let mut projector = Projector::new(
+            AppKitHost::new("Independent radios", 320, 200),
+            (320.0, 200.0),
+        );
+        projector.apply_accessible_snapshot(&snapshot, &controls);
+        let [first, second] = std::array::from_fn(|i| {
+            projector
+                .host()
+                .view_of(radios[i].id)
+                .unwrap()
+                .clone()
+                .downcast::<NSButton>()
+                .unwrap()
+        });
+        assert_eq!((first.state(), second.state()), (1, 1));
+        // SAFETY: the button and its action target are live on the AppKit main thread.
+        unsafe { first.performClick(None) };
+        assert_eq!(projector.host().next_button_click(), Some(radios[0].id));
+        assert_eq!(projector.host().next_button_click(), None);
+        assert_eq!((first.state(), second.state()), (1, 1));
+
+        // SAFETY: the projector owns both buttons' attached views on the main thread.
+        let (wrapper, other_wrapper) =
+            unsafe { (first.superview().unwrap(), second.superview().unwrap()) };
+        assert!(!std::ptr::eq(&*wrapper, &*other_wrapper));
+        let mut moved = snapshot
+            .iter()
+            .find(|n| n.id == radios[0].id)
+            .unwrap()
+            .clone();
+        let old_x = wrapper.frame().origin.x;
+        moved.rect.x += 4.0;
+        projector.host().upsert(&moved);
+        assert_eq!(wrapper.frame().origin.x, old_x + 4.0);
+        assert_eq!(first.frame(), wrapper.bounds());
+        projector.host().remove(radios[0].id);
+        assert!(first.window().is_none());
+        assert!(wrapper.window().is_none());
+        assert_eq!(second.state(), 1);
+    }
+
     pub fn run() {
+        independent_radios_remain_selected();
         let mut h = AppKitHost::new("IRUI projector test", 320, 200);
         h.upsert(&snap(
             1,

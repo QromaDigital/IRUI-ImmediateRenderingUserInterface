@@ -83,7 +83,7 @@ export function decodePatch(bytes) {
       const role = ROLES[reader.tag(18)];
       const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
       const flags = reader.u16();
-      const knownFlags = version === 3 ? 8191 : 31;
+      const knownFlags = version === 3 ? 16383 : 31;
       if ((flags & ~knownFlags) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
         throw new Error("Invalid control flags");
       }
@@ -195,7 +195,7 @@ function imageUrl(path) {
 }
 
 const color = (value) => `rgba(${value[0]},${value[1]},${value[2]},${value[3] / 255})`;
-export function sceneHtml(nodes) {
+export function sceneHtml(nodes, radioNamespace = "irui") {
   const children = new Map();
   for (const node of nodes.values()) {
     const list = children.get(node.parent) ?? [];
@@ -211,7 +211,7 @@ export function sceneHtml(nodes) {
       parent = nodes.get(parent)?.parent ?? null;
     }
   }
-  const render = (node, origin) => {
+  const render = (node, origin, group = null) => {
     const [x, y, width, height] = node.rect;
     const s = node.style, t = s.textFlags;
     const presentation = [`font-size:${s.fontSize}px`, `color:${color(s.foreground)}`, `border-radius:${Math.max(0, s.radius)}px`,
@@ -229,6 +229,7 @@ export function sceneHtml(nodes) {
       `width:${width}px`, `height:${height}px`, ...presentation];
     if (s.opacity != null && s.opacity !== 1) css.push("opacity:" + s.opacity);
     const control = node.control;
+    const isGroup = Boolean(control?.flags & 8192);
     const numeric = control?.role === "slider";
     const checkable = checkRoles.has(control?.role);
     const action = actionRoles.has(control?.role);
@@ -240,7 +241,8 @@ export function sceneHtml(nodes) {
     else if ((checkable || action) && tag !== "input") tag = "button";
     let attrs = ` data-irui-id="${node.id}" style="${rasterControl ? canvasStyle : css.join(";")}"`;
     if (control) {
-      if (control.role && !numeric) attrs += ` role="${control.role}"`;
+      if (isGroup) attrs += ' role="radiogroup"';
+      else if (control.role && !numeric) attrs += ` role="${control.role}"`;
       if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
       if (control.flags & 1) attrs += ` aria-disabled="true"${tag === "button" || tag === "input" ? " disabled" : ""}`;
       if (control.flags & 2 && !["button", "input"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
@@ -263,6 +265,7 @@ export function sceneHtml(nodes) {
       attrs += ` type="${password ? "password" : "text"}" value="${escapeHtml(value)}"${password ? ` data-irui-password-empty="${Boolean(control.flags & 16)}"` : ""}${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
     }
     if (node.kind === 4) attrs += ` type="${control?.role === "radio" ? "radio" : "checkbox"}"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
+    if (node.kind === 4 && control?.role === "radio" && group !== null) attrs += ` name="${escapeHtml(radioNamespace)}-radio-${group}"`;
     if (numeric) {
       const value = control.value ?? node.value;
       attrs += ` type="${node.kind === 5 || node.image ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;
@@ -301,11 +304,11 @@ export function sceneHtml(nodes) {
         ...(header ? ["background:transparent", "border:0"] : [])
       ].join(";");
       const button = `<button${attrs.replace(`style="${css.join(";")}"`, `style="${buttonStyle}"`)}>${header ? "" : escapeHtml(control?.label ?? node.text)}</button>`;
-      return `<div data-irui-composite data-irui-composite-id="${node.id}" style="${css.join(";")}">${header ? render(header, [x, y]) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y])).join("")}</div>`;
+      return `<div data-irui-composite data-irui-composite-id="${node.id}" style="${css.join(";")}">${header ? render(header, [x, y], group) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y], group)).join("")}</div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);
-    return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y])).join("")}</${tag}>`;
+    return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y], isGroup ? node.id : group)).join("")}</${tag}>`;
   };
   return (children.get(null) ?? []).map(node => render(node, [0, 0])).join("");
 }

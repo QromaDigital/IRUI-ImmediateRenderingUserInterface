@@ -131,3 +131,7 @@ and WebKit. For a local run, install the selected Playwright engine and set
 `IRUI_BROWSER` to `chromium`, `firefox`, or `webkit`. Playwright checks the
 desktop browser engines. Safari on Apple devices, touch hardware, and screen
 readers have separate runtime checks.
+
+Wrap related choices in `ui.radio_group` to give the browser a named radio
+group with native arrow-key navigation. Ungrouped choices stay independent.
+IRUF v3 carries the group marker alongside the accessibility state flags.

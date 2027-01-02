@@ -6,11 +6,12 @@
 import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeScenePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
 
 // Read rendered text and text alternatives, excluding editable content.
+const hiddenSelector = '[hidden],[aria-hidden="true"]';
 const liveSourceSelector = '[data-irui-id][aria-live="polite"],[data-irui-id][aria-live="assertive"]';
 const textBlockSelector = "address,article,aside,blockquote,div,dl,dt,dd,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,hr,li,main,nav,ol,p,pre,section,table,td,th,tr,ul";
 
 function announcementText(element, liveSources) {
-  if (element.matches('[hidden],[aria-hidden="true"]')) return "";
+  if (element.matches(hiddenSelector)) return "";
   let text = "";
   if (!element.matches("input,textarea,select,[contenteditable]")) {
     for (const child of element.childNodes) {
@@ -93,7 +94,7 @@ function setCanvasFocusOutline(control, focused) {
   const directGraphic = `:scope > ${graphic}`;
   const canvas = control.matches(graphic) ? control :
     control.querySelector(directGraphic) ??
-    (control.matches('input[type="range"],input[role="slider"]')
+    (control.matches('input[type="range"],input[role="slider"],input[data-irui-raster-slider]')
       ? control.parentElement?.querySelector(directGraphic) : null);
   if (canvas) {
     canvas.style.outline = focused ? "2px solid currentColor" : "";
@@ -101,9 +102,12 @@ function setCanvasFocusOutline(control, focused) {
   }
 }
 
+let radioNamespace = 0;
+
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
+    this.radioNamespace = `irui-${++radioNamespace}`;
     this.url = url;
     this.maxBackoffMs = opts.maxBackoffMs ?? 15000;
     this.initialBackoffMs = opts.initialBackoffMs ?? 250;
@@ -339,7 +343,7 @@ export class IruiLiveViewClient {
     const patch = decodePatch(snapshot ? wire.subarray(4) : wire);
     if (this.awaitingSnapshot && !snapshot) return;
     const next = applyPatch(this.nodes, patch, this.lastSeq, snapshot);
-    const html = sceneHtml(next);
+    const html = sceneHtml(next, this.radioNamespace);
     for (const [id, pending] of this.pendingPasswords) {
       if (pending.edit !== null && patch.passwordAck != null && pending.edit <= patch.passwordAck) {
         this.pendingPasswords.delete(id);
@@ -540,7 +544,8 @@ export class IruiLiveViewClient {
     const active = new Set();
     const added = [];
     // Snapshot the sources before setting aria-live to off on the visible nodes.
-    const liveSources = new Set(fragment.querySelectorAll(liveSourceSelector));
+    const liveSources = new Set(Array.from(fragment.querySelectorAll(liveSourceSelector))
+      .filter(source => !source.closest(hiddenSelector)));
     for (const source of liveSources) {
       const id = source.dataset.iruiId;
       const politeness = source.getAttribute("aria-live");

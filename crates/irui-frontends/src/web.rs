@@ -16,8 +16,8 @@ use std::time::Instant;
 use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
     BrowserFrame, ControlState, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE,
-    LIVE_POLITE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD, PASSWORD_EMPTY, REQUIRED, SELECTED,
-    UNSELECTED,
+    LIVE_POLITE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD, PASSWORD_EMPTY, RADIO_GROUP, REQUIRED,
+    SELECTED, UNSELECTED,
 };
 use irui_backend_web::{
     diff,
@@ -390,6 +390,9 @@ impl<P: Program> WebApp<P> {
             click_edge: start,
             ..Default::default()
         });
+        if flags == 0 {
+            self.app.frame(&self.idle_input());
+        }
         self.publish();
         Ok(())
     }
@@ -612,6 +615,7 @@ impl<P: Program> WebApp<P> {
                     | node
                         .selected
                         .map_or(0, |selected| if selected { SELECTED } else { UNSELECTED })
+                    | (u16::from(self.app.access_radio_group(node.id)) * RADIO_GROUP)
                     | match node.live {
                         irui_core::tree::AccessLive::Off => 0,
                         irui_core::tree::AccessLive::Polite => LIVE_POLITE,

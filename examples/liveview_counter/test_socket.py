@@ -69,8 +69,12 @@ class SocketBrowserTest(unittest.TestCase):
                     assertive.textContent === "Ready Now Finished" && polite.textContent === "Ready");
                 client.applyHtml('<span data-irui-id="1">Static</span>');
                 asserts.push(!polite.isConnected && !assertive.isConnected);
+                for (const hidden of ["hidden", 'aria-hidden="true"']) {
+                    client.applyHtml(`<section ${hidden}><div data-irui-id="7" aria-live="polite">Hidden update</div></section>`);
+                    asserts.push(client.liveRegions.size === 0);
+                }
                 return asserts;
-            }"""), [True] * 5)
+            }"""), [True] * 7)
             browser.close()
 
     def test_activation_and_focus_for_raster_and_native_buttons(self):
@@ -340,11 +344,22 @@ class SocketBrowserTest(unittest.TestCase):
                         remote_alternate = second.get_by_role("radio", name="Alternate", exact=True)
                         expect(primary).to_be_checked()
                         expect(alternate).not_to_be_checked()
-                        alternate.press("Space")
+                        expect(first.get_by_role("radiogroup", name="Mode")).to_be_visible()
+                        preview = first.get_by_role("radio", name="Preview enabled")
+                        self.assertTrue(primary.get_attribute("name"))
+                        self.assertEqual(primary.get_attribute("name"), alternate.get_attribute("name"))
+                        self.assertNotEqual(primary.get_attribute("name"), preview.get_attribute("name"))
+                        primary.press("ArrowRight")
+                        expect(alternate).to_be_focused()
                         expect(remote_alternate).to_be_checked()
                         expect(primary).not_to_be_checked()
+                        expect(preview).to_be_checked()
                         alternate.click()
                         self.assertTrue(alternate.evaluate("radio => radio.checked"))
+                        expect(remote_alternate).to_be_checked()
+                        primary.click()
+                        expect(remote_alternate).not_to_be_checked()
+                        alternate.press("Space")
                         expect(remote_alternate).to_be_checked()
                         primary.click()
                         expect(remote_alternate).not_to_be_checked()

@@ -634,7 +634,7 @@ fn project_with_controls(
                 controls,
                 images,
                 Point::new(0.0, 0.0),
-                0,
+                (0, None),
                 &mut html,
             );
         }
@@ -670,9 +670,10 @@ fn render_node(
     controls: &BTreeMap<u64, crate::controls::ControlState>,
     images: &BTreeMap<u64, crate::graphics::CanvasImage>,
     origin: Point,
-    depth: usize,
+    ancestry: (usize, Option<u64>),
     html: &mut String,
 ) {
+    let (depth, group) = ancestry;
     if depth > MAX_DEPTH {
         return;
     }
@@ -700,7 +701,8 @@ fn render_node(
             let mut local = node.clone();
             local.rect.x = 0.0;
             local.rect.y = 0.0;
-            html.push_str("<input");
+            local.style.opacity = 0.0;
+            html.push_str("<input data-irui-raster-slider");
             write_attrs(html, &local, Point::new(0.0, 0.0), control);
             html.push('>');
         }
@@ -722,6 +724,16 @@ fn render_node(
     html.push('<');
     html.push_str(tag);
     write_attrs(html, node, origin, control);
+    let is_group = control.is_some_and(|c| c.flags & crate::controls::RADIO_GROUP != 0);
+    if is_group {
+        html.push_str(" role=\"radiogroup\"");
+    } else if tag == "input"
+        && control.is_some_and(|c| c.role == irui_core::tree::AccessRole::RadioButton)
+    {
+        if let Some(id) = group {
+            let _ = write!(html, " name=\"irui-radio-{id}\"");
+        }
+    }
     html.push('>');
     if matches!(tag, "input" | "img") {
         return;
@@ -730,7 +742,16 @@ fn render_node(
     if let Some(kids) = children.get(&Some(node.id)) {
         let origin = Point::new(node.rect.x, node.rect.y);
         for kid in kids {
-            render_node(kid, children, controls, images, origin, depth + 1, html);
+            let group = if is_group { Some(node.id) } else { group };
+            render_node(
+                kid,
+                children,
+                controls,
+                images,
+                origin,
+                (depth + 1, group),
+                html,
+            );
         }
     }
     let _ = write!(html, "</{tag}>");

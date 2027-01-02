@@ -434,7 +434,7 @@ impl<P: Program> WebApp<P> {
             ClientEvent::Toggle { id, checked }
                 if target.is_some_and(|node| node.role == AccessRole::RadioButton) =>
             {
-                if *checked {
+                if *checked && target.and_then(|node| node.checked) != Some(true) {
                     input.access_click = Some(*id);
                 }
             }

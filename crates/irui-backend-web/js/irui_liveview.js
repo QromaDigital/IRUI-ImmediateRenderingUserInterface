@@ -68,9 +68,8 @@ export class IruiLiveViewClient {
     this.root.addEventListener("click", event => {
       const control = event.target.closest?.('button[data-irui-id],input[type="radio"][data-irui-id]');
       if (!control || !this.root.contains(control) || control.disabled) return;
-      // Native radios stay checked on repeat activation and only emit input on a change.
-      if (control.type === "radio") this.send({ tag: 2, id: control.dataset.iruiId, checked: true });
-      else this.send({ tag: 0, id: control.dataset.iruiId });
+      // Native radio clicks fire even when selection stays unchanged.
+      this.send({ tag: 0, id: control.dataset.iruiId });
     });
     this.root.addEventListener("input", event => {
       if (!this.composing && !event.isComposing) this.sendInput(event.target);

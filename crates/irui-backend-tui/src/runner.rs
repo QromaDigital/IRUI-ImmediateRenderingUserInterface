@@ -162,6 +162,62 @@ impl Drop for RawModeGuard {
     }
 }
 
+// Crossterm does not expose cancellation for a blocking read. Poll only
+// on the reader thread so joining it cannot wait indefinitely for a key.
+const TERMINAL_SHUTDOWN_LATENCY: std::time::Duration = std::time::Duration::from_millis(100);
+type TerminalInput = Option<std::io::Result<Event>>;
+
+struct TerminalReader {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl TerminalReader {
+    fn start(
+        sender: std::sync::mpsc::Sender<TerminalInput>,
+        mut next: impl FnMut() -> std::io::Result<Option<Event>> + Send + 'static,
+    ) -> std::io::Result<Self> {
+        use std::sync::atomic::Ordering;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("irui-terminal-input".into())
+            .spawn(move || {
+                while !signal.load(Ordering::Acquire) {
+                    match next() {
+                        Ok(Some(event)) => {
+                            if sender.send(Some(Ok(event))).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            let _ = sender.send(Some(Err(error)));
+                            break;
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for TerminalReader {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        if self
+            .worker
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
+        {
+            eprintln!("irui terminal input worker panicked");
+        }
+    }
+}
+
 /// Run the Elm loop in the terminal until Ctrl-C. Errors when stdin/stdout
 /// is not a terminal (raw mode setup).
 pub fn run_tui<P: Program>(model: P::Model) -> Result<(), Box<dyn std::error::Error>> {
@@ -175,24 +231,23 @@ pub fn run_tui<P: Program>(model: P::Model) -> Result<(), Box<dyn std::error::Er
         Size::new(cols as f32 * dev.cell_w, rows as f32 * dev.cell_h),
     );
     app.set_cpu_render(false);
-    app.frame_with(&FrameInput::default(), &mut dev);
-    if app.exit_requested() {
-        return Ok(());
-    }
-    // Terminal events and effect wake-ups share one channel, so the loop
-    // sleeps until either arrives or the app's next timer is due.
-    let (tx, rx) = std::sync::mpsc::channel::<Option<std::io::Result<Event>>>();
+    // Terminal input, deadlines and effect notifications all wake the app.
+    let (tx, rx) = std::sync::mpsc::channel::<TerminalInput>();
     let waker = std::sync::Mutex::new(tx.clone());
     app.set_waker(move || {
         let _ = waker.lock().map(|tx| tx.send(None));
     });
-    std::thread::spawn(move || loop {
-        let ev = crossterm::event::read();
-        let failed = ev.is_err();
-        if tx.send(Some(ev)).is_err() || failed {
-            break;
+    app.frame_with(&FrameInput::default(), &mut dev);
+    if app.exit_requested() {
+        return Ok(());
+    }
+    let _reader = TerminalReader::start(tx, || {
+        if crossterm::event::poll(TERMINAL_SHUTDOWN_LATENCY)? {
+            crossterm::event::read().map(Some)
+        } else {
+            Ok(None)
         }
-    });
+    })?;
     let mut pointer = PointerState::default();
     loop {
         let next = match app.wake_deadline() {
@@ -229,6 +284,37 @@ pub fn run_tui<P: Program>(model: P::Model) -> Result<(), Box<dyn std::error::Er
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn idle_reader_joins_and_releases_the_input_source() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct InputLease(mpsc::Sender<()>);
+        impl Drop for InputLease {
+            fn drop(&mut self) {
+                self.0.send(()).unwrap();
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel();
+        let (ready, started) = mpsc::channel();
+        let (closed, released) = mpsc::channel();
+        let lease = InputLease(closed);
+        let mut ready = Some(ready);
+        let reader = super::TerminalReader::start(tx, move || {
+            let _keep_lease = &lease;
+            if let Some(ready) = ready.take() {
+                ready.send(()).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+            Ok(None)
+        })
+        .unwrap();
+        started.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(reader);
+        released.try_recv().unwrap();
+    }
+
     use super::*;
     use crossterm::event::{KeyEvent, MouseEvent};
 

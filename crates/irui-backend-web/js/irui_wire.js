@@ -69,7 +69,7 @@ export function decodePatch(bytes) {
   }
   if (magic === "IRUF") {
     const version = reader.byte();
-    if (![1, 2, 3, 4].includes(version)) throw new Error("Unsupported browser frame version");
+    if (![1, 2, 3, 4, 5].includes(version)) throw new Error("Unsupported browser frame version");
     const passwordAck = version === 2 || (version >= 3 && reader.tag(1)) ? reader.u64() : null;
     const embedded = reader.take(reader.count(4 * 1024 * 1024));
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUI") throw new Error("Invalid embedded patch");
@@ -83,17 +83,18 @@ export function decodePatch(bytes) {
       const role = ROLES[reader.tag(version >= 4 ? ROLES.length - 1 : 18)];
       const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
       const flags = reader.u16();
-      const knownFlags = version >= 4 ? 32767 : version === 3 ? 16383 : 31;
-      if ((flags & ~knownFlags) || ((flags & 16384) && (role !== "textbox" || (flags & 8))) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
+      const knownFlags = version >= 5 ? 65535 : version === 4 ? 32767 : version === 3 ? 16383 : 31;
+      if ((flags & ~knownFlags) || ((flags & 32768) && role !== "dialog") || ((flags & 16384) && (role !== "textbox" || (flags & 8))) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
         throw new Error("Invalid control flags");
       }
+      const modalOwner = version >= 5 ? reader.optional(() => reader.u64().toString()) : null;
       const checked = reader.optional(() => reader.tag(1) === 1);
       const value = reader.optional(() => reader.float(8));
       const range = reader.optional(() => [reader.float(8), reader.float(8), reader.float(8)]);
       if (range && (range[0] > range[1] || range[2] <= 0)) throw new Error("Invalid numeric range");
       const text = reader.optional(() => decoder.decode(reader.take(reader.count(1024 * 1024))));
       if ((flags & 8) && text !== null) throw new Error("Password text must not be transported");
-      return { id, role, label, flags, checked, value, range, text };
+      return { id, role, label, flags, checked, value, range, text, ...(modalOwner !== null ? { modalOwner } : {}) };
     });
     if (reader.offset !== reader.bytes.length) throw new Error("Trailing browser frame bytes");
     return patch;
@@ -256,7 +257,8 @@ export function sceneHtml(nodes, radioNamespace = "irui") {
     else if ((checkable || action) && tag !== "input") tag = "button";
     let attrs = ` data-irui-id="${node.id}" style="${rasterControl ? canvasStyle : css.join(";")}"`;
     if (control) {
-      if (control.role === "dialog") attrs += ' aria-modal="true"';
+      if (control.flags & 32768) attrs += ' aria-modal="true"';
+      if (control.modalOwner != null) attrs += ` data-irui-modal-owner="${escapeHtml(control.modalOwner)}"`;
       if (control.role === "tab") {
         attrs += ' id="' + elementId(node.id) + '" tabindex="' + ((control.flags & 128) && !(control.flags & 1) ? 0 : -1) + '"';
         if (tabPanels.has(node.id)) attrs += ' aria-controls="' + elementId(tabPanels.get(node.id)) + '"';

@@ -318,3 +318,49 @@ fn radio_clicks_activate_and_toggle_events_only_select() {
         .unwrap();
     assert_eq!(app.app().model, (true, 2));
 }
+
+#[test]
+fn web_app_projects_explicit_modal_and_owns_only_its_floating_layer() {
+    struct Dialogs;
+    impl Program for Dialogs {
+        type Model = ();
+        type Msg = ();
+        fn update(_: &mut (), _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(_: &mut (), ui: &mut Ui<'_, ()>) {
+            use irui_core::core::Point;
+            ui.floating(Point::ZERO, Style::default(), |ui| {
+                ui.button("Background");
+            });
+            ui.modal("Confirmation", |ui| {
+                ui.floating(Point::ZERO, Style::default(), |ui| {
+                    ui.button("Option");
+                });
+            });
+        }
+    }
+
+    let mut app = WebApp::<Dialogs>::new((), Size::new(320.0, 240.0), 1);
+    app.connect("one", "token").unwrap();
+    let bytes = app.take_pending("one", "token").unwrap().unwrap();
+    let frame = BrowserFrame::decode(&bytes[4..]).unwrap();
+    let modal = frame
+        .controls
+        .iter()
+        .find(|c| c.role == AccessRole::Dialog)
+        .unwrap();
+    assert_ne!(modal.flags & MODAL, 0);
+    let layers: Vec<_> = frame
+        .controls
+        .iter()
+        .filter_map(|c| c.modal_owner)
+        .collect();
+    assert_eq!(layers, [modal.id]);
+    let mut view = LiveView::new();
+    view.apply_wire(&frame.encode()).unwrap();
+    assert!(view.html().contains("aria-modal=\"true\""));
+    assert!(view
+        .html()
+        .contains(&format!("data-irui-modal-owner=\"{}\"", modal.id)));
+}

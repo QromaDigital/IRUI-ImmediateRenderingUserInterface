@@ -262,6 +262,16 @@ impl ScrollAreaState {
 
 /// Per-app widget state that lives across frames. The `App` swaps it into
 /// each frame's `Ui` and back out again.
+pub(crate) struct FloatingLayer {
+    pub(super) index: usize,
+    pub(super) origin: Point,
+    pub(super) passthrough: bool,
+    // The build stack still includes the owner before the layer is attached
+    // to the scene root for absolute positioning.
+    #[cfg(feature = "web")]
+    pub(super) modal_owner: Option<NodeId>,
+}
+
 #[derive(Default)]
 pub(crate) struct WidgetState {
     pub(crate) typed_keyboard: FastMap<NodeId, bool>,
@@ -279,9 +289,8 @@ pub(crate) struct WidgetState {
     pub(crate) number_buffers: FastMap<NodeId, String>,
     /// Drag start (pointer x, value) for `drag_value`, keyed by widget id.
     pub(crate) drag_values: FastMap<NodeId, (f32, f64)>,
-    /// Floating subtrees built this frame: arena index, requested origin and
-    /// whether clicks pass through (tooltips and drag ghosts).
-    pub(crate) floating: Vec<(usize, Point, bool)>,
+    /// Floating subtrees built this frame, in paint order.
+    pub(crate) floating: Vec<FloatingLayer>,
     /// Where last frame's floating subtrees ended up, bottom first; a click
     /// inside one doesn't reach the widgets below it.
     pub(crate) prev_floating: Vec<(NodeId, Rect)>,
@@ -1022,7 +1031,16 @@ impl<M> Ui<'_, M> {
         let mut node = Node::new(id, Kind::Container);
         node.style = self.styles.intern(resolved);
         let idx = self.arena.alloc(node);
-        self.ext.floating.push((idx, pos, false));
+        self.ext.floating.push(FloatingLayer {
+            index: idx,
+            origin: pos,
+            passthrough: false,
+            #[cfg(feature = "web")]
+            modal_owner: self
+                .ext
+                .modal
+                .filter(|modal| self.stack.iter().any(|frame| frame.parent_id == *modal)),
+        });
         self.push_frame(idx);
         self.ext
             .floating_layers
@@ -1073,7 +1091,7 @@ impl<M> Ui<'_, M> {
         self.floating_keyed(mix_u64(id, TIP_KEY), at, style, |ui| {
             ui.label_styled(text, Style::default().font_size(t.font_size_sm));
         });
-        self.ext.floating[layer].2 = true;
+        self.ext.floating[layer].passthrough = true;
     }
 
     /// Show `text` in a tooltip while the pointer rests on the widget made
@@ -1808,7 +1826,7 @@ impl<M> Ui<'_, M> {
             let at = Point::new(m.x - d.grab.x, m.y - d.grab.y);
             let layer = self.ext.floating.len();
             self.floating_keyed(mix_u64(id, GHOST_KEY), at, ghost, |_| {});
-            self.ext.floating[layer].2 = true;
+            self.ext.floating[layer].passthrough = true;
         }
         dragging
     }

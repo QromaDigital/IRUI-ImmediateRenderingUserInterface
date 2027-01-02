@@ -427,6 +427,77 @@ fn column_models_control_live_cell_order_visibility_and_frozen_geometry() {
     assert_eq!(frozen.x, after.x);
 }
 
+#[test]
+fn variable_table_skips_empty_rows_and_pages_from_a_focused_cell() {
+    struct Table {
+        columns: ColumnLayout,
+        state: ColumnTableState,
+        heights: VariableHeightIndex,
+        built: Vec<usize>,
+    }
+    impl Program for Table {
+        type Model = Self;
+        type Msg = ();
+        fn update(_: &mut Self, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view(model: &mut Self, ui: &mut Ui<'_, ()>) {
+            model.built.clear();
+            ui.column_table_variable(
+                &mut model.columns,
+                &mut model.state,
+                &model.heights,
+                Size::new(240.0, 140.0),
+                |row| row as u64,
+                |ui, row, _| {
+                    model.built.push(row);
+                    ui.add(irui_frontends::widget::Button::new(format!("Cell {row}")));
+                },
+            );
+        }
+    }
+
+    let mut heights = VariableHeightIndex::new(5002, 0.0);
+    heights.set_height(0, 1.0);
+    heights.set_height(5001, 44.0);
+    let mut app = App::<Table>::new(
+        Table {
+            columns: ColumnLayout::new(vec![ColumnConfig {
+                id: "Name".into(),
+                width: 150.0,
+                frozen: true,
+                hidden: false,
+            }]),
+            state: ColumnTableState::default(),
+            heights,
+            built: vec![],
+        },
+        Size::new(240.0, 140.0),
+    );
+    app.frame(&FrameInput::default());
+    assert_eq!(app.model.built, [0, 5001]);
+
+    app.model.heights = VariableHeightIndex::new(20, 48.0);
+    app.frame(&FrameInput::default());
+    assert_eq!(app.model.built, [0, 1]);
+    let cell = app
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.label == "Cell 0")
+        .unwrap();
+    app.set_focus_by_id(Some(cell.id));
+    app.frame(&FrameInput {
+        key: Some(KeyAction::PageDown),
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [2, 3]);
+    app.frame(&FrameInput {
+        key: Some(KeyAction::PageUp),
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [0, 1]);
+}
+
 struct Calendar;
 struct Schedule {
     week: CalendarWeek,

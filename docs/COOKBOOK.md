@@ -24,7 +24,9 @@ a visible error. Edges retain their actual port indexes and socket positions.
 LiveView transports use the `IRUF` semantic envelope around the existing `IRUI`
 arena patch. `BrowserFrame` carries real control roles, checked/mixed states,
 disabled flags, numeric domains and ordinary editor values independently of
-layout kinds. Password values remain server-side: browser password editors
+layout kinds. IRUF v5 adds explicit modality for the active `Ui::modal`
+and ownership for its floating layers. Frames without modal metadata retain
+the older encoding. Password values remain server-side: browser password editors
 start empty and replace the stored value when edited. See the WebSocket counter
 example and its Chromium regression for a complete transport integration.
 For background work, register `WebApp::set_waker` with the transport event loop,

@@ -41,6 +41,40 @@ class SocketBrowserTest(unittest.TestCase):
             page.evaluate("window.closeTestModal()")
             expect(page.get_by_role("button", name="Open")).to_be_focused()
 
+    def test_modal_popup_and_editor_survive_html_replacement(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            page = self.client_page(browser)
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const root = document.querySelector("#app");
+                const client = new IruiLiveViewClient(root, "");
+                const scene = `
+                    <button data-irui-id="1">Background</button>
+                    <div data-irui-id="2" role="dialog" aria-modal="true">
+                        <button data-irui-id="3">First</button>
+                        <input data-irui-id="4" value="abcdef">
+                    </div>
+                    <div data-irui-modal-owner="2"><button data-irui-id="5">Pick</button></div>
+                    <div data-irui-modal-owner="99"><button data-irui-id="6">Other</button></div>
+                `;
+                window.replaceModal = () => client.applyHtml(scene);
+                window.replaceModal();
+            }""")
+            editor = page.locator('[data-irui-id="4"]')
+            editor.focus()
+            editor.evaluate("el => el.setSelectionRange(2, 4, 'backward')")
+            page.evaluate("window.replaceModal()")
+            expect(editor).to_be_focused()
+            self.assertEqual(editor.evaluate("el => [el.selectionStart, el.selectionEnd, el.selectionDirection]"),
+                             [2, 4, "backward"])
+            popup = page.locator('[data-irui-id="5"]')
+            popup.click()
+            page.evaluate("window.replaceModal()")
+            expect(popup).to_be_focused()
+            for identifier in ("1", "6"):
+                self.assertTrue(page.locator(f'[data-irui-id="{identifier}"]').evaluate(
+                    'el => Boolean(el.closest("[inert]"))'))
+
     @staticmethod
     def client_page(browser):
         client_js = Path(__file__).resolve().parents[2] / "crates/irui-backend-web/js"

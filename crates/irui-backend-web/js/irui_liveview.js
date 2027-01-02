@@ -576,29 +576,37 @@ export class IruiLiveViewClient {
         el.scrollLeft = left;
       }
     }
-    const modal = Array.from(this.root.querySelectorAll('[role="dialog"][aria-modal="true"]')).at(-1);
+    const modal = Array.from(this.root.querySelectorAll('[role="dialog"][aria-modal="true"][data-irui-id]')).at(-1);
+    let inScope = () => true;
     if (modal) {
       if (!this.modalId) this.focusBeforeModal = focusId;
       this.modalId = modal.dataset.iruiId;
-      for (let branch = modal; branch !== this.root; branch = branch.parentElement) {
-        for (const sibling of branch.parentElement.children) {
-          if (sibling !== branch && sibling !== this.liveRegionHost) sibling.inert = true;
+      modal.tabIndex = -1;
+      const scopes = [modal, ...this.root.querySelectorAll(
+        `[data-irui-modal-owner="${escapeId(this.modalId)}"]`)];
+      inScope = el => scopes.some(scope => scope.contains(el));
+      const branches = new Set();
+      for (const scope of scopes) {
+        for (let branch = scope; branch !== this.root; branch = branch.parentElement) {
+          branches.add(branch);
         }
       }
-      if (!modal.contains(document.activeElement)) {
-        modal.tabIndex = -1;
-        const initial = modal.querySelector('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex="0"]');
-        (initial ?? modal).focus({ preventScroll: true });
-        focusId = null;
+      for (const branch of branches) {
+        for (const sibling of branch.parentElement.children) {
+          if (!branches.has(sibling) && sibling !== this.liveRegionHost && !inScope(sibling)) {
+            sibling.inert = true;
+          }
+        }
       }
     } else if (this.modalId) {
       focusId = this.focusBeforeModal;
+      selStart = null;
       this.modalId = null;
       this.focusBeforeModal = null;
     }
     if (focusId !== null) {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);
-      if (el) {
+      if (el && inScope(el)) {
         el.focus({ preventScroll: true });
         // Reconciliation restores the scene style even if focus never moved.
         if (document.activeElement === el) setCanvasFocusOutline(el, true);
@@ -608,6 +616,11 @@ export class IruiLiveViewClient {
           } catch (_) {}
         }
       }
+    }
+    if (modal && !inScope(document.activeElement)) {
+      const initial = modal.querySelector('button:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex="0"]:not([disabled])');
+      initial?.focus({ preventScroll: true });
+      if (!inScope(document.activeElement)) modal.focus({ preventScroll: true });
     }
   }
 

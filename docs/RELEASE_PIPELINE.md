@@ -2,12 +2,16 @@
 
 Use this example in a downstream app to build, package, and upload Windows
 and Linux artifacts on tag pushes. Configure feed signing and delta generation
-separately using the [updater guide](AUTOUPDATE.md).
+separately using the [updater guide](AUTOUPDATE.md). Configure
+`[package.metadata.irui-bundle]` in the app's manifest before running the
+workflow. The template installs `irui-bundle` from a pinned IRUI revision
+that provides both the `doctor` and `package` commands.
 
 IRUI itself uses the repository's release and publish workflows. After a
 release commit lands on `main`, a matching version tag starts package
-verification and creates a release draft. Publishing the reviewed GitHub
-release triggers crates.io publication.
+verification and creates a release draft. Enable **Immutable releases** in
+the repository settings before publishing the draft. Publishing the reviewed
+GitHub release triggers the crates.io workflow, which rejects mutable releases.
 
 ```yaml
 name: Release
@@ -38,12 +42,12 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo install --locked cargo-packager
-      - run: cargo build --release --manifest-path crates/irui-bundle/Cargo.toml
+      - run: cargo install --locked --git https://github.com/QromaDigital/IRUI-ImmediateRenderingUserInterface.git --rev 7b10dabe4b18851987d94757be2da309f1549939 irui-bundle
       - name: Check bundle readiness
-        run: ./target/release/irui-bundle doctor
+        run: irui-bundle doctor
       - name: Package artifacts
         run: >
-          ./target/release/irui-bundle package
+          irui-bundle package
           --target ${{ matrix.target }}
           --formats ${{ matrix.formats }}
       - name: Upload release artifacts

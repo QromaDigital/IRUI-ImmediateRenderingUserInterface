@@ -47,6 +47,9 @@ pub const RADIO_GROUP: u16 = 1 << 13;
 /// An editable field accepts line breaks even when its value is empty.
 pub const MULTILINE: u16 = 1 << 14;
 
+/// A dialog that owns the current modal interaction scope.
+pub const MODAL: u16 = 1 << 15;
+
 /// Maximum UTF-8 byte length of a semantic label or text value, shared with the browser.
 pub const MAX_CONTROL_STRING_BYTES: usize = 1024 * 1024;
 
@@ -111,6 +114,8 @@ pub struct ControlState {
     pub label: String,
     /// Bitwise union of this module's control flags.
     pub flags: u16,
+    /// Modal owning this detached floating layer, when applicable.
+    pub modal_owner: Option<u64>,
     /// Checked state when applicable.
     pub checked: Option<bool>,
     /// Current value in the displayed numeric domain.
@@ -155,7 +160,7 @@ impl BrowserFrame {
     }
 
     /// Encode a semantic frame with the recipient's optional password edit acknowledgement.
-    /// Accessibility state uses v3. Frames without that state retain v1 or v2 encoding.
+    /// Modal scope metadata uses v5. Frames without it retain older encodings.
     pub fn encode_with_password_ack(&self, ack: Option<u64>) -> Vec<u8> {
         let patch = self.patch.encode();
         let mut out = b"IRUF".to_vec();
@@ -167,7 +172,13 @@ impl BrowserFrame {
             control.flags & MULTILINE != 0
                 || matches!(control.role, AccessRole::TabList | AccessRole::TabPanel)
         });
-        out.push(if needs_v4 {
+        let needs_v5 = self
+            .controls
+            .iter()
+            .any(|control| control.flags & MODAL != 0 || control.modal_owner.is_some());
+        out.push(if needs_v5 {
+            5
+        } else if needs_v4 {
             4
         } else if extended {
             3
@@ -176,7 +187,7 @@ impl BrowserFrame {
         } else {
             1
         });
-        if extended || needs_v4 {
+        if extended || needs_v4 || needs_v5 {
             out.push(u8::from(ack.is_some()));
         }
         if let Some(ack) = ack {
@@ -195,6 +206,11 @@ impl BrowserFrame {
             );
             string(&mut out, &control.label);
             out.extend_from_slice(&control.flags.to_le_bytes());
+            if needs_v5 {
+                optional(&mut out, control.modal_owner, |out, id| {
+                    out.extend_from_slice(&id.to_le_bytes());
+                });
+            }
             optional(&mut out, control.checked, |out, value| {
                 out.push(u8::from(value))
             });
@@ -232,7 +248,7 @@ impl BrowserFrame {
             return Err(DecodeError::InvalidData("browser frame exceeds 4 MiB"));
         }
         let mut c = Cursor { bytes, pos: 0 };
-        let version = c.header(b"IRUF", &[1, 2, 3, 4])?;
+        let version = c.header(b"IRUF", &[1, 2, 3, 4, 5])?;
         if version == 2 || (version >= 3 && c.bool("password acknowledgement present")?) {
             c.u64()?; // Acknowledgements are only used by the browser editor.
         }
@@ -261,8 +277,10 @@ impl BrowserFrame {
             let flags = u16::from_le_bytes(c.bytes(2)?.try_into().unwrap());
             let allowed = LEGACY_FLAGS
                 | if version >= 3 { SEMANTIC_FLAGS } else { 0 }
-                | if version >= 4 { MULTILINE } else { 0 };
+                | if version >= 4 { MULTILINE } else { 0 }
+                | if version >= 5 { MODAL } else { 0 };
             if flags & !allowed != 0
+                || (flags & MODAL != 0 && role != AccessRole::Dialog)
                 || (flags & MULTILINE != 0
                     && (role != AccessRole::TextInput || flags & PASSWORD != 0))
                 || [
@@ -275,6 +293,11 @@ impl BrowserFrame {
             {
                 return Err(DecodeError::InvalidData("control flags"));
             }
+            let modal_owner = if version >= 5 {
+                c.opt("modal owner", |c| c.u64())?
+            } else {
+                None
+            };
             let checked = c.opt("checked option", |c| c.bool("checked"))?;
             let value = c.opt("value option", number)?;
             let range = c.opt("range option", |c| Ok((number(c)?, number(c)?, number(c)?)))?;
@@ -294,6 +317,7 @@ impl BrowserFrame {
                 role,
                 label,
                 flags,
+                modal_owner,
                 checked,
                 value,
                 range,

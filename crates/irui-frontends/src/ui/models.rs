@@ -405,6 +405,7 @@ pub struct VariableScrollState {
     /// Current vertical offset in logical pixels.
     pub offset: f64,
     requested_row: Option<usize>,
+    child_focusables: Vec<NodeId>,
 }
 impl VariableScrollState {
     /// Reveal a row on the next frame, using the index's current heights.
@@ -1133,6 +1134,10 @@ impl<M> Ui<'_, M> {
                 .or_default()
                 .set_scrollable(true);
         }
+        let focused_child = self
+            .focus_target
+            .is_some_and(|child| state.child_focusables.contains(&child))
+            && !self.blocked_by_modal();
         let delta = match self.input.access_value {
             Some((target, AccessValue::Scroll { forward, page }))
                 if target == id && !self.blocked_by_modal() =>
@@ -1148,14 +1153,13 @@ impl<M> Ui<'_, M> {
                     -amount
                 }
             }
-            _ if focused => match self.input.key {
-                Some(KeyAction::PageDown) => f64::from(height),
-                Some(KeyAction::PageUp) => -f64::from(height),
-                Some(KeyAction::Home) => -state.offset,
-                Some(KeyAction::End) => max - state.offset,
+            _ => match self.input.key {
+                Some(KeyAction::PageDown) if focused || focused_child => f64::from(height),
+                Some(KeyAction::PageUp) if focused || focused_child => -f64::from(height),
+                Some(KeyAction::Home) if focused => -state.offset,
+                Some(KeyAction::End) if focused => max - state.offset,
                 _ => 0.0,
             },
-            _ => 0.0,
         };
         state.offset = (state.offset + delta).clamp(0.0, max);
         if let Some(row) = state.requested_row.take().filter(|_| !index.is_empty()) {
@@ -1179,18 +1183,41 @@ impl<M> Ui<'_, M> {
         ));
         self.ext.clip_stack.push(clip);
         let visible = index.visible_range(state.offset, f64::from(height));
-        // Bounded even if callers provide millions of zero-height rows.
+        let focus_start = self.focusables.len();
         if visible.start > 0 {
             self.spacer(Style::default().height(index.offset_of(visible.start) as f32));
         }
-        let end = visible.end;
-        for row in visible.take(4096) {
+        let mut row = visible.start;
+        let mut rendered = 0;
+        while row < visible.end && rendered < 4096 {
+            if index.height(row) == 0.0 {
+                let offset = index.offset_of(row);
+                if offset >= index.total_height() {
+                    break;
+                }
+                row = index.row_at_offset(offset).max(row + 1);
+                continue;
+            }
             self.key(row_key(row));
             self.column(Style::default().height(index.height(row)).clip(), |ui| {
                 render_row(ui, row)
             });
+            row += 1;
+            rendered += 1;
         }
-        let remaining = index.total_height() - index.offset_of(end);
+        state.child_focusables.clear();
+        state
+            .child_focusables
+            .extend_from_slice(&self.focusables[focus_start..]);
+        if focused_child
+            && delta != 0.0
+            && self
+                .focus
+                .is_some_and(|child| !state.child_focusables.contains(&child))
+        {
+            *self.focus = Some(id);
+        }
+        let remaining = index.total_height() - index.offset_of(row);
         if remaining > 0.0 {
             self.spacer(Style::default().height(remaining as f32));
         }

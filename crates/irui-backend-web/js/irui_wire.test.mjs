@@ -27,7 +27,7 @@ function fixture(version = 3, seq = 1n) {
 
 function browserFrame(controls, version = 1) {
   const bytes = [...new TextEncoder().encode("IRUF"), version];
-  if (version === 3) bytes.push(0);
+  if (version >= 3) bytes.push(0);
   const integer = (value, size) => { value = BigInt(value); for (let i = 0; i < size; i++) { bytes.push(Number(value & 255n)); value >>= 8n; } };
   const variable = value => { do { bytes.push((value & 127) | (value >= 128 ? 128 : 0)); value >>>= 7; } while (value); };
   const text = value => { const encoded = new TextEncoder().encode(value); variable(encoded.length); bytes.push(...encoded); };
@@ -35,6 +35,10 @@ function browserFrame(controls, version = 1) {
   const patch = fixture(); variable(patch.length); bytes.push(...patch); variable(controls.length);
   for (const control of controls) {
     integer(control.id, 8); bytes.push(control.role); text(control.label); integer(control.flags, 2);
+    if (version >= 5) {
+      bytes.push(control.modalOwner == null ? 0 : 1);
+      if (control.modalOwner != null) integer(control.modalOwner, 8);
+    }
     bytes.push(control.checked == null ? 0 : 1); if (control.checked != null) bytes.push(Number(control.checked));
     bytes.push(control.value == null ? 0 : 1); if (control.value != null) number(control.value);
     bytes.push(control.range ? 1 : 0); if (control.range) control.range.forEach(number);
@@ -55,6 +59,21 @@ test("semantic frames preserve mixed controls and actual numeric domains", () =>
   assert.throws(() => decodePatch(browserFrame([{ ...controls[0], range: [100, 10, 5] }])));
   assert.throws(() => decodePatch(browserFrame([controls[0], controls[0]])));
   assert.throws(() => decodePatch(browserFrame([{ ...controls[0], role: 15, flags: 8, text: "must not travel" }])));
+});
+
+test("only explicit modal dialogs own floating layers", () => {
+  const id = "9007199254740992";
+  const dialog = { id, role: 8, label: "Dialog", flags: 0 };
+  const html = (controls, version) => sceneHtml(applyPatch(new Map(), decodePatch(browserFrame(controls, version))));
+  assert.match(html([dialog], 4), /role="dialog"/);
+  assert.doesNotMatch(html([dialog], 4), /aria-modal/);
+  const projected = html([
+    { ...dialog, flags: 32768 },
+    { id: "9007199254740993", role: 18, label: "", flags: 0, modalOwner: id },
+  ], 5);
+  assert.match(projected, /aria-modal="true"/);
+  assert.ok(projected.includes(`data-irui-modal-owner="${id}"`));
+  assert.throws(() => html([{ ...dialog, role: 0, flags: 32768 }], 5), /Invalid control flags/);
 });
 
 test("password projection is empty and disabled metadata updates transactionally", () => {

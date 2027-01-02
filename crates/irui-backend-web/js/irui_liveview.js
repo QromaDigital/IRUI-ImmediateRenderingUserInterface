@@ -71,7 +71,8 @@ export class IruiLiveViewClient {
     this.root.addEventListener("click", event => {
       const control = event.target.closest?.('button[data-irui-id],input[type="radio"][data-irui-id]');
       if (!control || !this.root.contains(control) || control.disabled) return;
-      // Native radio clicks fire even when selection stays unchanged.
+      // Keep native radio focus and activation events, but let patches own selection.
+      if (control.type === "radio") event.preventDefault();
       this.send({ tag: 0, id: control.dataset.iruiId });
     });
     this.root.addEventListener("input", event => {

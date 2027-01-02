@@ -16,6 +16,44 @@ from playwright.sync_api import sync_playwright, expect
 
 
 class SocketBrowserTest(unittest.TestCase):
+    def test_declined_radio_activation_preserves_server_selection(self):
+        js = Path(__file__).resolve().parents[2] / "crates/irui-backend-web/js"
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.route("http://liveview.test/", lambda route: route.fulfill(
+                content_type="text/html",
+                body='<div id="app"></div>',
+            ))
+            page.route("http://liveview.test/irui_*.js", lambda route: route.fulfill(
+                path=js / Path(urlsplit(route.request.url).path).name,
+                content_type="text/javascript",
+            ))
+            page.goto("http://liveview.test/")
+            page.evaluate("""async () => {
+                const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                const { encodeEvent } = await import("/irui_wire.js");
+                const client = new IruiLiveViewClient(document.querySelector("#app"), "");
+                client.applyHtml(`
+                    <input type="radio" name="mode" aria-label="Primary" data-irui-id="1" checked>
+                    <input type="radio" name="mode" aria-label="Alternate" data-irui-id="2">
+                `);
+                window.attempts = [];
+                window.alternateClick = Array.from(encodeEvent({ tag: 0, id: "2" }));
+                // The server receives activation but declines it: no checked-state patch.
+                client.awaitingSnapshot = false;
+                client.ws = { readyState: WebSocket.OPEN, send: bytes => window.attempts.push(Array.from(bytes)) };
+            }""")
+            primary = page.get_by_role("radio", name="Primary", exact=True)
+            alternate = page.get_by_role("radio", name="Alternate", exact=True)
+            for count, activate in enumerate((alternate.click, lambda: primary.press("ArrowRight")), 1):
+                activate()
+                self.assertEqual(page.evaluate("window.attempts"), [page.evaluate("window.alternateClick")] * count)
+                expect(alternate).to_be_focused()
+                self.assertTrue(primary.is_checked())
+                self.assertFalse(alternate.is_checked())
+            browser.close()
+
     def test_shared_input_ime_reconnect_and_styles(self):
         with tempfile.TemporaryFile(mode="w+") as errors, subprocess.Popen(
             [sys.executable, "-u", "serve_socket.py"],

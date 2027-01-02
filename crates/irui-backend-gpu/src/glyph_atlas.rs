@@ -102,13 +102,7 @@ impl ColorAtlas {
         } else {
             TextureFormat::Rgba8Unorm
         };
-        let texture = tex2d(
-            dev,
-            Some("irui-color-glyph-atlas"),
-            size,
-            format,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
-        );
+        let texture = Self::make_texture(dev, size, format);
         let bind_group = WgpuRenderer::make_bind_group(dev, layout, uniform, &texture, sampler);
         Self {
             texture,
@@ -120,6 +114,33 @@ impl ColorAtlas {
             shelf: Shelf::default(),
             format,
         }
+    }
+
+    fn make_texture(dev: &Device, size: [u32; 2], format: TextureFormat) -> Texture {
+        tex2d(
+            dev,
+            Some("irui-color-glyph-atlas"),
+            size,
+            format,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
+        )
+    }
+
+    fn reset(
+        &mut self,
+        dev: &Device,
+        layout: &BindGroupLayout,
+        uniform: &Buffer,
+        sampler: &wgpu::Sampler,
+    ) {
+        // A fresh texture guarantees zeroed texels outside the new glyphs,
+        // including the padding that linear filtering can sample.
+        self.texture = Self::make_texture(dev, self.size, self.format);
+        self.bind_group =
+            WgpuRenderer::make_bind_group(dev, layout, uniform, &self.texture, sampler);
+        self.entries.clear();
+        self.shelf = Shelf::default();
+        self.pending.clear();
     }
 
     fn grow(
@@ -151,13 +172,7 @@ impl ColorAtlas {
                 ag.v1 *= sy;
             }
         }
-        let new_tex = tex2d(
-            dev,
-            Some("irui-color-glyph-atlas"),
-            [new_w, new_h],
-            self.format,
-            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::COPY_SRC,
-        );
+        let new_tex = Self::make_texture(dev, [new_w, new_h], self.format);
         gpu_copy_texture_region(dev, q, &self.texture, &new_tex, [old_w, old_h]);
         self.bind_group = WgpuRenderer::make_bind_group(dev, layout, uniform, &new_tex, sampler);
         self.texture = new_tex;
@@ -299,12 +314,15 @@ impl DynamicAtlas {
             .max(w)
             .max(h);
         let texture = create_mask_texture(dev, ATLAS_SIZE);
-        let mask_sampler = dev.create_sampler(&wgpu::SamplerDescriptor::default());
         let bitmap = bitmap_mask(w, shelf::RESERVED_ROWS);
         upload_mask(q, &texture, [0, 0], [ATLAS_W, ATLAS_H], w, &bitmap);
         Self {
             texture,
-            mask_sampler,
+            mask_sampler: dev.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Nearest,
+                min_filter: wgpu::FilterMode::Nearest,
+                ..Default::default()
+            }),
             color: None,
             color_keys: FastMap::default(),
             system,
@@ -791,22 +809,7 @@ impl DynamicAtlas {
             }
             if color_pressure && !color_evicted {
                 if let Some(ca) = self.color.as_mut() {
-                    // Start with zeroed texels so linear filtering cannot sample
-                    // an evicted glyph through the padding of a new placement.
-                    ca.texture = tex2d(
-                        dev,
-                        Some("irui-color-glyph-atlas"),
-                        ca.size,
-                        ca.format,
-                        TextureUsages::TEXTURE_BINDING
-                            | TextureUsages::COPY_DST
-                            | TextureUsages::COPY_SRC,
-                    );
-                    ca.bind_group =
-                        WgpuRenderer::make_bind_group(dev, layout, uniform, &ca.texture, sampler);
-                    ca.entries.clear();
-                    ca.shelf = Shelf::default();
-                    ca.pending.clear();
+                    ca.reset(dev, layout, uniform, sampler);
                 }
                 self.color_keys.clear();
                 color_evicted = true;
@@ -979,6 +982,71 @@ mod tests {
             let _ = atlas.glyph(char::from_u32(i).unwrap(), 14.0);
         }
         assert_eq!(atlas.entries.len(), MAX_ENTRIES);
+    }
+
+    #[test]
+    fn color_atlas_reset_clears_texels_next_to_reused_glyphs() {
+        let Some(gpu) = test_offscreen(32, 32) else {
+            return;
+        };
+        let mut atlas = ColorAtlas::new(
+            gpu.device(),
+            &gpu.bind_layout,
+            &gpu.uniform,
+            &gpu.sampler,
+            false,
+        );
+        assert!(matches!(
+            atlas.place_rgba(1, 2, 2, 0, 0, 2.0, &[255; 16]),
+            Slot::Placed(_)
+        ));
+        atlas.upload(gpu.queue());
+        atlas.reset(gpu.device(), &gpu.bind_layout, &gpu.uniform, &gpu.sampler);
+        let Slot::Placed(glyph) = atlas.place_rgba(2, 1, 1, 0, 0, 1.0, &[0, 255, 0, 255]) else {
+            panic!("expected reset shelf to fit a glyph");
+        };
+        atlas.upload(gpu.queue());
+        let [w, h] = atlas.size;
+        let pixels = rgba8(
+            gpu.device(),
+            gpu.queue(),
+            &atlas.texture,
+            (w, h),
+            "atlas-test",
+            "atlas-copy",
+        )
+        .unwrap();
+        let x = (glyph.u0 * w as f32) as usize;
+        let y = (glyph.v0 * h as f32) as usize;
+        let at = (y * w as usize + x) * 4;
+        assert_eq!(&pixels[at..at + 4], &[0, 255, 0, 255]);
+        assert_eq!(&pixels[at + 4..at + 8], &[0; 4]);
+        let below = at + w as usize * 4;
+        assert_eq!(&pixels[below..below + 4], &[0; 4]);
+    }
+
+    #[test]
+    fn mask_growth_keeps_bitmap_fallback_pixels_unchanged() {
+        let Some(mut gpu) = test_offscreen(32, 32) else {
+            return;
+        };
+        gpu.set_dynamic_text_system(Rc::new(TestText::default()));
+        let mut inr = Interner::new();
+        let items = [DisplayItem::Text(TextItem {
+            origin: Point::new(3.0, 4.0),
+            text: inr.get_or_intern("A"),
+            size: 14.0,
+            color: Color::WHITE,
+            bold: false,
+            italic: false,
+        })];
+        gpu.draw(&[], &items, &inr);
+        let before = gpu.read_offscreen().unwrap().2;
+        assert!(before.as_chunks::<4>().0.contains(&[255; 4]));
+        let (dev, queue) = (gpu.device().clone(), gpu.queue().clone());
+        assert!(gpu.dynamic.as_mut().unwrap().grow(&dev, &queue));
+        gpu.draw(&[], &items, &inr);
+        assert_eq!(gpu.read_offscreen().unwrap().2, before);
     }
 
     #[test]

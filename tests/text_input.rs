@@ -175,6 +175,44 @@ fn pointer_places_caret_and_drag_selects() {
 }
 
 #[test]
+fn styled_field_uses_glyph_advances_for_click_caret_and_ime() {
+    struct StyledMetrics;
+    impl TextSystem for StyledMetrics {
+        fn measure(&self, text: &str, size: f32) -> Size {
+            self.measure_styled(text, size, false, false)
+        }
+        fn has_styled_shaping(&self) -> bool {
+            true
+        }
+        fn measure_styled(&self, text: &str, size: f32, bold: bool, _: bool) -> Size {
+            Size::new(
+                text.chars().count() as f32 * if bold { 20.0 } else { 10.0 },
+                size * 1.25,
+            )
+        }
+    }
+    view_app!(StyledField, String, |m, ui| {
+        ui.text_input(m, "", Style::default().width(160.0).bold());
+    });
+    let mut h = TestHarness::<StyledField>::new("AB".into(), Size::new(200.0, 80.0));
+    h.app.set_text_system(std::rc::Rc::new(StyledMetrics));
+    h.frame(&FrameInput::default());
+    let r = text_rect(&h);
+    let x = r.x + 8.0;
+    h.click_at(Point::new(x + 20.0, r.y + r.h / 2.0));
+    assert_eq!(caret(&h).unwrap().cursor, 1);
+    let expect_caret = |h: &TestHarness<StyledField>, at| {
+        assert_eq!(h.app.ime_cursor_area().unwrap().x, at);
+        assert!(h.app.scene().iter().any(|item| {
+            matches!(item, DisplayItem::Rect { rect, .. } if rect.w == 1.5 && rect.x == at)
+        }));
+    };
+    expect_caret(&h, x + 20.0);
+    h.press(KeyAction::End);
+    expect_caret(&h, x + 40.0);
+}
+
+#[test]
 fn ime_preedit_commit_and_candidate_area() {
     let mut h = field("ab");
     let r = text_rect(&h);

@@ -42,6 +42,7 @@ impl Program for Form {
             Style::default(),
         );
         ui.add(Button::new("Disabled").enabled(false));
+        ui.radio("Selected option", true);
     }
 }
 fn app() -> WebApp<Form> {
@@ -81,6 +82,8 @@ fn browser_frame_carries_real_roles_ranges_mixed_disabled_and_safe_password_meta
     let html = html.html();
     assert!(html.contains("type=\"password\" value=\"\""));
     assert!(html.contains("placeholder=\"Email &lt;address&gt;\""));
+    assert!(html
+        .contains("aria-label=\"Selected option\" aria-checked=\"true\" type=\"radio\" checked"));
     assert!(html.contains("aria-checked=\"mixed\""));
     assert!(html.contains("min=\"10\" max=\"100\" step=\"5\""));
     assert!(html.contains(" disabled"));

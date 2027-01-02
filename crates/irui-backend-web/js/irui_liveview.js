@@ -66,10 +66,11 @@ export class IruiLiveViewClient {
     };
     for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) this.root.addEventListener(event, pointer);
     this.root.addEventListener("click", event => {
-      const control = event.target.closest?.("button[data-irui-id]");
-      if (control && this.root.contains(control) && !control.disabled) {
-        this.send({ tag: 0, id: control.dataset.iruiId });
-      }
+      const control = event.target.closest?.('button[data-irui-id],input[type="radio"][data-irui-id]');
+      if (!control || !this.root.contains(control) || control.disabled) return;
+      // Native radios stay checked on repeat activation and only emit input on a change.
+      if (control.type === "radio") this.send({ tag: 2, id: control.dataset.iruiId, checked: true });
+      else this.send({ tag: 0, id: control.dataset.iruiId });
     });
     this.root.addEventListener("input", event => {
       if (!this.composing && !event.isComposing) this.sendInput(event.target);
@@ -143,7 +144,7 @@ export class IruiLiveViewClient {
 
   sendInput(control) {
     const id = control?.getAttribute?.("data-irui-id");
-    if (id == null || control.disabled) return;
+    if (id == null || control.disabled || control.type === "radio") return;
     if (control.type === "checkbox") this.send({ tag: 2, id, checked: control.checked });
     else if (control.type === "number") this.numberDrafts.set(id, control.value);
     else if (control.type === "range") {

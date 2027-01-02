@@ -34,7 +34,7 @@ use irui_core::core::{register_wakeup_guard, Color, FastMap, NodeId, Size, Wakeu
 use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
 use irui_core::{core::Point, render::ImageData};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -52,6 +52,7 @@ use windows::Win32::UI::HiDpi::{
     SystemParametersInfoForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect, GetMenu, GetWindowTextLengthW,
@@ -297,6 +298,36 @@ fn register_class_once() {
     });
 }
 
+thread_local! {
+    static FOCUSING_CHECKABLE: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn checkable_focus_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass_id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(checkable_focus_proc), subclass_id);
+    }
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS {
+        // A radio can synchronously notify its parent during native focus handling.
+        // Keep its normal focus processing, but do not deliver that notification as a click.
+        return FOCUSING_CHECKABLE.with(|focusing| {
+            let previous = focusing.replace(hwnd.0 as usize);
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            focusing.set(previous);
+            result
+        });
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn def_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -529,6 +560,9 @@ unsafe extern "system" fn def_wndproc(
         let child = lparam.0 as usize;
         let root = GetAncestor(hwnd, GA_ROOT).0 as usize;
         if code == BN_CLICKED {
+            if FOCUSING_CHECKABLE.with(|focusing| focusing.get() == child) {
+                return LRESULT(0);
+            }
             route(root, &|i| {
                 if let Some(&id) = i.buttons.get(&child) {
                     ControlInput::Click(id).queue(i);
@@ -1211,6 +1245,14 @@ impl NativeHost for Win32Host {
                 Self::send_font(h, self.font.as_ref());
                 self.apply_node_font(h, node);
                 self.with_input_mut(|i| i.register(h.0 as usize, node.kind, node.id));
+                if node.kind == Kind::Checkbox {
+                    // SAFETY: the new button belongs to this thread, and the callback
+                    // removes itself when Windows destroys the button.
+                    if !unsafe { SetWindowSubclass(h, Some(checkable_focus_proc), 0, 0).as_bool() }
+                    {
+                        eprintln!("irui-backend-os: cannot install checkable focus filter");
+                    }
+                }
                 if node.kind == Kind::Slider {
                     // SAFETY: `h` is a newly created trackbar control.
                     unsafe { send(h, TBM_SETRANGE, 1, (100 << 16) as isize) };
@@ -1801,6 +1843,49 @@ mod tests {
         }
         assert!(second.pump(false));
         assert_eq!(second.app.model.value, 0.0);
+    }
+
+    #[test]
+    fn radio_focus_does_not_activate_and_click_activates_once() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Choices;
+        impl Program for Choices {
+            type Model = (bool, u32);
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view((selected, activations): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.radio_value(selected, false, "First");
+                if ui.radio("Second", *selected) {
+                    *selected = true;
+                    *activations += 1;
+                }
+            }
+        }
+        let mut w =
+            Win32App::<Choices>::new((false, 0), "Radio focus", Size::new(240.0, 120.0)).unwrap();
+        let tree = w.app.accessibility_tree();
+        let id = |label| tree.iter().find(|n| n.label == label).unwrap().id;
+        let first = w.host().hwnd_of(id("First")).unwrap();
+        let second = w.host().hwnd_of(id("Second")).unwrap();
+        // SAFETY: both HWNDs are live controls on this UI thread.
+        unsafe {
+            let _ = SetFocus(Some(first));
+            let _ = SetFocus(Some(second));
+            assert_eq!(GetFocus(), second);
+        }
+        assert!(w.pump(false));
+        assert_eq!(w.app.model, (false, 0));
+        // SAFETY: these HWNDs still belong to the same host.
+        unsafe {
+            let _ = SetFocus(Some(first));
+            send(second, BM_CLICK, 0, 0);
+        }
+        assert!(w.pump(false));
+        assert_eq!(w.app.model, (true, 1));
+        assert!(w.pump(false));
+        assert_eq!(w.app.model, (true, 1));
     }
 
     #[test]

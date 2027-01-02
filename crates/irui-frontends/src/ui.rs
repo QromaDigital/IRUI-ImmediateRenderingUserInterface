@@ -3652,7 +3652,7 @@ pub struct FrameStats {
 }
 
 /// One entry in the flight recorder: a frame's stats plus its wall-clock
-/// duration. The recorder keeps the last 256 frames (oldest evicted), so a
+/// duration. The recorder keeps the last eight frames (oldest evicted), so a
 /// bug report can attach `App::flight_recorder()` and show exactly what
 /// the frame pipeline did frame by frame.
 #[derive(Debug, Clone, Copy)]
@@ -3680,6 +3680,7 @@ pub struct FlightRecord {
 }
 
 const FLIGHT_CAPACITY: usize = 8;
+const PERFETTO_CAPACITY: usize = 256;
 
 struct ViewFrameOutput<M> {
     root: usize,
@@ -4230,9 +4231,9 @@ impl<P: Program> App<P> {
             layout_misses: self.inner.layout_cache.misses,
         }
     }
-    /// Start a fresh, bounded capture of CPU frame phases. Disabled by default.
+    /// Start a fresh capture of up to 256 CPU frame records. Disabled by default.
     pub fn enable_perfetto_trace(&mut self) {
-        self.inner.perfetto = Some(crate::perfetto::Trace::new(FLIGHT_CAPACITY));
+        self.inner.perfetto = Some(crate::perfetto::Trace::new(PERFETTO_CAPACITY));
     }
     #[cfg(feature = "winit-input")]
     pub(crate) fn trace_wake(&mut self, source: &'static str) {
@@ -5021,7 +5022,7 @@ impl<P: Program> App<P> {
         }
         d.flight.push_back(rec);
         if let Some(t) = &mut d.perfetto {
-            t.push(started, rec, marks, FLIGHT_CAPACITY);
+            t.push(started, rec, marks, PERFETTO_CAPACITY);
         }
     }
 

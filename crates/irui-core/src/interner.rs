@@ -73,7 +73,7 @@ impl Interner {
         self.buf.len()
     }
 
-    /// An empty interner (pre-populated with `""` at [`InternId(0)`]).
+    /// An empty interner (pre-populated with `""` at `InternId(0)`).
     pub fn new() -> Self {
         let mut s = Self::default();
         s.get_or_intern("");

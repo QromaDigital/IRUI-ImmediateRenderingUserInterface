@@ -81,7 +81,8 @@ pub struct WebApp<P: Program> {
     controls: Vec<ControlState>,
     images: Result<Vec<CanvasImage>, &'static str>,
     has_graphics: bool,
-    pointer_owner: Option<(String, NodeId)>,
+    pointer_owner: Option<(String, Option<NodeId>)>,
+    scene_pointer_enabled: bool,
     pointer_position: Option<Point>,
 }
 impl<P: Program> WebApp<P> {
@@ -110,6 +111,7 @@ impl<P: Program> WebApp<P> {
             images: Ok(Vec::new()),
             has_graphics: false,
             pointer_owner: None,
+            scene_pointer_enabled: false,
             pointer_position: None,
         };
         driver.controls = driver.collect_controls();
@@ -124,6 +126,12 @@ impl<P: Program> WebApp<P> {
     /// Read app state for diagnostics. Mutations should go through `update`.
     pub fn app(&self) -> &App<P> {
         &self.app
+    }
+
+    /// Allow authorized clients to send pointer gestures in scene coordinates.
+    /// Enable only when the sessions may interact with the full application scene.
+    pub fn enable_scene_pointer(&mut self) {
+        self.scene_pointer_enabled = true;
     }
 
     /// Install the host's thread-safe wake notification. The host should run
@@ -223,11 +231,48 @@ impl<P: Program> WebApp<P> {
         }
         if bytes.starts_with(b"IRUR") {
             decode_resync_request(bytes).map_err(|error| WebError::Input(error.to_string()))?;
+            if self
+                .pointer_owner
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == id)
+            {
+                self.pointer_owner = None;
+                self.app.frame(&self.idle_input());
+                self.publish();
+            }
             self.resync.insert(id.into());
             return Ok(());
         }
         if bytes.starts_with(b"IRUW") || bytes.starts_with(b"IRUK") {
             return self.handle_extended_input(bytes);
+        }
+        if bytes.starts_with(b"IRUV") {
+            if !self.scene_pointer_enabled {
+                return Err(WebError::Input("scene pointer is disabled".into()));
+            }
+            let [b'I', b'R', b'U', b'V', 1, x0, x1, x2, x3, y0, y1, y2, y3, flags] = bytes else {
+                return Err(WebError::Input("invalid scene pointer frame".into()));
+            };
+            let x = f32::from_le_bytes([*x0, *x1, *x2, *x3]);
+            let y = f32::from_le_bytes([*y0, *y1, *y2, *y3]);
+            if !matches!(flags, 0 | 1 | 3)
+                || !x.is_finite()
+                || !y.is_finite()
+                || (*flags != 0
+                    && (!(0.0..=self.viewport.0).contains(&x)
+                        || !(0.0..=self.viewport.1).contains(&y)))
+            {
+                return Err(WebError::Input(
+                    "invalid scene pointer position or flags".into(),
+                ));
+            }
+            self.apply_pointer(
+                id,
+                None,
+                Point::new(x.clamp(0.0, self.viewport.0), y.clamp(0.0, self.viewport.1)),
+                *flags,
+            )?;
+            return Ok(());
         }
         if bytes.starts_with(b"IRUP") {
             if bytes.len() != 22 || bytes[4] != 1 || bytes[21] & !3 != 0 || bytes[21] == 2 {
@@ -254,41 +299,11 @@ impl<P: Program> WebApp<P> {
                     "custom pointer is outside an enabled canvas".into(),
                 ));
             }
-            if bytes[21] & 2 != 0 {
-                if self
-                    .pointer_owner
-                    .as_ref()
-                    .is_some_and(|(owner, _)| owner != id)
-                {
-                    return Err(WebError::Input(
-                        "another client owns the pointer gesture".into(),
-                    ));
-                }
-                self.pointer_owner = Some((id.into(), target));
-            } else if !self
-                .pointer_owner
-                .as_ref()
-                .is_some_and(|(owner, canvas)| owner == id && *canvas == target)
-            {
-                return Err(WebError::Input(
-                    "custom pointer gesture has not started".into(),
-                ));
-            }
-            let (x, y) = if released {
-                self.pointer_owner = None;
-                (x.clamp(0.0, node.rect.w), y.clamp(0.0, node.rect.h))
-            } else {
-                (x, y)
-            };
-            let position = Point::new(node.rect.x + x, node.rect.y + y);
-            self.pointer_position = Some(position);
-            self.app.frame(&FrameInput {
-                mouse: Some(position),
-                mouse_down: bytes[21] & 1 != 0,
-                click_edge: bytes[21] & 2 != 0,
-                ..Default::default()
-            });
-            self.publish();
+            let position = Point::new(
+                node.rect.x + x.clamp(0.0, node.rect.w),
+                node.rect.y + y.clamp(0.0, node.rect.h),
+            );
+            self.apply_pointer(id, Some(target), position, bytes[21])?;
             return Ok(());
         }
         let events = if bytes.starts_with(b"IRUE\x02") {
@@ -339,6 +354,42 @@ impl<P: Program> WebApp<P> {
             // scene. Still reply so the originating editor displays that value.
             self.queue_current(id, token)?;
         }
+        Ok(())
+    }
+
+    fn apply_pointer(
+        &mut self,
+        id: &str,
+        target: Option<NodeId>,
+        position: Point,
+        flags: u8,
+    ) -> Result<(), WebError> {
+        let start = flags == 3;
+        if start {
+            if self.pointer_owner.is_some() {
+                return Err(WebError::Input(
+                    "a pointer gesture is already active".into(),
+                ));
+            }
+            self.pointer_owner = Some((id.into(), target));
+        } else if !self
+            .pointer_owner
+            .as_ref()
+            .is_some_and(|(owner, current)| owner == id && *current == target)
+        {
+            return Err(WebError::Input("pointer gesture has not started".into()));
+        }
+        if flags == 0 {
+            self.pointer_owner = None;
+        }
+        self.pointer_position = Some(position);
+        self.app.frame(&FrameInput {
+            mouse: Some(position),
+            mouse_down: flags != 0,
+            click_edge: start,
+            ..Default::default()
+        });
+        self.publish();
         Ok(())
     }
 
@@ -487,6 +538,7 @@ impl<P: Program> WebApp<P> {
         let mut controls = self.collect_controls();
         let mut images = self.collect_images();
         if self.pointer_owner.as_ref().is_some_and(|(_, target)| {
+            let Some(target) = target else { return false };
             !images
                 .as_ref()
                 .is_ok_and(|images| images.iter().any(|image| image.id == *target))

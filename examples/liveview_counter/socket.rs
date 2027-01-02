@@ -196,6 +196,7 @@ fn main() -> io::Result<()> {
         Size::new(480.0, 850.0),
         16,
     );
+    app.enable_scene_pointer();
     app.update(|app| {
         app.register_image("registered-badge", irui_core::render::ImageData::new(1,1,vec![20,180,40,255]).expect("one RGBA pixel"));
     });
@@ -287,6 +288,26 @@ mod tests {
             }
             ui.label(format!("Timer: {model}"));
         }
+    }
+
+    #[test]
+    fn scene_pointer_requires_opt_in_and_one_owner() {
+        let mut app = WebApp::<Timer>::new(0, Size::new(200.0, 100.0), 2);
+        app.connect("first", "").unwrap();
+        app.connect("second", "").unwrap();
+
+        let mut frame = *b"IRUV\x01\0\0\0\0\0\0\0\0\x03";
+        assert!(app.handle("first", "", &frame).is_err());
+        app.enable_scene_pointer();
+        app.handle("first", "", &frame).unwrap();
+        assert!(app.handle("second", "", &frame).is_err());
+        frame[13] = 0;
+        assert!(app.handle("second", "", &frame).is_err());
+        app.handle("first", "", &frame).unwrap();
+        frame[13] = 3;
+        app.handle("second", "", &frame).unwrap();
+        app.disconnect("second", "").unwrap();
+        app.handle("first", "", &frame).unwrap();
     }
 
     #[test]

@@ -120,3 +120,8 @@ To bind application shortcuts outside the root, use an enclosing element or
 the document. Set `captureShortcutsInEditors: true` only when the
 `captureShortcut` predicate selects combinations that should override
 native editing. The protocol supports modified characters and F1 through F12.
+
+Scene opacity uses the browser CSS opacity of each projected subtree.
+Binary node patches use IRUI v5 when opacity differs from one. Graphics
+carry straight RGBA pixels, allowing canvas corners and translucent image
+pixels to show the content behind them. Raster size budgets still apply.

@@ -15,7 +15,11 @@ impl Program for Demo {
         Task::none()
     }
     fn view(model: &mut KnobState, ui: &mut Ui<'_, ()>) {
-        ui.knob("Gain", model, Style::default().size(64.0, 64.0));
+        ui.knob(
+            "Gain",
+            model,
+            Style::default().size(64.0, 64.0).opacity(0.5),
+        );
     }
 }
 fn pointer(id: u64, x: f32, y: f32, flags: u8) -> Vec<u8> {
@@ -34,6 +38,16 @@ fn custom_images_cross_the_wire_and_pointer_frames_change_the_model() {
     let frame = GraphicsFrame::decode(&first[4..]).unwrap();
     assert_eq!(frame.images.len(), 1);
     let image = &frame.images[0];
+    let node = frame
+        .frame
+        .patch
+        .upserts
+        .iter()
+        .find(|node| node.id == image.id)
+        .unwrap();
+    assert_eq!(node.style.opacity, 0.5);
+    assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[3] == 0));
+    assert!(image.rgba.chunks_exact(4).any(|pixel| pixel[3] == 255));
     assert_eq!(
         (image.width, image.height, image.rgba.len()),
         (64, 64, 16384)
@@ -52,6 +66,7 @@ fn custom_images_cross_the_wire_and_pointer_frames_change_the_model() {
         ApplyOutcome::Applied(_)
     ));
     assert!(view.html().contains("data:image/bmp;base64,Qk"));
+    assert!(view.html().contains("opacity:0.5"));
     let previous = app.app().model.value;
     assert!(app
         .handle("one", "token", &pointer(image.id, f32::NAN, 0.0, 3))
@@ -259,14 +274,24 @@ fn registered_image_widgets_transport_pixels_instead_of_local_asset_keys() {
     assert_eq!(frame.images.len(), 2);
     let logo = &frame.images[0];
     assert_eq!(logo.width, 16);
-    assert_ne!(&logo.rgba[..4], &[20, 180, 40, 255]);
+    assert_eq!(&logo.rgba[..4], &[0, 0, 0, 0]);
     assert_eq!(&logo.rgba[16..20], &[20, 180, 40, 255]);
     assert!(frame.images[1]
         .rgba
         .as_chunks::<4>()
         .0
         .iter()
-        .all(|pixel| pixel == &logo.rgba[..4]));
+        .all(|pixel| pixel == &[20, 180, 40, 255]));
+    let nodes = &frame.frame.patch.upserts;
+    let hidden_image = nodes
+        .iter()
+        .find(|node| node.id == frame.images[1].id)
+        .unwrap();
+    let parent = nodes
+        .iter()
+        .find(|node| Some(node.id) == hidden_image.parent)
+        .unwrap();
+    assert_eq!(parent.style.opacity, 0.0);
     assert_eq!(
         frame
             .frame

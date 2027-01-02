@@ -100,7 +100,7 @@ export function decodePatch(bytes) {
   }
   if (magic !== "IRUI") throw new Error("Invalid patch magic");
   const version = reader.byte();
-  if (![1, 2, 3, 4].includes(version)) throw new Error("Unsupported patch version");
+  if (![1, 2, 3, 4, 5].includes(version)) throw new Error("Unsupported patch version");
   const flags = reader.byte();
   if (flags & ~(version === 1 ? 1 : 3)) throw new Error("Unknown patch flags");
   const seq = flags & 2 ? reader.u64() : null;
@@ -128,8 +128,10 @@ export function decodePatch(bytes) {
     const maxLines = version >= 3 ? reader.u16() : 0;
     const lineHeight = version >= 3 ? reader.u16() : 0;
     const clip = version >= 4 && reader.tag(1) === 1;
+    const opacity = version >= 5 ? reader.float(4) : 1;
+    if (opacity < 0 || opacity > 1) throw new Error("Opacity outside 0..1");
     return { id, parent: parentId === NONE ? null : parentId.toString(), sibling, kind, text, rect, value, checked,
-      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight, clip } };
+      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight, clip, opacity } };
   });
   if (reader.offset !== reader.bytes.length) throw new Error("Trailing patch bytes");
   return { seq, viewport, damage, removes, upserts };
@@ -225,6 +227,7 @@ export function sceneHtml(nodes) {
     if (s.clip) presentation.push("overflow:clip");
     const css = [`position:absolute`, `box-sizing:border-box`, `left:${x - origin[0]}px`, `top:${y - origin[1]}px`,
       `width:${width}px`, `height:${height}px`, ...presentation];
+    if (s.opacity != null && s.opacity !== 1) css.push("opacity:" + s.opacity);
     const control = node.control;
     const numeric = control?.role === "slider";
     const checkable = checkRoles.has(control?.role);

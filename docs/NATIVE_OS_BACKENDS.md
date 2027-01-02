@@ -32,8 +32,7 @@ font. `Win32App` handles those calls automatically.
   rather than leaving an active app with its only window hidden. Fatal launch
   or native-loop errors are logged and terminate with status 1.
 - **GTK bindings (`P28`):** replacing hand-written GTK FFI with maintained
-  `gtk4-rs` bindings is planned as an optional follow-up once the open PR
-  stack lands.
+  `gtk4-rs` bindings remains an optional follow-up.
 - **Event loops (`P15`–`P17`):** GTK uses blocking GLib iterations with one app
   deadline timeout; AppKit/UIKit use a Core Foundation before-waiting observer
   and one rescheduled deadline timer. Signal and effect callbacks wake the OS
@@ -106,3 +105,7 @@ A numeric canvas uses a GTK range to expose its label and numeric
 domain to keyboard and assistive technology. The canvas retains
 its picture and pointer gestures. The same widget receives focus and
 updates the Rust value through native range signals.
+
+Win32 and AppKit project radio roles as native radio buttons. IRUI owns the
+selection state and applies it after native activation. GTK and UIKit use
+their existing shared checkable-control paths.

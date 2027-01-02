@@ -457,8 +457,14 @@ impl NativeHost for AppKitHost {
             let Ok(button) = view.clone().downcast::<NSButton>() else {
                 return;
             };
-            button.setAllowsMixedState(true);
-            button.setState(if node.checked_mixed {
+            let is_radio = node.role == irui_core::tree::AccessRole::RadioButton;
+            button.setButtonType(if is_radio {
+                NSButtonType::Radio
+            } else {
+                NSButtonType::Switch
+            });
+            button.setAllowsMixedState(!is_radio);
+            button.setState(if node.checked_mixed && !is_radio {
                 -1
             } else {
                 isize::from(node.checked.unwrap_or(false))

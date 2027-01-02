@@ -340,6 +340,64 @@ fn write_escaped(out: &mut String, text: &str) {
     }
 }
 
+fn write_semantic_attrs(s: &mut String, tag: &str, control: &crate::controls::ControlState) {
+    use crate::controls::{
+        role_name, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE, LIVE_POLITE,
+        MIXED, REQUIRED, SELECTED, UNSELECTED,
+    };
+    if let Some(role) = role_name(control.role) {
+        let _ = write!(s, " role=\"{role}\"");
+    }
+    s.push_str(" aria-label=\"");
+    write_escaped(s, &control.label);
+    s.push('"');
+    if control.flags & DISABLED != 0 {
+        s.push_str(" aria-disabled=\"true\"");
+        if matches!(tag, "input" | "button") {
+            s.push_str(" disabled");
+        }
+    }
+    if control.flags & FOCUSABLE != 0 && !matches!(tag, "input" | "button") {
+        let _ = write!(
+            s,
+            " tabindex=\"{}\"",
+            if control.flags & DISABLED != 0 { -1 } else { 0 }
+        );
+    }
+    for (positive, negative, attribute) in [
+        (EXPANDED, COLLAPSED, "aria-expanded"),
+        (SELECTED, UNSELECTED, "aria-selected"),
+        (INVALID, 0, "aria-invalid"),
+        (REQUIRED, 0, "aria-required"),
+    ] {
+        if control.flags & (positive | negative) != 0 {
+            let _ = write!(s, " {attribute}=\"{}\"", control.flags & positive != 0);
+        }
+    }
+    if control.flags & LIVE_POLITE != 0 {
+        s.push_str(" aria-live=\"polite\"");
+    } else if control.flags & LIVE_ASSERTIVE != 0 {
+        s.push_str(" aria-live=\"assertive\"");
+    }
+    use irui_core::tree::AccessRole;
+    if matches!(
+        control.role,
+        AccessRole::CheckBox | AccessRole::RadioButton | AccessRole::Switch
+    ) {
+        let _ = write!(
+            s,
+            " aria-checked=\"{}\"",
+            if control.flags & MIXED != 0 {
+                "mixed"
+            } else if control.checked == Some(true) {
+                "true"
+            } else {
+                "false"
+            }
+        );
+    }
+}
+
 fn write_attrs(
     s: &mut String,
     node: &NodeSnapshot,
@@ -428,28 +486,10 @@ fn write_attrs(
     s.push('"');
     let placeholder = node.style.fg == irui_core::core::Color::from_hex(0x8a8a95);
     if let Some(control) = control {
-        use crate::controls::{role_name, DISABLED, FOCUSABLE, MIXED, PASSWORD, PASSWORD_EMPTY};
+        use crate::controls::{PASSWORD, PASSWORD_EMPTY};
         use irui_core::tree::AccessRole;
         let tag = semantic_tag(node, Some(control));
-        if let Some(role) = role_name(control.role) {
-            let _ = write!(s, " role=\"{role}\"");
-        }
-        s.push_str(" aria-label=\"");
-        write_escaped(s, &control.label);
-        s.push('"');
-        if control.flags & DISABLED != 0 {
-            s.push_str(" aria-disabled=\"true\"");
-            if matches!(tag, "input" | "button") {
-                s.push_str(" disabled");
-            }
-        }
-        if control.flags & FOCUSABLE != 0 && !matches!(tag, "input" | "button") {
-            let _ = write!(
-                s,
-                " tabindex=\"{}\"",
-                if control.flags & DISABLED != 0 { -1 } else { 0 }
-            );
-        }
+        write_semantic_attrs(s, tag, control);
         if tag == "button" {
             s.push_str(" type=\"button\"");
         }
@@ -480,17 +520,6 @@ fn write_attrs(
                 return;
             }
             AccessRole::CheckBox | AccessRole::RadioButton | AccessRole::Switch => {
-                let _ = write!(
-                    s,
-                    " aria-checked=\"{}\"",
-                    if control.flags & MIXED != 0 {
-                        "mixed"
-                    } else if control.checked == Some(true) {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                );
                 if tag == "input" {
                     s.push_str(" type=\"checkbox\"");
                     if control.checked == Some(true) {
@@ -641,12 +670,25 @@ fn render_node(
     }
     let control = controls.get(&node.id);
     if let Some(image) = images.get(&node.id) {
+        let slider =
+            control.is_some_and(|control| control.role == irui_core::tree::AccessRole::Slider);
+        let raster_control = control.filter(|_| !slider);
         html.push_str("<div");
-        let mut attributes = String::new();
-        write_attrs(&mut attributes, node, origin, None);
-        html.push_str(&attributes.replace(&alloc::format!(" data-irui-id=\"{}\"", node.id), ""));
+        if let Some(control) = raster_control {
+            write_attrs(html, node, origin, None);
+            if crate::controls::role_name(control.role).is_none() {
+                html.push_str(" role=\"img\"");
+            }
+            write_semantic_attrs(html, "div", control);
+        } else {
+            let mut attributes = String::new();
+            write_attrs(&mut attributes, node, origin, None);
+            html.push_str(
+                &attributes.replace(&alloc::format!(" data-irui-id=\"{}\"", node.id), ""),
+            );
+        }
         html.push('>');
-        if control.is_some_and(|control| control.role == irui_core::tree::AccessRole::Slider) {
+        if slider {
             let mut local = node.clone();
             local.rect.x = 0.0;
             local.rect.y = 0.0;
@@ -654,12 +696,18 @@ fn render_node(
             write_attrs(html, &local, Point::new(0.0, 0.0), control);
             html.push('>');
         }
-        let _ = write!(html, "<img data-irui-canvas-id=\"{}\" src=\"{}\" style=\"position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated\" alt=\"", node.id, image.bmp_data_url());
-        write_escaped(
-            html,
-            control.map_or("Custom graphic", |control| control.label.as_str()),
-        );
-        html.push_str("\"></div>");
+        let _ = write!(html, "<img data-irui-canvas-id=\"{}\" src=\"{}\" style=\"position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated\"", node.id, image.bmp_data_url());
+        if raster_control.is_some() {
+            html.push_str(" alt=\"\" aria-hidden=\"true\"");
+        } else {
+            html.push_str(" alt=\"");
+            write_escaped(
+                html,
+                control.map_or("Custom graphic", |control| control.label.as_str()),
+            );
+            html.push('"');
+        }
+        html.push_str("></div>");
         return;
     }
     let tag = semantic_tag(node, control);
@@ -980,6 +1028,78 @@ mod tests {
             "data-irui-id=\"18446744073709551615\"",
         ] {
             assert!(nested.contains(pat), "{nested}");
+        }
+    }
+
+    #[test]
+    fn rasterized_custom_control_preserves_semantics() {
+        use crate::controls::{
+            ControlState, COLLAPSED, INVALID, LIVE_ASSERTIVE, REQUIRED, UNSELECTED,
+        };
+        use crate::graphics::CanvasImage;
+        use irui_core::tree::AccessRole;
+
+        let state = to_state(&[snap(1, None, Kind::Custom, "", (0.0, 0.0, 20.0, 20.0))]);
+        let mut controls = BTreeMap::from([(
+            1,
+            ControlState {
+                id: 1,
+                role: AccessRole::ComboBox,
+                label: "A & B".into(),
+                flags: COLLAPSED | UNSELECTED | INVALID | REQUIRED | LIVE_ASSERTIVE,
+                checked: None,
+                value: None,
+                range: None,
+                text: None,
+            },
+        )]);
+        let images = BTreeMap::from([(
+            1,
+            CanvasImage {
+                id: 1,
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            },
+        )]);
+        let html = project_with_controls(&state, &controls, &images);
+        let control = html.split('>').next().unwrap();
+        for attr in [
+            "data-irui-id=\"1\"",
+            "role=\"combobox\"",
+            "aria-label=\"A &amp; B\"",
+            "aria-expanded=\"false\"",
+            "aria-selected=\"false\"",
+            "aria-invalid=\"true\"",
+            "aria-required=\"true\"",
+            "aria-live=\"assertive\"",
+        ] {
+            assert!(control.contains(attr), "{html}");
+        }
+        assert!(html.contains("<img data-irui-canvas-id=\"1\""));
+        assert!(html.contains("alt=\"\" aria-hidden=\"true\""));
+
+        for (role, checked, flags, expected) in [
+            (AccessRole::CheckBox, Some(true), 0, "true"),
+            (AccessRole::RadioButton, Some(false), 0, "false"),
+            (
+                AccessRole::Switch,
+                Some(false),
+                crate::controls::MIXED,
+                "mixed",
+            ),
+        ] {
+            let control = controls.get_mut(&1).unwrap();
+            control.role = role;
+            control.checked = checked;
+            control.flags = flags;
+            let html = project_with_controls(&state, &controls, &images);
+            let wrapper = html.split('>').next().unwrap();
+            assert!(
+                wrapper.contains(&alloc::format!(" aria-checked=\"{expected}\"")),
+                "{html}"
+            );
+            assert!(!html.contains("type=\"checkbox\""), "{html}");
         }
     }
 

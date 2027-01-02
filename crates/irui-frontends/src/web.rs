@@ -15,8 +15,9 @@ use std::time::Instant;
 
 use crate::ui::{AccessValue, App, FrameInput, Program};
 use irui_backend_web::controls::{
-    BrowserFrame, ControlState, DISABLED, FOCUSABLE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD,
-    PASSWORD_EMPTY,
+    BrowserFrame, ControlState, COLLAPSED, DISABLED, EXPANDED, FOCUSABLE, INVALID, LIVE_ASSERTIVE,
+    LIVE_POLITE, MAX_CONTROL_STRING_BYTES, MIXED, PASSWORD, PASSWORD_EMPTY, REQUIRED, SELECTED,
+    UNSELECTED,
 };
 use irui_backend_web::{
     diff,
@@ -543,7 +544,20 @@ impl<P: Program> WebApp<P> {
             .map(|node| {
                 let mut flags = (u16::from(node.disabled) * DISABLED)
                     | (u16::from(node.focusable) * FOCUSABLE)
-                    | (u16::from(node.checked_mixed) * MIXED);
+                    | (u16::from(node.checked_mixed) * MIXED)
+                    | (u16::from(node.invalid) * INVALID)
+                    | (u16::from(node.required) * REQUIRED)
+                    | node
+                        .expanded
+                        .map_or(0, |expanded| if expanded { EXPANDED } else { COLLAPSED })
+                    | node
+                        .selected
+                        .map_or(0, |selected| if selected { SELECTED } else { UNSELECTED })
+                    | match node.live {
+                        irui_core::tree::AccessLive::Off => 0,
+                        irui_core::tree::AccessLive::Polite => LIVE_POLITE,
+                        irui_core::tree::AccessLive::Assertive => LIVE_ASSERTIVE,
+                    };
                 let text = self
                     .app
                     .native_text_binding(node.id)

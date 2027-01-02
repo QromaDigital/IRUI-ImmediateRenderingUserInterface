@@ -5,6 +5,31 @@
 
 import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
 
+// Read rendered text and text alternatives, excluding editable content.
+const liveSourceSelector = '[data-irui-id][aria-live="polite"],[data-irui-id][aria-live="assertive"]';
+const textBlockSelector = "address,article,aside,blockquote,div,dl,dt,dd,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,hr,li,main,nav,ol,p,pre,section,table,td,th,tr,ul";
+
+function announcementText(element, liveSources) {
+  if (element.matches('[hidden],[aria-hidden="true"]')) return "";
+  let text = "";
+  if (!element.matches("input,textarea,select,[contenteditable]")) {
+    for (const child of element.childNodes) {
+      if (child.nodeType === 3) text += child.nodeValue;
+      else if (child.nodeType === 1 && !liveSources.has(child)) {
+        if (child.tagName === "BR") text += " ";
+        else {
+          const part = announcementText(child, liveSources);
+          text += part && child.matches(textBlockSelector) ? ` ${part} ` : part;
+        }
+      }
+    }
+  }
+  if (text.trim()) return text;
+  const label = element.getAttribute("aria-label")?.trim() ||
+    (element.tagName === "IMG" ? element.getAttribute("alt")?.trim() : "");
+  return label ? ` ${label} ` : text;
+}
+
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
@@ -22,6 +47,8 @@ export class IruiLiveViewClient {
     this.pendingPasswords = new Map();
     this.numberDrafts = new Map();
     this.replacingControls = false;
+    this.liveRegions = new Map();
+    this.liveRegionHost = null;
     this.lastSeq = null;
     this.awaitingSnapshot = true;
     this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
@@ -66,8 +93,11 @@ export class IruiLiveViewClient {
     };
     for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) this.root.addEventListener(event, pointer);
     this.root.addEventListener("click", event => {
-      const control = event.target.closest?.("button[data-irui-id]");
-      if (control && this.root.contains(control) && !control.disabled) {
+      const control = event.target.closest?.('button[data-irui-id],[role="button"][data-irui-id]');
+      if (!control || !this.root.contains(control) || control.disabled) return;
+      // A mouse click on a raster control was already handled by pointer input.
+      if (control.tagName === "BUTTON" ||
+          (event.detail === 0 && control.getAttribute("aria-disabled") !== "true")) {
         this.send({ tag: 0, id: control.dataset.iruiId });
       }
     });
@@ -87,7 +117,13 @@ export class IruiLiveViewClient {
     // A patch can replace a focused editor, resetting native change tracking.
     this.root.addEventListener("focusout", commitNumber);
     for (const name of ["focusin", "focusout"]) this.root.addEventListener(name, event => {
-      const canvas = event.target.parentElement?.querySelector?.("[data-irui-canvas-id]");
+      const target = event.target;
+      const graphic = "[data-irui-canvas-id]";
+      const directGraphic = `:scope > ${graphic}`;
+      const canvas = target.matches(graphic) ? target :
+        target.querySelector(directGraphic) ??
+        (target.matches('input[type="range"],input[role="slider"]')
+          ? target.parentElement?.querySelector(directGraphic) : null);
       if (canvas) { canvas.style.outline = name === "focusin" ? "2px solid currentColor" : ""; canvas.style.outlineOffset = "-2px"; }
     });
     if (opts.captureWheel) this.root.addEventListener("wheel", event => {
@@ -127,6 +163,14 @@ export class IruiLiveViewClient {
       // Editable controls use browser editing and send their complete value.
       // Tab stays native, preserving DOM focus traversal without round trips.
       if (!control || (control.tagName === "BUTTON" && (key === 6 || key === 9)) || key < 0 || key === 7 || key === 8 || control.tagName === "INPUT" || control.tagName === "TEXTAREA") return;
+      if (!editor && (event.key === "Enter" || event.key === " ") && control.getAttribute("role") === "button") {
+        // Native buttons generate a click themselves; rasterized buttons don't.
+        event.preventDefault();
+        if (!event.repeat && control.getAttribute("aria-disabled") !== "true") {
+          this.send({ tag: 0, id: control.dataset.iruiId });
+        }
+        return;
+      }
       if (this.send({ tag: 4, id: control.dataset.iruiId, key })) event.preventDefault();
     });
   }
@@ -321,7 +365,18 @@ export class IruiLiveViewClient {
       if (!node?.image || (node.control?.flags & 1)) this.clearCanvasPointer();
     }
     this.replacingControls = true;
-    try { this.root.replaceChildren(template.content); }
+    try {
+      this.updateLiveRegions(template.content);
+      if (this.liveRegionHost) {
+        // Keep the announcement nodes connected while replacing the visible scene.
+        for (const child of Array.from(this.root.childNodes)) {
+          if (child !== this.liveRegionHost) child.remove();
+        }
+        this.root.insertBefore(template.content, this.liveRegionHost);
+      } else {
+        this.root.replaceChildren(template.content);
+      }
+    }
     finally { this.replacingControls = false; }
     for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id],canvas[data-irui-image-id]")) {
       const image = this.nodes.get(canvas.dataset.iruiCanvasId ?? canvas.dataset.iruiImageId)?.image;
@@ -346,6 +401,55 @@ export class IruiLiveViewClient {
           } catch (_) {}
         }
       }
+    }
+  }
+
+  updateLiveRegions(fragment) {
+    const active = new Set();
+    const added = [];
+    // Snapshot the sources before setting aria-live to off on the visible nodes.
+    const liveSources = new Set(fragment.querySelectorAll(liveSourceSelector));
+    for (const source of liveSources) {
+      const id = source.dataset.iruiId;
+      const politeness = source.getAttribute("aria-live");
+      source.setAttribute("aria-live", "off");
+      active.add(id);
+      if (!this.liveRegionHost) {
+        this.liveRegionHost = this.root.ownerDocument.createElement("div");
+        this.liveRegionHost.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
+        this.root.append(this.liveRegionHost);
+      }
+      let entry = this.liveRegions.get(id);
+      if (!entry) {
+        const region = this.root.ownerDocument.createElement("div");
+        region.setAttribute("aria-live", politeness);
+        region.setAttribute("aria-atomic", "true");
+        this.liveRegionHost.append(region);
+        entry = { region, ready: false, text: "" };
+        this.liveRegions.set(id, entry);
+        added.push([id, entry]);
+      } else if (entry.region.getAttribute("aria-live") !== politeness) {
+        entry.region.setAttribute("aria-live", politeness);
+      }
+      entry.text = announcementText(source, liveSources).replace(/[ \t\r\n\f]+/g, " ").trim();
+      if (entry.ready && entry.region.textContent !== entry.text) entry.region.textContent = entry.text;
+    }
+    for (const [id, entry] of this.liveRegions) {
+      if (!active.has(id)) {
+        entry.region.remove();
+        this.liveRegions.delete(id);
+      }
+    }
+    if (added.length) {
+      // Give the browser a render opportunity with empty regions before
+      // publishing text. Multiple patches before then use the latest text.
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        for (const [id, entry] of added) {
+          if (this.liveRegions.get(id) !== entry) continue;
+          entry.ready = true;
+          if (entry.text) entry.region.textContent = entry.text;
+        }
+      }));
     }
   }
 

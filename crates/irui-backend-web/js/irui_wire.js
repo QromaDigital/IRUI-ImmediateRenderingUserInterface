@@ -69,8 +69,8 @@ export function decodePatch(bytes) {
   }
   if (magic === "IRUF") {
     const version = reader.byte();
-    if (version !== 1 && version !== 2) throw new Error("Unsupported browser frame version");
-    const passwordAck = version === 2 ? reader.u64() : null;
+    if (![1, 2, 3].includes(version)) throw new Error("Unsupported browser frame version");
+    const passwordAck = version === 2 || (version === 3 && reader.tag(1)) ? reader.u64() : null;
     const embedded = reader.take(reader.count(4 * 1024 * 1024));
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUI") throw new Error("Invalid embedded patch");
     const patch = decodePatch(embedded);
@@ -83,7 +83,10 @@ export function decodePatch(bytes) {
       const role = ROLES[reader.tag(18)];
       const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
       const flags = reader.u16();
-      if (flags & ~31) throw new Error("Unknown control flags");
+      const knownFlags = version === 3 ? 8191 : 31;
+      if ((flags & ~knownFlags) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
+        throw new Error("Invalid control flags");
+      }
       const checked = reader.optional(() => reader.tag(1) === 1);
       const value = reader.optional(() => reader.float(8));
       const range = reader.optional(() => [reader.float(8), reader.float(8), reader.float(8)]);
@@ -192,15 +195,26 @@ export function sceneHtml(nodes) {
     const numeric = control?.role === "slider";
     const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
     const action = ["button", "link", "tab", "menu", "menuitem", "combobox"].includes(control?.role);
+    const rasterControl = node.image && control && !numeric;
+    const canvasStyle = "position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated";
     let tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
-    if (numeric) tag = "input";
+    if (rasterControl) tag = "canvas";
+    else if (numeric) tag = "input";
     else if ((checkable || action) && tag !== "input") tag = "button";
-    let attrs = ` data-irui-id="${node.id}" style="${css.join(";")}"`;
+    let attrs = ` data-irui-id="${node.id}" style="${rasterControl ? canvasStyle : css.join(";")}"`;
     if (control) {
       if (control.role && !numeric) attrs += ` role="${control.role}"`;
       if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
       if (control.flags & 1) attrs += ` aria-disabled="true"${tag === "button" || tag === "input" ? " disabled" : ""}`;
       if (control.flags & 2 && !["button", "input"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
+      for (const [positive, negative, attribute] of [
+        [32, 64, "aria-expanded"], [128, 256, "aria-selected"],
+        [512, 0, "aria-invalid"], [1024, 0, "aria-required"]
+      ]) {
+        if (control.flags & (positive | negative)) attrs += ` ${attribute}="${Boolean(control.flags & positive)}"`;
+      }
+      if (control.flags & 2048) attrs += ' aria-live="polite"';
+      if (control.flags & 4096) attrs += ' aria-live="assertive"';
       if (checkable) attrs += ` aria-checked="${control.flags & 4 ? "mixed" : Boolean(control.checked)}"`;
     } else if ([3, 4, 5].includes(node.kind)) attrs += ` aria-label="${escapeHtml(node.text || (node.kind === 5 ? "Slider" : "Text input"))}"`;
     if (tag === "button") attrs += ' type="button"';
@@ -222,7 +236,11 @@ export function sceneHtml(nodes) {
     if (node.image) {
       const image = node.image;
       const input = numeric ? `<input${attrs.replace(`style="${css.join(";")}"`, 'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"')}>` : "";
-      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
+      const label = ` aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}"`;
+      const canvasAttrs = rasterControl
+        ? attrs + (control.label ? "" : label)
+        : `${label} style="${canvasStyle}"`;
+      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}"${canvasAttrs}></canvas></div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

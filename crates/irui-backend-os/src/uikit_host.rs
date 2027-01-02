@@ -13,19 +13,21 @@
 //! CI type-checks this module for iOS (`cargo check --target aarch64-apple-ios`).
 
 use crate::apple_common::{
-    as_ctrl, focus_control, key_of, ns, set_focus_eligible, CanvasState, EventSink,
+    as_ctrl, attributed_title, focus_control, key_of, ns, set_focus_eligible, CanvasState,
+    EventSink,
 };
 use crate::{relative_rect, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId};
 use irui_core::tree::{Kind, NodeSnapshot};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize};
 use objc2_ui_kit::UIApplicationDelegate;
 use objc2_ui_kit::{
-    UIButton, UIColor, UIControlEvents, UIControlState, UILabel, UIProgressView, UIScreen,
-    UISlider, UISwitch, UITextField, UITextInputTraits, UIView, UIViewController, UIWindow,
+    UIButton, UIColor, UIControlEvents, UIControlState, UIFont, UIFontDescriptorSymbolicTraits,
+    UILabel, UIProgressView, UIScreen, UISlider, UISwitch, UITextField, UITextInputTraits, UIView,
+    UIViewController, UIWindow,
 };
 
 focus_control!(FocusButton, UIButton, canBecomeFocused);
@@ -192,26 +194,74 @@ impl UIKitHost {
         )
     }
 
+    fn font(node: &NodeSnapshot) -> Retained<UIFont> {
+        let size = f64::from(crate::native_font_size(&node.style));
+        let text = node.style.text;
+        let font = if text.bold {
+            UIFont::boldSystemFontOfSize(size)
+        } else {
+            UIFont::systemFontOfSize(size)
+        };
+        if !text.italic {
+            return font;
+        }
+        let mut traits = UIFontDescriptorSymbolicTraits::TraitItalic;
+        if text.bold {
+            traits |= UIFontDescriptorSymbolicTraits::TraitBold;
+        }
+        // SAFETY: system fonts always have a descriptor.
+        let descriptor = unsafe { font.fontDescriptor() };
+        descriptor
+            .fontDescriptorWithSymbolicTraits(traits)
+            .map_or(font, |descriptor| {
+                UIFont::fontWithDescriptor_size(&descriptor, size)
+            })
+    }
+
+    fn label_color() -> Retained<UIColor> {
+        // SAFETY: UIKit exposes +labelColor from iOS and tvOS 13; the binding
+        // omits it. Check for the selector before calling it on older systems.
+        unsafe {
+            let class = UIColor::class();
+            let available: bool = msg_send![class, respondsToSelector: sel!(labelColor)];
+            if available {
+                msg_send![class, labelColor]
+            } else {
+                UIColor::blackColor()
+            }
+        }
+    }
+
     fn apply_state(&self, view: &Retained<UIView>, node: &NodeSnapshot) {
         view.setFrame(self.frame_for(node));
         let bound = node.kind == Kind::TextInput && self.state(|s| s.is_bound_edit(key_of(view)));
         match node.kind {
-            Kind::Label | Kind::Image => as_ctrl::<UILabel>(view).setText(Some(&ns(&node.text))),
+            Kind::Label | Kind::Image => as_ctrl::<UILabel>(view).setAttributedText(Some(
+                &attributed_title(node, &Self::font(node), &Self::label_color()),
+            )),
             Kind::Button => {
                 let button = as_ctrl::<UIButton>(view);
                 // A frame-initialized UIButton subclass defaults to custom styling.
-                button
-                    .setTitleColor_forState(button.tintColor().as_deref(), UIControlState::Normal);
-                button
-                    .setTitleColor_forState(Some(&UIColor::grayColor()), UIControlState::Disabled);
-                button.setTitle_forState(Some(&ns(&node.text)), UIControlState::Normal);
+                let font = Self::font(node);
+                let tint = button.tintColor().unwrap_or_else(Self::label_color);
+                let normal = attributed_title(node, &font, &tint);
+                let disabled = attributed_title(node, &font, &UIColor::grayColor());
+                button.setAttributedTitle_forState(Some(&normal), UIControlState::Normal);
+                button.setAttributedTitle_forState(Some(&disabled), UIControlState::Disabled);
                 if let Some(label) = button.titleLabel() {
                     label.setNumberOfLines(if node.text.contains('\n') { 0 } else { 1 });
                 }
             }
             Kind::Checkbox => as_ctrl::<UISwitch>(view).setOn(node.checked),
-            Kind::TextInput if !bound => {
-                as_ctrl::<UITextField>(view).setText(Some(&ns(&node.text)))
+            Kind::TextInput => {
+                let field = as_ctrl::<UITextField>(view);
+                let font = Self::font(node);
+                if field.font().as_deref() != Some(font.as_ref()) {
+                    field.setFont(Some(&font));
+                }
+                if !bound {
+                    field.setText(Some(&ns(&node.text)));
+                }
             }
             Kind::Slider => {
                 as_ctrl::<UISlider>(view).setValue((node.value.clamp(0.0, 1.0) * 100.0) as f32)

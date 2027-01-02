@@ -257,7 +257,7 @@ impl<P: Program, H: ControlHost> NativeApp<P, H> {
             })
             .map_err(|error| HostError::Runtime(error.into()))?
         {
-            self.projector.host().set_custom_image(id, &image)?;
+            self.projector.install_image(id, image)?;
         }
         Ok(())
     }
@@ -269,6 +269,47 @@ mod tests {
     use crate::ControlEvents;
     use irui_core::tree::Kind;
     use irui_frontends::{effect::Task, ui::Ui};
+
+    #[test]
+    fn native_image_installation_tracks_pixels_and_widget_lifetime() {
+        use irui_core::render::ImageData;
+
+        #[derive(Default)]
+        struct CountingHost(usize);
+        impl NativeHost for CountingHost {
+            fn upsert(&mut self, _: &irui_core::tree::NodeSnapshot) {}
+            fn remove(&mut self, _: NodeId) {}
+            fn set_custom_image(&mut self, _: NodeId, _: &ImageData) -> Result<(), HostError> {
+                self.0 += 1;
+                Ok(())
+            }
+        }
+
+        let mut projector = Projector::new(CountingHost::default(), (1.0, 1.0));
+        let canvas = irui_core::tree::NodeSnapshot {
+            id: 1,
+            parent: None,
+            sibling_index: 0,
+            kind: Kind::Custom,
+            text: String::new(),
+            rect: irui_core::core::Rect::new(0.0, 0.0, 1.0, 1.0),
+            style: Default::default(),
+            value: 0.0,
+            checked: false,
+        };
+        let pixel = |value| ImageData::new(1, 1, vec![value, 0, 0, 255]).unwrap();
+        projector.apply_snapshot(std::slice::from_ref(&canvas));
+        projector.install_image(1, pixel(1)).unwrap();
+        projector.install_image(1, pixel(1)).unwrap();
+        assert_eq!(projector.host().0, 1);
+        projector.install_image(1, pixel(2)).unwrap();
+        assert_eq!(projector.host().0, 2);
+
+        projector.apply_snapshot(&[]);
+        projector.apply_snapshot(&[canvas]);
+        projector.install_image(1, pixel(2)).unwrap();
+        assert_eq!(projector.host().0, 3);
+    }
 
     struct Demo;
     struct Model {

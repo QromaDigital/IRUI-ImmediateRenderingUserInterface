@@ -89,32 +89,53 @@ fn count(c: &mut Cursor<'_>, limit: usize) -> Result<usize, DecodeError> {
 }
 
 impl CanvasImage {
-    /// Opaque BMP data URL for HTML-only consumers. No executable image format
+    /// BMP data URL for HTML-only consumers. No executable image format
     /// or arbitrary URL is transported by this projection.
     pub(crate) fn bmp_data_url(&self) -> alloc::string::String {
         use alloc::string::String;
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let stride = (self.width as usize * 3 + 3) & !3;
-        let size = 54 + stride * self.height as usize;
+        let has_alpha = self
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 255);
+        let channels = if has_alpha { 4 } else { 3 };
+        let dib_size = if has_alpha { 108u32 } else { 40u32 };
+        let header = 14 + dib_size as usize;
+        let stride = (self.width as usize * channels + 3) & !3;
+        let size = header + stride * self.height as usize;
         let mut bmp = alloc::vec![0u8; size];
         bmp[..2].copy_from_slice(b"BM");
         bmp[2..6].copy_from_slice(&(size as u32).to_le_bytes());
-        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
-        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&(header as u32).to_le_bytes());
+        bmp[14..18].copy_from_slice(&dib_size.to_le_bytes());
         bmp[18..22].copy_from_slice(&self.width.to_le_bytes());
         bmp[22..26].copy_from_slice(&(-(self.height as i32)).to_le_bytes());
         bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
-        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&((channels * 8) as u16).to_le_bytes());
+        if has_alpha {
+            // BITMAPV4HEADER with BGRA channel masks and sRGB color space.
+            bmp[30..34].copy_from_slice(&3u32.to_le_bytes());
+            bmp[54..58].copy_from_slice(&0x00ff0000u32.to_le_bytes());
+            bmp[58..62].copy_from_slice(&0x0000ff00u32.to_le_bytes());
+            bmp[62..66].copy_from_slice(&0x000000ffu32.to_le_bytes());
+            bmp[66..70].copy_from_slice(&0xff000000u32.to_le_bytes());
+            bmp[70..74].copy_from_slice(&0x73524742u32.to_le_bytes());
+        }
         for y in 0..self.height as usize {
             for x in 0..self.width as usize {
                 let source = (y * self.width as usize + x) * 4;
-                let target = 54 + y * stride + x * 3;
+                let target = header + y * stride + x * channels;
                 bmp[target..target + 3].copy_from_slice(&[
                     self.rgba[source + 2],
                     self.rgba[source + 1],
                     self.rgba[source],
                 ]);
+                if has_alpha {
+                    bmp[target + 3] = self.rgba[source + 3];
+                }
             }
         }
         let mut url = String::from("data:image/bmp;base64,");

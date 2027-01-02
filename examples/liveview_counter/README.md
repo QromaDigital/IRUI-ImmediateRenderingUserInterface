@@ -28,7 +28,9 @@ sequence baseline. Slow-client queue overflow requests a snapshot instead of
 silently dropping removals.
 Scenes are limited to 4096 nodes, 1 MiB per text/input and 4 MiB per reply.
 Applications supply authentication tokens and transport origin checks outside
-the loopback example. Wire v3 adds text styles and retains v1/v2 decoding.
+the loopback example. IRUI scene frames retain legacy decoding. IRUF semantic v3 adds expanded,
+selected, invalid, required, and live-region metadata, and retains v1/v2 decoding.
+Serve the matching browser client when enabling the new metadata.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
@@ -102,3 +104,34 @@ image asset service.
 
 The WebSocket fixture also registers a local image-store asset and checks its
 browser pixel data. Ordinary image canvases render without custom pointer input.
+
+Binary scene updates preserve compatible DOM elements at the same scene location.
+This retains focus and accessibility element identity across unrelated updates
+and avoids repainting unchanged canvas pixel buffers.
+
+Call `WebApp::enable_scene_pointer()` on the server and set
+`captureScenePointer: true` on the client to route primary drags on scene
+surfaces to Rust. Native HTML controls and custom canvases keep their own
+input paths. Limit this opt-in to sessions authorized for the whole scene.
+For touch drags, set a suitable CSS `touch-action` on the drag surface.
+
+The optional `shortcutScope` event target defaults to the LiveView root.
+To bind application shortcuts outside the root, use an enclosing element or
+the document. Set `captureShortcutsInEditors: true` only when the
+`captureShortcut` predicate selects combinations that should override
+native editing. The protocol supports modified characters and F1 through F12.
+
+Scene opacity uses the browser CSS opacity of each projected subtree.
+Binary node patches use IRUI v5 when opacity differs from one. Graphics
+carry straight RGBA pixels, allowing canvas corners and translucent image
+pixels to show the content behind them. Raster size budgets still apply.
+
+The Linux CI browser matrix runs the WebSocket fixture with Chromium, Firefox,
+and WebKit. For a local run, install the selected Playwright engine and set
+`IRUI_BROWSER` to `chromium`, `firefox`, or `webkit`. Playwright checks the
+desktop browser engines. Safari on Apple devices, touch hardware, and screen
+readers have separate runtime checks.
+
+Wrap related choices in `ui.radio_group` to give the browser a named radio
+group with native arrow-key navigation. Ungrouped choices stay independent.
+IRUF v3 carries the group marker alongside the accessibility state flags.

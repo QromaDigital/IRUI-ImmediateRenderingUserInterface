@@ -3,11 +3,111 @@
 // while applying HTML snapshots or node-level updates over a reconnecting
 // WebSocket transport. Zero external dependencies.
 
-import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
+import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeScenePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
+
+// Read rendered text and text alternatives, excluding editable content.
+const hiddenSelector = '[hidden],[aria-hidden="true"]';
+const liveSourceSelector = '[data-irui-id][aria-live="polite"],[data-irui-id][aria-live="assertive"]';
+const textBlockSelector = "address,article,aside,blockquote,div,dl,dt,dd,fieldset,figcaption,figure,footer,form,h1,h2,h3,h4,h5,h6,header,hr,li,main,nav,ol,p,pre,section,table,td,th,tr,ul";
+
+function announcementText(element, liveSources) {
+  if (element.matches(hiddenSelector)) return "";
+  let text = "";
+  if (!element.matches("input,textarea,select,[contenteditable]")) {
+    for (const child of element.childNodes) {
+      if (child.nodeType === 3) text += child.nodeValue;
+      else if (child.nodeType === 1 && !liveSources.has(child)) {
+        if (child.tagName === "BR") text += " ";
+        else {
+          const part = announcementText(child, liveSources);
+          text += part && child.matches(textBlockSelector) ? ` ${part} ` : part;
+        }
+      }
+    }
+  }
+  if (text.trim()) return text;
+  const label = element.getAttribute("aria-label")?.trim() ||
+    (element.tagName === "IMG" ? element.getAttribute("alt")?.trim() : "");
+  return label ? ` ${label} ` : text;
+}
+
+function sceneKey(node) {
+  if (node.nodeType !== 1) return null;
+  for (const name of ["data-irui-id", "data-irui-image-wrapper-id", "data-irui-composite-id", "data-irui-canvas-id", "data-irui-image-id"]) {
+    const id = node.getAttribute(name);
+    if (id !== null) return `${name}=${id}`;
+  }
+  return null;
+}
+
+function reconcileChildren(parent, incoming, preserved = null) {
+  const previous = Array.from(parent.childNodes).filter(node => node !== preserved);
+  const keyed = new Map();
+  const unkeyed = [];
+  for (const node of previous) {
+    const key = sceneKey(node);
+    if (key === null) unkeyed.push(node);
+    else keyed.set(key, node);
+  }
+  const retained = new Set();
+  let unkeyedIndex = 0;
+  const ordered = [];
+  for (const next of Array.from(incoming.childNodes)) {
+    const key = sceneKey(next);
+    const match = key === null ? unkeyed[unkeyedIndex++] : keyed.get(key);
+    let node = next;
+    if (match && match.nodeType === next.nodeType && match.nodeName === next.nodeName &&
+        (next.nodeName !== "INPUT" || match.type === next.type)) {
+      node = match;
+      retained.add(match);
+      if (node.nodeType === 1) {
+        for (const { name } of Array.from(node.attributes)) {
+          if (!next.hasAttribute(name)) node.removeAttribute(name);
+        }
+        for (const { name, value } of next.attributes) {
+          if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+        }
+        reconcileChildren(node, next);
+        if (node.nodeName === "INPUT" && node.type !== "file") {
+          if (node.value !== next.value) node.value = next.value;
+          if (node.checked !== next.checked) node.checked = next.checked;
+        }
+        if (node.nodeName === "TEXTAREA" && node.value !== next.value) node.value = next.value;
+      } else if (node.nodeValue !== next.nodeValue) {
+        node.nodeValue = next.nodeValue;
+      }
+    }
+    ordered.push(node);
+  }
+  for (const node of previous) {
+    if (!retained.has(node)) node.remove();
+  }
+  let cursor = parent.firstChild;
+  for (const node of ordered) {
+    if (node !== cursor) parent.insertBefore(node, cursor);
+    cursor = node.nextSibling;
+  }
+}
+
+function setCanvasFocusOutline(control, focused) {
+  const graphic = "[data-irui-canvas-id]";
+  const directGraphic = `:scope > ${graphic}`;
+  const canvas = control.matches(graphic) ? control :
+    control.querySelector(directGraphic) ??
+    (control.matches('input[type="range"],input[role="slider"],input[data-irui-raster-slider]')
+      ? control.parentElement?.querySelector(directGraphic) : null);
+  if (canvas) {
+    canvas.style.outline = focused ? "2px solid currentColor" : "";
+    canvas.style.outlineOffset = "-2px";
+  }
+}
+
+let radioNamespace = 0;
 
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
+    this.radioNamespace = `irui-${++radioNamespace}`;
     this.url = url;
     this.maxBackoffMs = opts.maxBackoffMs ?? 15000;
     this.initialBackoffMs = opts.initialBackoffMs ?? 250;
@@ -22,6 +122,10 @@ export class IruiLiveViewClient {
     this.pendingPasswords = new Map();
     this.numberDrafts = new Map();
     this.replacingControls = false;
+    this.liveRegions = new Map();
+    this.liveRegionHost = null;
+    this.sceneDom = false;
+    this.paintedCanvases = new WeakMap();
     this.lastSeq = null;
     this.awaitingSnapshot = true;
     this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
@@ -32,9 +136,9 @@ export class IruiLiveViewClient {
     this.root.addEventListener("compositionend", (event) => {
       this.composing = false;
       if (!this.closed && this.pendingHtml !== null) {
-        const html = this.pendingHtml;
+        const { html, scene } = this.pendingHtml;
         this.pendingHtml = null;
-        this.applyHtml(html, event.target);
+        this.applyHtml(html, event.target, scene);
       }
       this.sendInput(event.target);
     });
@@ -43,6 +147,11 @@ export class IruiLiveViewClient {
       const active = this.canvasPointer;
       const start = !active && event.type === "pointerdown" && event.button === 0;
       if (active ? active.pointerId !== event.pointerId : !start) return;
+      if (active?.id === null || (!active && opts.captureScenePointer &&
+          !event.target.closest?.("button,input,select,textarea,a,[contenteditable],[data-irui-canvas-id]"))) {
+        this.scenePointer(event, active);
+        return;
+      }
       const canvas = active
         ? Array.from(this.root.querySelectorAll("[data-irui-canvas-id]")).find(canvas => canvas.dataset.iruiCanvasId === this.canvasPointer.id)
         : event.target.closest?.("[data-irui-canvas-id]");
@@ -65,9 +174,27 @@ export class IruiLiveViewClient {
       event.preventDefault();
     };
     for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) this.root.addEventListener(event, pointer);
+    this.root.addEventListener("lostpointercapture", event => {
+      const active = this.canvasPointer;
+      if (active?.id === null && active.pointerId === event.pointerId) this.scenePointer(event, active);
+    });
     this.root.addEventListener("click", event => {
-      const control = event.target.closest?.("button[data-irui-id]");
-      if (control && this.root.contains(control) && !control.disabled) {
+      // Passive content in a composite shares its activation target. Stop at a
+      // nested control so its click never falls through to the outer activator.
+      const target = event.target.closest?.(
+        "button,input,textarea,select,a[href],[role=button],[tabindex],[contenteditable],[data-irui-canvas-id],[data-irui-composite]",
+      );
+      const control = target?.hasAttribute("data-irui-composite")
+        ? target.querySelector(":scope > button[data-irui-id]")
+        : target?.matches("button[data-irui-id],[role=button][data-irui-id],input[type=radio][data-irui-id]") ? target : null;
+      if (control && this.root.contains(control) && !control.disabled &&
+          control.getAttribute("aria-disabled") !== "true" &&
+          (control.tagName === "BUTTON" || control.type === "radio" || event.detail === 0)) {
+        // The model owns radio selection, including activations it declines.
+        if (control.type === "radio") {
+          event.preventDefault();
+          control.focus({ preventScroll: true });
+        }
         this.send({ tag: 0, id: control.dataset.iruiId });
       }
     });
@@ -87,8 +214,7 @@ export class IruiLiveViewClient {
     // A patch can replace a focused editor, resetting native change tracking.
     this.root.addEventListener("focusout", commitNumber);
     for (const name of ["focusin", "focusout"]) this.root.addEventListener(name, event => {
-      const canvas = event.target.parentElement?.querySelector?.("[data-irui-canvas-id]");
-      if (canvas) { canvas.style.outline = name === "focusin" ? "2px solid currentColor" : ""; canvas.style.outlineOffset = "-2px"; }
+      setCanvasFocusOutline(event.target, name === "focusin");
     });
     if (opts.captureWheel) this.root.addEventListener("wheel", event => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || this.canvasPointer ||
@@ -110,25 +236,96 @@ export class IruiLiveViewClient {
         event.preventDefault();
       }
     }, { passive: false });
-    this.root.addEventListener("keydown", event => {
+    this.shortcutScope = opts.shortcutScope ?? root;
+    this.onShortcut = event => {
       if (this.composing || event.isComposing || event.defaultPrevented) return;
       const editor = event.target.closest?.("input,textarea,select,[contenteditable]");
-      if (!editor && !event.getModifierState?.("AltGraph") && opts.captureShortcut?.(event)) {
+      if ((!editor || opts.captureShortcutsInEditors) && !event.getModifierState?.("AltGraph") && opts.captureShortcut?.(event)) {
         const frame = encodeShortcut(event);
         if (frame && this.sendFrame(() => frame)) {
           event.preventDefault();
           return;
         }
       }
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
+    };
+    this.shortcutScope.addEventListener("keydown", this.onShortcut, this.shortcutScope !== root);
+    root.addEventListener("keydown", event => {
+      if (this.composing || event.isComposing || event.defaultPrevented ||
+          event.ctrlKey || event.metaKey || event.altKey) return;
+      const radio = event.target.closest?.('input[type="radio"][data-irui-id]');
+      if (radio && event.key === " ") {
+        event.preventDefault();
+        return;
+      }
+      const arrows = ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
+      const arrow = arrows.indexOf(event.key);
+      if (radio?.name && arrow >= 0) {
+        const direction = arrow < 2 ? -1 : 1;
+        // WebKit can skip moving focus when the radio's click is canceled.
+        // Move focus explicitly while the model remains in charge of selection.
+        const group = Array.from(this.root.querySelectorAll('input[type="radio"][data-irui-id]'))
+          .filter(item => item.name === radio.name && item.form === radio.form && !item.disabled);
+        const index = group.indexOf(radio);
+        if (index >= 0) {
+          event.preventDefault();
+          const next = group[(index + direction + group.length) % group.length];
+          next.click();
+        }
+        return;
+      }
       const keys = ["ArrowLeft", "ArrowRight", "Home", "End", "Delete", "Backspace", "Enter", "Tab", "BackTab", " ", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "Escape"];
       const key = keys.indexOf(event.key === "Tab" && event.shiftKey ? "BackTab" : event.key);
       const control = event.target.closest?.("[data-irui-id]");
       // Editable controls use browser editing and send their complete value.
       // Tab stays native, preserving DOM focus traversal without round trips.
       if (!control || (control.tagName === "BUTTON" && (key === 6 || key === 9)) || key < 0 || key === 7 || key === 8 || control.tagName === "INPUT" || control.tagName === "TEXTAREA") return;
+      if (!event.target.closest?.("input,textarea,select,[contenteditable]") &&
+          (event.key === "Enter" || event.key === " ") && control.getAttribute("role") === "button") {
+        // Native buttons generate a click themselves; rasterized buttons don't.
+        event.preventDefault();
+        if (!event.repeat && control.getAttribute("aria-disabled") !== "true") {
+          this.send({ tag: 0, id: control.dataset.iruiId });
+        }
+        return;
+      }
       if (this.send({ tag: 4, id: control.dataset.iruiId, key })) event.preventDefault();
     });
+    root.addEventListener("keyup", event => {
+      if (this.composing || event.isComposing || event.defaultPrevented || event.key !== " " ||
+          event.ctrlKey || event.metaKey || event.altKey) return;
+      const radio = event.target.closest?.('input[type="radio"][data-irui-id]');
+      if (!radio || radio.disabled) return;
+      event.preventDefault();
+      radio.click();
+    });
+  }
+
+  scenePointer(event, active) {
+    if (!this.viewport || (active && active.pointerId !== event.pointerId)) return;
+    const down = !active || (event.type === "pointermove" && (event.buttons & 1) !== 0);
+    const rect = this.root.getBoundingClientRect();
+    if (!active && (rect.width <= 0 || rect.height <= 0)) return;
+    const [width, height] = this.viewport;
+    let x = active?.x, y = active?.y;
+    if (rect.width > 0 && rect.height > 0 && event.type !== "lostpointercapture") {
+      x = (event.clientX - rect.left) * this.root.offsetWidth / rect.width - this.root.clientLeft + this.root.scrollLeft;
+      y = (event.clientY - rect.top) * this.root.offsetHeight / rect.height - this.root.clientTop + this.root.scrollTop;
+    }
+    if (!active && (x < 0 || y < 0 || x > width || y > height)) return;
+    x = Math.max(0, Math.min(width, x));
+    y = Math.max(0, Math.min(height, y));
+    if (!active && !this.closed && !this.awaitingSnapshot && this.ws?.readyState === 1) {
+      // Capturing the press cancels native focus changes. Commit any draft first.
+      const focused = this.root.getRootNode().activeElement;
+      if (focused && this.root.contains(focused)) focused.blur?.();
+    }
+    if (!down) this.clearCanvasPointer();
+    if (!this.sendFrame(() => encodeScenePointer(x, y, down, !active))) return;
+    if (down) {
+      this.canvasPointer = { id: null, pointerId: event.pointerId, x, y };
+      if (!active) this.root.setPointerCapture?.(event.pointerId);
+    }
+    event.preventDefault();
   }
 
   send(event) {
@@ -143,7 +340,7 @@ export class IruiLiveViewClient {
 
   sendInput(control) {
     const id = control?.getAttribute?.("data-irui-id");
-    if (id == null || control.disabled) return;
+    if (id == null || control.disabled || control.type === "radio") return;
     if (control.type === "checkbox") this.send({ tag: 2, id, checked: control.checked });
     else if (control.type === "number") this.numberDrafts.set(id, control.value);
     else if (control.type === "range") {
@@ -166,6 +363,7 @@ export class IruiLiveViewClient {
   }
 
   requestResync() {
+    this.clearCanvasPointer();
     this.awaitingSnapshot = true;
     if (this.ws?.readyState === 1) this.ws.send(encodeResync(this.lastSeq));
   }
@@ -179,7 +377,7 @@ export class IruiLiveViewClient {
     const patch = decodePatch(snapshot ? wire.subarray(4) : wire);
     if (this.awaitingSnapshot && !snapshot) return;
     const next = applyPatch(this.nodes, patch, this.lastSeq, snapshot);
-    const html = sceneHtml(next);
+    const html = sceneHtml(next, this.radioNamespace);
     for (const [id, pending] of this.pendingPasswords) {
       if (pending.edit !== null && patch.passwordAck != null && pending.edit <= patch.passwordAck) {
         this.pendingPasswords.delete(id);
@@ -195,10 +393,13 @@ export class IruiLiveViewClient {
       this.root.style.width = `${Math.max(0, patch.viewport[0])}px`;
       this.root.style.height = `${Math.max(0, patch.viewport[1])}px`;
     }
-    this.applyHtml(html);
+    this.applyHtml(html, null, true);
   }
 
   connect() {
+    if (this.closed && this.shortcutScope !== this.root) {
+      this.shortcutScope.addEventListener("keydown", this.onShortcut, true);
+    }
     this.closed = false;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -209,7 +410,7 @@ export class IruiLiveViewClient {
       this.ws = null;
       prev.close();
     }
-    this.canvasPointer = null;
+    this.clearCanvasPointer();
     this.passwordEdit = 0n;
     for (const pending of this.pendingPasswords.values()) pending.edit = null;
     const ws = new WebSocket(this.url);
@@ -231,6 +432,7 @@ export class IruiLiveViewClient {
 
     ws.onclose = () => {
       if (this.closed || this.ws !== ws) return;
+      this.clearCanvasPointer();
       const delay = this.backoffMs;
       this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
       this.reconnectTimer = setTimeout(() => this.connect(), delay);
@@ -239,6 +441,10 @@ export class IruiLiveViewClient {
 
   close() {
     this.closed = true;
+    if (this.shortcutScope !== this.root) {
+      this.shortcutScope.removeEventListener("keydown", this.onShortcut, true);
+    }
+    this.clearCanvasPointer();
     this.pendingHtml = null;
     this.awaitingSnapshot = true;
     if (this.reconnectTimer !== null) {
@@ -251,9 +457,9 @@ export class IruiLiveViewClient {
     }
   }
 
-  applyHtml(html, committedInput = null) {
+  applyHtml(html, committedInput = null, scene = false) {
     if (this.composing) {
-      this.pendingHtml = html;
+      this.pendingHtml = { html, scene };
       return;
     }
     // Snapshot focus, selection, and scroll positions keyed by data-irui-id.
@@ -316,16 +522,33 @@ export class IruiLiveViewClient {
         replacement.value = committedInput.value;
       }
     }
-    if (this.canvasPointer) {
+    if (this.canvasPointer && this.canvasPointer.id !== null) {
       const node = this.nodes.get(this.canvasPointer.id);
       if (!node?.image || (node.control?.flags & 1)) this.clearCanvasPointer();
     }
     this.replacingControls = true;
-    try { this.root.replaceChildren(template.content); }
+    try {
+      this.updateLiveRegions(template.content);
+      if (scene && this.sceneDom) {
+        reconcileChildren(this.root, template.content, this.liveRegionHost);
+      } else if (this.liveRegionHost) {
+        // Keep the announcement nodes connected while replacing the visible scene.
+        for (const child of Array.from(this.root.childNodes)) {
+          if (child !== this.liveRegionHost) child.remove();
+        }
+        this.root.insertBefore(template.content, this.liveRegionHost);
+      } else {
+        this.root.replaceChildren(template.content);
+      }
+      this.sceneDom = scene;
+    }
     finally { this.replacingControls = false; }
     for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id],canvas[data-irui-image-id]")) {
       const image = this.nodes.get(canvas.dataset.iruiCanvasId ?? canvas.dataset.iruiImageId)?.image;
-      if (image) canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+      if (image && this.paintedCanvases.get(canvas) !== image) {
+        canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+        this.paintedCanvases.set(canvas, image);
+      }
     }
     for (const id of this.pendingPasswords.keys()) this.flushPassword(id);
 
@@ -340,12 +563,64 @@ export class IruiLiveViewClient {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);
       if (el) {
         el.focus({ preventScroll: true });
+        // Reconciliation restores the scene style even if focus never moved.
+        if (document.activeElement === el) setCanvasFocusOutline(el, true);
         if (selStart !== null && typeof el.setSelectionRange === "function") {
           try {
             el.setSelectionRange(selStart, selEnd ?? selStart, selDirection);
           } catch (_) {}
         }
       }
+    }
+  }
+
+  updateLiveRegions(fragment) {
+    const active = new Set();
+    const added = [];
+    // Snapshot the sources before setting aria-live to off on the visible nodes.
+    const liveSources = new Set(Array.from(fragment.querySelectorAll(liveSourceSelector))
+      .filter(source => !source.closest(hiddenSelector)));
+    for (const source of liveSources) {
+      const id = source.dataset.iruiId;
+      const politeness = source.getAttribute("aria-live");
+      source.setAttribute("aria-live", "off");
+      active.add(id);
+      if (!this.liveRegionHost) {
+        this.liveRegionHost = this.root.ownerDocument.createElement("div");
+        this.liveRegionHost.style.cssText = "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)";
+        this.root.append(this.liveRegionHost);
+      }
+      let entry = this.liveRegions.get(id);
+      if (!entry) {
+        const region = this.root.ownerDocument.createElement("div");
+        region.setAttribute("aria-live", politeness);
+        region.setAttribute("aria-atomic", "true");
+        this.liveRegionHost.append(region);
+        entry = { region, ready: false, text: "" };
+        this.liveRegions.set(id, entry);
+        added.push([id, entry]);
+      } else if (entry.region.getAttribute("aria-live") !== politeness) {
+        entry.region.setAttribute("aria-live", politeness);
+      }
+      entry.text = announcementText(source, liveSources).replace(/[ \t\r\n\f]+/g, " ").trim();
+      if (entry.ready && entry.region.textContent !== entry.text) entry.region.textContent = entry.text;
+    }
+    for (const [id, entry] of this.liveRegions) {
+      if (!active.has(id)) {
+        entry.region.remove();
+        this.liveRegions.delete(id);
+      }
+    }
+    if (added.length) {
+      // Give the browser a render opportunity with empty regions before
+      // publishing text. Multiple patches before then use the latest text.
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        for (const [id, entry] of added) {
+          if (this.liveRegions.get(id) !== entry) continue;
+          entry.ready = true;
+          if (entry.text) entry.region.textContent = entry.text;
+        }
+      }));
     }
   }
 

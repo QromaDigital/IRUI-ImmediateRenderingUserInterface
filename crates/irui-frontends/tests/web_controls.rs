@@ -42,6 +42,10 @@ impl Program for Form {
             Style::default(),
         );
         ui.add(Button::new("Disabled").enabled(false));
+        ui.radio_group("Options", Style::default(), |ui| {
+            ui.radio("Selected option", true);
+            ui.radio("Other option", false);
+        });
     }
 }
 fn app() -> WebApp<Form> {
@@ -81,6 +85,20 @@ fn browser_frame_carries_real_roles_ranges_mixed_disabled_and_safe_password_meta
     let html = html.html();
     assert!(html.contains("type=\"password\" value=\"\""));
     assert!(html.contains("placeholder=\"Email &lt;address&gt;\""));
+    let group = frame
+        .controls
+        .iter()
+        .find(|c| c.flags & RADIO_GROUP != 0)
+        .unwrap();
+    assert!(html.contains("aria-label=\"Options\" role=\"radiogroup\""));
+    assert!(html.contains(&format!(
+        "aria-label=\"Selected option\" aria-checked=\"true\" type=\"radio\" checked name=\"irui-radio-{}\"",
+        group.id
+    )));
+    assert!(html.contains(&format!(
+        "aria-label=\"Other option\" aria-checked=\"false\" type=\"radio\" name=\"irui-radio-{}\"",
+        group.id
+    )));
     assert!(html.contains("aria-checked=\"mixed\""));
     assert!(html.contains("min=\"10\" max=\"100\" step=\"5\""));
     assert!(html.contains(" disabled"));
@@ -252,7 +270,51 @@ fn rejected_numbered_password_edit_still_queues_its_acknowledgement() {
     } else {
         &reply[..]
     };
-    assert_eq!(&semantic[..5], b"IRUF\x02");
-    assert_eq!(&semantic[5..13], &7_u64.to_le_bytes());
+    assert_eq!(&semantic[..6], b"IRUF\x03\x01");
+    assert_eq!(&semantic[6..14], &7_u64.to_le_bytes());
     assert!(BrowserFrame::decode(&reply).unwrap().patch.is_empty());
+}
+
+#[test]
+fn radio_clicks_activate_and_toggle_events_only_select() {
+    struct Choices;
+    impl Program for Choices {
+        type Model = (bool, u32);
+        type Msg = ();
+        fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+            Task::none()
+        }
+        fn view((selected, activations): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+            if ui.radio("Select", *selected) {
+                *selected = true;
+                *activations += 1;
+            }
+        }
+    }
+
+    let mut app = WebApp::<Choices>::new((false, 0), Size::new(160.0, 80.0), 1);
+    app.connect("one", "token").unwrap();
+    let snapshot = app.take_pending("one", "token").unwrap().unwrap();
+    let mut html = LiveView::new();
+    html.apply_wire_resync(&snapshot[4..]).unwrap();
+    assert!(html.html().contains("type=\"radio\""));
+    let id = app
+        .app()
+        .accessibility_tree()
+        .into_iter()
+        .find(|node| node.role == AccessRole::RadioButton)
+        .unwrap()
+        .id;
+    for checked in [true, true, false] {
+        app.handle(
+            "one",
+            "token",
+            &encode_events(&[ClientEvent::Toggle { id, checked }]),
+        )
+        .unwrap();
+        assert_eq!(app.app().model, (true, 1));
+    }
+    app.handle("one", "token", &encode_events(&[ClientEvent::Click { id }]))
+        .unwrap();
+    assert_eq!(app.app().model, (true, 2));
 }

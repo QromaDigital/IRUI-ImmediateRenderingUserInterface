@@ -145,6 +145,13 @@ pub struct Projector<H: NativeHost> {
     host: H,
     state: BTreeMap<NodeId, NodeSnapshot>,
     numeric_ranges: BTreeMap<NodeId, NumericRange>,
+    #[cfg(any(
+        feature = "windows",
+        feature = "appkit",
+        feature = "gtk",
+        feature = "uikit"
+    ))]
+    installed_images: BTreeMap<NodeId, irui_core::render::ImageData>,
 }
 
 impl<H: NativeHost> Projector<H> {
@@ -154,6 +161,13 @@ impl<H: NativeHost> Projector<H> {
             host,
             state: BTreeMap::new(),
             numeric_ranges: BTreeMap::new(),
+            #[cfg(any(
+                feature = "windows",
+                feature = "appkit",
+                feature = "gtk",
+                feature = "uikit"
+            ))]
+            installed_images: BTreeMap::new(),
         }
     }
     /// The native host, for draining events or host-specific calls.
@@ -163,6 +177,24 @@ impl<H: NativeHost> Projector<H> {
     /// The snapshot last applied to the host, by node.
     pub fn state(&self) -> &BTreeMap<NodeId, NodeSnapshot> {
         &self.state
+    }
+
+    #[cfg(any(
+        feature = "windows",
+        feature = "appkit",
+        feature = "gtk",
+        feature = "uikit"
+    ))]
+    pub(crate) fn install_image(
+        &mut self,
+        id: NodeId,
+        image: irui_core::render::ImageData,
+    ) -> Result<(), HostError> {
+        if self.installed_images.get(&id) != Some(&image) {
+            self.host.set_custom_image(id, &image)?;
+            self.installed_images.insert(id, image);
+        }
+        Ok(())
     }
 
     /// Project semantic controls even when their visual implementation uses containers.
@@ -313,6 +345,13 @@ impl<H: NativeHost> Projector<H> {
         removed.sort_unstable_by_key(|&(depth, _)| std::cmp::Reverse(depth));
         for (_, id) in removed {
             self.host.remove(id);
+            #[cfg(any(
+                feature = "windows",
+                feature = "appkit",
+                feature = "gtk",
+                feature = "uikit"
+            ))]
+            self.installed_images.remove(&id);
             self.state.remove(&id);
         }
         let parent_geometry = |n: &NodeSnapshot| (n.rect.x, n.rect.y, n.rect.h);
@@ -389,6 +428,8 @@ pub(crate) struct ControlEvents {
     drag_origins: FastMap<usize, (f64, f64)>,
     #[cfg(all(windows, feature = "windows"))]
     win32_input: windows_host::NativeInputQueue,
+    #[cfg(all(windows, feature = "windows"))]
+    win32_slider_scales: FastMap<usize, windows_host::TrackbarScale>,
     pub(crate) menu_ids: Vec<u16>,
     pub(crate) menu_actions: FastMap<usize, u16>,
     pub(crate) menu_pending: VecDeque<u16>,
@@ -425,6 +466,8 @@ impl ControlEvents {
         self.buttons.remove(&key);
         self.edits.remove(&key);
         self.sliders.remove(&key);
+        #[cfg(all(windows, feature = "windows"))]
+        self.win32_slider_scales.remove(&key);
         self.canvases.remove(&key);
         #[cfg(all(target_os = "linux", feature = "gtk"))]
         self.drag_origins.remove(&key);
@@ -675,10 +718,76 @@ pub(crate) fn test_snap(
 }
 
 #[cfg(any(
+    all(feature = "gtk", target_os = "linux"),
+    all(feature = "appkit", target_os = "macos"),
+    all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
+))]
+fn native_font_size(style: &irui_core::core::Style) -> f32 {
+    if style.font_size.is_finite() && style.font_size > 0.0 {
+        style.font_size.clamp(1.0, 512.0)
+    } else {
+        irui_core::core::Style::default().font_size
+    }
+}
+
+#[cfg(any(
     all(feature = "appkit", target_os = "macos"),
     all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
 ))]
 mod apple_common {
+    pub(crate) fn attributed_title(
+        node: &irui_core::tree::NodeSnapshot,
+        font: &objc2::runtime::AnyObject,
+        color: &objc2::runtime::AnyObject,
+    ) -> objc2::rc::Retained<objc2_foundation::NSAttributedString> {
+        use objc2::AnyThread;
+        #[cfg(target_os = "macos")]
+        use objc2_app_kit::{
+            NSFontAttributeName, NSForegroundColorAttributeName, NSMutableParagraphStyle,
+            NSParagraphStyleAttributeName, NSStrikethroughStyleAttributeName, NSTextAlignment,
+            NSUnderlineStyleAttributeName,
+        };
+        use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber};
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        use objc2_ui_kit::{
+            NSFontAttributeName, NSForegroundColorAttributeName, NSStrikethroughStyleAttributeName,
+            NSUnderlineStyleAttributeName,
+        };
+        let text = node.style.text;
+        let single_line = NSNumber::new_i32(1);
+        #[cfg(target_os = "macos")]
+        let paragraph = (node.kind == irui_core::tree::Kind::Button).then(|| {
+            let style = NSMutableParagraphStyle::new();
+            style.setAlignment(NSTextAlignment::Center);
+            style
+        });
+        // SAFETY: the frameworks export these attribute keys as static strings;
+        // the accompanying objects use the types required by each attribute.
+        unsafe {
+            let mut keys = vec![NSFontAttributeName, NSForegroundColorAttributeName];
+            let mut values = vec![font, color];
+            #[cfg(target_os = "macos")]
+            if let Some(paragraph) = &paragraph {
+                keys.push(NSParagraphStyleAttributeName);
+                values.push(paragraph);
+            }
+            if text.underline {
+                keys.push(NSUnderlineStyleAttributeName);
+                values.push(&single_line);
+            }
+            if text.strikethrough {
+                keys.push(NSStrikethroughStyleAttributeName);
+                values.push(&single_line);
+            }
+            let attrs = NSDictionary::from_slices(&keys, &values);
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &ns(&node.text),
+                Some(&attrs),
+            )
+        }
+    }
+
     // Keep the platform's eligibility checks and add IRUI's per-view gate.
     // The host sets the gate on existing controls without affecting event delivery.
     macro_rules! focus_control {

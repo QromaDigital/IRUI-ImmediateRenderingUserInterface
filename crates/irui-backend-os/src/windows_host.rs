@@ -30,11 +30,13 @@
 use crate::{
     relative_rect, validate_menu, ControlEvents, HostError, NativeHost, Projector, MAX_PENDING,
 };
-use irui_core::core::{register_wakeup_guard, Color, FastMap, NodeId, Size, WakeupGuard};
+use irui_core::core::{
+    register_wakeup_guard, Color, FastMap, NodeId, Point, Rect, Size, WakeupGuard,
+};
+use irui_core::render::ImageData;
 use irui_core::tree::{AccessNode, AccessRole, Kind, NodeSnapshot};
-use irui_core::{core::Point, render::ImageData};
 use irui_frontends::ui::{AccessValue, App, FrameInput, Program, PLACEHOLDER_FG};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -52,6 +54,7 @@ use windows::Win32::UI::HiDpi::{
     SystemParametersInfoForDpi, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DestroyWindow, DispatchMessageW, GetAncestor, GetClientRect, GetMenu, GetWindowTextLengthW,
@@ -68,6 +71,7 @@ const CLASS_NAME: &str = "IRUIProjectorWindow";
 const BS_MULTILINE: u32 = 0x0000_2000;
 const BS_AUTOCHECKBOX: u32 = 0x0000_0003;
 const BS_AUTO3STATE: usize = 6;
+const BS_RADIOBUTTON: usize = 4;
 const BS_AUTOCHECKBOX_STYLE: usize = BS_AUTOCHECKBOX as usize;
 const BM_SETSTYLE: u32 = 0x00F4;
 const BST_INDETERMINATE: usize = 2;
@@ -76,7 +80,12 @@ const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const EM_GETPASSWORDCHAR: u32 = 0x00D2;
 const PASSWORD_CHARACTER: usize = 0x2022;
 const TBM_GETPOS: u32 = 0x0400;
+const TBM_GETRANGEMAX: u32 = 0x0402;
 const TBM_SETRANGE: u32 = 0x0401;
+const TBM_SETRANGEMAX: u32 = 0x0408;
+const TBM_SETLINESIZE: u32 = 0x0417;
+const TBM_SETPAGESIZE: u32 = 0x0415;
+const DEFAULT_TRACKBAR_POSITIONS: isize = 100;
 const TBM_SETPOS: u32 = 0x0405;
 const PBM_SETPOS: u32 = 0x0402;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -86,6 +95,131 @@ const VK_TAB: usize = 0x09;
 /// Posted to a root window to wake its message loop (see [`Win32App`]).
 const WM_IRUI_WAKE: u32 = WM_APP + 0x1D1;
 const USER_DEFAULT_DPI: u32 = 96;
+
+/// Trackbar positions are indices into the installed step grid. When the
+/// grid exceeds Win32's integer range, coarsen it in whole numeric steps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrackbarScale {
+    steps: f64,
+    maximum: isize,
+}
+
+impl Default for TrackbarScale {
+    fn default() -> Self {
+        Self {
+            steps: DEFAULT_TRACKBAR_POSITIONS as f64,
+            maximum: DEFAULT_TRACKBAR_POSITIONS,
+        }
+    }
+}
+
+impl TrackbarScale {
+    fn new(range: crate::NumericRange, step: f64) -> Self {
+        if !step.is_finite() || step <= 0.0 {
+            return Self::default();
+        }
+        let width = range.max - range.min;
+        let count = |increment: f64| {
+            if width.is_finite() {
+                width / increment
+            } else {
+                (range.max * 0.5 - range.min * 0.5) / (increment * 0.5)
+            }
+        };
+        let magnitude = range.min.abs().max(range.max.abs());
+        let spacing = magnitude - magnitude.next_down();
+        // If the grid is finer than the spacing between representable
+        // values, spread fewer positions evenly across both endpoints.
+        let mut steps = if step < spacing {
+            count(spacing).floor().max(1.0)
+        } else {
+            count(step)
+        };
+        let limit = f64::from(i32::MAX);
+        let mut increment = step;
+        if steps > limit {
+            // Divide by a scaled step first: the original step count can overflow.
+            let stride = count(step * limit).ceil().max((spacing / step).ceil());
+            let coarse = step * stride;
+            // If the stride itself is not representable, fall back to evenly
+            // spaced positions as for a grid finer than floating-point spacing.
+            if coarse.is_finite() {
+                increment = coarse;
+                steps = count(increment);
+            }
+        }
+        let steps = if width == 0.0 {
+            0.0
+        } else {
+            steps.clamp(f64::MIN_POSITIVE, limit)
+        };
+        let whole_steps = steps.floor();
+        // Cancel rounding noise from the bounds, step, and division before
+        // ceil adds an extra position. Also collapse an endpoint that the
+        // whole step already reaches at this magnitude.
+        let bounds_error = (4.0 * f64::EPSILON * magnitude) / increment;
+        // Measure rounding in step units, but never absorb a meaningful
+        // fraction of a step even when the bounds are far from zero.
+        let tolerance = (4.0 * f64::EPSILON * steps).max(bounds_error).min(1e-5);
+        let steps = if whole_steps > 0.0
+            && (steps - whole_steps <= tolerance
+                || increment.mul_add(whole_steps, range.min) >= range.max)
+        {
+            whole_steps
+        } else {
+            steps
+        };
+        Self {
+            steps,
+            maximum: (steps.ceil() as isize).max(1),
+        }
+    }
+
+    fn position(self, normalized: f64) -> isize {
+        if self.steps == 0.0 {
+            return 0;
+        }
+        // The last step can be shorter than half a step. Rounding alone
+        // would project an exact upper bound onto the penultimate position.
+        if normalized >= 1.0 {
+            return self.maximum;
+        }
+        (normalized.max(0.0) * self.steps).round() as isize
+    }
+
+    fn normalize(self, position: isize) -> f64 {
+        if self.steps == 0.0 {
+            return 0.0;
+        }
+        // Convert the grid index to a fraction of the span, clamping the
+        // final position to the upper endpoint even when its step is shorter.
+        (position.max(0) as f64 / self.steps).min(1.0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capped_trackbar_uses_whole_numeric_steps_and_keeps_the_endpoint() {
+    for width in [2_147_483_648.0, 2_147_483_649.0] {
+        let scale = TrackbarScale::new(
+            crate::NumericRange {
+                min: 0.0,
+                max: width,
+            },
+            1.0,
+        );
+        let midpoint = 1_073_741_824.0;
+        let position = scale.position(midpoint / width);
+        let previous = scale.normalize(position - 1) * width;
+        assert_eq!(previous, midpoint - 2.0);
+        assert_eq!(scale.position(previous.round() / width), position - 1);
+        assert_eq!(
+            scale.normalize(scale.maximum - 1) * width,
+            width - if width % 2.0 == 0.0 { 2.0 } else { 1.0 }
+        );
+        assert_eq!(scale.normalize(scale.position(1.0)), 1.0);
+    }
+}
 
 struct UnattachedMenu(HMENU);
 impl Drop for UnattachedMenu {
@@ -294,6 +428,36 @@ fn register_class_once() {
         };
         let _ = windows::Win32::UI::Controls::InitCommonControlsEx(&icc);
     });
+}
+
+thread_local! {
+    static FOCUSING_CHECKABLE: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn checkable_focus_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    subclass_id: usize,
+    _: usize,
+) -> LRESULT {
+    use windows::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(checkable_focus_proc), subclass_id);
+    }
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETFOCUS {
+        // A radio can synchronously notify its parent during native focus handling.
+        // Keep its normal focus processing, but do not deliver that notification as a click.
+        return FOCUSING_CHECKABLE.with(|focusing| {
+            let previous = focusing.replace(hwnd.0 as usize);
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            focusing.set(previous);
+            result
+        });
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
 unsafe extern "system" fn def_wndproc(
@@ -528,6 +692,9 @@ unsafe extern "system" fn def_wndproc(
         let child = lparam.0 as usize;
         let root = GetAncestor(hwnd, GA_ROOT).0 as usize;
         if code == BN_CLICKED {
+            if FOCUSING_CHECKABLE.with(|focusing| focusing.get() == child) {
+                return LRESULT(0);
+            }
             route(root, &|i| {
                 if let Some(&id) = i.buttons.get(&child) {
                     ControlInput::Click(id).queue(i);
@@ -549,10 +716,15 @@ unsafe extern "system" fn def_wndproc(
     } else if msg == WM_HSCROLL && lparam.0 != 0 {
         let child = lparam.0 as usize;
         let hwnd = HWND(lparam.0 as *mut core::ffi::c_void);
-        let value = send(hwnd, TBM_GETPOS, 0, 0).clamp(0, 100) as f64 / 100.0;
+        let position = send(hwnd, TBM_GETPOS, 0, 0);
         route(GetAncestor(hwnd, GA_ROOT).0 as usize, &|i| {
             if let Some(&id) = i.sliders.get(&child) {
-                ControlInput::Slider(id, value).queue(i);
+                let scale = i
+                    .win32_slider_scales
+                    .get(&child)
+                    .copied()
+                    .unwrap_or_default();
+                ControlInput::Slider(id, scale.normalize(position)).queue(i);
             }
         });
     }
@@ -603,8 +775,11 @@ impl Drop for OwnedFont {
 pub struct Win32Host {
     custom_nodes: FastMap<NodeId, ()>,
     root: HWND,
+    menu: Option<HMENU>,
     map: FastMap<NodeId, HWND>,
     origins: FastMap<NodeId, (f32, f32)>,
+    /// Last projected bounds in parent-relative logical coordinates.
+    logical_bounds: FastMap<NodeId, Rect>,
     /// Physical pixels per logical pixel; node rects are scaled by it.
     scale: f32,
     font_template: LOGFONTW,
@@ -646,8 +821,10 @@ impl Win32Host {
         Ok(Self {
             custom_nodes: FastMap::default(),
             root,
+            menu: None,
             map: FastMap::default(),
             origins: FastMap::default(),
+            logical_bounds: FastMap::default(),
             scale: 1.0,
             font_template: LOGFONTW::default(),
             font: None,
@@ -665,12 +842,13 @@ impl Win32Host {
         self.scale
     }
 
-    /// Follow the window's DPI: scale node rects by `dpi / 96` and switch
-    /// control fonts to the new DPI. Re-project the
-    /// tree afterwards (for example by resizing the app) to move controls.
+    /// Rescale existing controls and refresh their fonts for the window's DPI.
+    /// If the logical viewport changed, reproject to apply the new layout.
     pub fn set_dpi(&mut self, dpi: u32) {
         let dpi = if dpi == 0 { USER_DEFAULT_DPI } else { dpi };
-        self.scale = dpi as f32 / USER_DEFAULT_DPI as f32;
+        let scale = dpi as f32 / USER_DEFAULT_DPI as f32;
+        let scale_changed = self.scale != scale;
+        self.scale = scale;
         let mut m = NONCLIENTMETRICSW {
             cbSize: core::mem::size_of::<NONCLIENTMETRICSW>() as u32,
             ..Default::default()
@@ -694,6 +872,18 @@ impl Win32Host {
         let old_default = core::mem::replace(&mut self.font, font);
         let old_controls = core::mem::take(&mut self.control_fonts);
         for (&id, &hwnd) in &self.map {
+            if scale_changed {
+                let [x, y, w, h] = Self::physical_rect(self.logical_bounds[&id], scale);
+                // SAFETY: hwnd is a live child owned by the host. MoveWindow can paint
+                // synchronously, so the canvas map must not be borrowed here.
+                if unsafe { MoveWindow(hwnd, x, y, w, h, true) }.is_ok() {
+                    CANVASES.with(|canvases| {
+                        if let Some(canvas) = canvases.borrow_mut().get_mut(&(hwnd.0 as usize)) {
+                            canvas.scale = scale;
+                        }
+                    });
+                }
+            }
             Self::send_font(hwnd, self.font.as_ref());
             if let Some((typography, _)) = old_controls.get(&id) {
                 if let Some(font) = self.make_control_font(*typography) {
@@ -802,9 +992,7 @@ impl Win32Host {
         }
     }
 
-    fn physical_rect(&self, node: &NodeSnapshot) -> [i32; 4] {
-        let r = relative_rect(&self.origins, node);
-        let s = self.scale;
+    fn physical_rect(r: Rect, s: f32) -> [i32; 4] {
         let (x, y) = ((r.x * s).round(), (r.y * s).round());
         [
             x as i32,
@@ -864,7 +1052,7 @@ impl Win32Host {
 
     /// Install one native menu group. The labels must be nonempty and NUL-free,
     /// and the 1–64 command IDs must be distinct and nonzero. Call before laying
-    /// out controls: the menu changes the client area. Replacement is not supported.
+    /// out controls: the menu changes the client area.
     pub fn install_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         if self.with_input(|i| Some(!i.menu_installed)) != Some(true)
             // SAFETY: The host owns root and GetMenu only reads its menu handle.
@@ -872,6 +1060,20 @@ impl Win32Host {
         {
             return Err(HostError::MenuAlreadyInstalled);
         }
+        self.update_menu(title, commands)
+    }
+
+    /// Replace the host's menu group. Queued commands from the previous group
+    /// are dropped after a successful replacement.
+    pub fn replace_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
+        // SAFETY: the root is this host's top-level window.
+        if self.menu != Some(unsafe { GetMenu(self.root) }) {
+            return Err(HostError::Runtime("no host-owned menu to replace".into()));
+        }
+        self.update_menu(title, commands)
+    }
+
+    fn update_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         validate_menu(title, commands)?;
         // SAFETY: UnattachedMenu owns handles until Win32 takes ownership via AppendMenuW/SetMenu.
         let bar = UnattachedMenu(unsafe { CreateMenu() }?);
@@ -888,8 +1090,15 @@ impl Win32Host {
         core::mem::forget(popup);
         // SAFETY: root is owned by the host and bar is live. On success, root owns bar.
         unsafe { SetMenu(self.root, Some(bar.0)) }?;
+        if let Some(old) = self.menu.replace(bar.0) {
+            // SAFETY: SetMenu detached our previous menu without destroying it.
+            if let Err(error) = unsafe { DestroyMenu(old) } {
+                eprintln!("irui-backend-os: releasing the replaced menu failed: {error}");
+            }
+        }
         core::mem::forget(bar);
         self.with_input_mut(|i| {
+            i.menu_pending.clear();
             i.menu_installed = true;
             i.menu_ids = commands.iter().map(|&(id, _)| id).collect();
         });
@@ -974,8 +1183,33 @@ impl Win32Host {
         });
     }
 
-    fn slider_position(value: f64) -> isize {
-        (value.clamp(0.0, 1.0) * 100.0).round() as isize
+    fn slider_position(&self, hwnd: HWND, value: f64) -> isize {
+        self.with_input(|input| input.win32_slider_scales.get(&(hwnd.0 as usize)).copied())
+            .unwrap_or_default()
+            .position(value)
+    }
+
+    fn sync_slider_range(&self, hwnd: HWND, node: &AccessNode) {
+        let Some((value, bounds)) = node.value.zip(node.value_range) else {
+            return;
+        };
+        let range = crate::NumericRange::from(bounds);
+        let scale = TrackbarScale::new(range, bounds.2);
+        self.with_input_mut(|input| {
+            input.win32_slider_scales.insert(hwnd.0 as usize, scale);
+        });
+        // SAFETY: hwnd is a live trackbar. These messages carry only integer parameters.
+        unsafe {
+            if send(hwnd, TBM_GETRANGEMAX, 0, 0) != scale.maximum {
+                send(hwnd, TBM_SETRANGEMAX, 1, scale.maximum);
+            }
+            send(hwnd, TBM_SETLINESIZE, 0, 1);
+            send(hwnd, TBM_SETPAGESIZE, 0, 10.min(scale.maximum));
+            let expected = scale.position(range.normalize(value));
+            if send(hwnd, TBM_GETPOS, 0, 0) != expected {
+                send(hwnd, TBM_SETPOS, 1, expected);
+            }
+        }
     }
 
     fn apply_value(&self, hwnd: HWND, node: &NodeSnapshot) {
@@ -987,7 +1221,7 @@ impl Win32Host {
                     send(hwnd, BM_SETCHECK, node.checked as usize, 0);
                 }
                 Kind::Slider => {
-                    send(hwnd, TBM_SETPOS, 1, Self::slider_position(node.value));
+                    send(hwnd, TBM_SETPOS, 1, self.slider_position(hwnd, node.value));
                 }
                 Kind::Progress => {
                     send(hwnd, PBM_SETPOS, pos, 0);
@@ -997,8 +1231,8 @@ impl Win32Host {
         }
     }
 
-    fn apply_state(&self, hwnd: HWND, node: &NodeSnapshot) {
-        let [x, y, w, h] = self.physical_rect(node);
+    fn apply_state(&self, hwnd: HWND, node: &NodeSnapshot, bounds: Rect) {
+        let [x, y, w, h] = Self::physical_rect(bounds, self.scale);
         let bound = node.kind == Kind::TextInput
             && self.with_input(|i| Some(i.is_bound_edit(hwnd.0 as usize))) == Some(true);
         // SAFETY: `hwnd` is a projected child; UTF-16 buffers outlive calls.
@@ -1024,7 +1258,7 @@ impl NativeHost for Win32Host {
         };
         let (message, expected) = match node.kind {
             Kind::Checkbox => (BM_GETCHECK, isize::from(node.checked)),
-            Kind::Slider => (TBM_GETPOS, Self::slider_position(node.value)),
+            Kind::Slider => (TBM_GETPOS, self.slider_position(hwnd, node.value)),
             _ => return,
         };
         // SAFETY: hwnd is a live projected control of the corresponding kind.
@@ -1037,6 +1271,11 @@ impl NativeHost for Win32Host {
         let Some(hwnd) = self.hwnd_of(node.id) else {
             return;
         };
+        if self.with_input(|input| Some(input.sliders.contains_key(&(hwnd.0 as usize))))
+            == Some(true)
+        {
+            self.sync_slider_range(hwnd, node);
+        }
         if self.custom_nodes.contains_key(&node.id) {
             let key = hwnd.0 as usize;
             if node.role == AccessRole::Slider && node.value_range.is_some() {
@@ -1099,19 +1338,26 @@ impl NativeHost for Win32Host {
             } else {
                 style &= !(WS_TABSTOP.0 as isize);
             }
-            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-                style,
-            );
-            // The low four bits encode the style of a BUTTON. The host only
-            // uses these two styles for its native checkboxes.
-            if matches!(style as usize & 0xF, BS_AUTOCHECKBOX_STYLE | BS_AUTO3STATE) {
-                send(hwnd, BM_SETSTYLE, BS_AUTO3STATE, 1); // BM_SETSTYLE / BS_AUTO3STATE; App owns transitions.
+            // Radio selection is driven by the model. BS_RADIOBUTTON also
+            // avoids native auto-grouping across distinct IRUI groups.
+            let current = style as usize & 0xF;
+            if matches!(
+                current,
+                BS_AUTOCHECKBOX_STYLE | BS_AUTO3STATE | BS_RADIOBUTTON
+            ) {
+                let button_style = if node.role == AccessRole::RadioButton {
+                    BS_RADIOBUTTON
+                } else {
+                    BS_AUTO3STATE
+                };
+                if current != button_style {
+                    send(hwnd, BM_SETSTYLE, button_style, 1);
+                    style = (style & !0xF) | button_style as isize;
+                }
                 send(
                     hwnd,
                     BM_SETCHECK,
-                    if node.checked_mixed {
+                    if node.checked_mixed && button_style != BS_RADIOBUTTON {
                         BST_INDETERMINATE
                     } else {
                         usize::from(node.checked.unwrap_or(false))
@@ -1119,6 +1365,11 @@ impl NativeHost for Win32Host {
                     0,
                 );
             }
+            windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW(
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
+                style,
+            );
         }
     }
 
@@ -1151,9 +1402,18 @@ impl NativeHost for Win32Host {
     }
     fn upsert(&mut self, node: &NodeSnapshot) {
         self.origins.insert(node.id, (node.rect.x, node.rect.y));
+        let bounds = relative_rect(&self.origins, node);
         if let Some(hwnd) = self.map.get(&node.id).copied() {
+            if node.kind == Kind::Custom {
+                CANVASES.with(|canvases| {
+                    if let Some(canvas) = canvases.borrow_mut().get_mut(&(hwnd.0 as usize)) {
+                        canvas.origin = Point::new(node.rect.x, node.rect.y);
+                    }
+                });
+            }
             self.apply_node_font(hwnd, node);
-            self.apply_state(hwnd, node);
+            self.logical_bounds.insert(node.id, bounds);
+            self.apply_state(hwnd, node, bounds);
             return;
         }
         let parent = node
@@ -1174,7 +1434,7 @@ impl NativeHost for Win32Host {
         } else {
             Default::default()
         };
-        let [x, y, w, h] = self.physical_rect(node);
+        let [x, y, w, h] = Self::physical_rect(bounds, self.scale);
         // SAFETY: NUL-terminated UTF-16 buffers outlive CreateWindowExW; `parent` is live.
         let hwnd = unsafe {
             CreateWindowExW(
@@ -1195,12 +1455,21 @@ impl NativeHost for Win32Host {
         match hwnd {
             Ok(h) => {
                 self.map.insert(node.id, h);
+                self.logical_bounds.insert(node.id, bounds);
                 Self::send_font(h, self.font.as_ref());
                 self.apply_node_font(h, node);
                 self.with_input_mut(|i| i.register(h.0 as usize, node.kind, node.id));
+                if node.kind == Kind::Checkbox {
+                    // SAFETY: the new button belongs to this thread, and the callback
+                    // removes itself when Windows destroys the button.
+                    if !unsafe { SetWindowSubclass(h, Some(checkable_focus_proc), 0, 0).as_bool() }
+                    {
+                        eprintln!("irui-backend-os: cannot install checkable focus filter");
+                    }
+                }
                 if node.kind == Kind::Slider {
                     // SAFETY: `h` is a newly created trackbar control.
-                    unsafe { send(h, TBM_SETRANGE, 1, (100 << 16) as isize) };
+                    unsafe { send(h, TBM_SETRANGE, 1, DEFAULT_TRACKBAR_POSITIONS << 16) };
                 }
                 self.apply_value(h, node);
                 if node.kind == Kind::Custom {
@@ -1213,6 +1482,7 @@ impl NativeHost for Win32Host {
 
     fn remove(&mut self, id: NodeId) {
         self.origins.remove(&id);
+        self.logical_bounds.remove(&id);
         self.custom_nodes.remove(&id);
         if let Some(hwnd) = self.map.remove(&id) {
             CANVASES.with(|canvases| canvases.borrow_mut().remove(&(hwnd.0 as usize)));
@@ -1589,7 +1859,7 @@ impl<P: Program> Win32App<P> {
             })
             .map_err(|error| HostError::Runtime(error.into()))?
         {
-            self.projector.host().set_custom_image(id, &image)?;
+            self.projector.install_image(id, image)?;
         }
         Ok(())
     }
@@ -1744,6 +2014,23 @@ mod tests {
         }
         native.pump(false);
         assert!((native.app.model.value - 0.26).abs() < 0.000_01);
+
+        let mut moved = native
+            .app
+            .arena_snapshot()
+            .into_iter()
+            .find(|node| node.id == id)
+            .unwrap();
+        moved.rect.x += 13.0;
+        moved.rect.y += 17.0;
+        native.host().upsert(&moved);
+        native.host().set_dpi(144);
+        CANVASES.with(|canvases| {
+            let canvases = canvases.borrow();
+            let canvas = &canvases[&(hwnd.0 as usize)];
+            assert_eq!(canvas.origin, Point::new(moved.rect.x, moved.rect.y));
+            assert_eq!(canvas.scale, 1.5);
+        });
     }
 
     #[test]
@@ -1788,6 +2075,49 @@ mod tests {
         }
         assert!(second.pump(false));
         assert_eq!(second.app.model.value, 0.0);
+    }
+
+    #[test]
+    fn radio_focus_does_not_activate_and_click_activates_once() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct Choices;
+        impl Program for Choices {
+            type Model = (bool, u32);
+            type Msg = ();
+            fn update(_: &mut Self::Model, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view((selected, activations): &mut Self::Model, ui: &mut Ui<'_, ()>) {
+                ui.radio_value(selected, false, "First");
+                if ui.radio("Second", *selected) {
+                    *selected = true;
+                    *activations += 1;
+                }
+            }
+        }
+        let mut w =
+            Win32App::<Choices>::new((false, 0), "Radio focus", Size::new(240.0, 120.0)).unwrap();
+        let tree = w.app.accessibility_tree();
+        let id = |label| tree.iter().find(|n| n.label == label).unwrap().id;
+        let first = w.host().hwnd_of(id("First")).unwrap();
+        let second = w.host().hwnd_of(id("Second")).unwrap();
+        // SAFETY: both HWNDs are live controls on this UI thread.
+        unsafe {
+            let _ = SetFocus(Some(first));
+            let _ = SetFocus(Some(second));
+            assert_eq!(GetFocus(), second);
+        }
+        assert!(w.pump(false));
+        assert_eq!(w.app.model, (false, 0));
+        // SAFETY: these HWNDs still belong to the same host.
+        unsafe {
+            let _ = SetFocus(Some(first));
+            send(second, BM_CLICK, 0, 0);
+        }
+        assert!(w.pump(false));
+        assert_eq!(w.app.model, (true, 1));
+        assert!(w.pump(false));
+        assert_eq!(w.app.model, (true, 1));
     }
 
     #[test]
@@ -2275,6 +2605,69 @@ mod tests {
     }
 
     #[test]
+    fn dpi_resizes_unchanged_canvas_and_preserves_pointer_mapping() {
+        let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Win32Host::new("canvas DPI", 400, 400).unwrap();
+        let mut p = Projector::new(host, (400.0, 400.0));
+        let snapshot = [
+            s(1, None, Kind::Container, "", [10.0, 20.0, 100.0, 100.0]),
+            s(2, Some(1), Kind::Custom, "", [15.0, 30.0, 64.0, 64.0]),
+        ];
+        p.apply_snapshot(&snapshot);
+        let image = ImageData::new(1, 1, vec![0, 0, 0, 255]).unwrap();
+        p.install_image(2, image.clone()).unwrap();
+        let parent = p.host().hwnd_of(1).unwrap();
+        let canvas = p.host().hwnd_of(2).unwrap();
+        let window_rect = |hwnd| {
+            let mut rect = RECT::default();
+            // SAFETY: both HWNDs belong to the live projector.
+            unsafe { GetWindowRect(hwnd, &mut rect).unwrap() };
+            rect
+        };
+        let before = window_rect(canvas);
+        assert_eq!(
+            (before.right - before.left, before.bottom - before.top),
+            (64, 64)
+        );
+
+        p.host().set_dpi(192);
+        p.apply_snapshot(&snapshot);
+        assert_eq!(p.host().hwnd_of(2), Some(canvas));
+        let after = window_rect(canvas);
+        let parent_rect = window_rect(parent);
+        assert_eq!(parent_rect.right - parent_rect.left, 200);
+        assert_eq!(
+            (after.right - after.left, after.bottom - after.top),
+            (128, 128)
+        );
+        assert_eq!(
+            (after.left - parent_rect.left, after.top - parent_rect.top),
+            (10, 20)
+        );
+        CANVASES.with(|canvases| {
+            assert!(canvases.borrow()[&(canvas.0 as usize)]
+                .image
+                .shares_pixels(&image));
+        });
+
+        let x = (after.right - after.left) / 2;
+        let y = (after.bottom - after.top) / 2;
+        let center = (y << 16) | x;
+        // SAFETY: canvas is a live HWND owned by this UI thread; messages carry client coordinates.
+        unsafe {
+            send(canvas, 0x0201, 1, center as isize);
+            send(canvas, 0x0202, 0, center as isize);
+        }
+        let press = p
+            .host()
+            .take_control_input(|event| matches!(event, ControlInput::Pointer(2, _, true, true)));
+        assert!(
+            matches!(press, Some(ControlInput::Pointer(2, position, true, true))
+            if position == Point::new(47.0, 62.0))
+        );
+    }
+
+    #[test]
     fn dpi_scales_native_controls_and_fonts() {
         let _window_lock = WINDOW_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut host = Win32Host::new("dpi", 320, 200).unwrap();
@@ -2369,6 +2762,22 @@ mod tests {
         for _ in 1..MAX_PENDING {
             assert_eq!(host.next_menu_command(), Some(7));
         }
+        assert_eq!(host.next_menu_command(), None);
+
+        host.with_input_mut(|input| input.push_menu_id(9));
+        assert!(host
+            .replace_menu("File", &[(22, "New"), (22, "Duplicate")])
+            .is_err());
+        assert_eq!(host.next_menu_command(), Some(9));
+
+        host.with_input_mut(|input| input.push_menu_id(9));
+        host.replace_menu("File", &[(22, "New")]).unwrap();
+        assert_eq!(host.next_menu_command(), None);
+        host.with_input_mut(|input| {
+            input.push_menu_id(9);
+            input.push_menu_id(22);
+        });
+        assert_eq!(host.next_menu_command(), Some(22));
         assert_eq!(host.next_menu_command(), None);
 
         let r = [8.0, 8.0, 100.0, 20.0];

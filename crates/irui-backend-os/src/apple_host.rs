@@ -11,7 +11,8 @@
 //! is only type-checked (`cargo check --target x86_64-apple-darwin`).
 
 use crate::apple_common::{
-    as_ctrl, focus_control, key_of, ns, set_focus_eligible, CanvasState, EventSink,
+    as_ctrl, attributed_title, focus_control, key_of, ns, set_focus_eligible, CanvasState,
+    EventSink,
 };
 use crate::{validate_menu, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId, Rect};
@@ -21,11 +22,12 @@ use objc2::runtime::{NSObject, ProtocolObject};
 use objc2::{msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSButtonType,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
-    NSMenu, NSMenuItem, NSProgressIndicator, NSResponder, NSSecureTextField, NSSecureTextFieldCell,
-    NSSlider, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSColor, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFont, NSFontManager, NSFontTraitMask, NSMenu, NSMenuItem, NSProgressIndicator,
+    NSResponder, NSSecureTextField, NSSecureTextFieldCell, NSSlider, NSTextField, NSView, NSWindow,
+    NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSize};
 
 focus_control!(FocusButton, NSButton, acceptsFirstResponder);
 focus_control!(FocusTextField, NSTextField, acceptsFirstResponder);
@@ -131,6 +133,7 @@ pub struct AppKitHost {
     menu: Option<(Retained<NSMenu>, Retained<NSMenuItem>)>,
     height: f64,
     map: FastMap<NodeId, Retained<NSView>>,
+    radio_wrappers: FastMap<NodeId, Retained<NSView>>,
     rects: FastMap<NodeId, Rect>,
 }
 
@@ -164,6 +167,7 @@ impl AppKitHost {
             menu: None,
             height: height as f64,
             map: FastMap::default(),
+            radio_wrappers: FastMap::default(),
             rects: FastMap::default(),
         }
     }
@@ -214,11 +218,30 @@ impl AppKitHost {
 
     /// Install one menu, mirroring the Win32 host: labels must be nonempty
     /// and NUL-free, and the 1–64 command IDs distinct and nonzero.
-    /// Replacement is not supported. Commands arrive as menu item tags.
+    /// Commands arrive as menu item tags.
     pub fn install_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         if self.menu.is_some() {
             return Err(HostError::MenuAlreadyInstalled);
         }
+        self.update_menu(title, commands)
+    }
+
+    /// Replace the installed menu group in place, leaving other application
+    /// menus in the menu bar. Queued commands from the old group are discarded
+    /// on success. Returns an error if the group is no longer installed.
+    pub fn replace_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
+        let app = NSApplication::sharedApplication(self.mtm);
+        if !self.menu.as_ref().is_some_and(|(bar, item)| {
+            app.mainMenu()
+                .is_some_and(|current| Retained::as_ptr(&current) == Retained::as_ptr(bar))
+                && bar.indexOfItem(item) >= 0
+        }) {
+            return Err(HostError::Runtime("no host-owned menu to replace".into()));
+        }
+        self.update_menu(title, commands)
+    }
+
+    fn update_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         validate_menu(title, commands)?;
         let app = NSApplication::sharedApplication(self.mtm);
         let mk_menu = |t: &str| -> Retained<NSMenu> {
@@ -247,19 +270,27 @@ impl AppKitHost {
             };
             sub.addItem(&it);
         }
-        // SAFETY: main-thread allocation with valid title and no action.
-        let top = unsafe {
-            NSMenuItem::initWithTitle_action_keyEquivalent(
-                NSMenuItem::alloc(self.mtm),
-                &ns(title),
-                None,
-                &ns(""),
-            )
-        };
-        top.setSubmenu(Some(&sub));
-        bar.addItem(&top);
-        self.state(|s| s.menu_ids = commands.iter().map(|&(id, _)| id).collect());
-        self.menu = Some((bar, top));
+        if let Some((_, top)) = &self.menu {
+            top.setTitle(&ns(title));
+            top.setSubmenu(Some(&sub));
+        } else {
+            // SAFETY: main-thread allocation with valid title and no action.
+            let top = unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(self.mtm),
+                    &ns(title),
+                    None,
+                    &ns(""),
+                )
+            };
+            top.setSubmenu(Some(&sub));
+            bar.addItem(&top);
+            self.menu = Some((bar, top));
+        }
+        self.state(|s| {
+            s.menu_pending.clear();
+            s.menu_ids = commands.iter().map(|&(id, _)| id).collect();
+        });
         Ok(())
     }
 
@@ -305,31 +336,97 @@ impl AppKitHost {
         )
     }
 
+    fn font(&self, node: &NodeSnapshot) -> Retained<NSFont> {
+        let size = f64::from(crate::native_font_size(&node.style));
+        let font = if node.style.text.bold {
+            NSFont::boldSystemFontOfSize(size)
+        } else {
+            NSFont::systemFontOfSize(size)
+        };
+        if node.style.text.italic {
+            NSFontManager::sharedFontManager(self.mtm)
+                .convertFont_toHaveTrait(&font, NSFontTraitMask::ItalicFontMask)
+        } else {
+            font
+        }
+    }
+
+    fn button_title_color(button: &NSButton) -> Retained<NSColor> {
+        if button.isEnabled() {
+            NSColor::controlTextColor()
+        } else {
+            NSColor::disabledControlTextColor()
+        }
+    }
+
+    fn isolate_radio(&mut self, id: NodeId, button: &NSButton) {
+        if self.radio_wrappers.contains_key(&id) {
+            return;
+        }
+        // SAFETY: the button is in this host's live main-thread view hierarchy.
+        let Some(parent) = (unsafe { button.superview() }) else {
+            return;
+        };
+        // AppKit groups radios that share a superview and action. Give each
+        // radio its own superview so only the model owns selection.
+        let focused = self.focused_node() == Some(id);
+        let wrapper = NSView::new(self.mtm);
+        wrapper.setFrame(button.frame());
+        parent.replaceSubview_with(button, &wrapper);
+        wrapper.addSubview(button);
+        button.setFrame(wrapper.bounds());
+        if focused {
+            let _ = self.window.makeFirstResponder(Some(button));
+        }
+        self.radio_wrappers.insert(id, wrapper);
+    }
+
     fn apply_state(&self, view: &Retained<NSView>, node: &NodeSnapshot) {
-        view.setFrame(self.frame_for(node));
+        let frame = self.frame_for(node);
+        if let Some(wrapper) = self.radio_wrappers.get(&node.id) {
+            wrapper.setFrame(frame);
+            view.setFrame(wrapper.bounds());
+        } else {
+            view.setFrame(frame);
+        }
         let bound = node.kind == Kind::TextInput && self.state(|s| s.is_bound_edit(key_of(view)));
         match node.kind {
-            Kind::Label | Kind::Image => {
-                as_ctrl::<NSTextField>(view).setStringValue(&ns(&node.text))
-            }
+            Kind::Label | Kind::Image => as_ctrl::<NSTextField>(view).setAttributedStringValue(
+                &attributed_title(node, &self.font(node), &NSColor::labelColor()),
+            ),
             Kind::Button => {
                 let button = as_ctrl::<NSButton>(view);
                 if let Some(cell) = button.cell() {
                     cell.setWraps(node.text.contains('\n'));
                 }
-                button.setTitle(&ns(&node.text));
+                button.setAttributedTitle(&attributed_title(
+                    node,
+                    &self.font(node),
+                    &Self::button_title_color(&button),
+                ));
             }
             Kind::Checkbox => {
                 let b = as_ctrl::<NSButton>(view);
-                b.setTitle(&ns(&node.text));
+                b.setAttributedTitle(&attributed_title(
+                    node,
+                    &self.font(node),
+                    &Self::button_title_color(&b),
+                ));
                 b.setState(if node.checked {
                     NSControlStateValueOn
                 } else {
                     NSControlStateValueOff
                 });
             }
-            Kind::TextInput if !bound => {
-                as_ctrl::<NSTextField>(view).setStringValue(&ns(&node.text))
+            Kind::TextInput => {
+                let field = as_ctrl::<NSTextField>(view);
+                let font = self.font(node);
+                if field.font().as_deref() != Some(font.as_ref()) {
+                    field.setFont(Some(&font));
+                }
+                if !bound {
+                    field.setStringValue(&ns(&node.text));
+                }
             }
             Kind::Slider => {
                 as_ctrl::<NSSlider>(view).setDoubleValue(node.value.clamp(0.0, 1.0) * 100.0)
@@ -440,12 +537,34 @@ impl NativeHost for AppKitHost {
             }
         }
         set_focus_eligible(&**view, node.focusable && !node.disabled);
-        // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
-        unsafe {
-            let supports: bool =
-                objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
-            if supports {
-                let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+        if let Some(button) = view.downcast_ref::<NSButton>() {
+            let enabled = !node.disabled;
+            if button.isEnabled() != enabled {
+                button.setEnabled(enabled);
+                // Enabled state can change independently of the projected title.
+                let title = button.attributedTitle();
+                let title = NSMutableAttributedString::initWithAttributedString(
+                    NSMutableAttributedString::alloc(),
+                    &title,
+                );
+                // SAFETY: The foreground attribute takes an NSColor, over the full UTF-16 range.
+                unsafe {
+                    title.addAttribute_value_range(
+                        objc2_app_kit::NSForegroundColorAttributeName,
+                        &Self::button_title_color(button),
+                        NSRange::new(0, title.length()),
+                    );
+                }
+                button.setAttributedTitle(&title);
+            }
+        } else {
+            // SAFETY: live main-thread NSObject; check the optional native setter before sending it.
+            unsafe {
+                let supports: bool =
+                    objc2::msg_send![view, respondsToSelector: objc2::sel!(setEnabled:)];
+                if supports {
+                    let _: () = objc2::msg_send![view, setEnabled: !node.disabled];
+                }
             }
         }
         if matches!(
@@ -457,8 +576,17 @@ impl NativeHost for AppKitHost {
             let Ok(button) = view.clone().downcast::<NSButton>() else {
                 return;
             };
-            button.setAllowsMixedState(true);
-            button.setState(if node.checked_mixed {
+            let is_radio = node.role == irui_core::tree::AccessRole::RadioButton;
+            if is_radio {
+                self.isolate_radio(node.id, &button);
+            }
+            button.setButtonType(if is_radio {
+                NSButtonType::Radio
+            } else {
+                NSButtonType::Switch
+            });
+            button.setAllowsMixedState(!is_radio);
+            button.setState(if node.checked_mixed && !is_radio {
                 -1
             } else {
                 isize::from(node.checked.unwrap_or(false))
@@ -512,6 +640,9 @@ impl NativeHost for AppKitHost {
         if let Some(view) = self.map.remove(&id) {
             self.state(|s| s.remove(key_of(&view), id));
             view.removeFromSuperview();
+        }
+        if let Some(wrapper) = self.radio_wrappers.remove(&id) {
+            wrapper.removeFromSuperview();
         }
     }
 }

@@ -50,6 +50,7 @@ struct Model {
     level: f64,
     password: String,
     mixed: CheckState,
+    alternate: bool,
     number: f64,
     knob: Option<irui_core::creative_models::KnobState>,
     code: Option<irui_frontends::qr::QrCode>,
@@ -117,6 +118,15 @@ impl Program for Counter {
                 model.note, model.enabled, model.level
             ));
             ui.tri_checkbox(&mut model.mixed, "Mixed checkbox");
+            ui.row(Style::default().gap(8.0), |ui| {
+                ui.radio_group("Mode", Style::default().row().gap(8.0), |ui| {
+                    ui.radio_value(&mut model.alternate, false, "Primary");
+                    ui.radio_value(&mut model.alternate, true, "Alternate");
+                });
+                ui.radio_group("Preview", Style::default().row(), |ui| {
+                    ui.radio("Preview enabled", true);
+                });
+            });
             ui.drag_value(
                 &mut model.number,
                 10.0,
@@ -144,8 +154,16 @@ impl Program for Counter {
                 let knob = model.knob.get_or_insert_with(|| {
                     irui_core::creative_models::KnobState::new(0.0, 1.0, 0.5)
                 });
-                ui.knob("Gain", knob, Style::default().size(64.0, 64.0));
-                ui.image_with_alt("registered-badge", "Registered badge", Style::default().size(24.0,24.0));
+                ui.knob(
+                    "Gain",
+                    knob,
+                    Style::default().opacity(0.75).size(64.0, 64.0),
+                );
+                ui.image_with_alt(
+                    "registered-badge",
+                    "Registered badge",
+                    Style::default().size(24.0, 24.0),
+                );
                 if let Some(code) = &model.code {
                     ui.qr_code(code, Style::default().size(116.0, 116.0));
                 }
@@ -196,8 +214,13 @@ fn main() -> io::Result<()> {
         Size::new(480.0, 850.0),
         16,
     );
+    app.enable_scene_pointer();
     app.update(|app| {
-        app.register_image("registered-badge", irui_core::render::ImageData::new(1,1,vec![20,180,40,255]).expect("one RGBA pixel"));
+        app.register_image(
+            "registered-badge",
+            irui_core::render::ImageData::new(1, 1, vec![20, 180, 40, 255])
+                .expect("one RGBA pixel"),
+        );
     });
     let (sender, events) = mpsc::sync_channel(64);
     let reader = sender.clone();
@@ -287,6 +310,78 @@ mod tests {
             }
             ui.label(format!("Timer: {model}"));
         }
+    }
+
+    #[test]
+    fn scene_pointer_release_publishes_drop_without_another_input() {
+        struct DragDemo;
+        impl Program for DragDemo {
+            type Model = u64;
+            type Msg = ();
+            fn update(_: &mut u64, _: ()) -> Task<()> {
+                Task::none()
+            }
+            fn view(dropped: &mut u64, ui: &mut Ui<'_, ()>) {
+                ui.label(format!("Dropped: {dropped}"));
+                ui.drag_source(7, Style::default().size(100.0, 32.0), |ui| ui.label("Card"));
+                if let Some(key) =
+                    ui.drop_target(Style::default().size(100.0, 32.0), |ui| ui.label("Bin"))
+                {
+                    *dropped = key;
+                }
+            }
+        }
+
+        let mut app = WebApp::<DragDemo>::new(0, Size::new(200.0, 160.0), 1);
+        app.enable_scene_pointer();
+        app.connect("one", "").unwrap();
+        app.drain_pending("one", "").unwrap().unwrap();
+        let scene = app.app().arena_snapshot();
+        let point = |label| {
+            let child = scene.iter().find(|node| node.text == label).unwrap();
+            let bounds = scene
+                .iter()
+                .find(|node| Some(node.id) == child.parent)
+                .unwrap()
+                .rect;
+            (bounds.x + bounds.w / 2.0, bounds.y + bounds.h / 2.0)
+        };
+        let frame = |(x, y): (f32, f32), flags| {
+            let mut bytes = b"IRUV\x01".to_vec();
+            bytes.extend(x.to_le_bytes());
+            bytes.extend(y.to_le_bytes());
+            bytes.push(flags);
+            bytes
+        };
+        for (label, flags) in [("Card", 3), ("Bin", 1), ("Bin", 0)] {
+            app.handle("one", "", &frame(point(label), flags)).unwrap();
+        }
+        let patch = app.drain_pending("one", "").unwrap().unwrap();
+        assert!(irui_backend_web::Patch::decode(&patch)
+            .unwrap()
+            .upserts
+            .iter()
+            .any(|node| node.text == "Dropped: 7"));
+    }
+
+    #[test]
+    fn scene_pointer_requires_opt_in_and_one_owner() {
+        let mut app = WebApp::<Timer>::new(0, Size::new(200.0, 100.0), 2);
+        app.connect("first", "").unwrap();
+        app.connect("second", "").unwrap();
+
+        let mut frame = *b"IRUV\x01\0\0\0\0\0\0\0\0\x03";
+        assert!(app.handle("first", "", &frame).is_err());
+        app.enable_scene_pointer();
+        app.handle("first", "", &frame).unwrap();
+        assert!(app.handle("second", "", &frame).is_err());
+        frame[13] = 0;
+        assert!(app.handle("second", "", &frame).is_err());
+        app.handle("first", "", &frame).unwrap();
+        frame[13] = 3;
+        app.handle("second", "", &frame).unwrap();
+        app.disconnect("second", "").unwrap();
+        app.handle("first", "", &frame).unwrap();
     }
 
     #[test]

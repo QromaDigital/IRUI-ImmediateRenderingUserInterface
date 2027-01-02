@@ -13,6 +13,36 @@ pub const MIXED: u16 = 4;
 pub const PASSWORD: u16 = 8;
 /// The password model is empty.
 pub const PASSWORD_EMPTY: u16 = 16;
+/// The control shows its associated content.
+pub const EXPANDED: u16 = 1 << 5;
+/// The control hides its associated content.
+pub const COLLAPSED: u16 = 1 << 6;
+/// The control is selected.
+pub const SELECTED: u16 = 1 << 7;
+/// The selectable control is not selected.
+pub const UNSELECTED: u16 = 1 << 8;
+/// The field failed validation.
+pub const INVALID: u16 = 1 << 9;
+/// The field requires a value.
+pub const REQUIRED: u16 = 1 << 10;
+/// Announce content changes politely.
+pub const LIVE_POLITE: u16 = 1 << 11;
+/// Announce content changes immediately.
+pub const LIVE_ASSERTIVE: u16 = 1 << 12;
+
+const LEGACY_FLAGS: u16 = DISABLED | FOCUSABLE | MIXED | PASSWORD | PASSWORD_EMPTY;
+const SEMANTIC_FLAGS: u16 = EXPANDED
+    | COLLAPSED
+    | SELECTED
+    | UNSELECTED
+    | INVALID
+    | REQUIRED
+    | LIVE_POLITE
+    | LIVE_ASSERTIVE
+    | RADIO_GROUP;
+
+/// A container explicitly groups descendant radio buttons for LiveView.
+pub const RADIO_GROUP: u16 = 1 << 13;
 
 /// Maximum UTF-8 byte length of a semantic label or text value, shared with the browser.
 pub const MAX_CONTROL_STRING_BYTES: usize = 1024 * 1024;
@@ -112,17 +142,30 @@ fn number(c: &mut Cursor<'_>) -> Result<f64, DecodeError> {
     }
 }
 impl BrowserFrame {
-    /// Encode IRUF v1: embedded IRUI patch followed by a complete control snapshot.
+    /// Encode an embedded IRUI patch followed by a complete control snapshot.
     pub fn encode(&self) -> Vec<u8> {
         self.encode_with_password_ack(None)
     }
 
-    /// Encode IRUF v2 with the recipient's last processed password edit number,
-    /// or the original v1 frame if the recipient has not sent a numbered edit.
+    /// Encode a semantic frame with the recipient's optional password edit acknowledgement.
+    /// Accessibility state uses v3. Frames without that state retain v1 or v2 encoding.
     pub fn encode_with_password_ack(&self, ack: Option<u64>) -> Vec<u8> {
         let patch = self.patch.encode();
         let mut out = b"IRUF".to_vec();
-        out.push(if ack.is_some() { 2 } else { 1 });
+        let extended = self
+            .controls
+            .iter()
+            .any(|control| control.flags & SEMANTIC_FLAGS != 0);
+        out.push(if extended {
+            3
+        } else if ack.is_some() {
+            2
+        } else {
+            1
+        });
+        if extended {
+            out.push(u8::from(ack.is_some()));
+        }
         if let Some(ack) = ack {
             out.extend_from_slice(&ack.to_le_bytes());
         }
@@ -176,8 +219,8 @@ impl BrowserFrame {
             return Err(DecodeError::InvalidData("browser frame exceeds 4 MiB"));
         }
         let mut c = Cursor { bytes, pos: 0 };
-        let version = c.header(b"IRUF", &[1, 2])?;
-        if version == 2 {
+        let version = c.header(b"IRUF", &[1, 2, 3])?;
+        if version == 2 || (version == 3 && c.bool("password acknowledgement present")?) {
             c.u64()?; // Acknowledgements are only used by the browser editor.
         }
         let length = usize::try_from(c.uvarint()?).map_err(|_| DecodeError::Truncated)?;
@@ -200,7 +243,16 @@ impl BrowserFrame {
             let role = c.tag(&ROLES, "control role")?;
             let label = c.bounded_string(MAX_CONTROL_STRING_BYTES)?;
             let flags = u16::from_le_bytes(c.bytes(2)?.try_into().unwrap());
-            if flags & !31 != 0 {
+            let allowed = LEGACY_FLAGS | if version == 3 { SEMANTIC_FLAGS } else { 0 };
+            if flags & !allowed != 0
+                || [
+                    EXPANDED | COLLAPSED,
+                    SELECTED | UNSELECTED,
+                    LIVE_POLITE | LIVE_ASSERTIVE,
+                ]
+                .into_iter()
+                .any(|pair| flags & pair == pair)
+            {
                 return Err(DecodeError::InvalidData("control flags"));
             }
             let checked = c.opt("checked option", |c| c.bool("checked"))?;

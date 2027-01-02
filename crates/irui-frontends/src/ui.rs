@@ -816,6 +816,7 @@ struct AccessState {
     checked_mixed: bool,
     numeric: Option<(f64, f64, f64, f64)>,
     scrollable: bool,
+    radio_group: bool,
     expanded: Option<bool>,
     selected: Option<bool>,
     invalid: bool,
@@ -1497,6 +1498,27 @@ impl<'a, M> Ui<'a, M> {
         f(self);
         self.stack.pop();
     }
+    /// A labeled group of radio options bound to the same model selection.
+    ///
+    /// LiveView enables native arrow key navigation within this group. Put
+    /// options for independent selections in separate groups. The model remains
+    /// responsible for ensuring exactly one option is checked. Use matching
+    /// LiveView server and client versions when projecting groups.
+    #[track_caller]
+    pub fn radio_group(
+        &mut self,
+        label: impl Into<String>,
+        style: Style,
+        f: impl FnOnce(&mut Self),
+    ) {
+        let id = self.node_id_peek(Kind::Container);
+        self.container(style, |ui| {
+            ui.set_access(id, AccessRole::Generic, label);
+            ui.access_state.entry(id).or_default().radio_group = true;
+            f(ui);
+        });
+    }
+
     /// A container laying out its children top to bottom.
     #[track_caller]
     pub fn column(&mut self, s: Style, f: impl FnOnce(&mut Self)) {
@@ -4313,13 +4335,13 @@ impl<P: Program> App<P> {
         &self,
         retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(false, false, retain)
+        self.projection_images(false, false, false, retain)
     }
 
     /// Rasterized custom widgets and registered image widgets for native/browser hosts.
     /// Unregistered paths are left to the browser's image projection.
     pub fn projected_images(&self) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(true, true, |_| true)
+        self.projection_images(true, true, false, |_| true)
     }
 
     /// Rasterize retained custom and image nodes after the host projects the tree.
@@ -4327,13 +4349,21 @@ impl<P: Program> App<P> {
         &self,
         retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
-        self.projection_images(true, false, retain)
+        self.projection_images(true, false, false, retain)
+    }
+
+    #[cfg(feature = "web")]
+    pub(crate) fn browser_projected_images(
+        &self,
+    ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
+        self.projection_images(true, true, true, |_| true)
     }
 
     fn projection_images(
         &self,
         include_images: bool,
         registered_only: bool,
+        transparent: bool,
         mut retain: impl FnMut(NodeId) -> bool,
     ) -> Result<Vec<(NodeId, ImageData)>, &'static str> {
         let mut sources = Vec::new();
@@ -4343,7 +4373,12 @@ impl<P: Program> App<P> {
                 .parent
                 .and_then(|id| opacity_by_id.get(&id).copied())
                 .unwrap_or(1.0);
-            let opacity = parent_opacity * node.style.opacity.clamp(0.0, 1.0);
+            // The browser composes opacity on the corresponding DOM subtree.
+            let opacity = if transparent {
+                1.0
+            } else {
+                parent_opacity * node.style.opacity.clamp(0.0, 1.0)
+            };
             opacity_by_id.insert(node.id, opacity);
             let image = include_images
                 && node.kind == Kind::Image
@@ -4446,12 +4481,42 @@ impl<P: Program> App<P> {
                 scale_items_into(&items, scale as f32, &mut scaled_items);
                 &scaled_items
             };
-            let renderer = self.rasterize_snapshot(width, height, items);
-            let rgba = renderer
-                .fb
-                .iter()
-                .flat_map(|pixel| [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255])
-                .collect();
+            let rgba = if transparent {
+                let black = self.rasterize_with_clear(width, height, items, Color::BLACK);
+                let white = self.rasterize_with_clear(width, height, items, Color::WHITE);
+                black
+                    .fb
+                    .iter()
+                    .zip(&white.fb)
+                    .flat_map(|(&black, &white)| {
+                        let channels =
+                            |pixel: u32| [(pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255];
+                        let [r, g, b] = channels(black);
+                        let [wr, wg, wb] = channels(white);
+                        // The difference in background contribution is the remaining transparency.
+                        let alpha = 255
+                            - ((wr.saturating_sub(r)
+                                + wg.saturating_sub(g)
+                                + wb.saturating_sub(b)
+                                + 1)
+                                / 3);
+                        if alpha == 0 {
+                            [0, 0, 0, 0]
+                        } else {
+                            let straight = |c: u32| ((c * 255 + alpha / 2) / alpha).min(255) as u8;
+                            [straight(r), straight(g), straight(b), alpha as u8]
+                        }
+                    })
+                    .collect()
+            } else {
+                self.rasterize_snapshot(width, height, items)
+                    .fb
+                    .iter()
+                    .flat_map(|pixel| {
+                        [(*pixel >> 16) as u8, (*pixel >> 8) as u8, *pixel as u8, 255]
+                    })
+                    .collect()
+            };
             images.push((
                 node.id,
                 ImageData::new(width, height, rgba).ok_or("invalid custom canvas image")?,
@@ -4678,7 +4743,17 @@ impl<P: Program> App<P> {
         height: u32,
         items: &[DisplayItem],
     ) -> CpuRenderer {
-        let mut renderer = CpuRenderer::new(width, height, self.renderer.clear);
+        self.rasterize_with_clear(width, height, items, self.renderer.clear)
+    }
+
+    fn rasterize_with_clear(
+        &self,
+        width: u32,
+        height: u32,
+        items: &[DisplayItem],
+        clear: Color,
+    ) -> CpuRenderer {
+        let mut renderer = CpuRenderer::new(width, height, clear);
         let damage = Damage {
             rects: vec![Rect::new(0.0, 0.0, width as f32, height as f32)],
         };

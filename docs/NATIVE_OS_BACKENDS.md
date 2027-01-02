@@ -32,8 +32,7 @@ font. `Win32App` handles those calls automatically.
   rather than leaving an active app with its only window hidden. Fatal launch
   or native-loop errors are logged and terminate with status 1.
 - **GTK bindings (`P28`):** replacing hand-written GTK FFI with maintained
-  `gtk4-rs` bindings is planned as an optional follow-up once the open PR
-  stack lands.
+  `gtk4-rs` bindings remains an optional follow-up.
 - **Event loops (`P15`–`P17`):** GTK uses blocking GLib iterations with one app
   deadline timeout; AppKit/UIKit use a Core Foundation before-waiting observer
   and one rescheduled deadline timer. Signal and effect callbacks wake the OS
@@ -93,7 +92,8 @@ editors retain a separate value-and-unit readout beside the slider. Mixed
 checkbox state, disabled state and focus eligibility update after each projection,
 including changes that do not alter layout. Native slider input is mapped back
 into the numeric domain installed on the control before reaching the frontend.
-Win32 delivers canvas keys and accessibility actions in the native input queue.
+Win32 chooses trackbar resolution and arrow-key increments from the installed
+numeric step, bounded by the platform integer range. Win32 delivers canvas keys and accessibility actions in the native input queue.
 Direct embedders
 can use `Projector::apply_accessible_snapshot` and implement
 `NativeHost::set_control_state` for their own hosts. Custom canvas accessibility
@@ -106,3 +106,21 @@ A numeric canvas uses a GTK range to expose its label and numeric
 domain to keyboard and assistive technology. The canvas retains
 its picture and pointer gestures. The same widget receives focus and
 updates the Rust value through native range signals.
+
+GTK labels, buttons, checkboxes and entries apply size, weight, italic,
+underline and strikethrough through Pango. AppKit and UIKit apply these
+styles to labels and button titles. Apple text editors apply size, weight
+and italic while retaining native selection and input behavior. UIKit
+switches have no visible title. Native toolkits lay out and wrap their text.
+
+Unchanged projected image pixels reuse their native image. Recreating a native
+view invalidates its installed image.
+
+On Win32, GTK and AppKit, use `install_menu` for the first application
+menu group and `replace_menu` when its command list changes. Invalid
+replacements leave the installed group and pending commands intact. A
+successful replacement discards pending commands from the previous group.
+
+Win32 and AppKit project radio roles as native radio buttons. IRUI owns the
+selection state and applies it after native activation. GTK and UIKit use
+their existing shared checkable-control paths.

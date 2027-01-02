@@ -73,6 +73,11 @@ mod ffi {
         pub fn gtk_fixed_move(f: Widget, w: Widget, x: c_double, y: c_double);
         pub fn gtk_fixed_remove(f: Widget, w: Widget);
         pub fn gtk_label_new(t: *const c_char) -> Widget;
+        pub fn gtk_widget_get_first_child(widget: Widget) -> Widget;
+        pub fn gtk_widget_get_next_sibling(widget: Widget) -> Widget;
+        pub fn gtk_label_get_type() -> usize;
+        pub fn gtk_label_set_attributes(widget: Widget, attrs: *mut c_void);
+        pub fn gtk_entry_set_attributes(widget: Widget, attrs: *mut c_void);
         pub fn gtk_label_set_text(l: Widget, t: *const c_char);
         pub fn gtk_button_new_with_label(t: *const c_char) -> Widget;
         #[cfg(test)]
@@ -130,6 +135,7 @@ mod ffi {
         pub fn gtk_box_append(b: Widget, c: Widget);
         pub fn gtk_box_prepend(b: Widget, c: Widget);
         pub fn gtk_popover_menu_bar_new_from_model(m: *mut c_void) -> Widget;
+        pub fn gtk_popover_menu_bar_set_menu_model(bar: Widget, model: *mut c_void);
         pub fn gtk_widget_insert_action_group(w: Widget, p: *const c_char, g: *mut c_void);
         pub fn gtk_widget_get_parent(w: Widget) -> Widget;
         pub fn gtk_widget_get_root(w: Widget) -> Widget;
@@ -151,6 +157,17 @@ mod ffi {
             n: *const c_char,
             a: *mut c_void,
         ) -> c_int;
+    }
+    #[link(name = "pango-1.0")]
+    unsafe extern "C" {
+        pub fn pango_attr_list_new() -> *mut c_void;
+        pub fn pango_attr_list_insert(attrs: *mut c_void, attr: *mut c_void);
+        pub fn pango_attr_list_unref(attrs: *mut c_void);
+        pub fn pango_attr_size_new_absolute(size: c_int) -> *mut c_void;
+        pub fn pango_attr_weight_new(weight: c_int) -> *mut c_void;
+        pub fn pango_attr_style_new(style: c_int) -> *mut c_void;
+        pub fn pango_attr_underline_new(underline: c_int) -> *mut c_void;
+        pub fn pango_attr_strikethrough_new(strike: c_int) -> *mut c_void;
     }
     #[link(name = "glib-2.0")]
     unsafe extern "C" {
@@ -351,6 +368,7 @@ pub struct GtkHost {
     root_fixed: Widget,
     viewport: Widget,
     menu_box: Widget,
+    menu_bar: Option<Widget>,
     map: FastMap<NodeId, Widget>,
     origins: FastMap<NodeId, (f32, f32)>,
     canvas_ranges: FastMap<NodeId, Option<Widget>>,
@@ -397,6 +415,7 @@ impl GtkHost {
             root_fixed,
             viewport,
             menu_box,
+            menu_bar: None,
             map: FastMap::default(),
             origins: FastMap::default(),
             canvas_ranges: FastMap::default(),
@@ -441,12 +460,27 @@ impl GtkHost {
 
     /// Install one menu, mirroring the Win32 host: labels must be nonempty
     /// and NUL-free, and the 1–64 command IDs distinct and nonzero.
-    /// Replacement is not supported.
     pub fn install_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         if self.with_root(|i| Some(i.menu_installed)) == Some(true) {
             return Err(HostError::MenuAlreadyInstalled);
         }
+        self.update_menu(title, commands)
+    }
+
+    /// Replace the host's menu group and discard queued commands from the old group.
+    pub fn replace_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
+        if self.menu_bar.is_none() {
+            return Err(HostError::Runtime("no host-owned menu to replace".into()));
+        }
+        self.update_menu(title, commands)
+    }
+
+    fn update_menu(&mut self, title: &str, commands: &[(u16, &str)]) -> Result<(), HostError> {
         validate_menu(title, commands)?;
+        self.with_root_mut(|input| {
+            input.menu_actions.clear();
+            input.menu_pending.clear();
+        });
         // SAFETY: GLib/GTK constructors on the GTK owning thread; references transferred before unref.
         unsafe {
             let (group, sub) = (ffi::g_simple_action_group_new(), ffi::g_menu_new());
@@ -470,9 +504,14 @@ impl GtkHost {
             ffi::g_object_unref(sub);
             ffi::gtk_widget_insert_action_group(self.window, cstr("app").as_ptr(), group);
             ffi::g_object_unref(group);
-            let bar = ffi::gtk_popover_menu_bar_new_from_model(bar_model);
+            if let Some(bar) = self.menu_bar {
+                ffi::gtk_popover_menu_bar_set_menu_model(bar, bar_model);
+            } else {
+                let bar = ffi::gtk_popover_menu_bar_new_from_model(bar_model);
+                ffi::gtk_box_prepend(self.menu_box, bar);
+                self.menu_bar = Some(bar);
+            }
             ffi::g_object_unref(bar_model);
-            ffi::gtk_box_prepend(self.menu_box, bar);
         }
         self.with_root_mut(|i| i.menu_installed = true);
         Ok(())
@@ -526,6 +565,62 @@ impl GtkHost {
             .unwrap_or(self.root_fixed)
     }
 
+    fn apply_typography(widget: Widget, node: &NodeSnapshot) {
+        // SAFETY: the caller supplies a live widget created for node.kind. GTK
+        // retains the attribute list and Pango owns the inserted attributes.
+        unsafe {
+            let mut label = match node.kind {
+                Kind::Label | Kind::Image | Kind::TextInput => widget,
+                Kind::Button | Kind::Checkbox => ffi::gtk_widget_get_first_child(widget),
+                _ => return,
+            };
+            if matches!(node.kind, Kind::Button | Kind::Checkbox) {
+                let label_type = ffi::gtk_label_get_type();
+                while !label.is_null()
+                    && ffi::g_type_check_instance_is_a(label.cast(), label_type) == 0
+                {
+                    label = ffi::gtk_widget_get_next_sibling(label);
+                }
+            }
+            if label.is_null() {
+                return;
+            }
+            const PANGO_SCALE: f32 = 1024.0;
+            const PANGO_WEIGHT_BOLD: c_int = 700;
+            const PANGO_STYLE_ITALIC: c_int = 2;
+            const PANGO_UNDERLINE_SINGLE: c_int = 1;
+
+            let list = ffi::pango_attr_list_new();
+            let text = node.style.text;
+            let size = crate::native_font_size(&node.style);
+            ffi::pango_attr_list_insert(
+                list,
+                ffi::pango_attr_size_new_absolute((size * PANGO_SCALE).round() as c_int),
+            );
+            if text.bold {
+                ffi::pango_attr_list_insert(list, ffi::pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+            }
+            if text.italic {
+                ffi::pango_attr_list_insert(list, ffi::pango_attr_style_new(PANGO_STYLE_ITALIC));
+            }
+            if text.underline {
+                ffi::pango_attr_list_insert(
+                    list,
+                    ffi::pango_attr_underline_new(PANGO_UNDERLINE_SINGLE),
+                );
+            }
+            if text.strikethrough {
+                ffi::pango_attr_list_insert(list, ffi::pango_attr_strikethrough_new(1));
+            }
+            if node.kind == Kind::TextInput {
+                ffi::gtk_entry_set_attributes(widget, list);
+            } else {
+                ffi::gtk_label_set_attributes(label, list);
+            }
+            ffi::pango_attr_list_unref(list);
+        }
+    }
+
     fn apply_state(&self, w: Widget, node: &NodeSnapshot, is_new: bool) {
         let bound = node.kind == Kind::TextInput
             && self.with_root(|i| Some(i.is_bound_edit(w as usize))) == Some(true);
@@ -562,6 +657,7 @@ impl GtkHost {
                 _ => {}
             }
         }
+        Self::apply_typography(w, node);
     }
 
     fn sync_canvas_range(&mut self, overlay: Widget, node: &irui_core::tree::AccessNode) -> bool {

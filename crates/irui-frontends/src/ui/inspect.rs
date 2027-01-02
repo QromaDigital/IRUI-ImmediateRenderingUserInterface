@@ -200,6 +200,14 @@ impl<P: Program> App<P> {
         nodes
     }
 
+    #[cfg(feature = "web")]
+    pub(crate) fn access_radio_group(&self, id: NodeId) -> bool {
+        self.inner
+            .access_state
+            .get(&id)
+            .is_some_and(|state| state.radio_group)
+    }
+
     #[cfg(feature = "accesskit")]
     pub(crate) fn access_scrollable(&self, id: NodeId) -> bool {
         self.inner

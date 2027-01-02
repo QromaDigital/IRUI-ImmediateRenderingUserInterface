@@ -1199,6 +1199,8 @@ impl<M> Ui<'_, M> {
         }
         let idx = self.push_node(Kind::Checkbox, text.as_ref(), s, 0.0, selected);
         self.arena.get_mut(idx).set_disabled(!enabled);
+        self.set_access(id, AccessRole::RadioButton, text.as_ref().to_owned());
+        self.access_state.entry(id).or_default().checked = Some(selected);
         if enabled && *self.focus == Some(id) {
             self.focused_control = Some(idx);
         }

@@ -69,8 +69,8 @@ export function decodePatch(bytes) {
   }
   if (magic === "IRUF") {
     const version = reader.byte();
-    if (version !== 1 && version !== 2) throw new Error("Unsupported browser frame version");
-    const passwordAck = version === 2 ? reader.u64() : null;
+    if (![1, 2, 3].includes(version)) throw new Error("Unsupported browser frame version");
+    const passwordAck = version === 2 || (version === 3 && reader.tag(1)) ? reader.u64() : null;
     const embedded = reader.take(reader.count(4 * 1024 * 1024));
     if (decoder.decode(embedded.subarray(0, 4)) !== "IRUI") throw new Error("Invalid embedded patch");
     const patch = decodePatch(embedded);
@@ -83,7 +83,10 @@ export function decodePatch(bytes) {
       const role = ROLES[reader.tag(18)];
       const label = decoder.decode(reader.take(reader.count(1024 * 1024)));
       const flags = reader.u16();
-      if (flags & ~31) throw new Error("Unknown control flags");
+      const knownFlags = version === 3 ? 16383 : 31;
+      if ((flags & ~knownFlags) || [96, 384, 6144].some(pair => (flags & pair) === pair)) {
+        throw new Error("Invalid control flags");
+      }
       const checked = reader.optional(() => reader.tag(1) === 1);
       const value = reader.optional(() => reader.float(8));
       const range = reader.optional(() => [reader.float(8), reader.float(8), reader.float(8)]);
@@ -97,7 +100,7 @@ export function decodePatch(bytes) {
   }
   if (magic !== "IRUI") throw new Error("Invalid patch magic");
   const version = reader.byte();
-  if (![1, 2, 3, 4].includes(version)) throw new Error("Unsupported patch version");
+  if (![1, 2, 3, 4, 5].includes(version)) throw new Error("Unsupported patch version");
   const flags = reader.byte();
   if (flags & ~(version === 1 ? 1 : 3)) throw new Error("Unknown patch flags");
   const seq = flags & 2 ? reader.u64() : null;
@@ -125,8 +128,10 @@ export function decodePatch(bytes) {
     const maxLines = version >= 3 ? reader.u16() : 0;
     const lineHeight = version >= 3 ? reader.u16() : 0;
     const clip = version >= 4 && reader.tag(1) === 1;
+    const opacity = version >= 5 ? reader.float(4) : 1;
+    if (opacity < 0 || opacity > 1) throw new Error("Opacity outside 0..1");
     return { id, parent: parentId === NONE ? null : parentId.toString(), sibling, kind, text, rect, value, checked,
-      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight, clip } };
+      style: { direction, align, justify, fontSize, gap, grow, radius, padding, margin, width, height, foreground, background, border, columns, textFlags, maxLines, lineHeight, clip, opacity } };
   });
   if (reader.offset !== reader.bytes.length) throw new Error("Trailing patch bytes");
   return { seq, viewport, damage, removes, upserts };
@@ -146,7 +151,19 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
   }
   if (patch.images) {
     const images = new Map(patch.images.map(image => [image.id, image]));
-    for (const [id] of images) if (![7, 8].includes(next.get(id)?.kind)) throw new Error("Canvas node is absent or not custom");
+    for (const [id, image] of images) {
+      if (![7, 8].includes(next.get(id)?.kind)) throw new Error("Canvas node is absent or not custom");
+      const previous = nodes.get(id)?.image;
+      // Graphics frames carry the full image list, even when only text changed.
+      if (previous && previous.width === image.width && previous.height === image.height &&
+          previous.rgba.length === image.rgba.length &&
+          image.rgba.every((byte, index) => byte === previous.rgba[index])) {
+        images.set(id, previous);
+      } else {
+        // Keep just the pixels; the decoded view shares the whole packet buffer.
+        images.set(id, { ...image, rgba: new Uint8Array(image.rgba) });
+      }
+    }
     for (const node of next.values()) next.set(node.id, { ...node, image: images.get(node.id) ?? null });
   }
   if (next.size > LIMIT) throw new Error("Scene exceeds node budget");
@@ -165,42 +182,78 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
 }
 
 const escapeHtml = (value) => String(value).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]);
+const actionRoles = new Set(["button", "link", "tab", "menu", "menuitem", "combobox"]);
+const checkRoles = new Set(["checkbox", "radio", "switch"]);
+const interactive = node => [2, 3, 4, 5].includes(node.kind) ||
+  actionRoles.has(node.control?.role) || checkRoles.has(node.control?.role) ||
+  node.control?.role === "slider" || Boolean(node.control?.flags & 2);
+
+function imageUrl(path) {
+  if (/^[\u0000-\u0020]|[\u0000-\u001f\u007f\\]/.test(path)) return null;
+  if (/^https?:\/\//i.test(path) || /^(?:\/(?!\/)|\.\.?\/)/.test(path)) return path;
+  return null;
+}
+
 const color = (value) => `rgba(${value[0]},${value[1]},${value[2]},${value[3] / 255})`;
-export function sceneHtml(nodes) {
+export function sceneHtml(nodes, radioNamespace = "irui") {
   const children = new Map();
   for (const node of nodes.values()) {
     const list = children.get(node.parent) ?? [];
     list.push(node); children.set(node.parent, list);
   }
   for (const list of children.values()) list.sort((a, b) => a.sibling - b.sibling || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
-  const render = (node, origin) => {
+  const hasInteractiveChildren = new Set();
+  for (const node of nodes.values()) {
+    if (!interactive(node)) continue;
+    let parent = node.parent;
+    while (parent !== null && !hasInteractiveChildren.has(parent)) {
+      hasInteractiveChildren.add(parent);
+      parent = nodes.get(parent)?.parent ?? null;
+    }
+  }
+  const render = (node, origin, group = null) => {
     const [x, y, width, height] = node.rect;
     const s = node.style, t = s.textFlags;
-    const css = [`position:absolute`, `box-sizing:border-box`, `left:${x - origin[0]}px`, `top:${y - origin[1]}px`, `width:${width}px`, `height:${height}px`,
-      `font-size:${s.fontSize}px`, `color:${color(s.foreground)}`, `border-radius:${Math.max(0, s.radius)}px`,
+    const presentation = [`font-size:${s.fontSize}px`, `color:${color(s.foreground)}`, `border-radius:${Math.max(0, s.radius)}px`,
       `padding:${s.padding.map(value => `${Math.max(0, value)}px`).join(" ")}`, `line-height:${s.lineHeight ? s.lineHeight / 100 : 1.25}`,
       `text-align:${["start", "center", "end"][t & 3]}`, `white-space:${t & 32 || ((t & 16) && s.maxLines <= 1) ? "pre" : "pre-wrap"}`];
-    if (s.background) css.push(`background:${color(s.background)}`);
-    if (s.border) css.push(`border:1px solid ${color(s.border)}`);
-    if (t & 64) css.push("font-weight:700");
-    if (t & 128) css.push("font-style:italic");
-    if (t & 12) css.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
-    if (t & 16) css.push("text-overflow:ellipsis", "overflow:hidden");
-    if (s.maxLines > 1) css.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
-    if (s.clip) css.push("overflow:clip");
+    if (s.background) presentation.push(`background:${color(s.background)}`);
+    if (s.border) presentation.push(`border:1px solid ${color(s.border)}`);
+    if (t & 64) presentation.push("font-weight:700");
+    if (t & 128) presentation.push("font-style:italic");
+    if (t & 12) presentation.push(`text-decoration:${[t & 4 ? "underline" : "", t & 8 ? "line-through" : ""].join(" ")}`);
+    if (t & 16) presentation.push("text-overflow:ellipsis", "overflow:hidden");
+    if (s.maxLines > 1) presentation.push("display:-webkit-box", "-webkit-box-orient:vertical", `-webkit-line-clamp:${s.maxLines}`, "overflow:hidden");
+    if (s.clip) presentation.push("overflow:clip");
+    const css = [`position:absolute`, `box-sizing:border-box`, `left:${x - origin[0]}px`, `top:${y - origin[1]}px`,
+      `width:${width}px`, `height:${height}px`, ...presentation];
+    if (s.opacity != null && s.opacity !== 1) css.push("opacity:" + s.opacity);
     const control = node.control;
+    const isGroup = Boolean(control?.flags & 8192);
     const numeric = control?.role === "slider";
-    const checkable = ["checkbox", "radio", "switch"].includes(control?.role);
-    const action = ["button", "link", "tab", "menu", "menuitem", "combobox"].includes(control?.role);
+    const checkable = checkRoles.has(control?.role);
+    const action = actionRoles.has(control?.role);
+    const rasterControl = node.image && control && !numeric;
+    const canvasStyle = "position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated";
     let tag = ["div", "span", "button", "input", "input", "input", "div", "div", "div"][node.kind];
-    if (numeric) tag = "input";
+    if (rasterControl) tag = "canvas";
+    else if (numeric) tag = "input";
     else if ((checkable || action) && tag !== "input") tag = "button";
-    let attrs = ` data-irui-id="${node.id}" style="${css.join(";")}"`;
+    let attrs = ` data-irui-id="${node.id}" style="${rasterControl ? canvasStyle : css.join(";")}"`;
     if (control) {
-      if (control.role && !numeric) attrs += ` role="${control.role}"`;
+      if (isGroup) attrs += ' role="radiogroup"';
+      else if (control.role && !numeric) attrs += ` role="${control.role}"`;
       if (control.label) attrs += ` aria-label="${escapeHtml(control.label)}"`;
       if (control.flags & 1) attrs += ` aria-disabled="true"${tag === "button" || tag === "input" ? " disabled" : ""}`;
       if (control.flags & 2 && !["button", "input"].includes(tag)) attrs += ` tabindex="${control.flags & 1 ? -1 : 0}"`;
+      for (const [positive, negative, attribute] of [
+        [32, 64, "aria-expanded"], [128, 256, "aria-selected"],
+        [512, 0, "aria-invalid"], [1024, 0, "aria-required"]
+      ]) {
+        if (control.flags & (positive | negative)) attrs += ` ${attribute}="${Boolean(control.flags & positive)}"`;
+      }
+      if (control.flags & 2048) attrs += ' aria-live="polite"';
+      if (control.flags & 4096) attrs += ' aria-live="assertive"';
       if (checkable) attrs += ` aria-checked="${control.flags & 4 ? "mixed" : Boolean(control.checked)}"`;
     } else if ([3, 4, 5].includes(node.kind)) attrs += ` aria-label="${escapeHtml(node.text || (node.kind === 5 ? "Slider" : "Text input"))}"`;
     if (tag === "button") attrs += ' type="button"';
@@ -211,22 +264,51 @@ export function sceneHtml(nodes) {
       const value = password ? "" : control?.text ?? (placeholder ? "" : node.text);
       attrs += ` type="${password ? "password" : "text"}" value="${escapeHtml(value)}"${password ? ` data-irui-password-empty="${Boolean(control.flags & 16)}"` : ""}${placeholder ? ` placeholder="${escapeHtml(node.text)}"` : ""}`;
     }
-    if (node.kind === 4) attrs += ` type="checkbox"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
+    if (node.kind === 4) attrs += ` type="${control?.role === "radio" ? "radio" : "checkbox"}"${control ? "" : ` aria-checked="${node.checked}"`}${(control?.checked ?? node.checked) ? " checked" : ""}`;
+    if (node.kind === 4 && control?.role === "radio" && group !== null) attrs += ` name="${escapeHtml(radioNamespace)}-radio-${group}"`;
     if (numeric) {
       const value = control.value ?? node.value;
       attrs += ` type="${node.kind === 5 || node.image ? "range" : "number"}" value="${value}" aria-valuenow="${value}"`;
       if (control.range) attrs += ` min="${control.range[0]}" max="${control.range[1]}" step="${control.range[2]}" aria-valuemin="${control.range[0]}" aria-valuemax="${control.range[1]}"`;
       else attrs += node.kind === 5 ? ' min="0" max="1" step="any"' : ' step="any"';
     } else if (node.kind === 5) attrs += ` type="range" min="0" max="1" step="any" value="${node.value}" aria-valuenow="${node.value}"`;
-    if (node.kind === 6) attrs += ` role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="${node.value}"`;
+    if (node.kind === 6) attrs += ` aria-valuemin="0" aria-valuemax="1" aria-valuenow="${Math.max(0, Math.min(node.value, 1))}"`;
     if (node.image) {
       const image = node.image;
       const input = numeric ? `<input${attrs.replace(`style="${css.join(";")}"`, 'style="position:absolute;inset:0;width:100%;height:100%;opacity:0"')}>` : "";
-      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}" aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}" style="position:absolute;inset:0;width:100%;height:100%;touch-action:none;image-rendering:pixelated"></canvas></div>`;
+      const label = ` aria-label="${escapeHtml(control?.label || node.text || "Custom graphic")}"`;
+      const canvasAttrs = rasterControl
+        ? attrs + (control.label ? "" : label)
+        : `${label} style="${canvasStyle}"`;
+      return `<div data-irui-image-wrapper-id="${node.id}" style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}"${canvasAttrs}></canvas></div>`;
+    }
+    if (node.kind === 7) {
+      const src = imageUrl(node.text);
+      const alt = control?.label && control.label !== node.text ? control.label : "";
+      if (src) return `<img${attrs} src="${escapeHtml(src)}" alt="${escapeHtml(alt)}">`;
+      return `<div${attrs}>${escapeHtml(alt)}</div>`;
+    }
+    if (node.kind === 6) {
+      const value = Math.max(0, Math.min(node.value, 1));
+      return `<progress${attrs} max="1" value="${value}"></progress>`;
+    }
+    const kids = children.get(node.id) ?? [];
+    if (tag === "button" && hasInteractiveChildren.has(node.id)) {
+      // Keep the control and its interactive descendants siblings in the DOM.
+      // A disclosure header's visual subtree remains underneath its hit area.
+      const first = kids[0];
+      const header = first && !interactive(first) && !hasInteractiveChildren.has(first.id) ? first : null;
+      const [hx, hy, hw, hh] = header?.rect ?? [x, y, width, Math.min(height, 44)];
+      const buttonStyle = ["position:absolute", "box-sizing:border-box",
+        `left:${hx - x}px`, `top:${hy - y}px`, `width:${hw}px`, `height:${hh}px`, ...presentation,
+        ...(header ? ["background:transparent", "border:0"] : [])
+      ].join(";");
+      const button = `<button${attrs.replace(`style="${css.join(";")}"`, `style="${buttonStyle}"`)}>${header ? "" : escapeHtml(control?.label ?? node.text)}</button>`;
+      return `<div data-irui-composite data-irui-composite-id="${node.id}" style="${css.join(";")}">${header ? render(header, [x, y], group) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y], group)).join("")}</div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);
-    return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y])).join("")}</${tag}>`;
+    return `<${tag}${attrs}>${content}${(children.get(node.id) ?? []).map(child => render(child, [x, y], isGroup ? node.id : group)).join("")}</${tag}>`;
   };
   return (children.get(null) ?? []).map(node => render(node, [0, 0])).join("");
 }
@@ -267,6 +349,18 @@ export function encodeEvent(event) {
     } else if (event.tag !== 0) throw new Error("Unknown event tag");
   }
   return writer.finish();
+}
+
+export function encodeScenePointer(x, y, down, edge) {
+  if (![x, y].every(value => Number.isFinite(Math.fround(value))) || (edge && !down)) {
+    throw new Error("invalid scene pointer");
+  }
+  const bytes = new Uint8Array([73, 82, 85, 86, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const view = new DataView(bytes.buffer);
+  view.setFloat32(5, x, true);
+  view.setFloat32(9, y, true);
+  bytes[13] = Number(down) | (Number(edge) << 1);
+  return bytes;
 }
 
 export function encodeWheel(x, y, dx, dy) {

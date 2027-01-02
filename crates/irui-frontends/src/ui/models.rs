@@ -1210,7 +1210,6 @@ impl<M> Ui<'_, M> {
             .child_focusables
             .extend_from_slice(&self.focusables[focus_start..]);
         if focused_child
-            && delta != 0.0
             && self
                 .focus
                 .is_some_and(|child| !state.child_focusables.contains(&child))

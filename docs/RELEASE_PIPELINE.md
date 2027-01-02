@@ -7,6 +7,12 @@ separately using the [updater guide](AUTOUPDATE.md). Configure
 workflow. The template installs `irui-bundle` from a pinned IRUI revision
 that provides both the `doctor` and `package` commands.
 
+If your manifest uses `certificate-thumbprint = "env:WINDOWS_CERT_THUMBPRINT"`
+from the updater guide, set the `WINDOWS_CERT_THUMBPRINT` repository variable.
+The packaging step passes it to both matrix jobs because this CLI version
+resolves the setting on Linux as well as Windows. If you do not sign Windows
+installers, omit `certificate-thumbprint` from the manifest.
+
 IRUI itself uses the repository's release and publish workflows. After a
 release commit lands on `main`, a matching version tag starts package
 verification and creates a release draft. Enable **Immutable releases** in
@@ -46,6 +52,8 @@ jobs:
       - name: Check bundle readiness
         run: irui-bundle doctor
       - name: Package artifacts
+        env:
+          WINDOWS_CERT_THUMBPRINT: ${{ vars.WINDOWS_CERT_THUMBPRINT }}
         run: >
           irui-bundle package
           --target ${{ matrix.target }}

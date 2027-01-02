@@ -41,6 +41,40 @@ class SocketBrowserTest(unittest.TestCase):
             page.evaluate("window.closeTestModal()")
             expect(page.get_by_role("button", name="Open")).to_be_focused()
 
+    def test_nested_modal_restores_each_opener(self):
+        with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
+            for scene in (False, True):
+                with self.subTest(scene=scene):
+                    page = self.client_page(browser)
+                    page.evaluate("""async scene => {
+                        const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                        const root = document.querySelector("#app");
+                        const client = new IruiLiveViewClient(root, "");
+                        window.showModalLevel = level => {
+                            const background = '<button data-irui-id="1">Open outer</button>';
+                            const outer = `<div data-irui-id="2" role="dialog" ${level === 1 ? 'aria-modal="true"' : ''}>
+                                <button data-irui-id="3">First outer control</button>
+                                <button data-irui-id="4">Open inner</button>
+                            </div>`;
+                            const inner = '<div data-irui-id="5" role="dialog" aria-modal="true"><button data-irui-id="6">Close inner</button></div>';
+                            client.applyHtml(background + (level > 0 ? outer : "") + (level === 2 ? inner : ""), null, scene);
+                        };
+                        window.showModalLevel(0);
+                    }""", scene)
+                    opener = page.locator('[data-irui-id="1"]')
+                    inner_opener = page.locator('[data-irui-id="4"]')
+                    opener.focus()
+                    page.evaluate("window.showModalLevel(1)")
+                    expect(page.locator('[data-irui-id="3"]')).to_be_focused()
+                    inner_opener.focus()
+                    page.evaluate("window.showModalLevel(2)")
+                    expect(page.locator('[data-irui-id="6"]')).to_be_focused()
+                    page.evaluate("window.showModalLevel(1)")
+                    expect(inner_opener).to_be_focused()
+                    page.evaluate("window.showModalLevel(0)")
+                    expect(opener).to_be_focused()
+                    page.close()
+
     def test_modal_popup_and_editor_survive_html_replacement(self):
         with sync_playwright() as playwright, self.launch_browser(playwright) as browser:
             page = self.client_page(browser)

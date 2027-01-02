@@ -127,6 +127,7 @@ export class IruiLiveViewClient {
     this.liveRegions = new Map();
     this.liveRegionHost = null;
     this.sceneDom = false;
+    this.modalStack = [];
     this.paintedCanvases = new WeakMap();
     this.lastSeq = null;
     this.awaitingSnapshot = true;
@@ -577,13 +578,30 @@ export class IruiLiveViewClient {
       }
     }
     const modal = Array.from(this.root.querySelectorAll('[role="dialog"][aria-modal="true"][data-irui-id]')).at(-1);
+    const modalId = modal?.dataset.iruiId;
+    const stack = this.modalStack;
+    if (modalId !== stack.at(-1)?.id) {
+      if (!modal) {
+        focusId = stack[0].opener;
+        stack.length = 0;
+        selStart = null;
+      } else {
+        const previous = stack.findIndex(entry => entry.id === modalId);
+        if (previous === -1) {
+          stack.push({ id: modalId, opener: focusId });
+        } else {
+          // The child immediately above the returning modal saved its opener.
+          focusId = stack[previous + 1].opener;
+          stack.length = previous + 1;
+          selStart = null;
+        }
+      }
+    }
     let inScope = () => true;
     if (modal) {
-      if (!this.modalId) this.focusBeforeModal = focusId;
-      this.modalId = modal.dataset.iruiId;
       modal.tabIndex = -1;
       const scopes = [modal, ...this.root.querySelectorAll(
-        `[data-irui-modal-owner="${escapeId(this.modalId)}"]`)];
+        `[data-irui-modal-owner="${escapeId(modalId)}"]`)];
       inScope = el => scopes.some(scope => scope.contains(el));
       const branches = new Set();
       for (const scope of scopes) {
@@ -598,11 +616,6 @@ export class IruiLiveViewClient {
           }
         }
       }
-    } else if (this.modalId) {
-      focusId = this.focusBeforeModal;
-      selStart = null;
-      this.modalId = null;
-      this.focusBeforeModal = null;
     }
     if (focusId !== null) {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);

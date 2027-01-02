@@ -496,6 +496,23 @@ fn variable_table_skips_empty_rows_and_pages_from_a_focused_cell() {
         ..Default::default()
     });
     assert_eq!(app.model.built, [0, 1]);
+
+    app.set_focus_by_id(Some(cell.id));
+    app.frame(&FrameInput {
+        mouse: Some(Point::new(40.0, 80.0)),
+        scroll_y: 96.0,
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [2, 3]);
+    assert!(app
+        .accessibility_tree()
+        .iter()
+        .any(|node| { node.label == "Variable height list" && node.focused }));
+    app.frame(&FrameInput {
+        key: Some(KeyAction::PageUp),
+        ..Default::default()
+    });
+    assert_eq!(app.model.built, [0, 1]);
 }
 
 struct Calendar;

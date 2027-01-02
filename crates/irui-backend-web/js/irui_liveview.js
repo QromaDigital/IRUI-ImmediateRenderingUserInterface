@@ -249,7 +249,8 @@ export class IruiLiveViewClient {
       // Editable controls use browser editing and send their complete value.
       // Tab stays native, preserving DOM focus traversal without round trips.
       if (!control || (control.tagName === "BUTTON" && (key === 6 || key === 9)) || key < 0 || key === 7 || key === 8 || control.tagName === "INPUT" || control.tagName === "TEXTAREA") return;
-      if (!editor && (event.key === "Enter" || event.key === " ") && control.getAttribute("role") === "button") {
+      if (!event.target.closest?.("input,textarea,select,[contenteditable]") &&
+          (event.key === "Enter" || event.key === " ") && control.getAttribute("role") === "button") {
         // Native buttons generate a click themselves; rasterized buttons don't.
         event.preventDefault();
         if (!event.repeat && control.getAttribute("aria-disabled") !== "true") {

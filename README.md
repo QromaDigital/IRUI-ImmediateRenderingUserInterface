@@ -204,11 +204,12 @@ is a minor-version change and is noted in the [changelog](CHANGELOG.md).
 
 ## Stability
 
-IRUI follows Semantic Versioning. Patch and minor releases never break your
-build; only a new major version may, and the changelog says how to upgrade. Every crate in
-the workspace shares one version. [Stability and versioning](docs/STABILITY.md)
-lists what counts as public API and how CI checks each release with
-cargo-semver-checks.
+IRUI follows Semantic Versioning. Patch and minor releases do not break your
+build, except when a minor release raises the minimum supported Rust version;
+builds using the previous minimum may then fail. Major releases may break your
+build, and the changelog says how to upgrade. Every crate in the workspace
+shares one version. [Stability and versioning](docs/STABILITY.md) lists what
+counts as public API and how CI checks each release with cargo-semver-checks.
 
 ## Documentation
 

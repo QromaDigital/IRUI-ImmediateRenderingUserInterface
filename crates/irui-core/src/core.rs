@@ -887,6 +887,45 @@ pub trait TextSystem {
     ) -> bool {
         false
     }
+    /// Whether this backend selects real bold/italic font faces and can yield
+    /// full-color RGBA8 glyphs (e.g. color emoji) via
+    /// [`for_each_shaped_glyph_styled`](Self::for_each_shaped_glyph_styled).
+    /// When `false`, renderers fall back to synthetic bold/oblique transforms.
+    #[doc(hidden)]
+    fn has_styled_shaping(&self) -> bool {
+        false
+    }
+    /// Styled shaped glyph iteration over `text` at `px` with explicit `bold`
+    /// and `italic` attributes, yielding [`ShapedGlyph::Alpha`] masks or
+    /// [`ShapedGlyph::Rgba`] full-color glyphs. Default delegates to
+    /// [`for_each_shaped_glyph`](Self::for_each_shaped_glyph).
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    fn for_each_shaped_glyph_styled(
+        &self,
+        text: &str,
+        px: f32,
+        _bold: bool,
+        _italic: bool,
+        f: &mut dyn FnMut(f32, f32, u64, Option<ShapedGlyph<'_>>, char),
+    ) {
+        self.for_each_shaped_glyph(text, px, &mut |x, y, key, g, ch| {
+            f(x, y, key, g.map(ShapedGlyph::Alpha), ch);
+        });
+    }
+    /// Key-only styled shaped glyph iteration without rasterizing. Default
+    /// delegates to [`for_each_shaped_glyph_keys`](Self::for_each_shaped_glyph_keys).
+    #[doc(hidden)]
+    fn for_each_shaped_glyph_styled_keys(
+        &self,
+        text: &str,
+        px: f32,
+        _bold: bool,
+        _italic: bool,
+        f: &mut dyn FnMut(f32, f32, u64, char) -> bool,
+    ) -> bool {
+        self.for_each_shaped_glyph_keys(text, px, f)
+    }
     /// Vector outline of one glyph at `px` size `(advance, commands)`,
     /// pixel space relative to the glyph origin, y down from the baseline.
     /// `None` = bitmap-only backend (vector-text devices like vello skip
@@ -949,6 +988,31 @@ pub struct GlyphRef<'a> {
     pub advance: f32,
     /// Coverage, one byte per pixel, row-major.
     pub alpha: &'a [u8],
+}
+
+/// Borrowed view of a rasterized glyph for shaped/styled rendering: either a
+/// single-channel alpha mask (tinted by text color) or a straight-alpha RGBA8
+/// color glyph (such as color emoji, rendered untinted).
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub enum ShapedGlyph<'a> {
+    /// Coverage mask, one byte per pixel, row-major.
+    Alpha(GlyphRef<'a>),
+    /// Straight-alpha RGBA8 bitmap, `width * height * 4` bytes, row-major.
+    Rgba {
+        /// Bitmap width in pixels.
+        width: u32,
+        /// Bitmap height in pixels.
+        height: u32,
+        /// Horizontal offset from the glyph origin to the bitmap's left edge.
+        left: i32,
+        /// Pixels from the baseline up to the bitmap's top edge.
+        top: i32,
+        /// Horizontal advance to the next glyph.
+        advance: f32,
+        /// Tightly packed straight-alpha RGBA8 pixels.
+        rgba: &'a [u8],
+    },
 }
 
 /// A rasterized glyph: coverage `alpha` is `width*height` bytes, `left` is the

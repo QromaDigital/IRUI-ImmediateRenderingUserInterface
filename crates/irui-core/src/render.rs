@@ -1891,6 +1891,162 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
             let src_g = t.color.g as u32;
             let color_a = t.color.a;
             let opaque_color = color_a == 255;
+            if sys.has_styled_shaping() {
+                sys.for_each_shaped_glyph_styled(
+                    text,
+                    t.size,
+                    t.bold,
+                    t.italic,
+                    &mut |pen_x, pen_y, _key, sg, ch| {
+                        let x = origin_x + pen_x;
+                        match sg {
+                            Some(ShapedGlyph::Rgba {
+                                width,
+                                height,
+                                left,
+                                top,
+                                rgba,
+                                ..
+                            }) => {
+                                let (gx, gy) = (x + left as f32, base + pen_y - top as f32);
+                                if width == 0
+                                    || height == 0
+                                    || rgba.len() != (width as usize) * (height as usize) * 4
+                                    || gx >= clip_r
+                                    || gy >= clip_b
+                                    || gx + ((width - 1) as f32) < clip_l
+                                    || gy + ((height - 1) as f32) < clip_t
+                                {
+                                    return;
+                                }
+                                let mut written = 0u64;
+                                let fb = self.fb.as_mut();
+                                for row in 0..height {
+                                    let iy = (gy + row as f32) as i32;
+                                    if iy < 0
+                                        || iy >= fb_h
+                                        || (iy as f32) < clip_t
+                                        || (iy as f32) >= clip_b
+                                    {
+                                        continue;
+                                    }
+                                    let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
+                                    let src_row = (row as usize) * (width as usize) * 4;
+                                    for col in 0..width {
+                                        let ix = (gx + col as f32) as i32;
+                                        if ix < 0
+                                            || ix >= fb_w
+                                            || (ix as f32) < clip_l
+                                            || (ix as f32) >= clip_r
+                                        {
+                                            continue;
+                                        }
+                                        let off = src_row + col as usize * 4;
+                                        let a = rgba[off + 3];
+                                        if a == 0 {
+                                            continue;
+                                        }
+                                        let ma = if opaque_color {
+                                            a
+                                        } else {
+                                            ((u16::from(a) * u16::from(color_a) + 127) / 255) as u8
+                                        };
+                                        if ma == 0 {
+                                            continue;
+                                        }
+                                        let p = &mut fb[dst_row + ix as usize];
+                                        *p = Self::blend(
+                                            *p,
+                                            Color::rgba(
+                                                rgba[off],
+                                                rgba[off + 1],
+                                                rgba[off + 2],
+                                                ma,
+                                            ),
+                                        );
+                                        written += 1;
+                                    }
+                                }
+                                self.pixels_written += written;
+                            }
+                            Some(ShapedGlyph::Alpha(g)) => {
+                                let (gx, gy) = (x + g.left as f32, base + pen_y - g.top as f32);
+                                if g.width == 0
+                                    || g.height == 0
+                                    || gx >= clip_r
+                                    || gy >= clip_b
+                                    || gx + ((g.width - 1) as f32) < clip_l
+                                    || gy + ((g.height - 1) as f32) < clip_t
+                                {
+                                    return;
+                                }
+                                let mut written = 0u64;
+                                let fb = self.fb.as_mut();
+                                let gw = g.width as usize;
+                                for row in 0..g.height {
+                                    let iy = (gy + row as f32) as i32;
+                                    if iy < 0
+                                        || iy >= fb_h
+                                        || (iy as f32) < clip_t
+                                        || (iy as f32) >= clip_b
+                                    {
+                                        continue;
+                                    }
+                                    let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
+                                    let src_row = row as usize * gw;
+                                    for col in 0..g.width {
+                                        let ix = (gx + col as f32) as i32;
+                                        if ix < 0
+                                            || ix >= fb_w
+                                            || (ix as f32) < clip_l
+                                            || (ix as f32) >= clip_r
+                                        {
+                                            continue;
+                                        }
+                                        let a = g.alpha[src_row + col as usize];
+                                        if a == 0 {
+                                            continue;
+                                        }
+                                        let ma = if opaque_color {
+                                            a
+                                        } else {
+                                            ((u16::from(a) * u16::from(color_a) + 127) / 255) as u8
+                                        };
+                                        let p = &mut fb[dst_row + ix as usize];
+                                        *p = Self::blend(*p, Color { a: ma, ..t.color });
+                                        written += 1;
+                                    }
+                                }
+                                self.pixels_written += written;
+                            }
+                            None => {
+                                let y = t.origin.y + pen_y;
+                                if !t.bold && !t.italic && ch != ' ' && glyph_rows(ch).is_none() {
+                                    let adv = char_advance(ch, t.size);
+                                    let r = Rect::new(x, y + rh, adv * 0.8, lh - 2.0 * rh);
+                                    self.fill_at::<STRIP>(
+                                        r,
+                                        t.color,
+                                        0.0,
+                                        Some(t.color),
+                                        clip,
+                                        first,
+                                    );
+                                } else {
+                                    self.draw_bitmap_glyph::<STRIP>(
+                                        t,
+                                        ch,
+                                        Point::new(x, y),
+                                        clip,
+                                        first,
+                                    );
+                                }
+                            }
+                        }
+                    },
+                );
+                return;
+            }
             sys.for_each_shaped_glyph(text, t.size, &mut |pen_x, pen_y, _key, g, ch| {
                 let styled = g
                     .filter(|_| t.bold || t.italic)

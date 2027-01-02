@@ -675,10 +675,68 @@ pub(crate) fn test_snap(
 }
 
 #[cfg(any(
+    all(feature = "gtk", target_os = "linux"),
+    all(feature = "appkit", target_os = "macos"),
+    all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
+))]
+fn native_font_size(style: &irui_core::core::Style) -> f32 {
+    if style.font_size.is_finite() && style.font_size > 0.0 {
+        style.font_size.clamp(1.0, 512.0)
+    } else {
+        irui_core::core::Style::default().font_size
+    }
+}
+
+#[cfg(any(
     all(feature = "appkit", target_os = "macos"),
     all(feature = "uikit", any(target_os = "ios", target_os = "tvos"))
 ))]
 mod apple_common {
+    pub(crate) fn attributed_title(
+        node: &irui_core::tree::NodeSnapshot,
+        font: &objc2::runtime::AnyObject,
+        color: Option<&objc2::runtime::AnyObject>,
+    ) -> objc2::rc::Retained<objc2_foundation::NSAttributedString> {
+        use objc2::AnyThread;
+        #[cfg(target_os = "macos")]
+        use objc2_app_kit::{
+            NSFontAttributeName, NSForegroundColorAttributeName, NSStrikethroughStyleAttributeName,
+            NSUnderlineStyleAttributeName,
+        };
+        use objc2_foundation::{NSAttributedString, NSDictionary, NSNumber};
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        use objc2_ui_kit::{
+            NSFontAttributeName, NSForegroundColorAttributeName, NSStrikethroughStyleAttributeName,
+            NSUnderlineStyleAttributeName,
+        };
+        let text = node.style.text;
+        let single_line = NSNumber::new_i32(1);
+        // SAFETY: the frameworks export these attribute keys as static strings;
+        // the accompanying objects use the types required by each attribute.
+        unsafe {
+            let mut keys = vec![NSFontAttributeName];
+            let mut values = vec![font];
+            if let Some(color) = color {
+                keys.push(NSForegroundColorAttributeName);
+                values.push(color);
+            }
+            if text.underline {
+                keys.push(NSUnderlineStyleAttributeName);
+                values.push(&single_line);
+            }
+            if text.strikethrough {
+                keys.push(NSStrikethroughStyleAttributeName);
+                values.push(&single_line);
+            }
+            let attrs = NSDictionary::from_slices(&keys, &values);
+            NSAttributedString::initWithString_attributes(
+                NSAttributedString::alloc(),
+                &ns(&node.text),
+                Some(&attrs),
+            )
+        }
+    }
+
     // Keep the platform's eligibility checks and add IRUI's per-view gate.
     // The host sets the gate on existing controls without affecting event delivery.
     macro_rules! focus_control {

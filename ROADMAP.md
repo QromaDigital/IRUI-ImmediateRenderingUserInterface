@@ -17,7 +17,8 @@
 - Date and color pickers; docking workspace interactions and OS-window tear-off.
 - LiveView WebSocket input, semantic controls, background updates and custom canvases.
 - Native-control platform loops and bounded custom canvases. Apple runtime
-  validation remains manual; custom canvases need companion keyboard controls.
+  validation remains manual. Numeric canvases have platform-specific actions.
+  Other custom canvases can use companion controls.
 - Exact input-frame recording, named node ports and persisted updater schedules.
 
 These additions are source-level capabilities, not a claim of a registry release.

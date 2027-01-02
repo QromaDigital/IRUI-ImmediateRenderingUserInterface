@@ -11,7 +11,8 @@
 //! is only type-checked (`cargo check --target x86_64-apple-darwin`).
 
 use crate::apple_common::{
-    as_ctrl, focus_control, key_of, ns, set_focus_eligible, CanvasState, EventSink,
+    as_ctrl, attributed_title, focus_control, key_of, ns, set_focus_eligible, CanvasState,
+    EventSink,
 };
 use crate::{validate_menu, ControlEvents, HostError, NativeHost};
 use irui_core::core::{FastMap, NodeId, Rect};
@@ -22,8 +23,9 @@ use objc2::{msg_send, sel, AnyThread, DefinedClass, MainThreadMarker, MainThread
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSButtonType,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSEventType,
-    NSMenu, NSMenuItem, NSProgressIndicator, NSResponder, NSSecureTextField, NSSecureTextFieldCell,
-    NSSlider, NSTextField, NSView, NSWindow, NSWindowStyleMask,
+    NSFont, NSFontManager, NSFontTraitMask, NSMenu, NSMenuItem, NSProgressIndicator, NSResponder,
+    NSSecureTextField, NSSecureTextFieldCell, NSSlider, NSTextField, NSView, NSWindow,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 
@@ -305,31 +307,52 @@ impl AppKitHost {
         )
     }
 
+    fn font(&self, node: &NodeSnapshot) -> Retained<NSFont> {
+        let size = f64::from(crate::native_font_size(&node.style));
+        let font = if node.style.text.bold {
+            NSFont::boldSystemFontOfSize(size)
+        } else {
+            NSFont::systemFontOfSize(size)
+        };
+        if node.style.text.italic {
+            NSFontManager::sharedFontManager(self.mtm)
+                .convertFont_toHaveTrait(&font, NSFontTraitMask::ItalicFontMask)
+        } else {
+            font
+        }
+    }
+
     fn apply_state(&self, view: &Retained<NSView>, node: &NodeSnapshot) {
         view.setFrame(self.frame_for(node));
         let bound = node.kind == Kind::TextInput && self.state(|s| s.is_bound_edit(key_of(view)));
         match node.kind {
-            Kind::Label | Kind::Image => {
-                as_ctrl::<NSTextField>(view).setStringValue(&ns(&node.text))
-            }
+            Kind::Label | Kind::Image => as_ctrl::<NSTextField>(view)
+                .setAttributedStringValue(&attributed_title(node, &self.font(node), None)),
             Kind::Button => {
                 let button = as_ctrl::<NSButton>(view);
                 if let Some(cell) = button.cell() {
                     cell.setWraps(node.text.contains('\n'));
                 }
-                button.setTitle(&ns(&node.text));
+                button.setAttributedTitle(&attributed_title(node, &self.font(node), None));
             }
             Kind::Checkbox => {
                 let b = as_ctrl::<NSButton>(view);
-                b.setTitle(&ns(&node.text));
+                b.setAttributedTitle(&attributed_title(node, &self.font(node), None));
                 b.setState(if node.checked {
                     NSControlStateValueOn
                 } else {
                     NSControlStateValueOff
                 });
             }
-            Kind::TextInput if !bound => {
-                as_ctrl::<NSTextField>(view).setStringValue(&ns(&node.text))
+            Kind::TextInput => {
+                let field = as_ctrl::<NSTextField>(view);
+                let font = self.font(node);
+                if field.font().as_deref() != Some(font.as_ref()) {
+                    field.setFont(Some(&font));
+                }
+                if !bound {
+                    field.setStringValue(&ns(&node.text));
+                }
             }
             Kind::Slider => {
                 as_ctrl::<NSSlider>(view).setDoubleValue(node.value.clamp(0.0, 1.0) * 100.0)

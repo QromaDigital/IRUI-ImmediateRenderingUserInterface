@@ -144,7 +144,7 @@ impl Program for Counter {
                 let knob = model.knob.get_or_insert_with(|| {
                     irui_core::creative_models::KnobState::new(0.0, 1.0, 0.5)
                 });
-                ui.knob("Gain", knob, Style::default().size(64.0, 64.0));
+                ui.knob("Gain", knob, Style::default().opacity(0.75).size(64.0, 64.0));
                 ui.image_with_alt("registered-badge", "Registered badge", Style::default().size(24.0,24.0));
                 if let Some(code) = &model.code {
                     ui.qr_code(code, Style::default().size(116.0, 116.0));

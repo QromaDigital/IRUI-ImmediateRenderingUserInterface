@@ -102,3 +102,8 @@ image asset service.
 
 The WebSocket fixture also registers a local image-store asset and checks its
 browser pixel data. Ordinary image canvases render without custom pointer input.
+
+Scene opacity uses the browser CSS opacity of each projected subtree.
+Binary node patches use IRUI v5 when opacity differs from one. Graphics
+carry straight RGBA pixels, allowing canvas corners and translucent image
+pixels to show the content behind them. Raster size budgets still apply.

@@ -2,7 +2,7 @@
 //! `irui-backend-web` (List 2 Section C).
 
 use irui_backend_web::liveview::{decode_events, encode_events, ClientEvent, ClientKey};
-use irui_backend_web::{DecodeError, Patch, WIRE_VERSION};
+use irui_backend_web::{DecodeError, Patch};
 use irui_core::core::{Align, Color, Direction, Justify, Rect, Style};
 use irui_core::tree::{Kind, NodeSnapshot};
 
@@ -65,7 +65,7 @@ fn round_trips_every_kind_direction_align_and_justify() {
         upserts,
     };
     let wire = patch.encode();
-    assert_eq!(wire[4], WIRE_VERSION);
+    assert_eq!(wire[4], 4);
     let decoded = Patch::decode(&wire).expect("valid v4 patch");
     assert_eq!(decoded, patch);
 }

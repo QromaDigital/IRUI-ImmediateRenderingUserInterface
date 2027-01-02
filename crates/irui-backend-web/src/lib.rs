@@ -75,6 +75,14 @@ pub struct Patch {
     pub upserts: Vec<NodeSnapshot>,
 }
 
+fn opacity(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
 impl Patch {
     /// Whether the patch changes no nodes.
     pub fn is_empty(&self) -> bool {
@@ -144,7 +152,7 @@ pub fn to_state(snapshot: &[NodeSnapshot]) -> BTreeMap<u64, NodeSnapshot> {
 }
 
 /// Latest patch wire version. [`Patch::encode`] uses v3 for patches with no clipped upserts.
-pub const WIRE_VERSION: u8 = 4;
+pub const WIRE_VERSION: u8 = 5;
 const MAGIC: &[u8; 4] = b"IRUI";
 const FLAG_VIEWPORT: u8 = 1 << 0;
 const FLAG_SEQUENCE: u8 = 1 << 1;
@@ -197,12 +205,18 @@ impl fmt::Display for DecodeError {
 }
 
 impl Patch {
-    /// Encodes to v4 when clipping is needed and v3 otherwise.
+    /// Encodes opacity with v5, clipping with v4, and uses v3 otherwise.
     pub fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(MAGIC);
-        let version = if self.upserts.iter().any(|node| node.style.clip) {
+        let version = if self
+            .upserts
+            .iter()
+            .any(|node| opacity(node.style.opacity) != 1.0)
+        {
             WIRE_VERSION
+        } else if self.upserts.iter().any(|node| node.style.clip) {
+            4
         } else {
             3
         };
@@ -230,11 +244,14 @@ impl Patch {
             if version >= 4 {
                 out.push(u8::from(n.style.clip));
             }
+            if version >= 5 {
+                put_f32s(&mut out, &[opacity(n.style.opacity)]);
+            }
         }
         out
     }
 
-    /// Decodes wire formats v1 through v4.
+    /// Decodes wire formats v1 through v5.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         if bytes.starts_with(b"IRUG") {
             return Ok(graphics::GraphicsFrame::decode(bytes)?.frame.patch);
@@ -243,7 +260,7 @@ impl Patch {
             return Ok(controls::BrowserFrame::decode(bytes)?.patch);
         }
         let mut c = Cursor { bytes, pos: 0 };
-        let version = c.header(MAGIC, &[1, 2, 3, WIRE_VERSION])?;
+        let version = c.header(MAGIC, &[1, 2, 3, 4, WIRE_VERSION])?;
         let flags = c.byte()?;
         let allowed = if version == 1 {
             FLAG_VIEWPORT
@@ -551,6 +568,12 @@ impl Cursor<'_> {
         }
         if version >= 4 {
             style.clip = self.bool("bad clip tag")?;
+        }
+        if version >= 5 {
+            style.opacity = self.f32()?;
+            if !(0.0..=1.0).contains(&style.opacity) {
+                return Err(DecodeError::InvalidData("opacity outside 0..1"));
+            }
         }
         Ok(NodeSnapshot {
             id,

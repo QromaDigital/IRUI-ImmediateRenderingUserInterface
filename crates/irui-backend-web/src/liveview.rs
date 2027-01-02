@@ -422,6 +422,10 @@ fn write_attrs(
     if text.max_lines > 1 {
         let _ = write!(s, ";display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:{};overflow:hidden", text.max_lines);
     }
+    let opacity = crate::opacity(node.style.opacity);
+    if opacity != 1.0 {
+        let _ = write!(s, ";opacity:{opacity}");
+    }
     if node.style.clip {
         s.push_str(";overflow:clip");
     }

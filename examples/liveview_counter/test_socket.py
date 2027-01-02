@@ -104,6 +104,11 @@ class SocketBrowserTest(unittest.TestCase):
                         self.assertEqual(image.evaluate("canvas => Array.from(canvas.getContext('2d').getImageData(0,0,1,1).data)"), [20,180,40,255])
                         canvases = first.locator("canvas[data-irui-canvas-id]")
                         expect(canvases).to_have_count(2)
+                        gain_canvas = first.locator('canvas[aria-label="Gain"]')
+                        expect(gain_canvas.locator("..")).to_have_css("opacity", "0.75")
+                        self.assertEqual(gain_canvas.evaluate(
+                            "canvas => canvas.getContext('2d').getImageData(0,0,1,1).data[3]"
+                        ), 0)
                         pixels = canvases.last.evaluate("canvas => Array.from(canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data)")
                         self.assertTrue(any(pixels[index:index+3] == [0,0,0] for index in range(0,len(pixels),4)))
                         self.assertTrue(any(pixels[index:index+3] == [255,255,255] for index in range(0,len(pixels),4)))

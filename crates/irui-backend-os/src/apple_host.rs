@@ -131,6 +131,7 @@ pub struct AppKitHost {
     menu: Option<(Retained<NSMenu>, Retained<NSMenuItem>)>,
     height: f64,
     map: FastMap<NodeId, Retained<NSView>>,
+    radio_wrappers: FastMap<NodeId, Retained<NSView>>,
     rects: FastMap<NodeId, Rect>,
 }
 
@@ -164,6 +165,7 @@ impl AppKitHost {
             menu: None,
             height: height as f64,
             map: FastMap::default(),
+            radio_wrappers: FastMap::default(),
             rects: FastMap::default(),
         }
     }
@@ -305,8 +307,36 @@ impl AppKitHost {
         )
     }
 
+    fn isolate_radio(&mut self, id: NodeId, button: &NSButton) {
+        if self.radio_wrappers.contains_key(&id) {
+            return;
+        }
+        // SAFETY: the button is in this host's live main-thread view hierarchy.
+        let Some(parent) = (unsafe { button.superview() }) else {
+            return;
+        };
+        // AppKit groups radios that share a superview and action. Give each
+        // radio its own superview so only the model owns selection.
+        let focused = self.focused_node() == Some(id);
+        let wrapper = NSView::new(self.mtm);
+        wrapper.setFrame(button.frame());
+        parent.replaceSubview_with(button, &wrapper);
+        wrapper.addSubview(button);
+        button.setFrame(wrapper.bounds());
+        if focused {
+            let _ = self.window.makeFirstResponder(Some(button));
+        }
+        self.radio_wrappers.insert(id, wrapper);
+    }
+
     fn apply_state(&self, view: &Retained<NSView>, node: &NodeSnapshot) {
-        view.setFrame(self.frame_for(node));
+        let frame = self.frame_for(node);
+        if let Some(wrapper) = self.radio_wrappers.get(&node.id) {
+            wrapper.setFrame(frame);
+            view.setFrame(wrapper.bounds());
+        } else {
+            view.setFrame(frame);
+        }
         let bound = node.kind == Kind::TextInput && self.state(|s| s.is_bound_edit(key_of(view)));
         match node.kind {
             Kind::Label | Kind::Image => {
@@ -458,6 +488,9 @@ impl NativeHost for AppKitHost {
                 return;
             };
             let is_radio = node.role == irui_core::tree::AccessRole::RadioButton;
+            if is_radio {
+                self.isolate_radio(node.id, &button);
+            }
             button.setButtonType(if is_radio {
                 NSButtonType::Radio
             } else {
@@ -518,6 +551,9 @@ impl NativeHost for AppKitHost {
         if let Some(view) = self.map.remove(&id) {
             self.state(|s| s.remove(key_of(&view), id));
             view.removeFromSuperview();
+        }
+        if let Some(wrapper) = self.radio_wrappers.remove(&id) {
+            wrapper.removeFromSuperview();
         }
     }
 }

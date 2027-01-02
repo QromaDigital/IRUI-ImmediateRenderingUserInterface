@@ -1,9 +1,11 @@
 """Real-browser transport regression: python -m unittest -v test_socket.
 
-Requires Playwright and its Chromium browser. The codec/session Rust tests
+Requires Playwright and the selected IRUI_BROWSER engine (default Chromium).
+The codec/session Rust tests
 remain independent of a browser installation.
 """
 import http.client
+import os
 import queue
 from pathlib import Path
 import subprocess
@@ -29,7 +31,9 @@ class SocketBrowserTest(unittest.TestCase):
                 origin = urls.get(timeout=180).strip()
                 self.assertTrue(origin.startswith("http://127.0.0.1:"), origin)
                 with sync_playwright() as playwright:
-                    browser = playwright.chromium.launch(headless=True)
+                    engine = os.environ.get("IRUI_BROWSER", "chromium")
+                    self.assertIn(engine, ("chromium", "firefox", "webkit"))
+                    browser = getattr(playwright, engine).launch(headless=True)
                     try:
                         context = browser.new_context()
                         first, second = context.new_page(), context.new_page()
@@ -176,11 +180,16 @@ class SocketBrowserTest(unittest.TestCase):
                         # A stale snapshot arriving during composition must not
                         # replace the committed text or lose its focused field.
                         field.focus()
-                        field.dispatch_event("compositionstart")
-                        field.fill("日本語")
+                        field.evaluate("""field => {
+                            field.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+                            field.value = "日本語";
+                            field.dispatchEvent(new InputEvent("input", { bubbles: true, isComposing: true }));
+                        }""")
                         second.get_by_role("button", name="Increase", exact=True).click()
                         first.wait_for_function("window.iruiClient.pendingHtml !== null")
-                        field.dispatch_event("compositionend")
+                        field.evaluate("""field => field.dispatchEvent(
+                            new CompositionEvent("compositionend", { bubbles: true, data: "日本語" })
+                        )""")
                         expect(first.locator('input[type="text"]')).to_have_value("日本語")
                         expect(second.locator("#app")).to_contain_text("Note: 日本語")
                         expect(first.locator('input[type="text"]')).to_be_focused()

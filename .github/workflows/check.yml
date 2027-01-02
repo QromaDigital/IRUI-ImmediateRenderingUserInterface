@@ -33,10 +33,15 @@ jobs:
       - run: python scripts/check.py --separate-gpu-job
 
   liveview-browser:
-    name: LiveView WebSocket browser integration (Linux)
+    name: LiveView WebSocket (${{ matrix.browser }}, Linux)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     timeout-minutes: 20
     env:
+      IRUI_BROWSER: ${{ matrix.browser }}
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,10 +51,13 @@ jobs:
         with:
           python-version: '3.11'
       - run: python -m pip install playwright==1.63.0
-      - run: python -m playwright install --with-deps chromium
-      - run: node --test crates/irui-backend-web/js/irui_wire.test.mjs
-      - run: cargo +stable test --locked -p irui-frontends --features web
-      - run: cargo +stable test --locked --manifest-path examples/liveview_counter/Cargo.toml
+      - run: python -m playwright install --with-deps "${{ matrix.browser }}"
+      - if: matrix.browser == 'chromium'
+        run: node --test crates/irui-backend-web/js/irui_wire.test.mjs
+      - if: matrix.browser == 'chromium'
+        run: cargo +stable test --locked -p irui-frontends --features web
+      - if: matrix.browser == 'chromium'
+        run: cargo +stable test --locked --manifest-path examples/liveview_counter/Cargo.toml
       - run: python -m unittest discover -s examples/liveview_counter -p test_socket.py -v
 
   feature-combinations:

@@ -345,6 +345,18 @@ export function encodeEvent(event) {
   return writer.finish();
 }
 
+export function encodeScenePointer(x, y, down, edge) {
+  if (![x, y].every(value => Number.isFinite(Math.fround(value))) || (edge && !down)) {
+    throw new Error("invalid scene pointer");
+  }
+  const bytes = new Uint8Array([73, 82, 85, 86, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const view = new DataView(bytes.buffer);
+  view.setFloat32(5, x, true);
+  view.setFloat32(9, y, true);
+  bytes[13] = Number(down) | (Number(edge) << 1);
+  return bytes;
+}
+
 export function encodeWheel(x, y, dx, dy) {
   const bytes = new Uint8Array(21);
   bytes.set([73, 82, 85, 87, 1]); // IRUW v1

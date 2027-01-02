@@ -108,3 +108,15 @@ browser pixel data. Ordinary image canvases render without custom pointer input.
 Binary scene updates preserve compatible DOM elements at the same scene location.
 This retains focus and accessibility element identity across unrelated updates
 and avoids repainting unchanged canvas pixel buffers.
+
+Call `WebApp::enable_scene_pointer()` on the server and set
+`captureScenePointer: true` on the client to route primary drags on scene
+surfaces to Rust. Native HTML controls and custom canvases keep their own
+input paths. Limit this opt-in to sessions authorized for the whole scene.
+For touch drags, set a suitable CSS `touch-action` on the drag surface.
+
+The optional `shortcutScope` event target defaults to the LiveView root.
+To bind application shortcuts outside the root, use an enclosing element or
+the document. Set `captureShortcutsInEditors: true` only when the
+`captureShortcut` predicate selects combinations that should override
+native editing. The protocol supports modified characters and F1 through F12.

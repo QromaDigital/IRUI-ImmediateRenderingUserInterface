@@ -3,7 +3,7 @@
 // while applying HTML snapshots or node-level updates over a reconnecting
 // WebSocket transport. Zero external dependencies.
 
-import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
+import { decodePatch, applyPatch, sceneHtml, encodeEvent, encodeResync, encodePointer, encodeScenePointer, encodeWheel, encodeShortcut } from "./irui_wire.js";
 
 // Read rendered text and text alternatives, excluding editable content.
 const liveSourceSelector = '[data-irui-id][aria-live="polite"],[data-irui-id][aria-live="assertive"]';
@@ -143,6 +143,11 @@ export class IruiLiveViewClient {
       const active = this.canvasPointer;
       const start = !active && event.type === "pointerdown" && event.button === 0;
       if (active ? active.pointerId !== event.pointerId : !start) return;
+      if (active?.id === null || (!active && opts.captureScenePointer &&
+          !event.target.closest?.("button,input,select,textarea,a,[contenteditable],[data-irui-canvas-id]"))) {
+        this.scenePointer(event, active);
+        return;
+      }
       const canvas = active
         ? Array.from(this.root.querySelectorAll("[data-irui-canvas-id]")).find(canvas => canvas.dataset.iruiCanvasId === this.canvasPointer.id)
         : event.target.closest?.("[data-irui-canvas-id]");
@@ -165,6 +170,10 @@ export class IruiLiveViewClient {
       event.preventDefault();
     };
     for (const event of ["pointerdown", "pointermove", "pointerup", "pointercancel"]) this.root.addEventListener(event, pointer);
+    this.root.addEventListener("lostpointercapture", event => {
+      const active = this.canvasPointer;
+      if (active?.id === null && active.pointerId === event.pointerId) this.scenePointer(event, active);
+    });
     this.root.addEventListener("click", event => {
       // Passive content in a composite shares its activation target. Stop at a
       // nested control so its click never falls through to the outer activator.
@@ -218,17 +227,22 @@ export class IruiLiveViewClient {
         event.preventDefault();
       }
     }, { passive: false });
-    this.root.addEventListener("keydown", event => {
+    this.shortcutScope = opts.shortcutScope ?? root;
+    this.onShortcut = event => {
       if (this.composing || event.isComposing || event.defaultPrevented) return;
       const editor = event.target.closest?.("input,textarea,select,[contenteditable]");
-      if (!editor && !event.getModifierState?.("AltGraph") && opts.captureShortcut?.(event)) {
+      if ((!editor || opts.captureShortcutsInEditors) && !event.getModifierState?.("AltGraph") && opts.captureShortcut?.(event)) {
         const frame = encodeShortcut(event);
         if (frame && this.sendFrame(() => frame)) {
           event.preventDefault();
           return;
         }
       }
-      if (event.ctrlKey || event.metaKey || event.altKey) return;
+    };
+    this.shortcutScope.addEventListener("keydown", this.onShortcut, this.shortcutScope !== root);
+    root.addEventListener("keydown", event => {
+      if (this.composing || event.isComposing || event.defaultPrevented ||
+          event.ctrlKey || event.metaKey || event.altKey) return;
       const keys = ["ArrowLeft", "ArrowRight", "Home", "End", "Delete", "Backspace", "Enter", "Tab", "BackTab", " ", "PageUp", "PageDown", "ArrowUp", "ArrowDown", "Escape"];
       const key = keys.indexOf(event.key === "Tab" && event.shiftKey ? "BackTab" : event.key);
       const control = event.target.closest?.("[data-irui-id]");
@@ -245,6 +259,34 @@ export class IruiLiveViewClient {
       }
       if (this.send({ tag: 4, id: control.dataset.iruiId, key })) event.preventDefault();
     });
+  }
+
+  scenePointer(event, active) {
+    if (!this.viewport || (active && active.pointerId !== event.pointerId)) return;
+    const down = !active || (event.type === "pointermove" && (event.buttons & 1) !== 0);
+    const rect = this.root.getBoundingClientRect();
+    if (!active && (rect.width <= 0 || rect.height <= 0)) return;
+    const [width, height] = this.viewport;
+    let x = active?.x, y = active?.y;
+    if (rect.width > 0 && rect.height > 0 && event.type !== "lostpointercapture") {
+      x = (event.clientX - rect.left) * this.root.offsetWidth / rect.width - this.root.clientLeft + this.root.scrollLeft;
+      y = (event.clientY - rect.top) * this.root.offsetHeight / rect.height - this.root.clientTop + this.root.scrollTop;
+    }
+    if (!active && (x < 0 || y < 0 || x > width || y > height)) return;
+    x = Math.max(0, Math.min(width, x));
+    y = Math.max(0, Math.min(height, y));
+    if (!active && !this.closed && !this.awaitingSnapshot && this.ws?.readyState === 1) {
+      // Capturing the press cancels native focus changes. Commit any draft first.
+      const focused = this.root.getRootNode().activeElement;
+      if (focused && this.root.contains(focused)) focused.blur?.();
+    }
+    if (!down) this.clearCanvasPointer();
+    if (!this.sendFrame(() => encodeScenePointer(x, y, down, !active))) return;
+    if (down) {
+      this.canvasPointer = { id: null, pointerId: event.pointerId, x, y };
+      if (!active) this.root.setPointerCapture?.(event.pointerId);
+    }
+    event.preventDefault();
   }
 
   send(event) {
@@ -282,6 +324,7 @@ export class IruiLiveViewClient {
   }
 
   requestResync() {
+    this.clearCanvasPointer();
     this.awaitingSnapshot = true;
     if (this.ws?.readyState === 1) this.ws.send(encodeResync(this.lastSeq));
   }
@@ -315,6 +358,9 @@ export class IruiLiveViewClient {
   }
 
   connect() {
+    if (this.closed && this.shortcutScope !== this.root) {
+      this.shortcutScope.addEventListener("keydown", this.onShortcut, true);
+    }
     this.closed = false;
     if (this.reconnectTimer !== null) {
       clearTimeout(this.reconnectTimer);
@@ -325,7 +371,7 @@ export class IruiLiveViewClient {
       this.ws = null;
       prev.close();
     }
-    this.canvasPointer = null;
+    this.clearCanvasPointer();
     this.passwordEdit = 0n;
     for (const pending of this.pendingPasswords.values()) pending.edit = null;
     const ws = new WebSocket(this.url);
@@ -347,6 +393,7 @@ export class IruiLiveViewClient {
 
     ws.onclose = () => {
       if (this.closed || this.ws !== ws) return;
+      this.clearCanvasPointer();
       const delay = this.backoffMs;
       this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
       this.reconnectTimer = setTimeout(() => this.connect(), delay);
@@ -355,6 +402,10 @@ export class IruiLiveViewClient {
 
   close() {
     this.closed = true;
+    if (this.shortcutScope !== this.root) {
+      this.shortcutScope.removeEventListener("keydown", this.onShortcut, true);
+    }
+    this.clearCanvasPointer();
     this.pendingHtml = null;
     this.awaitingSnapshot = true;
     if (this.reconnectTimer !== null) {
@@ -432,7 +483,7 @@ export class IruiLiveViewClient {
         replacement.value = committedInput.value;
       }
     }
-    if (this.canvasPointer) {
+    if (this.canvasPointer && this.canvasPointer.id !== null) {
       const node = this.nodes.get(this.canvasPointer.id);
       if (!node?.image || (node.control?.flags & 1)) this.clearCanvasPointer();
     }

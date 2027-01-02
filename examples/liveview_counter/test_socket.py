@@ -290,6 +290,12 @@ class SocketBrowserTest(unittest.TestCase):
                         first.get_by_role("button", name="Increase", exact=True).focus()
                         first.keyboard.press("Control+s")
                         expect(second.locator("#app")).to_contain_text("Shortcuts: 1")
+                        first.locator('input[type="text"]').focus()
+                        first.keyboard.press("Control+s")
+                        expect(second.locator("#app")).to_contain_text("Shortcuts: 2")
+                        first.locator("h1").click()
+                        first.keyboard.press("Control+s")
+                        expect(second.locator("#app")).to_contain_text("Shortcuts: 3")
                         original_viewport = first.viewport_size
                         first.set_viewport_size({"width": 332, "height": 1000})
                         self.assertLess(first.locator("#app").bounding_box()["width"], 480)
@@ -307,6 +313,14 @@ class SocketBrowserTest(unittest.TestCase):
                             expect(page.locator("#app")).to_contain_text("Wheel offset: 80")
                         self.assertFalse(first_row.evaluate(hit_test))
                         self.assertTrue(first.get_by_text("Wheel row 5", exact=True).evaluate(hit_test))
+                        # Drag the Rust scrollbar rather than sending another wheel event.
+                        row = first.get_by_text("Wheel row 5", exact=True).bounding_box()
+                        track_x = row["x"] + 196
+                        first.mouse.move(track_x, row["y"] + 17)
+                        first.mouse.down()
+                        first.mouse.move(track_x, row["y"] + 30, steps=4)
+                        first.mouse.up()
+                        expect(second.locator("#app")).to_contain_text("Wheel offset: 192")
                         first.set_viewport_size(original_viewport)
                         field = first.locator('input[type="text"]')
                         expect(field).to_have_value("")
@@ -342,6 +356,10 @@ class SocketBrowserTest(unittest.TestCase):
                         number.fill("54")
                         number.press("Tab")
                         expect(number).to_have_value("55")
+                        number.fill("65")
+                        count.click()
+                        expect(number).not_to_be_focused()
+                        expect(second.locator('input[type="number"]:not([aria-label="Gain"])')).to_have_value("65")
                         image = first.locator("canvas[data-irui-image-id]")
                         expect(image).to_have_count(1)
                         self.assertEqual(image.evaluate("canvas => Array.from(canvas.getContext('2d').getImageData(0,0,1,1).data)"), [20,180,40,255])
@@ -431,6 +449,16 @@ class SocketBrowserTest(unittest.TestCase):
                         expect(first.locator('input[type="text"]')).to_be_focused()
 
                         first.evaluate("window.iruiClient.close()")
+                        self.assertFalse(first.evaluate("""() => {
+                            let shortcutListenerRan = false;
+                            const event = new KeyboardEvent("keydown", {key: "s", ctrlKey: true});
+                            event.getModifierState = () => {
+                                shortcutListenerRan = true;
+                                return false;
+                            };
+                            document.dispatchEvent(event);
+                            return shortcutListenerRan;
+                        }"""))
                         password.fill("offline edit")
                         expect(second.locator("#app")).to_contain_text("Password length: 3")
                         first.evaluate("window.iruiClient.connect()")
@@ -439,6 +467,9 @@ class SocketBrowserTest(unittest.TestCase):
                         expect(password).to_have_value("offline edit")
                         expect(first.locator("#app")).to_contain_text("Count: 2")
                         expect(first.locator('input[type="text"]')).to_have_value("日本語")
+                        first.locator("h1").click()
+                        first.keyboard.press("Control+s")
+                        expect(second.locator("#app")).to_contain_text("Shortcuts: 4")
                         second.get_by_role("button", name="Decrease", exact=True).focus()
                         second.keyboard.press("Enter")
                         expect(first.locator("#app")).to_contain_text("Count: 1")

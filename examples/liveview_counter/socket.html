@@ -17,6 +17,9 @@ import { IruiLiveViewClient } from "/irui_liveview.js";
 const status = document.querySelector("#status");
 const client = new IruiLiveViewClient(document.querySelector("#app"), `ws://${location.host}/ws`, {
   captureWheel: true,
+  captureScenePointer: true,
+  shortcutScope: document,
+  captureShortcutsInEditors: true,
   captureShortcut: event => (event.ctrlKey || event.metaKey) && !event.altKey &&
     !event.shiftKey && !event.repeat && event.key.toLowerCase() === "s",
   onError: error => { status.textContent = error.message; },

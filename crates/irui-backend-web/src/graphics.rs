@@ -95,7 +95,12 @@ impl CanvasImage {
         use alloc::string::String;
         const TABLE: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let has_alpha = self.rgba.chunks_exact(4).any(|pixel| pixel[3] != 255);
+        let has_alpha = self
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] != 255);
         let channels = if has_alpha { 4 } else { 3 };
         let dib_size = if has_alpha { 108u32 } else { 40u32 };
         let header = 14 + dib_size as usize;

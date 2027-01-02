@@ -149,7 +149,19 @@ export function applyPatch(nodes, patch, lastSeq = null, snapshot = false) {
   }
   if (patch.images) {
     const images = new Map(patch.images.map(image => [image.id, image]));
-    for (const [id] of images) if (![7, 8].includes(next.get(id)?.kind)) throw new Error("Canvas node is absent or not custom");
+    for (const [id, image] of images) {
+      if (![7, 8].includes(next.get(id)?.kind)) throw new Error("Canvas node is absent or not custom");
+      const previous = nodes.get(id)?.image;
+      // Graphics frames carry the full image list, even when only text changed.
+      if (previous && previous.width === image.width && previous.height === image.height &&
+          previous.rgba.length === image.rgba.length &&
+          image.rgba.every((byte, index) => byte === previous.rgba[index])) {
+        images.set(id, previous);
+      } else {
+        // Keep just the pixels; the decoded view shares the whole packet buffer.
+        images.set(id, { ...image, rgba: new Uint8Array(image.rgba) });
+      }
+    }
     for (const node of next.values()) next.set(node.id, { ...node, image: images.get(node.id) ?? null });
   }
   if (next.size > LIMIT) throw new Error("Scene exceeds node budget");
@@ -262,7 +274,7 @@ export function sceneHtml(nodes) {
       const canvasAttrs = rasterControl
         ? attrs + (control.label ? "" : label)
         : `${label} style="${canvasStyle}"`;
-      return `<div style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}"${canvasAttrs}></canvas></div>`;
+      return `<div data-irui-image-wrapper-id="${node.id}" style="${css.join(";")};padding:0;overflow:hidden">${input}<canvas ${node.kind === 8 ? "data-irui-canvas-id" : "data-irui-image-id"}="${node.id}" width="${image.width}" height="${image.height}"${canvasAttrs}></canvas></div>`;
     }
     if (node.kind === 7) {
       const src = imageUrl(node.text);
@@ -286,7 +298,7 @@ export function sceneHtml(nodes) {
         ...(header ? ["background:transparent", "border:0"] : [])
       ].join(";");
       const button = `<button${attrs.replace(`style="${css.join(";")}"`, `style="${buttonStyle}"`)}>${header ? "" : escapeHtml(control?.label ?? node.text)}</button>`;
-      return `<div data-irui-composite style="${css.join(";")}">${header ? render(header, [x, y]) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y])).join("")}</div>`;
+      return `<div data-irui-composite data-irui-composite-id="${node.id}" style="${css.join(";")}">${header ? render(header, [x, y]) : ""}${button}${kids.slice(header ? 1 : 0).map(child => render(child, [x, y])).join("")}</div>`;
     }
     if (tag === "input") return `<input${attrs}>`;
     const content = node.kind === 3 || node.kind === 4 || node.kind === 5 ? "" : escapeHtml(node.text);

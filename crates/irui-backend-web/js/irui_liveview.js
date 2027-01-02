@@ -30,6 +30,77 @@ function announcementText(element, liveSources) {
   return label ? ` ${label} ` : text;
 }
 
+function sceneKey(node) {
+  if (node.nodeType !== 1) return null;
+  for (const name of ["data-irui-id", "data-irui-image-wrapper-id", "data-irui-composite-id", "data-irui-canvas-id", "data-irui-image-id"]) {
+    const id = node.getAttribute(name);
+    if (id !== null) return `${name}=${id}`;
+  }
+  return null;
+}
+
+function reconcileChildren(parent, incoming, preserved = null) {
+  const previous = Array.from(parent.childNodes).filter(node => node !== preserved);
+  const keyed = new Map();
+  const unkeyed = [];
+  for (const node of previous) {
+    const key = sceneKey(node);
+    if (key === null) unkeyed.push(node);
+    else keyed.set(key, node);
+  }
+  const retained = new Set();
+  let unkeyedIndex = 0;
+  const ordered = [];
+  for (const next of Array.from(incoming.childNodes)) {
+    const key = sceneKey(next);
+    const match = key === null ? unkeyed[unkeyedIndex++] : keyed.get(key);
+    let node = next;
+    if (match && match.nodeType === next.nodeType && match.nodeName === next.nodeName &&
+        (next.nodeName !== "INPUT" || match.type === next.type)) {
+      node = match;
+      retained.add(match);
+      if (node.nodeType === 1) {
+        for (const { name } of Array.from(node.attributes)) {
+          if (!next.hasAttribute(name)) node.removeAttribute(name);
+        }
+        for (const { name, value } of next.attributes) {
+          if (node.getAttribute(name) !== value) node.setAttribute(name, value);
+        }
+        reconcileChildren(node, next);
+        if (node.nodeName === "INPUT" && node.type !== "file") {
+          if (node.value !== next.value) node.value = next.value;
+          if (node.checked !== next.checked) node.checked = next.checked;
+        }
+        if (node.nodeName === "TEXTAREA" && node.value !== next.value) node.value = next.value;
+      } else if (node.nodeValue !== next.nodeValue) {
+        node.nodeValue = next.nodeValue;
+      }
+    }
+    ordered.push(node);
+  }
+  for (const node of previous) {
+    if (!retained.has(node)) node.remove();
+  }
+  let cursor = parent.firstChild;
+  for (const node of ordered) {
+    if (node !== cursor) parent.insertBefore(node, cursor);
+    cursor = node.nextSibling;
+  }
+}
+
+function setCanvasFocusOutline(control, focused) {
+  const graphic = "[data-irui-canvas-id]";
+  const directGraphic = `:scope > ${graphic}`;
+  const canvas = control.matches(graphic) ? control :
+    control.querySelector(directGraphic) ??
+    (control.matches('input[type="range"],input[role="slider"]')
+      ? control.parentElement?.querySelector(directGraphic) : null);
+  if (canvas) {
+    canvas.style.outline = focused ? "2px solid currentColor" : "";
+    canvas.style.outlineOffset = "-2px";
+  }
+}
+
 export class IruiLiveViewClient {
   constructor(root, url, opts = {}) {
     this.root = root;
@@ -49,6 +120,8 @@ export class IruiLiveViewClient {
     this.replacingControls = false;
     this.liveRegions = new Map();
     this.liveRegionHost = null;
+    this.sceneDom = false;
+    this.paintedCanvases = new WeakMap();
     this.lastSeq = null;
     this.awaitingSnapshot = true;
     this.onError = opts.onError ?? (error => console.error("IRUI LiveView:", error.message));
@@ -59,9 +132,9 @@ export class IruiLiveViewClient {
     this.root.addEventListener("compositionend", (event) => {
       this.composing = false;
       if (!this.closed && this.pendingHtml !== null) {
-        const html = this.pendingHtml;
+        const { html, scene } = this.pendingHtml;
         this.pendingHtml = null;
-        this.applyHtml(html, event.target);
+        this.applyHtml(html, event.target, scene);
       }
       this.sendInput(event.target);
     });
@@ -123,14 +196,7 @@ export class IruiLiveViewClient {
     // A patch can replace a focused editor, resetting native change tracking.
     this.root.addEventListener("focusout", commitNumber);
     for (const name of ["focusin", "focusout"]) this.root.addEventListener(name, event => {
-      const target = event.target;
-      const graphic = "[data-irui-canvas-id]";
-      const directGraphic = `:scope > ${graphic}`;
-      const canvas = target.matches(graphic) ? target :
-        target.querySelector(directGraphic) ??
-        (target.matches('input[type="range"],input[role="slider"]')
-          ? target.parentElement?.querySelector(directGraphic) : null);
-      if (canvas) { canvas.style.outline = name === "focusin" ? "2px solid currentColor" : ""; canvas.style.outlineOffset = "-2px"; }
+      setCanvasFocusOutline(event.target, name === "focusin");
     });
     if (opts.captureWheel) this.root.addEventListener("wheel", event => {
       if (event.defaultPrevented || event.ctrlKey || event.metaKey || this.canvasPointer ||
@@ -245,7 +311,7 @@ export class IruiLiveViewClient {
       this.root.style.width = `${Math.max(0, patch.viewport[0])}px`;
       this.root.style.height = `${Math.max(0, patch.viewport[1])}px`;
     }
-    this.applyHtml(html);
+    this.applyHtml(html, null, true);
   }
 
   connect() {
@@ -301,9 +367,9 @@ export class IruiLiveViewClient {
     }
   }
 
-  applyHtml(html, committedInput = null) {
+  applyHtml(html, committedInput = null, scene = false) {
     if (this.composing) {
-      this.pendingHtml = html;
+      this.pendingHtml = { html, scene };
       return;
     }
     // Snapshot focus, selection, and scroll positions keyed by data-irui-id.
@@ -373,7 +439,9 @@ export class IruiLiveViewClient {
     this.replacingControls = true;
     try {
       this.updateLiveRegions(template.content);
-      if (this.liveRegionHost) {
+      if (scene && this.sceneDom) {
+        reconcileChildren(this.root, template.content, this.liveRegionHost);
+      } else if (this.liveRegionHost) {
         // Keep the announcement nodes connected while replacing the visible scene.
         for (const child of Array.from(this.root.childNodes)) {
           if (child !== this.liveRegionHost) child.remove();
@@ -382,11 +450,15 @@ export class IruiLiveViewClient {
       } else {
         this.root.replaceChildren(template.content);
       }
+      this.sceneDom = scene;
     }
     finally { this.replacingControls = false; }
     for (const canvas of this.root.querySelectorAll("canvas[data-irui-canvas-id],canvas[data-irui-image-id]")) {
       const image = this.nodes.get(canvas.dataset.iruiCanvasId ?? canvas.dataset.iruiImageId)?.image;
-      if (image) canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+      if (image && this.paintedCanvases.get(canvas) !== image) {
+        canvas.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(image.rgba), image.width, image.height), 0, 0);
+        this.paintedCanvases.set(canvas, image);
+      }
     }
     for (const id of this.pendingPasswords.keys()) this.flushPassword(id);
 
@@ -401,6 +473,8 @@ export class IruiLiveViewClient {
       const el = this.root.querySelector(`[data-irui-id="${escapeId(focusId)}"]`);
       if (el) {
         el.focus({ preventScroll: true });
+        // Reconciliation restores the scene style even if focus never moved.
+        if (document.activeElement === el) setCanvasFocusOutline(el, true);
         if (selStart !== null && typeof el.setSelectionRange === "function") {
           try {
             el.setSelectionRange(selStart, selEnd ?? selStart, selDirection);

@@ -236,8 +236,54 @@ class SocketBrowserTest(unittest.TestCase):
                                 progress.tagName, progress.position];
                         }""")
                         self.assertEqual(projection, [True, "IMG", "/logo.png", "Logo", "PROGRESS", 0.65])
-                        first.get_by_role("button", name="Increase", exact=True).click()
+                        first.get_by_role("button", name="Increase", exact=True).evaluate(
+                            "button => { window.originalIncrease = button; }"
+                        )
+                        gain = first.get_by_role("slider", name="Gain", exact=True)
+                        gain.focus()
+                        gain_canvas = first.locator('canvas[data-irui-canvas-id][aria-label="Gain"]')
+                        expect(gain_canvas).to_have_css("outline-width", "2px")
+                        gain_canvas.evaluate("""canvas => {
+                            const context = canvas.getContext("2d");
+                            const paint = context.putImageData.bind(context);
+                            window.gainPaints = 0;
+                            context.putImageData = (...args) => {
+                                window.gainPaints++;
+                                return paint(...args);
+                            };
+                        }""")
+                        second.get_by_role("button", name="Increase", exact=True).click()
+                        expect(first.locator("#app")).to_contain_text("Count: 1")
+                        self.assertTrue(first.get_by_role("button", name="Increase", exact=True).evaluate(
+                            "button => button === window.originalIncrease"
+                        ))
+                        expect(gain).to_be_focused()
+                        expect(gain_canvas).to_have_css("outline-width", "2px")
+                        self.assertEqual(first.evaluate("window.gainPaints"), 0)
                         expect(second.locator("#app")).to_contain_text("Count: 1")
+
+                        # Project two real image nodes as siblings in a separate scene.
+                        self.assertTrue(gain.evaluate("""async input => {
+                            const { IruiLiveViewClient } = await import("/irui_liveview.js");
+                            const { sceneHtml } = await import("/irui_wire.js");
+                            const nodes = window.iruiClient.nodes;
+                            const gain = nodes.get(input.dataset.iruiId);
+                            const badge = [...nodes.values()].find(node => node.kind === 7 && node.image);
+                            const root = document.createElement("div");
+                            const scene = new IruiLiveViewClient(root, "");
+                            const render = nodes => {
+                                scene.nodes = new Map(nodes.map(node => [node.id, node]));
+                                scene.applyHtml(sceneHtml(scene.nodes), null, true);
+                            };
+                            const later = { ...gain, parent: null, sibling: 1 };
+                            render([{ ...badge, parent: null, sibling: 0 }, later]);
+                            const control = root.querySelector("input");
+                            const canvas = root.querySelector("canvas[data-irui-canvas-id]");
+                            render([{ ...later, sibling: 0 }]);
+                            return !root.querySelector("canvas[data-irui-image-id]") &&
+                                root.querySelector("input") === control &&
+                                root.querySelector("canvas[data-irui-canvas-id]") === canvas;
+                        }"""))
                         count = first.locator("#app span").filter(has_text="Count: 1")
                         expect(count).to_have_css("font-weight", "700")
                         expect(count).to_have_css("text-decoration-line", "underline")
@@ -304,10 +350,12 @@ class SocketBrowserTest(unittest.TestCase):
                         pixels = canvases.last.evaluate("canvas => Array.from(canvas.getContext('2d').getImageData(0,0,canvas.width,canvas.height).data)")
                         self.assertTrue(any(pixels[index:index+3] == [0,0,0] for index in range(0,len(pixels),4)))
                         self.assertTrue(any(pixels[index:index+3] == [255,255,255] for index in range(0,len(pixels),4)))
-                        gain = first.get_by_role("slider", name="Gain", exact=True)
                         gain.focus()
+                        before_gain_edit = first.evaluate("window.gainPaints")
                         gain.press("ArrowRight")
                         expect(second.locator("#app")).to_contain_text("Gain: 0.51")
+                        expect(first.locator("#app")).to_contain_text("Gain: 0.51")
+                        self.assertGreater(first.evaluate("window.gainPaints"), before_gain_edit)
                         canvas = canvases.first
                         # Auto-scroll and wait for a live canvas before starting a real gesture.
                         canvas.hover(position={"x": 32, "y": 4})

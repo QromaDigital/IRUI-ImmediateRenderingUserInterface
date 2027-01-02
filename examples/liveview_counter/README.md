@@ -104,3 +104,7 @@ image asset service.
 
 The WebSocket fixture also registers a local image-store asset and checks its
 browser pixel data. Ordinary image canvases render without custom pointer input.
+
+Binary scene updates preserve compatible DOM elements at the same scene location.
+This retains focus and accessibility element identity across unrelated updates
+and avoids repainting unchanged canvas pixel buffers.

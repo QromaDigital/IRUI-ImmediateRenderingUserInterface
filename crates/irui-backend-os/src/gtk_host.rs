@@ -73,6 +73,11 @@ mod ffi {
         pub fn gtk_fixed_move(f: Widget, w: Widget, x: c_double, y: c_double);
         pub fn gtk_fixed_remove(f: Widget, w: Widget);
         pub fn gtk_label_new(t: *const c_char) -> Widget;
+        pub fn gtk_widget_get_first_child(widget: Widget) -> Widget;
+        pub fn gtk_widget_get_next_sibling(widget: Widget) -> Widget;
+        pub fn gtk_label_get_type() -> usize;
+        pub fn gtk_label_set_attributes(widget: Widget, attrs: *mut c_void);
+        pub fn gtk_entry_set_attributes(widget: Widget, attrs: *mut c_void);
         pub fn gtk_label_set_text(l: Widget, t: *const c_char);
         pub fn gtk_button_new_with_label(t: *const c_char) -> Widget;
         #[cfg(test)]
@@ -151,6 +156,17 @@ mod ffi {
             n: *const c_char,
             a: *mut c_void,
         ) -> c_int;
+    }
+    #[link(name = "pango-1.0")]
+    unsafe extern "C" {
+        pub fn pango_attr_list_new() -> *mut c_void;
+        pub fn pango_attr_list_insert(attrs: *mut c_void, attr: *mut c_void);
+        pub fn pango_attr_list_unref(attrs: *mut c_void);
+        pub fn pango_attr_size_new_absolute(size: c_int) -> *mut c_void;
+        pub fn pango_attr_weight_new(weight: c_int) -> *mut c_void;
+        pub fn pango_attr_style_new(style: c_int) -> *mut c_void;
+        pub fn pango_attr_underline_new(underline: c_int) -> *mut c_void;
+        pub fn pango_attr_strikethrough_new(strike: c_int) -> *mut c_void;
     }
     #[link(name = "glib-2.0")]
     unsafe extern "C" {
@@ -526,6 +542,62 @@ impl GtkHost {
             .unwrap_or(self.root_fixed)
     }
 
+    fn apply_typography(widget: Widget, node: &NodeSnapshot) {
+        // SAFETY: the caller supplies a live widget created for node.kind. GTK
+        // retains the attribute list and Pango owns the inserted attributes.
+        unsafe {
+            let mut label = match node.kind {
+                Kind::Label | Kind::Image | Kind::TextInput => widget,
+                Kind::Button | Kind::Checkbox => ffi::gtk_widget_get_first_child(widget),
+                _ => return,
+            };
+            if matches!(node.kind, Kind::Button | Kind::Checkbox) {
+                let label_type = ffi::gtk_label_get_type();
+                while !label.is_null()
+                    && ffi::g_type_check_instance_is_a(label.cast(), label_type) == 0
+                {
+                    label = ffi::gtk_widget_get_next_sibling(label);
+                }
+            }
+            if label.is_null() {
+                return;
+            }
+            const PANGO_SCALE: f32 = 1024.0;
+            const PANGO_WEIGHT_BOLD: c_int = 700;
+            const PANGO_STYLE_ITALIC: c_int = 2;
+            const PANGO_UNDERLINE_SINGLE: c_int = 1;
+
+            let list = ffi::pango_attr_list_new();
+            let text = node.style.text;
+            let size = crate::native_font_size(&node.style);
+            ffi::pango_attr_list_insert(
+                list,
+                ffi::pango_attr_size_new_absolute((size * PANGO_SCALE).round() as c_int),
+            );
+            if text.bold {
+                ffi::pango_attr_list_insert(list, ffi::pango_attr_weight_new(PANGO_WEIGHT_BOLD));
+            }
+            if text.italic {
+                ffi::pango_attr_list_insert(list, ffi::pango_attr_style_new(PANGO_STYLE_ITALIC));
+            }
+            if text.underline {
+                ffi::pango_attr_list_insert(
+                    list,
+                    ffi::pango_attr_underline_new(PANGO_UNDERLINE_SINGLE),
+                );
+            }
+            if text.strikethrough {
+                ffi::pango_attr_list_insert(list, ffi::pango_attr_strikethrough_new(1));
+            }
+            if node.kind == Kind::TextInput {
+                ffi::gtk_entry_set_attributes(widget, list);
+            } else {
+                ffi::gtk_label_set_attributes(label, list);
+            }
+            ffi::pango_attr_list_unref(list);
+        }
+    }
+
     fn apply_state(&self, w: Widget, node: &NodeSnapshot, is_new: bool) {
         let bound = node.kind == Kind::TextInput
             && self.with_root(|i| Some(i.is_bound_edit(w as usize))) == Some(true);
@@ -562,6 +634,7 @@ impl GtkHost {
                 _ => {}
             }
         }
+        Self::apply_typography(w, node);
     }
 
     fn sync_canvas_range(&mut self, overlay: Widget, node: &irui_core::tree::AccessNode) -> bool {

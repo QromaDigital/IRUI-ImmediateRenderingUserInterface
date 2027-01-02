@@ -157,8 +157,8 @@ verification remains pending. Date and color pickers are available through
   [backend entry points](docs/BACKENDS.md) and the `multi_window` example.
 - **Native OS controls**: Win32, GTK, AppKit and UIKit have platform event-loop
   runners. Native controls retain platform behavior; custom widgets use bounded
-  raster canvases and pointer input. Custom canvas semantics require companion
-  keyboard controls. Apple runtime validation is manual and has not yet been
+  raster canvases and pointer input. Numeric canvases expose platform-specific keyboard or accessibility actions.
+  Other custom canvases can use companion controls. Apple runtime validation is manual and has not yet been
   performed. See [native backends](docs/NATIVE_OS_BACKENDS.md).
 - **Browser LiveView (`web`)**: a Rust application sends bounded binary patches,
   control semantics and custom graphics to a JavaScript client over WebSockets.

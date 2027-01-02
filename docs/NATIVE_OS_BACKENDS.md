@@ -107,3 +107,9 @@ A numeric canvas uses a GTK range to expose its label and numeric
 domain to keyboard and assistive technology. The canvas retains
 its picture and pointer gestures. The same widget receives focus and
 updates the Rust value through native range signals.
+
+GTK labels, buttons, checkboxes and entries apply size, weight, italic,
+underline and strikethrough through Pango. AppKit and UIKit apply these
+styles to labels and button titles. Apple text editors apply size, weight
+and italic while retaining native selection and input behavior. UIKit
+switches have no visible title. Native toolkits lay out and wrap their text.

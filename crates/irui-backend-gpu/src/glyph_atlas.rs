@@ -209,7 +209,14 @@ impl ColorAtlas {
 
     fn upload(&mut self, q: &Queue) {
         if let Some([x, y, r, b]) = self.dirty.take() {
-            upload_rgba_region(q, &self.texture, [x, y], [r - x, b - y], self.size[0], &self.pixels);
+            upload_rgba_region(
+                q,
+                &self.texture,
+                [x, y],
+                [r - x, b - y],
+                self.size[0],
+                &self.pixels,
+            );
         }
     }
 }
@@ -392,7 +399,8 @@ impl DynamicAtlas {
                             Slot::Missing
                         } else if m.width == 0 || m.height == 0 {
                             Slot::Placed(glyph_placement_ref(self.size, 0, 0, &m))
-                        } else if let Some([x, y]) = self.shelf.allocate(self.size, m.width, m.height)
+                        } else if let Some([x, y]) =
+                            self.shelf.allocate(self.size, m.width, m.height)
                         {
                             write_mask_ref(&mut self.pixels, self.size[0], x, y, &m);
                             let [a, d, c, e] =
@@ -506,40 +514,42 @@ impl DynamicAtlas {
                             emit_char_text(insts, t, raw, lin, atlas_size, true, |_, _| None);
                             return;
                         }
-                        let emit_alpha = |insts: &mut Vec<InstanceData>,
-                                          pen_x: f32,
-                                          base_dy: f32,
-                                          slot,
-                                          ch,
-                                          pressure: &mut bool| {
-                            if let Slot::Placed(ag) = slot {
-                                if ag.w > 0.0 && ag.h > 0.0 {
-                                    let gx = (t.origin.x + pen_x + ag.left).floor();
-                                    let gy = (t.origin.y + base_dy + t.size * 0.9 - ag.top).floor();
-                                    push_quad_rgba(
+                        let emit_alpha =
+                            |insts: &mut Vec<InstanceData>,
+                             pen_x: f32,
+                             base_dy: f32,
+                             slot,
+                             ch,
+                             pressure: &mut bool| {
+                                if let Slot::Placed(ag) = slot {
+                                    if ag.w > 0.0 && ag.h > 0.0 {
+                                        let gx = (t.origin.x + pen_x + ag.left).floor();
+                                        let gy =
+                                            (t.origin.y + base_dy + t.size * 0.9 - ag.top).floor();
+                                        push_quad_rgba(
+                                            insts,
+                                            Rect::new(gx, gy, ag.w, ag.h),
+                                            [ag.u0, ag.v0],
+                                            [ag.u1 - ag.u0, ag.v1 - ag.v0],
+                                            text_rgba,
+                                            0.0,
+                                            1.0,
+                                        );
+                                    }
+                                } else {
+                                    *pressure |= matches!(slot, Slot::Full);
+                                    emit_bitmap_fallback(
                                         insts,
-                                        Rect::new(gx, gy, ag.w, ag.h),
-                                        [ag.u0, ag.v0],
-                                        [ag.u1 - ag.u0, ag.v1 - ag.v0],
+                                        ch,
+                                        t.origin.x + pen_x,
+                                        t.origin.y + base_dy,
+                                        t,
+                                        lh,
                                         text_rgba,
-                                        0.0,
-                                        1.0,
+                                        atlas_size,
                                     );
                                 }
-                            } else {
-                                *pressure |= matches!(slot, Slot::Full);
-                                emit_bitmap_fallback(
-                                    insts,
-                                    ch,
-                                    t.origin.x + pen_x,
-                                    t.origin.y + base_dy,
-                                    t,
-                                    lh,
-                                    text_rgba,
-                                    atlas_size,
-                                );
-                            }
-                        };
+                            };
                         let emit_color = |insts: &mut Vec<InstanceData>,
                                           color_ranges: &mut Vec<(usize, usize)>,
                                           pen_x: f32,
@@ -918,7 +928,9 @@ mod tests {
         let mut insts = Vec::new();
         let mut cmds = Vec::new();
         let one = [mk(&mut inr, &full.to_string(), Point::new(0.0, 0.0), 128.0)];
-        let sampler = gpu.device().create_sampler(&wgpu::SamplerDescriptor::default());
+        let sampler = gpu
+            .device()
+            .create_sampler(&wgpu::SamplerDescriptor::default());
         atlas.build(
             gpu.device(),
             gpu.queue(),

@@ -1923,14 +1923,22 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                                 let fb = self.fb.as_mut();
                                 for row in 0..height {
                                     let iy = (gy + row as f32) as i32;
-                                    if iy < 0 || iy >= fb_h || (iy as f32) < clip_t || (iy as f32) >= clip_b {
+                                    if iy < 0
+                                        || iy >= fb_h
+                                        || (iy as f32) < clip_t
+                                        || (iy as f32) >= clip_b
+                                    {
                                         continue;
                                     }
                                     let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
                                     let src_row = (row as usize) * (width as usize) * 4;
                                     for col in 0..width {
                                         let ix = (gx + col as f32) as i32;
-                                        if ix < 0 || ix >= fb_w || (ix as f32) < clip_l || (ix as f32) >= clip_r {
+                                        if ix < 0
+                                            || ix >= fb_w
+                                            || (ix as f32) < clip_l
+                                            || (ix as f32) >= clip_r
+                                        {
                                             continue;
                                         }
                                         let off = src_row + col as usize * 4;
@@ -1949,7 +1957,12 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                                         let p = &mut fb[dst_row + ix as usize];
                                         *p = Self::blend(
                                             *p,
-                                            Color::rgba(rgba[off], rgba[off + 1], rgba[off + 2], ma),
+                                            Color::rgba(
+                                                rgba[off],
+                                                rgba[off + 1],
+                                                rgba[off + 2],
+                                                ma,
+                                            ),
                                         );
                                         written += 1;
                                     }
@@ -1972,14 +1985,22 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                                 let gw = g.width as usize;
                                 for row in 0..g.height {
                                     let iy = (gy + row as f32) as i32;
-                                    if iy < 0 || iy >= fb_h || (iy as f32) < clip_t || (iy as f32) >= clip_b {
+                                    if iy < 0
+                                        || iy >= fb_h
+                                        || (iy as f32) < clip_t
+                                        || (iy as f32) >= clip_b
+                                    {
                                         continue;
                                     }
                                     let dst_row = strip_row::<STRIP>(iy as usize, first) * stride;
                                     let src_row = row as usize * gw;
                                     for col in 0..g.width {
                                         let ix = (gx + col as f32) as i32;
-                                        if ix < 0 || ix >= fb_w || (ix as f32) < clip_l || (ix as f32) >= clip_r {
+                                        if ix < 0
+                                            || ix >= fb_w
+                                            || (ix as f32) < clip_l
+                                            || (ix as f32) >= clip_r
+                                        {
                                             continue;
                                         }
                                         let a = g.alpha[src_row + col as usize];
@@ -2003,7 +2024,14 @@ impl<B: AsRef<[u32]> + AsMut<[u32]>> CpuRenderer<B> {
                                 if !t.bold && !t.italic && ch != ' ' && glyph_rows(ch).is_none() {
                                     let adv = char_advance(ch, t.size);
                                     let r = Rect::new(x, y + rh, adv * 0.8, lh - 2.0 * rh);
-                                    self.fill_at::<STRIP>(r, t.color, 0.0, Some(t.color), clip, first);
+                                    self.fill_at::<STRIP>(
+                                        r,
+                                        t.color,
+                                        0.0,
+                                        Some(t.color),
+                                        clip,
+                                        first,
+                                    );
                                 } else {
                                     self.draw_bitmap_glyph::<STRIP>(
                                         t,

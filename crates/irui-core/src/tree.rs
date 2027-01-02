@@ -1082,6 +1082,9 @@ impl LayoutCache {
     }
     #[inline]
     fn insert(&mut self, (hash, kw, kh): (u64, u32, u32), size: Size) {
+        if size.w.is_nan() {
+            return;
+        }
         if self.entries.is_empty() {
             self.entries = vec![LayoutEntry::EMPTY; self.target_slots];
         }
@@ -3986,6 +3989,42 @@ mod tests {
         assert_eq!(nodes[1].last_child(), Some(2));
         assert_eq!(nodes[1].next_sibling(), Some(3));
         assert_eq!(nodes[3].next_sibling(), None);
+    }
+
+    #[test]
+    fn layout_cache_counts_only_reusable_measurements() {
+        let mut cache = LayoutCache::default();
+        let key = (1, 2, 3);
+        for _ in 0..3 {
+            cache.insert(key, Size::new(f32::NAN, 10.0));
+        }
+        assert!(cache.is_empty());
+        assert_eq!(cache.get(key), None);
+
+        let size = Size::new(20.0, 10.0);
+        cache.insert(key, size);
+        cache.insert(key, Size::new(f32::NAN, 10.0));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(key), Some(size));
+    }
+
+    #[test]
+    fn text_size_cache_does_not_count_nan_width_as_a_hit() {
+        struct InvalidWidth;
+        impl TextSystem for InvalidWidth {
+            fn measure(&self, _: &str, _: f32) -> Size {
+                Size::new(f32::NAN, 10.0)
+            }
+        }
+        let mut interner = Interner::new();
+        let id = interner.get_or_intern("label");
+        let mut cache = TextCache::default();
+        cache.set_system(alloc::rc::Rc::new(InvalidWidth));
+        for _ in 0..3 {
+            assert!(cache.measure_size(&interner, id, 14.0).w.is_nan());
+        }
+        assert!(cache.is_empty());
+        assert_eq!(cache.hits, 0);
     }
 
     #[test]

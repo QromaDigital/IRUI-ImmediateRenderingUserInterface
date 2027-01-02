@@ -510,6 +510,9 @@ impl TextCache {
             }
             self.misses += 1;
             let sz = self.active_system().measure(inr.resolve(text), fs);
+            if sz.w.is_nan() {
+                return sz;
+            }
             if idx >= self.fast_sizes.len() {
                 self.fast_sizes.resize(idx + 1, Size::new(f32::NAN, 0.0));
             }
@@ -538,7 +541,7 @@ impl TextCache {
             },
             None => shape_text(s, fs),
         });
-        if key.1 == self.fast_fs {
+        if key.1 == self.fast_fs && !sh.size.w.is_nan() {
             let idx = text.0 as usize;
             if idx >= self.fast_sizes.len() {
                 self.fast_sizes.resize(idx + 1, Size::new(f32::NAN, 0.0));
@@ -547,7 +550,7 @@ impl TextCache {
                 self.fast_len += 1;
             }
             self.fast_sizes[idx] = sh.size;
-        } else {
+        } else if key.1 != self.fast_fs {
             self.sizes
                 .insert((key.0, key.1, key.2, (false, false)), sh.size);
         }
